@@ -1,5 +1,6 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -92,6 +93,53 @@ class DataTransferBatchFailureIntegrationTest {
                 }
             }
         });
+    }
+
+    @Test
+    void copyBindingThatThrowsAnUndeclaredCheckedExceptionDiscardsQueuedRows() throws SQLException {
+        final IOException failure = new IOException("undeclared checked binding failure");
+
+        assertStatementReusable(failure, stmt -> {
+            try (PreparedStatement source = stmt.getConnection().prepareStatement("VALUES (1), (2)")) {
+                DataTransferUtil.copyFrom(source).parameterSetter((query, row) -> {
+                    final int id = row.getInt(1);
+                    if (id == 2) {
+                        throw DataTransferBatchFailureIntegrationTest.<RuntimeException> sneakyThrow(failure);
+                    }
+                    query.setInt(1, id);
+                }).to(stmt);
+            }
+        });
+    }
+
+    @Test
+    void undeclaredCheckedCleanupFailureIsSuppressedOnTheCopyFailure() throws SQLException {
+        final PreparedStatement source = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final SQLException failure = new SQLException("binding failed");
+        final IOException cleanupFailure = new IOException("clear failed");
+        when(source.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true);
+        org.mockito.Mockito.doAnswer(invocation -> {
+            throw cleanupFailure;
+        }).when(stmt).clearBatch();
+
+        final int[] calls = { 0 };
+        final SQLException thrown = assertThrows(SQLException.class, () -> DataTransferUtil.copyFrom(source).parameterSetter((query, row) -> {
+            if (++calls[0] == 2) {
+                throw failure;
+            }
+        }).to(stmt));
+
+        assertSame(failure, thrown);
+        assertArrayEquals(new Throwable[] { cleanupFailure }, thrown.getSuppressed());
+        verify(stmt, never()).close();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> E sneakyThrow(final Throwable e) throws E {
+        throw (E) e;
     }
 
     @Test
@@ -214,6 +262,43 @@ class DataTransferBatchFailureIntegrationTest {
         verify(stmt).addBatch();
         verify(stmt).clearBatch();
         verify(stmt, never()).close();
+    }
+
+    // A Kotlin (or sneaky-throwing) callback can throw a checked exception that its functional interface does not declare.
+    @Test
+    void undeclaredCheckedCallbackFailureDiscardsQueuedRows() throws SQLException {
+        final Exception failure = new Exception("undeclared checked failure");
+
+        final List<Throwables.Consumer<PreparedStatement, SQLException>> transfers = List
+                .of(stmt -> DataTransferUtil.importFrom(Dataset.rows(List.of("id"), new Object[][] { { 1 }, { 2 } })).parameterSetter((query, row) -> {
+                    if ((Integer) row[0] == 2) {
+                        throwUndeclared(failure);
+                    }
+                    query.setInt(1, (Integer) row[0]);
+                }).to(stmt), stmt -> DataTransferUtil.importFrom(List.of(1, 2).iterator()).parameterSetter((query, id) -> {
+                    if (id == 2) {
+                        throwUndeclared(failure);
+                    }
+                    query.setInt(1, id);
+                }).to(stmt), stmt -> DataTransferUtil.importFrom(List.of(1, 2).iterator()).filter(id -> {
+                    if (id == 2) {
+                        throwUndeclared(failure);
+                    }
+                    return true;
+                }).parameterSetter((query, id) -> query.setInt(1, id)).to(stmt),
+                        stmt -> DataTransferUtil.importCsvFrom(new StringReader("id\n1\n2\n")).parameterSetter((query, row) -> {
+                            if ("2".equals(row[0])) {
+                                throwUndeclared(failure);
+                            }
+                            query.setInt(1, Integer.parseInt(row[0]));
+                        }).to(stmt));
+
+        assertAll(transfers.stream().map(transfer -> () -> assertStatementReusable(failure, transfer)));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> void throwUndeclared(final Throwable failure) throws E {
+        throw (E) failure;
     }
 
     @Test

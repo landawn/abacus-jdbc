@@ -541,6 +541,38 @@ public class JoinInfoTest extends TestBase {
         assertEquals(1, unmatched.getOrders().size());
     }
 
+    @Test
+    public void testSetJoinPropEntities_EqualSourceKeys_GetSeparateCollections() {
+        final JoinInfo joinInfo = JoinInfo.getPropJoinInfo(UserDao.class, UserEntity.class, "user_entity", "orders");
+        final UserEntity user1 = new UserEntity();
+        user1.setUserId(1L);
+        final UserEntity user2 = new UserEntity();
+        user2.setUserId(1L);
+        final OrderEntity order = new OrderEntity();
+        order.setUserId(1L);
+
+        joinInfo.setJoinPropEntities(Arrays.asList(user1, user2), Arrays.asList(order));
+
+        assertEquals(List.of(order), user1.getOrders());
+        assertEquals(List.of(order), user2.getOrders());
+        assertNotSame(user1.getOrders(), user2.getOrders());
+
+        user1.getOrders().clear();
+        assertEquals(List.of(order), user2.getOrders());
+
+        final List<Object> group = new ArrayList<>(List.of(order));
+        final UserEntity user3 = new UserEntity();
+        user3.setUserId(1L);
+        final UserEntity user4 = new UserEntity();
+        user4.setUserId(1L);
+
+        joinInfo.setJoinPropEntities(Arrays.asList(user3, user4), Map.of(1L, group));
+
+        assertSame(group, user3.getOrders());
+        assertNotSame(group, user4.getOrders());
+        assertEquals(List.of(order), user4.getOrders());
+    }
+
     // Test isManyToManyJoin is false for direct join
     @Test
     public void testIsManyToManyJoin_False() {

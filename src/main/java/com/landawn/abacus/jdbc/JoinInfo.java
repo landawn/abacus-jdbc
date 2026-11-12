@@ -26,10 +26,12 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import com.landawn.abacus.annotation.Internal;
@@ -1108,7 +1110,8 @@ public final class JoinInfo {
      *
      * <p>The joined entities are grouped by their referenced join key and then assigned to the
      * corresponding source entities. If the grouped value is assignable to the declared collection
-     * type, it is assigned directly; otherwise a new collection of the declared type is created and
+     * type, it is assigned directly (to the first source entity with that key; every other source entity with an equal
+     * key receives its own collection); otherwise a new collection of the declared type is created and
      * populated. For a single-entity (non-collection,
      * non-map) join property, only the first matching entity is used; for a map-valued join property,
      * exactly one matching entity per key is expected and more than one match throws
@@ -1199,7 +1202,9 @@ public final class JoinInfo {
      * <p>A source entity whose extracted join key has no corresponding entry in {@code groupedPropEntities}
      * is treated like an explicitly mapped empty list: the method assigns an empty collection or map,
      * or {@code null} for a single-entity property. Thus each invocation replaces stale association
-     * values. The {@code entities} collection is iterated in its natural order and is not modified.</p>
+     * values. The {@code entities} collection is iterated in its natural order and is not modified.
+     * A grouped list assignable to a collection-typed join property is assigned as it is to the first source entity
+     * matching its key; any further source entity with an equal key receives its own copy.</p>
      *
      * <p>The source entities themselves are mutated in place as the iteration proceeds, and the operation
      * is not atomic. If it fails part way through &mdash; on a disallowed {@code null}/default join key, or
@@ -1256,6 +1261,9 @@ public final class JoinInfo {
             throws IllegalArgumentException, UnsupportedOperationException {
         final boolean isCollectionProp = joinPropInfo.type.isCollection();
         final boolean isMapProp = joinPropInfo.type.isMap();
+        // Source entities with equal join keys (the same entity listed twice, or a join on a non-unique column) match one
+        // group: only the first one is given the group's list itself, so that mutating one's collection leaves the others'.
+        final Set<List<Object>> assignedGroups = isCollectionProp && entities.size() > 1 ? Collections.newSetFromMap(new IdentityHashMap<>()) : null;
 
         for (final Object entity : entities) {
             final Object joinKey = srcEntityKeyExtractor.apply(entity);
@@ -1265,7 +1273,8 @@ public final class JoinInfo {
             if (isCollectionProp) {
                 // A no-match entity must not receive the shared immutable N.emptyList(): callers may mutate
                 // the assigned join collection, so build a fresh mutable collection just like the matched path.
-                if (matchedPropEntities != null && joinPropInfo.clazz.isAssignableFrom(propEntities.getClass())) {
+                if (matchedPropEntities != null && joinPropInfo.clazz.isAssignableFrom(propEntities.getClass())
+                        && (assignedGroups == null || assignedGroups.add(matchedPropEntities))) {
                     joinPropInfo.setPropValue(entity, propEntities);
                 } else {
                     @SuppressWarnings("rawtypes")

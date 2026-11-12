@@ -1400,7 +1400,7 @@ public final class DataTransferUtil {
                 JdbcUtil.executeBatch(stmt);
                 hasPendingBatch = false;
             }
-        } catch (final SQLException | RuntimeException | Error e) {
+        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw) of a caller's callback
             clearFailedBatch(stmt, hasPendingBatch, e);
             throw e;
         }
@@ -1664,7 +1664,7 @@ public final class DataTransferUtil {
                 JdbcUtil.executeBatch(stmt);
                 hasPendingBatch = false;
             }
-        } catch (final SQLException | RuntimeException | Error e) {
+        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw) of a caller's callback
             clearFailedBatch(stmt, hasPendingBatch, e);
             throw e;
         }
@@ -2248,7 +2248,7 @@ public final class DataTransferUtil {
             final UncheckedIOException failure = new UncheckedIOException(e);
             clearFailedBatch(stmt, hasPendingBatch, failure);
             throw failure;
-        } catch (final SQLException | RuntimeException | Error e) {
+        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw) of a caller's callback
             clearFailedBatch(stmt, hasPendingBatch, e);
             throw e;
         } finally {
@@ -4238,7 +4238,8 @@ public final class DataTransferUtil {
             logger.info("Copied rows(copied={})", cnt);
 
             return cnt;
-        } catch (final SQLException | RuntimeException | Error e) {
+        } catch (final Throwable e) {
+            // Throwable: a Kotlin or sneaky-throwing parameter setter can throw a checked exception it does not declare.
             clearFailedBatch(insertStmt, hasPendingBatch, e);
             throw e;
         }
@@ -4253,7 +4254,11 @@ public final class DataTransferUtil {
         if (hasPendingBatch) {
             try {
                 stmt.clearBatch();
-            } catch (final SQLException | RuntimeException | Error cleanupFailure) {
+            } catch (final Throwable cleanupFailure) {
+                if (cleanupFailure instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+
                 if (cleanupFailure != failure) {
                     failure.addSuppressed(cleanupFailure);
                 }

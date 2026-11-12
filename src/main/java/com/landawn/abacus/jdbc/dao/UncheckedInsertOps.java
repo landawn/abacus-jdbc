@@ -246,7 +246,7 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      *         if a batch row is {@code null} and the SQL has other than one parameter,
      *         or a batch entity lacks a property required by the named SQL parameters
      * @throws UnsupportedOperationException if this is a non-update DAO (such as a {@link UncheckedNonUpdateDao}) and {@code namedInsertSql}
-     *         is not a {@code SELECT} or {@code INSERT} statement
+     *         is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities} is {@code null} or empty)
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
      *         (required when more than one element opens a transaction scope), the ownership of the Spring connection holder bound to the data source
@@ -287,7 +287,7 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      *         if a batch row is {@code null} and the SQL has other than one parameter,
      *         or a batch entity lacks a property required by the named SQL parameters
      * @throws UnsupportedOperationException if this is a non-update DAO (such as a {@link UncheckedNonUpdateDao}) and {@code namedInsertSql}
-     *         is not a {@code SELECT} or {@code INSERT} statement
+     *         is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities} is {@code null} or empty)
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
      *         (required when more than one element opens a transaction scope), the ownership of the Spring connection holder bound to the data source

@@ -12032,10 +12032,13 @@ public final class JdbcUtil {
      * @return {@code true} if at least one part is delimited.
      */
     private static boolean hasDelimitedIdentifierPart(final String qualifiedName) {
+        // Scan the text splitQualifiedSqlIdentifier parses: its String.trim() also drops outer control characters such as
+        // U+0001, which would otherwise hide the delimiter of the first part and let an unquoted probe run for it.
+        final String trimmed = qualifiedName.trim();
         boolean atPartStart = true;
 
-        for (int i = 0, len = qualifiedName.length(); i < len; i++) {
-            final char ch = qualifiedName.charAt(i);
+        for (int i = 0, len = trimmed.length(); i < len; i++) {
+            final char ch = trimmed.charAt(i);
 
             if (atPartStart) {
                 if (Character.isWhitespace(ch)) {

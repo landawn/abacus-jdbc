@@ -405,6 +405,19 @@ class JdbcUtilIdentifierMetadataIntegrationTest extends TestBase {
         }
 
         @Test
+        void delimitedNamesAfterAnOuterControlCharacterNeverRunAnUnquotedProbe() throws SQLException {
+            // String.trim() in the name parser drops the control character, so the part is the delimited, case-exact name.
+            for (final String name : List.of("\u0001\"MixedCase\"", "\u0001[MixedCase]", "\u0001`MixedCase`", "\u0001 \"MixedCase\"")) {
+                final Connection conn = upperCaseConnection();
+
+                assertFalse(JdbcUtil.tableExists(conn, name), name);
+                assertThrows(SQLException.class, () -> JdbcUtil.getColumnNames(conn, name), name);
+
+                verify(conn, never()).prepareStatement(anyString());
+            }
+        }
+
+        @Test
         void quoteDependentNamesStillResolveThroughExactJdbcMetadata() throws SQLException {
             for (final String[] names : new String[][] { { "\"MixedCase\"", "MixedCase" }, { "[MixedCase]", "MixedCase" }, { "`MixedCase`", "MixedCase" },
                     { "\"a.b\"", "a.b" }, { "\"event name\"", "event name" }, { "user", "USER" }, { "\"USER\"", "USER" } }) {

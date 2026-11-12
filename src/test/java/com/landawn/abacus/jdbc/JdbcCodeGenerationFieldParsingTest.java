@@ -14,6 +14,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.util.Tuple.Tuple3;
 
 class JdbcCodeGenerationFieldParsingTest extends TestBase {
 
@@ -130,6 +131,35 @@ class JdbcCodeGenerationFieldParsingTest extends TestBase {
     void isGenericTypeArgumentStart_handlesQualifiedNamesAndNestedArguments() throws Exception {
         assertFalse(invokeGenericTypePredicate(" a . b <C>", " a . b <C>".indexOf('<')));
         assertTrue(invokeGenericTypePredicate("Type<A<B>, B>  ::method", "Type<A<B>, B>  ::method".indexOf('<')));
+    }
+
+    // BUG FIX: the type arguments of a class instance creation with a type annotation, constructor type arguments or a
+    // parameterized qualifier were taken for less-than comparisons, so their comma split the declaration (IAE for valid Java).
+    @ParameterizedTest
+    @MethodSource("instanceCreationDeclarations")
+    void parseAdditionalFieldDeclaration_keepsTypeArgumentsOfInstanceCreations(final String declaration, final List<String> expectedFieldNames)
+            throws Exception {
+        final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFieldDeclaration", String.class, boolean.class);
+        method.setAccessible(true);
+
+        @SuppressWarnings("unchecked")
+        final List<Tuple3<String, String, Boolean>> fields = (List<Tuple3<String, String, Boolean>>) method.invoke(null, declaration, false);
+
+        assertEquals(expectedFieldNames, fields.stream().map(it -> it._2).toList());
+        assertTrue(fields.stream().allMatch(it -> it._1.equals(fields.get(0)._1)));
+    }
+
+    private static Stream<Arguments> instanceCreationDeclarations() {
+        return Stream.of(Arguments.of("private Map<String, Integer> m = new @NonNull HashMap<String, Integer>(), n = null", List.of("m", "n")),
+                Arguments.of("private Map<String, Integer> m = new java.util.@Size(max = 3) HashMap<String, Integer>(), n", List.of("m", "n")),
+                Arguments.of("private Map<String, Integer> m = new @a.b.NonNull @Size(max = 3)HashMap<String, Integer>()", List.of("m")),
+                Arguments.of("private Gen g = new <String, Integer>Gen(), h = null", List.of("g", "h")),
+                Arguments.of("private Object o = new Outer<String, Long>.Inner<String, Integer>(), p", List.of("o", "p")),
+                Arguments.of("private Object o = new Outer<String>. @NonNull Inner<String, Integer>()", List.of("o")),
+                Arguments.of("private Object o = outer.new @NonNull Inner<String, Integer>()", List.of("o")),
+                // Comparisons are still split as before.
+                Arguments.of("private boolean a = x < y, b = y > x", List.of("a", "b")),
+                Arguments.of("private boolean a = f(x) < y, b = y > x", List.of("a", "b")));
     }
 
     private static boolean invokeGenericTypePredicate(final String source, final int index) throws Exception {

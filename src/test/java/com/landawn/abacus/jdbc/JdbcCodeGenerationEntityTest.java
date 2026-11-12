@@ -898,6 +898,24 @@ public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupp
         assertFalse(result.contains("createdAt"));
     }
 
+    // A converter that returns null for a column (e.g. a lookup in an incomplete map) is reported as an invalid field name
+    // also when excludedFields is an immutable collection, whose contains(null) throws NullPointerException.
+    @Test
+    public void testGenerateEntityClass_NullConvertedFieldNameWithImmutableExcludedFieldsIsRejected() throws SQLException {
+        setupFullGenerateEntityClassMock();
+
+        for (final java.util.Collection<String> excludedFields : List.of(List.of("created_at"), java.util.Set.of("created_at"))) {
+            final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                    .fieldNameConverter((tableName, columnName) -> "status".equals(columnName) ? null : columnName)
+                    .excludedFields(excludedFields)
+                    .build();
+
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config));
+            assertTrue(e.getMessage().contains("column 'status'"), e.getMessage());
+        }
+    }
+
     // Exercise catch block at line 524 — Class.forName throw on non-java.util type with generics
     @Test
     public void testGenerateEntityClass_AdditionalFieldsWithNonJavaUtilParameterizedType() throws SQLException {

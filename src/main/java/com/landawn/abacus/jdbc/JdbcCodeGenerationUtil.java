@@ -865,7 +865,8 @@ public final class JdbcCodeGenerationUtil {
                         ? fieldNameConverter.apply(strippedEntityName, columnName)
                         : customFieldMapping.fieldName();
 
-                if (N.notEmpty(excludedFields) && (excludedFields.contains(fieldName) || excludedFields.contains(columnName))) {
+                // A converter may return null (reported below as an invalid field name); List.of/Set.of throw on contains(null).
+                if (N.notEmpty(excludedFields) && ((fieldName != null && excludedFields.contains(fieldName)) || excludedFields.contains(columnName))) {
                     continue;
                 }
 
@@ -4181,7 +4182,12 @@ public final class JdbcCodeGenerationUtil {
             return false;
         }
 
-        int previous = typeNameStart;
+        if ("new".contentEquals(declaration.subSequence(typeNameStart + 1, typeNameEnd + 1))) {
+            return true; // Constructor type arguments: new <A, B>Type().
+        }
+
+        // Walks back over the class to instantiate: new [<T>] {@Ann} Outer[<A>] . {@Ann} Inner<
+        int previous = skipTypeAnnotationsBackward(declaration, typeNameStart);
 
         while (true) {
             while (previous >= 0 && Character.isWhitespace(declaration.charAt(previous))) {
@@ -4198,13 +4204,31 @@ public final class JdbcCodeGenerationUtil {
                 previous--;
             }
 
+            if (previous >= 0 && declaration.charAt(previous) == '>') {
+                previous = skipTypeArgumentsBackward(declaration, previous);
+
+                while (previous >= 0 && Character.isWhitespace(declaration.charAt(previous))) {
+                    previous--;
+                }
+            }
+
             while (previous >= 0 && Character.isJavaIdentifierPart(declaration.charAt(previous))) {
                 previous--;
             }
+
+            previous = skipTypeAnnotationsBackward(declaration, previous);
         }
 
         while (previous >= 0 && Character.isWhitespace(declaration.charAt(previous))) {
             previous--;
+        }
+
+        if (previous >= 0 && declaration.charAt(previous) == '>') {
+            previous = skipTypeArgumentsBackward(declaration, previous);
+
+            while (previous >= 0 && Character.isWhitespace(declaration.charAt(previous))) {
+                previous--;
+            }
         }
 
         final int previousWordEnd = previous;
@@ -4240,6 +4264,109 @@ public final class JdbcCodeGenerationUtil {
         }
 
         return false;
+    }
+
+    /**
+     * Skips backward over the type annotations ({@code @Name}, {@code @a.b.Name}, {@code @Name(...)}) that end at
+     * {@code end}, the index just before an annotated type name.
+     *
+     * @param declaration the declaration source
+     * @param end the index of the last character before the annotated name
+     * @return the index of the last character before the annotations, or {@code end} if none ends there
+     */
+    private static int skipTypeAnnotationsBackward(final String declaration, final int end) {
+        int result = end;
+
+        while (true) {
+            int i = result;
+
+            while (i >= 0 && Character.isWhitespace(declaration.charAt(i))) {
+                i--;
+            }
+
+            if (i >= 0 && declaration.charAt(i) == ')') {
+                int depth = 0;
+
+                for (; i >= 0; i--) {
+                    final char ch = declaration.charAt(i);
+
+                    if (ch == ')') {
+                        depth++;
+                    } else if (ch == '(' && --depth == 0) {
+                        break;
+                    }
+                }
+
+                i--;
+
+                while (i >= 0 && Character.isWhitespace(declaration.charAt(i))) {
+                    i--;
+                }
+            }
+
+            final int nameEnd = i;
+
+            while (true) {
+                while (i >= 0 && Character.isJavaIdentifierPart(declaration.charAt(i))) {
+                    i--;
+                }
+
+                int j = i;
+
+                while (j >= 0 && Character.isWhitespace(declaration.charAt(j))) {
+                    j--;
+                }
+
+                if (j < 0 || declaration.charAt(j) != '.') {
+                    break;
+                }
+
+                j--;
+
+                while (j >= 0 && Character.isWhitespace(declaration.charAt(j))) {
+                    j--;
+                }
+
+                i = j;
+            }
+
+            if (i == nameEnd) {
+                return result;
+            }
+
+            while (i >= 0 && Character.isWhitespace(declaration.charAt(i))) {
+                i--;
+            }
+
+            if (i < 0 || declaration.charAt(i) != '@') {
+                return result;
+            }
+
+            result = i - 1;
+        }
+    }
+
+    /**
+     * Skips backward over the type-argument list that closes with the {@code >} at {@code closeIndex}.
+     *
+     * @param declaration the declaration source
+     * @param closeIndex the index of the closing {@code >}
+     * @return the index just before the matching {@code <}, or {@code -1} if there is none
+     */
+    private static int skipTypeArgumentsBackward(final String declaration, final int closeIndex) {
+        int depth = 0;
+
+        for (int i = closeIndex; i >= 0; i--) {
+            final char ch = declaration.charAt(i);
+
+            if (ch == '>') {
+                depth++;
+            } else if (ch == '<' && --depth == 0) {
+                return i - 1;
+            }
+        }
+
+        return -1;
     }
 
     /**
