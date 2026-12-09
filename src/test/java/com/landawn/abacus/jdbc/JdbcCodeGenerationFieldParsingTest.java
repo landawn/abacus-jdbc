@@ -162,6 +162,8 @@ class JdbcCodeGenerationFieldParsingTest extends TestBase {
                 Arguments.of("private Map<String, Integer> m = new @a.b.NonNull @Size(max = 3)HashMap<String, Integer>()", List.of("m")),
                 Arguments.of("private Gen g = new <String, Integer>Gen(), h = null", List.of("g", "h")),
                 Arguments.of("private Object o = new Outer<String, Long>.Inner<String, Integer>(), p", List.of("o", "p")),
+                Arguments.of("private Object o = new Outer<String, Long> . Inner<String, Integer>(), p", List.of("o", "p")),
+                Arguments.of("private Gen<String, Integer> g = new <Long> Gen<String, Integer>(), h = null", List.of("g", "h")),
                 Arguments.of("private Object o = new Outer<String>. @NonNull Inner<String, Integer>()", List.of("o")),
                 Arguments.of("private Object o = outer.new @NonNull Inner<String, Integer>()", List.of("o")),
                 // Comparisons are still split as before.

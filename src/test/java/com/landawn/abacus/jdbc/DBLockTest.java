@@ -27,17 +27,23 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Field;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -50,9 +56,12 @@ import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedSQLException;
 
 import sun.misc.Unsafe;
 
@@ -898,6 +907,59 @@ public class DBLockTest extends TestBase {
 
         assertEquals(failure, thrown.getCause());
         verify(connection).close();
+    }
+
+    @Test
+    @Tag("integration")
+    void initialization_staleLockCleanupFails_closesConnectionAndReportsSqlFailure() throws SQLException {
+        final String url = "jdbc:h2:mem:lock_initialization_cleanup";
+        final DataSource source = mock(DataSource.class);
+        final SQLException failure = new SQLException("cannot delete stale locks");
+
+        try (Connection anchor = DriverManager.getConnection(url);
+             Statement setup = anchor.createStatement();
+             Connection connection = DriverManager.getConnection(url)) {
+            setup.execute("CREATE TABLE test_lock (host_name VARCHAR(64), create_time TIMESTAMP, update_time TIMESTAMP)");
+            final Connection intercepted = spy(connection);
+            when(source.getConnection()).thenReturn(intercepted);
+            doThrow(failure).when(intercepted).prepareStatement(startsWith("DELETE FROM TEST_LOCK WHERE host_name"));
+
+            assertSame(failure, assertThrows(UncheckedSQLException.class, () -> new DBLock(source, "test_lock")).getCause());
+            assertTrue(intercepted.isClosed());
+            verify(intercepted).close();
+        }
+    }
+
+    @ParameterizedTest(name = "both resources fail to close: {0}")
+    @ValueSource(booleans = { false, true })
+    void refreshLocks_closeError_preservesFailuresAndAllowsAnotherCycle(final boolean statementAlsoFails) throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1);
+        assertNotNull(fixture.lock.tryLock("refresh-close", 60_000L, 50L));
+        clearInvocations(fixture.connection, fixture.preparedStatement);
+        when(fixture.preparedStatement.executeUpdate()).thenReturn(1);
+        final LinkageError statementError = new LinkageError("statement close failed");
+        final LinkageError connectionError = new LinkageError("connection close failed");
+        if (statementAlsoFails) {
+            doThrow(statementError).doNothing().when(fixture.preparedStatement).close();
+        }
+        doThrow(connectionError).doNothing().when(fixture.connection).close();
+
+        final List<org.apache.logging.log4j.core.LogEvent> events = captureDBLockLogEvents(fixture.lock::refreshLocks);
+
+        final Throwable expected = statementAlsoFails ? statementError : connectionError;
+        final Throwable logged = events.stream()
+                .filter(event -> event.getMessage().getFormattedMessage().contains("Error occurred in DB lock refresh task"))
+                .findFirst()
+                .orElseThrow()
+                .getThrown();
+        assertSame(expected, logged);
+        assertEquals(statementAlsoFails ? List.of(connectionError) : List.of(), List.of(logged.getSuppressed()));
+        verify(fixture.preparedStatement).close();
+        verify(fixture.connection).close();
+
+        assertDoesNotThrow(fixture.lock::refreshLocks);
+        verify(fixture.preparedStatement, times(2)).executeUpdate();
+        assertEquals(1, targetCodePool(fixture.lock).size());
     }
 
     @Test

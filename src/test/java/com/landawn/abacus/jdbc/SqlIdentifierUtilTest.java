@@ -4,19 +4,28 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.SQLException;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.mockito.Answers;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.query.SqlDialect.ProductInfo;
 
 public class SqlIdentifierUtilTest extends TestBase {
@@ -44,6 +53,45 @@ public class SqlIdentifierUtilTest extends TestBase {
         }
 
         verifyNoInteractions(conn);
+    }
+
+    // Characterize the quoting helpers independently of the disabled production policy.
+    @Test
+    void quoteString_quotingEnabled_usesBracketDialectOrDriverMetadata() throws SQLException {
+        final Connection conn = mock(Connection.class);
+        final DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        final SQLException failure = new SQLException("quotes unavailable");
+        when(conn.getMetaData()).thenReturn(metadata);
+        when(metadata.getIdentifierQuoteString()).thenReturn(" ` ", " ").thenThrow(failure);
+
+        try (var policy = mockStatic(SqlIdentifierUtil.class, Answers.CALLS_REAL_METHODS)) {
+            policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+
+            assertEquals("[", SqlIdentifierUtil.quoteString(conn, ProductInfo.of("Microsoft SQL Server", "1")));
+            verifyNoInteractions(conn, metadata);
+            assertEquals("`", SqlIdentifierUtil.quoteString(conn, MYSQL));
+            assertNull(SqlIdentifierUtil.quoteString(conn, POSTGRES));
+            assertSame(failure, assertThrows(UncheckedSQLException.class, () -> SqlIdentifierUtil.quoteString(conn, null)).getCause());
+            verify(metadata, times(3)).getIdentifierQuoteString();
+        }
+    }
+
+    @Test
+    void renderIdentifiers_quotingEnabled_preservesLiteralPartsAndEscapesDriverDelimiter() {
+        try (var policy = mockStatic(SqlIdentifierUtil.class, Answers.CALLS_REAL_METHODS)) {
+            policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+
+            assertEquals("records", SqlIdentifierUtil.renderTableNameWithQuote("records", "\""));
+            assertEquals("\"MixedCase\"", SqlIdentifierUtil.renderTableNameWithQuote("`MixedCase`", "\""));
+            assertEquals("db.main.[order]]items]", SqlIdentifierUtil.renderTableNameWithQuote("db.main.\"order]items\"", "["));
+            assertEquals("\"db.with.dot\".records", SqlIdentifierUtil.renderTableNameWithQuote("`db.with.dot`.records", "\""));
+            assertEquals("owner_id", SqlIdentifierUtil.renderColumnNameWithQuote(" owner_id ", "\""));
+            assertEquals("`a``b`", SqlIdentifierUtil.renderColumnNameWithQuote("\"a`b\"", "`"));
+            assertEquals("owner_id", SqlIdentifierUtil.checkColumnName("owner_id", MYSQL, false));
+            assertEquals("`owner_id`", SqlIdentifierUtil.checkColumnName("owner_id", MYSQL, true));
+            assertEquals("records", SqlIdentifierUtil.renderStoredIdentifier("records", null));
+            assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderStoredIdentifier("order items", null));
+        }
     }
 
     @Test

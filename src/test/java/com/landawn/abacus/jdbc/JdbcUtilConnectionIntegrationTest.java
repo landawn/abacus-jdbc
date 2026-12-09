@@ -9,10 +9,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.List;
 import java.util.function.Supplier;
 
 import javax.sql.DataSource;
 
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
@@ -101,6 +103,28 @@ class JdbcUtilConnectionIntegrationTest extends JdbcUtilTestSupport {
             // accept this URL at all, so reaching this point already proves the routing is correct.
             String productName = conn.getMetaData().getDatabaseProductName();
             assertTrue(productName != null && productName.toLowerCase().contains("hsql"), "Expected HSQLDB driver, but connected to: " + productName);
+        }
+    }
+
+    @Test
+    void executeAndQuery_joinTheExistingTransactionAndRollBackTogether() throws SQLException {
+        final JdbcDataSource dataSource = new JdbcDataSource();
+        dataSource.setURL("jdbc:h2:mem:jdbc_util_execute_transaction");
+        final String select = "SELECT id FROM tx_records WHERE id > ? ORDER BY id";
+
+        try (Connection observer = dataSource.getConnection()) {
+            JdbcUtil.execute(observer, "CREATE TABLE tx_records (id INT PRIMARY KEY)");
+
+            try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource)) {
+                assertFalse(JdbcUtil.execute(dataSource, "INSERT INTO tx_records VALUES (?)", 1));
+                assertEquals(1L, JdbcUtil.executeLargeBatchUpdate(dataSource, "INSERT INTO tx_records VALUES (?)", List.of(2), 1));
+
+                assertEquals(List.of(1, 2), JdbcUtil.executeQuery(dataSource, select, 0).getColumn(0));
+                assertTrue(JdbcUtil.executeQuery(observer, select, 0).isEmpty());
+                transaction.rollback();
+            }
+
+            assertTrue(JdbcUtil.executeQuery(observer, select, 0).isEmpty());
         }
     }
 

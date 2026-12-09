@@ -21,6 +21,7 @@ import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.JDBCType;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -33,6 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
@@ -282,6 +284,23 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
         assertTrue(boxed.contains("private Integer total;"), boxed);
     }
 
+    @ParameterizedTest(name = "{0} becomes {2}")
+    @CsvSource({ "REAL, REAL, float", "FLOAT, FLOAT, double", "DOUBLE, DOUBLE, double", "DATE, DATE, java.sql.Date",
+            "TIME, TIME, java.sql.Time", "TIME_WITH_TIMEZONE, TIME_WITH_TIMEZONE, java.time.OffsetTime",
+            "TIMESTAMP_WITH_TIMEZONE, TIMESTAMP_WITH_TIMEZONE, java.time.OffsetDateTime",
+            "OTHER, ' time_with_timezone(3) ', java.time.OffsetTime", "OTHER, ' timestamp_with_timezone(6) ', java.time.OffsetDateTime" })
+    void untypedColumnClassPreservesFloatingPointAndTemporalTypes(final JDBCType sqlType, final String typeName, final String javaType) throws SQLException {
+        when(resultSetMetaData.getColumnCount()).thenReturn(1);
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn("measurement");
+        when(resultSetMetaData.getColumnClassName(1)).thenReturn(Object.class.getName());
+        when(resultSetMetaData.getColumnType(1)).thenReturn(sqlType.getVendorTypeNumber());
+        when(resultSetMetaData.getColumnTypeName(1)).thenReturn(typeName);
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClass("sample", resultSet, null);
+
+        assertTrue(source.contains("private " + javaType + " measurement;"), source);
+    }
+
     @Test
     void executionFailureRemainsPrimaryAfterDescribeSqlFailure() throws Exception {
         // An ordinary describe SQLException can be a mere driver limitation (SQL Server temp tables), so the
@@ -369,16 +388,52 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
         when(databaseMetaData.getPrimaryKeys(any(), any(), any())).thenReturn(primaryKeys);
         when(databaseMetaData.getTables(any(), any(), any(), any())).thenThrow(new SQLFeatureNotSupportedException("getTables"));
         assertTrue(JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY).contains("@Id"));
+    }
 
-        // A name containing the search-string escape can't be searched for exactly, so it is looked up without the check.
-        reset(databaseMetaData);
+    @ParameterizedTest(name = "search escape is in schema = {0}")
+    @ValueSource(booleans = { false, true })
+    void primaryKeyLookupUsesLiteralNamesWhenTheTableSearchWouldInterpretAnEscape(final boolean escapeInSchema) throws Exception {
+        setupFullGenerateEntityClassMock();
+        when(preparedStatement.getMetaData()).thenReturn(resultSetMetaData);
         when(databaseMetaData.getSearchStringEscape()).thenReturn("\\");
+        when(databaseMetaData.supportsSchemasInTableDefinitions()).thenReturn(true);
+
+        final String name = "a\\b";
+        final String entity = escapeInSchema ? "\"a\\b\".order_history" : "\"a\\b\"";
+        final String schema = escapeInSchema ? name : null;
+        final String table = escapeInSchema ? "order_history" : name;
+        final ResultSet primaryKeys = mock(ResultSet.class);
         when(primaryKeys.next()).thenReturn(true, false);
-        when(databaseMetaData.getPrimaryKeys(null, null, "a\\b")).thenReturn(primaryKeys);
-        assertTrue(JdbcCodeGenerationUtil
-                .generateEntityClassByQuery(connection, "\"a\\b\"", QUERY, JdbcCodeGenerationUtil.EntityCodeConfig.builder().className("Ab").build())
-                .contains("@Id"));
+        when(primaryKeys.getString("COLUMN_NAME")).thenReturn("id");
+        when(databaseMetaData.getPrimaryKeys(null, schema, table)).thenReturn(primaryKeys);
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, entity, QUERY,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder().className("History").build());
+
+        assertTrue(source.contains("@Id"), source);
+        verify(databaseMetaData).getPrimaryKeys(null, schema, table);
         verify(databaseMetaData, never()).getTables(any(), any(), any(), any());
+        verify(primaryKeys).close();
+    }
+
+    @Test
+    void qualifiedPrimaryKeyLookupUsesStoredCaseWhenCurrentSchemaIsUnsupported() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(preparedStatement.getMetaData()).thenReturn(resultSetMetaData);
+        when(connection.getSchema()).thenThrow(new SQLFeatureNotSupportedException("connection has no getSchema"));
+        when(databaseMetaData.supportsSchemasInTableDefinitions()).thenReturn(true);
+        when(databaseMetaData.storesLowerCaseIdentifiers()).thenReturn(true);
+        final ResultSet primaryKeys = mock(ResultSet.class);
+        when(primaryKeys.next()).thenReturn(true, false);
+        when(primaryKeys.getString("COLUMN_NAME")).thenReturn("id");
+        when(databaseMetaData.getPrimaryKeys(null, "archive", "order_history")).thenReturn(primaryKeys);
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "ARCHIVE.ORDER_HISTORY", QUERY);
+
+        assertTrue(source.contains("@Id"), source);
+        verify(databaseMetaData).getPrimaryKeys(null, "archive", "order_history");
+        verify(primaryKeys).close();
+        verify(preparedStatement, never()).executeQuery();
     }
 
     private static ResultSet tables(final String... tableNames) throws SQLException {

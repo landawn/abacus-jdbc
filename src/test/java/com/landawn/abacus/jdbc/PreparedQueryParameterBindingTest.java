@@ -688,6 +688,14 @@ class PreparedQueryParameterBindingTest extends PreparedQueryTestSupport {
     }
 
     @Test
+    void setObject_nullWithSqlTypeAndScale_usesTypedJdbcNull() throws SQLException {
+        assertSame(query, query.setObject(1, null, Types.DECIMAL, 2));
+
+        verify(mockStmt).setNull(1, Types.DECIMAL);
+        verify(mockStmt, never()).setObject(1, null, Types.DECIMAL, 2);
+    }
+
+    @Test
     public void testSetObjectWithSQLTypeAndScale() throws SQLException {
         Object obj = new BigDecimal("123.456");
         SQLType sqlType = JDBCType.DECIMAL;

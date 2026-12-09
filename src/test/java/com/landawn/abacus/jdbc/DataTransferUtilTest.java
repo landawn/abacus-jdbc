@@ -1,5 +1,6 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -36,6 +37,8 @@ import java.util.function.Function;
 import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.util.CsvUtil;
@@ -475,8 +478,10 @@ class DataTransferUtilTest extends DataTransferUtilTestSupport {
         }
     }
 
-    @Test
-    public void testCopyBetweenDataSources_CopySucceedsAndSourceReleaseFails_TargetStillReleasedAndFailurePropagates() throws Exception {
+    @ParameterizedTest(name = "source close throws Error = {0}, target close throws Error = {1}")
+    @CsvSource({ "true, false", "false, true", "true, true" })
+    void copyBetweenDataSources_successfulCopy_releasesBothConnectionsAndKeepsCloseErrors(final boolean sourceCloseThrowsError,
+            final boolean targetCloseThrowsError) throws Exception {
         try (Connection anchorSource = java.sql.DriverManager.getConnection("jdbc:h2:mem:p4_release_src_ok", "sa", "");
              Connection anchorTarget = java.sql.DriverManager.getConnection("jdbc:h2:mem:p4_release_tgt_ok", "sa", "");
              java.sql.Statement sourceStmt = anchorSource.createStatement();
@@ -486,23 +491,27 @@ class DataTransferUtilTest extends DataTransferUtilTestSupport {
             targetStmt.execute("CREATE TABLE tgt_values (id INT)");
 
             final LinkageError sourceCloseError = new LinkageError("source close failed");
-            final IllegalStateException targetCloseFailure = new IllegalStateException("target close failed");
+            final LinkageError targetCloseError = new LinkageError("target close failed");
+            final Throwable targetCloseFailure = targetCloseThrowsError ? targetCloseError : new IllegalStateException("target close failed");
             final boolean[] sourceClosed = { false };
             final boolean[] targetClosed = { false };
             final DataSource sourceDs = mock(DataSource.class);
             final DataSource targetDs = mock(DataSource.class);
             when(sourceDs.getConnection()).thenReturn(
-                    closeFailingConnection(java.sql.DriverManager.getConnection("jdbc:h2:mem:p4_release_src_ok", "sa", ""), sourceCloseError, sourceClosed));
+                    closeFailingConnection(java.sql.DriverManager.getConnection("jdbc:h2:mem:p4_release_src_ok", "sa", ""),
+                            sourceCloseThrowsError ? sourceCloseError : null, sourceClosed));
             when(targetDs.getConnection()).thenReturn(
                     closeFailingConnection(java.sql.DriverManager.getConnection("jdbc:h2:mem:p4_release_tgt_ok", "sa", ""), targetCloseFailure, targetClosed));
 
             JdbcUtil.runIgnoringSpringTransaction(() -> {
                 final LinkageError thrown = assertThrows(LinkageError.class, () -> DataTransferUtil.copy(sourceDs, targetDs, "src_values", "tgt_values", 10));
-                assertSame(sourceCloseError, thrown);
+                assertSame(sourceCloseThrowsError ? sourceCloseError : targetCloseError, thrown);
+                assertArrayEquals(sourceCloseThrowsError && targetCloseThrowsError ? new Throwable[] { targetCloseError } : new Throwable[0],
+                        thrown.getSuppressed());
             });
 
             assertTrue(sourceClosed[0]);
-            assertTrue(targetClosed[0], "the target connection must be released even though the source release failed");
+            assertTrue(targetClosed[0], "the target connection must be released after copying");
 
             try (ResultSet rows = targetStmt.executeQuery("SELECT COUNT(*) FROM tgt_values")) {
                 assertTrue(rows.next());

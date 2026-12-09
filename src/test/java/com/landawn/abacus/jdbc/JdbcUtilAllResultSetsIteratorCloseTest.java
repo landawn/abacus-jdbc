@@ -19,6 +19,8 @@ import java.sql.Statement;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.stubbing.Answer;
 
 import com.landawn.abacus.TestBase;
@@ -110,6 +112,47 @@ class JdbcUtilAllResultSetsIteratorCloseTest extends TestBase {
 
         verify(stmt, never()).getMoreResults();
         verify(stmt, never()).getResultSet();
+    }
+
+    @Test
+    void close_unconsumedResultLookupFails_stillEndsTheIterator() throws SQLException {
+        final Statement statement = mock(Statement.class);
+        when(statement.getResultSet()).thenThrow(new SQLException("cursor unavailable"));
+        final ObjIteratorEx<ResultSet> iterator = JdbcUtil.iterateAllResultSets(statement, true);
+
+        iterator.closeResource();
+
+        assertFalse(iterator.hasNext());
+        assertFalse(JdbcUtil.hasReachedEndOfResults(iterator));
+        verify(statement).getResultSet();
+        verify(statement, never()).close();
+    }
+
+    @ParameterizedTest(name = "isClosed is unimplemented: {0}")
+    @ValueSource(booleans = { false, true })
+    void advance_resultSetClosureCannotBeObserved_keepsTheDeliveredResult(final boolean unimplemented) throws SQLException {
+        final Statement statement = mock(Statement.class);
+        final Connection connection = mock(Connection.class);
+        final DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        final ResultSet cursor = mock(ResultSet.class);
+        when(statement.getConnection()).thenReturn(connection);
+        when(connection.getMetaData()).thenReturn(metadata);
+        when(metadata.supportsMultipleOpenResults()).thenReturn(true);
+        when(statement.getResultSet()).thenReturn(cursor);
+        when(statement.getMoreResults(Statement.KEEP_CURRENT_RESULT)).thenReturn(false);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        when(cursor.isClosed()).thenThrow(unimplemented ? new AbstractMethodError("isClosed") : new SQLFeatureNotSupportedException("isClosed"));
+
+        final ObjIteratorEx<ResultSet> iterator = JdbcUtil.iterateAllResultSets(statement, true);
+        try (ResultSet delivered = iterator.next()) {
+            assertFalse(iterator.hasNext());
+            verify(statement).getMoreResults(Statement.KEEP_CURRENT_RESULT);
+            verify(statement, never()).getMoreResults();
+            verify(cursor, never()).close();
+        } finally {
+            iterator.closeResource();
+        }
+        verify(cursor).close();
     }
 
     @Test

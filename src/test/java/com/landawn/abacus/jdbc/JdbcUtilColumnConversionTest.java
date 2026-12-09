@@ -3,16 +3,20 @@ package com.landawn.abacus.jdbc;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.Blob;
+import java.sql.Clob;
 import java.sql.Date;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.Statement;
 import java.sql.Timestamp;
 import java.util.List;
 import java.util.stream.Stream;
@@ -29,6 +33,44 @@ class JdbcUtilColumnConversionTest extends TestBase {
 
     private static final Timestamp TIMESTAMP = Timestamp.valueOf("2026-10-15 12:34:56.123456789");
     private static final Date DATE = Date.valueOf("2026-10-15");
+
+    @ParameterizedTest(name = "binary LOB: {0}")
+    @ValueSource(booleans = { true, false })
+    void getColumnValue_lobFreeFailsAfterSuccessfulRead_propagatesDriverFailure(final boolean binary) throws SQLException {
+        final SQLException failure = new SQLException("LOB free failed");
+        final ResultSet cursor = mock(ResultSet.class);
+        if (binary) {
+            final Blob blob = mock(Blob.class);
+            when(cursor.getObject(1)).thenReturn(blob);
+            when(blob.length()).thenReturn(1L);
+            when(blob.getBytes(1, 1)).thenReturn(new byte[] { 42 });
+            doThrow(failure).when(blob).free();
+        } else {
+            final Clob clob = mock(Clob.class);
+            when(cursor.getObject(1)).thenReturn(clob);
+            when(clob.length()).thenReturn(1L);
+            when(clob.getSubString(1, 1)).thenReturn("x");
+            doThrow(failure).when(clob).free();
+        }
+
+        assertSame(failure, assertThrows(SQLException.class, () -> JdbcUtil.getColumnValue(cursor, 1)));
+    }
+
+    @ParameterizedTest(name = "driver fails while getting its statement: {0}")
+    @ValueSource(booleans = { true, false })
+    void getColumnValue_statementMetadataCannotBeReached_stillNormalizesOracleTimestamp(final boolean statementUnavailable) throws SQLException {
+        final ResultSet cursor = resultSet(new oracle.sql.TIMESTAMP(TIMESTAMP), "oracle.sql.TIMESTAMP");
+        final SQLException failure = new SQLException("connection metadata unavailable");
+        if (statementUnavailable) {
+            when(cursor.getStatement()).thenThrow(failure);
+        } else {
+            final Statement statement = mock(Statement.class);
+            when(cursor.getStatement()).thenReturn(statement);
+            when(statement.getConnection()).thenThrow(failure);
+        }
+
+        assertEquals(TIMESTAMP, JdbcUtil.getColumnValue(cursor, 1));
+    }
 
     @ParameterizedTest(name = "{0}")
     @EnumSource(Access.class)

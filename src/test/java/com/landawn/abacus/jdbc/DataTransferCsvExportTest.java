@@ -24,6 +24,9 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import com.landawn.abacus.util.BufferedCsvWriter;
+import com.landawn.abacus.util.Objectory;
+
 class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
 
     // Tests for exportCsv methods
@@ -455,6 +458,28 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
         final RecordingWriter fromBuilder = new RecordingWriter();
         assertEquals(2, DataTransferUtil.exportCsvFrom(mockDataSource, "SELECT col1 FROM t").to(fromBuilder));
         fromBuilder.assertFlushedCompletelyAndOpen();
+    }
+
+    @Test
+    void exportCsv_callerSuppliedCsvBufferRemainsUsableAfterExport() throws SQLException, IOException {
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
+        when(mockResultSet.next()).thenReturn(true, true, false);
+        when(mockResultSet.getObject(1)).thenReturn("val1", "val2");
+
+        final RecordingWriter destination = new RecordingWriter();
+        final BufferedCsvWriter writer = Objectory.createBufferedCsvWriter(destination);
+        try {
+            assertEquals(2, DataTransferUtil.exportCsvFrom(mockResultSet).to(writer));
+            destination.assertFlushedCompletelyAndOpen();
+
+            writer.write("\ncontinued");
+            writer.flush();
+            assertTrue(destination.contentAtLastFlush.endsWith("\ncontinued"), destination.contentAtLastFlush);
+            verify(mockResultSet, never()).close();
+        } finally {
+            Objectory.recycle(writer);
+        }
     }
 
     /**
