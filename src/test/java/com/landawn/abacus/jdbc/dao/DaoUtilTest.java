@@ -24,7 +24,9 @@ import org.mockito.Mockito;
 import org.springframework.jdbc.CannotGetJdbcConnectionException;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.query.SqlParser;
@@ -120,13 +122,26 @@ public class DaoUtilTest extends TestBase {
     }
 
     @Test
-    public void testStmtSetterForBigQueryResult() throws SQLException {
-        PreparedStatement stmt = Mockito.mock(PreparedStatement.class);
+    public void testConfigureForLargeResult_UsesTrackedSettersAndPreservesStreamingFetchSize() throws SQLException {
+        final int[] fetchDirection = new int[1];
+        final int[] fetchSize = new int[1];
+        final PreparedStatement stmt = DaoTest.fetchTrackingStatement(fetchDirection, fetchSize);
+        final java.sql.Connection conn = Mockito.mock(java.sql.Connection.class);
+        Mockito.when(conn.prepareStatement(Mockito.anyString())).thenReturn(stmt);
 
-        DaoUtil.stmtSetterForBigQueryResult.accept(stmt);
+        try (com.landawn.abacus.jdbc.PreparedQuery pq = JdbcUtil.prepareQuery(conn, "SELECT 1")) {
+            assertSame(pq, DaoUtil.configureForLargeResult(pq));
+            verify(stmt).setFetchDirection(ResultSet.FETCH_FORWARD);
+            verify(stmt).setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+        }
+        assertEquals(17, fetchSize[0]);
 
-        verify(stmt).setFetchDirection(ResultSet.FETCH_FORWARD);
-        verify(stmt).setFetchSize(com.landawn.abacus.jdbc.JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+        fetchSize[0] = Integer.MIN_VALUE;
+        Mockito.clearInvocations(stmt);
+        try (com.landawn.abacus.jdbc.PreparedQuery pq = JdbcUtil.prepareQuery(conn, "SELECT 1")) {
+            DaoUtil.configureForLargeResult(pq);
+            verify(stmt, Mockito.never()).setFetchSize(Mockito.anyInt());
+        }
     }
 
     @Test
@@ -585,33 +600,47 @@ public class DaoUtilTest extends TestBase {
         }
     }
 
+    // Production path of a single composite Map/bean/record id (batchGet/count chunk of one id); the former standalone
+    // compositeIdToCondition helper was unused by src/main and is gone.
+    private static Condition singleCompositeIdCondition(final Object id, final List<String> idPropNames, final BeanInfo entityInfo) {
+        final Condition cond = DaoUtil.idsToCondition(Arrays.asList(id), idPropNames, false, id instanceof Map, entityInfo);
+
+        if (cond == null) {
+            return null;
+        }
+
+        assertTrue(cond instanceof Or, String.valueOf(cond));
+        assertEquals(1, ((Or) cond).conditions().size());
+        return ((Or) cond).conditions().get(0);
+    }
+
     @Test
-    public void testCompositeIdToCondition_LackingOrNullComponentMatchesNoRow() {
+    public void testIdsToCondition_SingleCompositeIdLackingOrNullComponentMatchesNoRow() {
         final List<String> idPropNames = List.of("tenantId", "rowId");
 
-        Condition cond = DaoUtil.compositeIdToCondition(mapId("tenantId", 1L, "rowId", 2L, "name", "ignored"), idPropNames, null);
+        Condition cond = singleCompositeIdCondition(mapId("tenantId", 1L, "rowId", 2L, "name", "ignored"), idPropNames, null);
         assertEquals(idPropNames, equalPropNames(cond));
         assertEquals(List.of(1L, 2L), cond.parameters());
-        cond = DaoUtil.compositeIdToCondition(new RowKey(3L, 4L), idPropNames, null);
+        cond = singleCompositeIdCondition(new RowKey(3L, 4L), idPropNames, null);
         assertEquals(idPropNames, equalPropNames(cond));
         assertEquals(List.of(3L, 4L), cond.parameters());
-        cond = DaoUtil.compositeIdToCondition(new RowKeyRecord(5L, 6L, "ignored"), idPropNames, null);
+        cond = singleCompositeIdCondition(new RowKeyRecord(5L, 6L, "ignored"), idPropNames, null);
         assertEquals(idPropNames, equalPropNames(cond));
         assertEquals(List.of(5L, 6L), cond.parameters());
 
-        assertNull(DaoUtil.compositeIdToCondition(mapId("tenantId", 1L), idPropNames, null));
-        assertNull(DaoUtil.compositeIdToCondition(mapId("rowId", 2L), idPropNames, null));
-        assertNull(DaoUtil.compositeIdToCondition(mapId("tenantId", 1L, "rowId", null), idPropNames, null));
-        assertNull(DaoUtil.compositeIdToCondition(mapId(), idPropNames, null));
-        assertNull(DaoUtil.compositeIdToCondition(new RowKey(1L, null), idPropNames, null));
-        assertNull(DaoUtil.compositeIdToCondition(new RowKey(null, 2L), idPropNames, null));
-        assertNull(DaoUtil.compositeIdToCondition(new RowKeyRecord(null, 2L, "ignored"), idPropNames, null));
+        assertNull(singleCompositeIdCondition(mapId("tenantId", 1L), idPropNames, null));
+        assertNull(singleCompositeIdCondition(mapId("rowId", 2L), idPropNames, null));
+        assertNull(singleCompositeIdCondition(mapId("tenantId", 1L, "rowId", null), idPropNames, null));
+        assertNull(singleCompositeIdCondition(mapId(), idPropNames, null));
+        assertNull(singleCompositeIdCondition(new RowKey(1L, null), idPropNames, null));
+        assertNull(singleCompositeIdCondition(new RowKey(null, 2L), idPropNames, null));
+        assertNull(singleCompositeIdCondition(new RowKeyRecord(null, 2L, "ignored"), idPropNames, null));
 
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.compositeIdToCondition(null, idPropNames, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.compositeIdToCondition("1-2", idPropNames, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.compositeIdToCondition(new TenantOnlyKey(1L), idPropNames, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.compositeIdToCondition(new RowKey(1L, 2L), null, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.compositeIdToCondition(new RowKey(1L, 2L), List.of(), null));
+        assertThrows(IllegalArgumentException.class, () -> singleCompositeIdCondition(null, idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> singleCompositeIdCondition("1-2", idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> singleCompositeIdCondition(new TenantOnlyKey(1L), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> singleCompositeIdCondition(new RowKey(1L, 2L), null, null));
+        assertThrows(IllegalArgumentException.class, () -> singleCompositeIdCondition(new RowKey(1L, 2L), List.of(), null));
     }
 
     // checkCompositeIds validates every id BEFORE batchGet/count de-duplicate them. An invalid id (an empty EntityId, a bean
@@ -1049,6 +1078,250 @@ public class DaoUtilTest extends TestBase {
             assertSame(first, thrown, "variant " + v);
             assertEquals(1, thrown.getSuppressed().length, "variant " + v);
             assertSame(later, thrown.getSuppressed()[0], "variant " + v);
+        }
+    }
+
+    private static Throwable taskFailureOf(final Throwable collected) {
+        return collected instanceof java.util.concurrent.ExecutionException && collected.getCause() != null ? collected.getCause() : collected;
+    }
+
+    private static <T> java.util.concurrent.Callable<T> failingWith(final Throwable failure) {
+        return () -> {
+            if (failure instanceof final Error error) {
+                throw error;
+            }
+
+            throw (Exception) failure;
+        };
+    }
+
+    // BUG FIX: an Error a LATER task threw is the failure thrown as well. Collected after an ordinary failure of an earlier
+    // future, it ended up as a suppressed ExecutionException under that failure (an SQLException callers catch and retry), so
+    // "an Error thrown by a task is rethrown as itself" held only when its future was the first to fail. The failures
+    // collected before it are kept, in order, and the first Error stays primary over a later one.
+    @Test
+    public void testCompletionMethodsPropagateLaterTaskErrorWithEarlierFailuresSuppressed() {
+        for (int variant = 0; variant < 4; variant++) {
+            final int v = variant;
+            final SQLException first = new SQLException("first task");
+            final IllegalStateException second = new IllegalStateException("second task");
+            final LinkageError error = new LinkageError("third task");
+            final SQLException fourth = new SQLException("fourth task");
+            final AssertionError laterError = new AssertionError("fifth task");
+            final List<Throwable> failures = List.of(first, second, error, fourth, laterError);
+            final List<ContinuableFuture<Void>> runs = new java.util.ArrayList<>();
+            final List<ContinuableFuture<Integer>> calls = new java.util.ArrayList<>();
+
+            for (final Throwable failure : failures) {
+                runs.add(ContinuableFuture.run(() -> failingWith(failure).call(), Runnable::run));
+                calls.add(ContinuableFuture.call(failingWith(failure), Runnable::run));
+            }
+
+            final LinkageError thrown = assertThrows(LinkageError.class, () -> {
+                switch (v) {
+                    case 0 -> DaoUtil.complete(runs);
+                    case 1 -> DaoUtil.uncheckedComplete(runs);
+                    case 2 -> DaoUtil.completeSum(calls);
+                    default -> DaoUtil.uncheckedCompleteSum(calls);
+                }
+            });
+
+            assertSame(error, thrown, "variant " + v);
+
+            // The former primary first (still carrying the failure that was suppressed on it), then the later failures.
+            final Throwable[] suppressed = thrown.getSuppressed();
+            assertEquals(3, suppressed.length, "variant " + v + ": " + Arrays.toString(suppressed));
+            assertSame(first, suppressed[0], "variant " + v);
+            assertEquals(1, first.getSuppressed().length, "variant " + v);
+            assertSame(second, first.getSuppressed()[0], "variant " + v);
+            assertSame(fourth, suppressed[1], "variant " + v);
+            assertSame(laterError, taskFailureOf(suppressed[2]), "variant " + v);
+        }
+    }
+
+    // A single ordinary failure before the Error, and nothing after it: the reversed order of
+    // testCompletionMethodsPropagateTaskErrorWithLaterFailuresSuppressed.
+    @Test
+    public void testCompletionMethodsPropagateTaskErrorCollectedAfterAnSqlFailure() {
+        for (int variant = 0; variant < 4; variant++) {
+            final int v = variant;
+            final SQLException first = new SQLException("first task");
+            final LinkageError later = new LinkageError("later task");
+            final List<ContinuableFuture<Void>> runs = List.of(ContinuableFuture.run(() -> {
+                throw first;
+            }, Runnable::run), ContinuableFuture.run(() -> {
+                throw later;
+            }, Runnable::run));
+            final List<ContinuableFuture<Integer>> calls = List.of(ContinuableFuture.call(() -> {
+                throw first;
+            }, Runnable::run), ContinuableFuture.call(() -> {
+                throw later;
+            }, Runnable::run));
+
+            final LinkageError thrown = assertThrows(LinkageError.class, () -> {
+                switch (v) {
+                    case 0 -> DaoUtil.complete(runs);
+                    case 1 -> DaoUtil.uncheckedComplete(runs);
+                    case 2 -> DaoUtil.completeSum(calls);
+                    default -> DaoUtil.uncheckedCompleteSum(calls);
+                }
+            });
+
+            assertSame(later, thrown, "variant " + v);
+            assertEquals(1, thrown.getSuppressed().length, "variant " + v);
+            assertSame(first, thrown.getSuppressed()[0], "variant " + v);
+            assertEquals(0, first.getSuppressed().length, "variant " + v + ": the Error is not suppressed on the failure it replaces");
+        }
+    }
+
+    // BUG FIX: a VirtualMachineError a later task threw stayed a suppressed ExecutionException under an ordinary Error an
+    // earlier task threw (an AssertionError, which a caller may catch); it now takes its place, as in the library's other
+    // cleanup paths, with the former primary (carrying the failures suppressed on it) suppressed on it. The first
+    // VirtualMachineError stays primary over a later one.
+    @Test
+    public void testCompletionMethodsPropagateLaterVirtualMachineErrorOverEarlierOrdinaryError() {
+        for (int variant = 0; variant < 4; variant++) {
+            final int v = variant;
+            final SQLException first = new SQLException("first task");
+            final AssertionError error = new AssertionError("second task");
+            final StackOverflowError vmError = new StackOverflowError("third task");
+            final OutOfMemoryError laterVmError = new OutOfMemoryError("fourth task");
+            final SQLException fifth = new SQLException("fifth task");
+            final List<ContinuableFuture<Void>> runs = new java.util.ArrayList<>();
+            final List<ContinuableFuture<Integer>> calls = new java.util.ArrayList<>();
+
+            for (final Throwable failure : List.of(first, error, vmError, laterVmError, fifth)) {
+                runs.add(ContinuableFuture.run(() -> failingWith(failure).call(), Runnable::run));
+                calls.add(ContinuableFuture.call(failingWith(failure), Runnable::run));
+            }
+
+            final StackOverflowError thrown = assertThrows(StackOverflowError.class, () -> {
+                switch (v) {
+                    case 0 -> DaoUtil.complete(runs);
+                    case 1 -> DaoUtil.uncheckedComplete(runs);
+                    case 2 -> DaoUtil.completeSum(calls);
+                    default -> DaoUtil.uncheckedCompleteSum(calls);
+                }
+            });
+
+            assertSame(vmError, thrown, "variant " + v);
+
+            final Throwable[] suppressed = thrown.getSuppressed();
+            assertEquals(3, suppressed.length, "variant " + v + ": " + Arrays.toString(suppressed));
+            // The former primary, still carrying the failure collected before it.
+            assertSame(error, taskFailureOf(suppressed[0]), "variant " + v);
+            assertTrue(Arrays.asList(suppressed[0].getSuppressed()).contains(first), "variant " + v);
+            assertSame(laterVmError, taskFailureOf(suppressed[1]), "variant " + v);
+            assertSame(fifth, suppressed[2], "variant " + v);
+        }
+    }
+
+    // BUG FIX: inside a transaction the parallel join loads run their tasks on the calling thread; an InterruptedException such
+    // a task failed with was converted as one from another thread, so the calling thread lost its interrupt request. With
+    // ranOnCallingThread, complete/uncheckedComplete set the interrupt status when that exception is wrapped (the
+    // UncheckedInterruptedException thrown) or suppressed on an earlier failure; for tasks on other threads they leave it alone.
+    @Test
+    public void testCompletionOfTasksRunOnTheCallingThreadRestoresTheInterruptStatus() {
+        try {
+            for (final boolean callingThread : new boolean[] { false, true }) {
+                for (int variant = 0; variant < 2; variant++) {
+                    final int v = variant;
+                    final InterruptedException interrupted = new InterruptedException("task interrupted");
+                    final List<ContinuableFuture<Void>> runs = List.of(ContinuableFuture.run(() -> {
+                        throw interrupted;
+                    }, DaoUtil.CALLING_THREAD));
+
+                    final UncheckedInterruptedException thrown = assertThrows(UncheckedInterruptedException.class, () -> {
+                        if (v == 0) {
+                            DaoUtil.complete(runs, callingThread);
+                        } else {
+                            DaoUtil.uncheckedComplete(runs, callingThread);
+                        }
+                    });
+
+                    assertSame(interrupted, thrown.getCause());
+                    assertEquals(callingThread, Thread.interrupted(), "variant " + v + ", calling thread " + callingThread);
+
+                    // Suppressed on the failure of a task awaited before it.
+                    final SQLException first = new SQLException("first task");
+                    final InterruptedException laterInterrupted = new InterruptedException("second task interrupted");
+                    final List<ContinuableFuture<Void>> twoRuns = List.of(ContinuableFuture.run(() -> {
+                        throw first;
+                    }, DaoUtil.CALLING_THREAD), ContinuableFuture.run(() -> {
+                        throw laterInterrupted;
+                    }, DaoUtil.CALLING_THREAD));
+
+                    final Exception primary = assertThrows(Exception.class, () -> {
+                        if (v == 0) {
+                            DaoUtil.complete(twoRuns, callingThread);
+                        } else {
+                            DaoUtil.uncheckedComplete(twoRuns, callingThread);
+                        }
+                    });
+
+                    assertSame(first, v == 0 ? primary : primary.getCause());
+                    assertTrue(Arrays.asList(first.getSuppressed()).contains(laterInterrupted), Arrays.toString(first.getSuppressed()));
+                    assertEquals(callingThread, Thread.interrupted(), "variant " + v + ", calling thread " + callingThread);
+                }
+            }
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    // The Error of a task is thrown also when the calling thread was interrupted while waiting for an earlier future: the
+    // interruption, collected first, is kept as suppressed, and the interrupt status is restored.
+    @Test
+    public void testCompletionMethodsPropagateTaskErrorWhenCallerIsInterrupted() {
+        final java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+
+        try {
+            for (int variant = 0; variant < 4; variant++) {
+                final int v = variant;
+                final Thread caller = Thread.currentThread();
+                final LinkageError error = new LinkageError("second task");
+
+                // Set before the first task is submitted: it runs until the completion method, having collected the
+                // interruption of its wait, clears the flag to keep waiting, so the wait is interrupted whatever the timing.
+                caller.interrupt();
+
+                try {
+                    final com.landawn.abacus.util.Throwables.Runnable<Exception> untilTheWaitWasInterrupted = () -> {
+                        while (caller.isInterrupted()) {
+                            Thread.onSpinWait();
+                        }
+                    };
+                    final List<ContinuableFuture<Void>> runs = v < 2
+                            ? List.of(ContinuableFuture.run(untilTheWaitWasInterrupted, executor), ContinuableFuture.run(() -> {
+                                throw error;
+                            }, Runnable::run))
+                            : null;
+                    final List<ContinuableFuture<Integer>> calls = v < 2 ? null : List.of(ContinuableFuture.call(() -> {
+                        untilTheWaitWasInterrupted.run();
+                        return 1;
+                    }, executor), ContinuableFuture.call(() -> {
+                        throw error;
+                    }, Runnable::run));
+
+                    final LinkageError thrown = assertThrows(LinkageError.class, () -> {
+                        switch (v) {
+                            case 0 -> DaoUtil.complete(runs);
+                            case 1 -> DaoUtil.uncheckedComplete(runs);
+                            case 2 -> DaoUtil.completeSum(calls);
+                            default -> DaoUtil.uncheckedCompleteSum(calls);
+                        }
+                    });
+
+                    assertSame(error, thrown, "variant " + v);
+                    assertEquals(1, thrown.getSuppressed().length, "variant " + v);
+                    assertTrue(thrown.getSuppressed()[0] instanceof InterruptedException, "variant " + v + ": " + thrown.getSuppressed()[0]);
+                    assertTrue(caller.isInterrupted(), "variant " + v + " must restore the interrupt status");
+                } finally {
+                    Thread.interrupted();
+                }
+            }
+        } finally {
+            executor.shutdownNow();
         }
     }
 
@@ -1640,5 +1913,272 @@ public class DaoUtilTest extends TestBase {
         Mockito.when(dao.generateId()).thenReturn(777L);
 
         assertEquals(777L, DaoUtil.generateId(dao));
+    }
+
+    public static final class CustomColumnJoinSource {
+        @com.landawn.abacus.annotation.Id
+        @com.landawn.abacus.annotation.Column("custom_uid")
+        private Long userId;
+
+        private String name;
+
+        @com.landawn.abacus.annotation.JoinedBy("userId=ownerId")
+        private List<CustomColumnJoinChild> items;
+
+        public Long getUserId() {
+            return userId;
+        }
+
+        public void setUserId(final Long userId) {
+            this.userId = userId;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public List<CustomColumnJoinChild> getItems() {
+            return items;
+        }
+
+        public void setItems(final List<CustomColumnJoinChild> items) {
+            this.items = items;
+        }
+
+        public String getComputedSummary() {
+            return userId + ":" + name;
+        }
+    }
+
+    public static final class CustomColumnJoinChild {
+        private Long ownerId;
+
+        public Long getOwnerId() {
+            return ownerId;
+        }
+
+        public void setOwnerId(final Long ownerId) {
+            this.ownerId = ownerId;
+        }
+    }
+
+    interface CustomColumnJoinDao extends Dao<CustomColumnJoinSource, CustomColumnJoinDao>, JoinEntityHelper<CustomColumnJoinSource, CustomColumnJoinDao> {
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testIncludeSourceJoinPropNames_RecognizesCaseVariantAndCustomColumnNames() {
+        final CustomColumnJoinDao dao = Mockito.mock(CustomColumnJoinDao.class);
+        Mockito.when(dao.targetDaoInterface()).thenReturn((Class) CustomColumnJoinDao.class);
+        Mockito.when(dao.targetEntityClass()).thenReturn(CustomColumnJoinSource.class);
+        Mockito.when(dao.targetTableName()).thenReturn("custom_column_join_source");
+
+        for (final List<String> alreadySelected : List.of(List.of("userId", "name"), List.of("USERID", "name"), List.of("custom_uid", "name"),
+                List.of("CUSTOM_UID", "name"))) {
+            assertSame(alreadySelected, DaoUtil.includeSourceJoinPropNames(dao, alreadySelected, CustomColumnJoinChild.class));
+            assertSame(alreadySelected, DaoUtil.includeSourceJoinPropNames(dao, alreadySelected, List.of(CustomColumnJoinChild.class)));
+            assertSame(alreadySelected, DaoUtil.includeAllSourceJoinPropNames(dao, alreadySelected));
+        }
+
+        final List<String> missingKey = List.of("name");
+        assertEquals(List.of("name", "userId"), DaoUtil.includeSourceJoinPropNames(dao, missingKey, CustomColumnJoinChild.class));
+        assertEquals(List.of("name", "userId"), DaoUtil.includeSourceJoinPropNames(dao, missingKey, List.of(CustomColumnJoinChild.class)));
+        assertEquals(List.of("name", "userId"), DaoUtil.includeAllSourceJoinPropNames(dao, missingKey));
+        assertEquals(List.of("name"), missingKey, "caller selection must not be mutated");
+    }
+
+    public static final class OwnerColumnJoinSource {
+        @com.landawn.abacus.annotation.Id
+        @com.landawn.abacus.annotation.Column("owner")
+        private Long userId;
+
+        @com.landawn.abacus.annotation.Column("owner_name")
+        private String owner;
+
+        @com.landawn.abacus.annotation.JoinedBy("userId=ownerId")
+        private List<CustomColumnJoinChild> items;
+
+        public Long getUserId() {
+            return userId;
+        }
+
+        public void setUserId(final Long userId) {
+            this.userId = userId;
+        }
+
+        public String getOwner() {
+            return owner;
+        }
+
+        public void setOwner(final String owner) {
+            this.owner = owner;
+        }
+
+        public List<CustomColumnJoinChild> getItems() {
+            return items;
+        }
+
+        public void setItems(final List<CustomColumnJoinChild> items) {
+            this.items = items;
+        }
+    }
+
+    interface OwnerColumnJoinDao extends Dao<OwnerColumnJoinSource, OwnerColumnJoinDao>, JoinEntityHelper<OwnerColumnJoinSource, OwnerColumnJoinDao> {
+    }
+
+    // A selected name that is another property ("owner") must not count as the join key whose column name it equals.
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testIncludeSourceJoinPropNames_OtherPropertyNamedLikeJoinKeyColumn() {
+        final OwnerColumnJoinDao dao = Mockito.mock(OwnerColumnJoinDao.class);
+        Mockito.when(dao.targetDaoInterface()).thenReturn((Class) OwnerColumnJoinDao.class);
+        Mockito.when(dao.targetEntityClass()).thenReturn(OwnerColumnJoinSource.class);
+        Mockito.when(dao.targetTableName()).thenReturn("owner_column_join_source");
+
+        for (final List<String> otherProp : List.of(List.of("owner"), List.of("OWNER"), List.of("owner_name"))) {
+            final List<String> expected = new java.util.ArrayList<>(otherProp);
+            expected.add("userId");
+            assertEquals(expected, DaoUtil.includeSourceJoinPropNames(dao, otherProp, CustomColumnJoinChild.class));
+            assertEquals(expected, DaoUtil.includeSourceJoinPropNames(dao, otherProp, List.of(CustomColumnJoinChild.class)));
+            assertEquals(expected, DaoUtil.includeAllSourceJoinPropNames(dao, otherProp));
+        }
+
+        for (final List<String> keySelected : List.of(List.of("userId", "owner"), List.of("USERID", "owner"))) {
+            assertSame(keySelected, DaoUtil.includeSourceJoinPropNames(dao, keySelected, CustomColumnJoinChild.class));
+            assertSame(keySelected, DaoUtil.includeAllSourceJoinPropNames(dao, keySelected));
+        }
+    }
+
+    @Test
+    public void testDeeplyNestedCarrierUnwrappingAndSuppressedTransfer() {
+        final SQLException sqlCause = new SQLException("deep sql failure");
+        final SQLException innerSuppressed = new SQLException("inner suppressed");
+        final RuntimeException middle = new RuntimeException(sqlCause);
+        middle.addSuppressed(innerSuppressed);
+        final java.lang.reflect.InvocationTargetException ite = new java.lang.reflect.InvocationTargetException(
+                new java.lang.reflect.UndeclaredThrowableException(middle));
+        final SQLException outerLater = new SQLException("later task failure");
+
+        final SQLException checkedThrown = assertThrows(SQLException.class, () -> DaoUtil.complete(List.of(ContinuableFuture.call(() -> {
+            throw ite;
+        }, Runnable::run), ContinuableFuture.run(() -> {
+            throw outerLater;
+        }, Runnable::run))));
+        assertSame(sqlCause, checkedThrown);
+        assertTrue(Arrays.asList(checkedThrown.getSuppressed()).contains(innerSuppressed));
+        assertTrue(Arrays.asList(checkedThrown.getSuppressed()).contains(outerLater));
+
+        final SQLException sqlCause2 = new SQLException("deep unchecked sql failure");
+        final SQLException innerSuppressed2 = new SQLException("inner suppressed 2");
+        final RuntimeException middle2 = new RuntimeException(sqlCause2);
+        middle2.addSuppressed(innerSuppressed2);
+        final java.lang.reflect.InvocationTargetException ite2 = new java.lang.reflect.InvocationTargetException(
+                new java.lang.reflect.UndeclaredThrowableException(middle2));
+
+        final UncheckedSQLException uncheckedThrown = assertThrows(UncheckedSQLException.class,
+                () -> DaoUtil.uncheckedComplete(List.of(ContinuableFuture.call(() -> {
+                    throw ite2;
+                }, Runnable::run), ContinuableFuture.run(() -> {
+                    throw outerLater;
+                }, Runnable::run))));
+        assertSame(sqlCause2, uncheckedThrown.getCause());
+        assertTrue(Arrays.asList(sqlCause2.getSuppressed()).contains(innerSuppressed2));
+        assertTrue(Arrays.asList(sqlCause2.getSuppressed()).contains(outerLater));
+    }
+
+    // BUG FIX: once the carriers were unwrapped, an Error a task threw whose cause is an SQLException
+    // (new AssertionError("...", sqlEx)) took the "cause is an SQLException" branch: the completion methods threw the
+    // SQLException (or an UncheckedSQLException around it) instead of the Error, contradicting "an Error a future's task
+    // threw is rethrown as itself". The Error is rethrown again, with the later failures suppressed on it.
+    @Test
+    public void testCompletionMethodsRethrowTaskErrorCarryingSQLExceptionAsItself() {
+        for (int wrapped = 0; wrapped < 2; wrapped++) {
+            for (int variant = 0; variant < 4; variant++) {
+                final int v = variant;
+                final SQLException sqlCause = new SQLException("sql cause of the error");
+                final AssertionError error = new AssertionError("first task", sqlCause);
+                // Thrown directly (reported as the ExecutionException carrying it) or inside an InvocationTargetException.
+                final boolean viaInvocationTarget = wrapped == 1;
+                final SQLException later = new SQLException("later task");
+                final List<ContinuableFuture<Void>> runs = List.of(ContinuableFuture.run(() -> {
+                    if (viaInvocationTarget) {
+                        throw new java.lang.reflect.InvocationTargetException(error);
+                    }
+
+                    throw error;
+                }, Runnable::run), ContinuableFuture.run(() -> {
+                    throw later;
+                }, Runnable::run));
+                final List<ContinuableFuture<Integer>> calls = List.of(ContinuableFuture.call(() -> {
+                    if (viaInvocationTarget) {
+                        throw new java.lang.reflect.InvocationTargetException(error);
+                    }
+
+                    throw error;
+                }, Runnable::run), ContinuableFuture.call(() -> {
+                    throw later;
+                }, Runnable::run));
+
+                final AssertionError thrown = assertThrows(AssertionError.class, () -> {
+                    switch (v) {
+                        case 0 -> DaoUtil.complete(runs);
+                        case 1 -> DaoUtil.uncheckedComplete(runs);
+                        case 2 -> DaoUtil.completeSum(calls);
+                        default -> DaoUtil.uncheckedCompleteSum(calls);
+                    }
+                });
+
+                final String context = "invocation target " + viaInvocationTarget + ", variant " + v;
+                assertSame(error, thrown, context);
+                assertSame(sqlCause, thrown.getCause(), context);
+                assertTrue(Arrays.asList(thrown.getSuppressed()).contains(later), context);
+                assertEquals(0, sqlCause.getSuppressed().length, context);
+            }
+        }
+    }
+
+    @com.landawn.abacus.annotation.Entity
+    public static final class ReadOnlyPropEntity {
+        @com.landawn.abacus.annotation.Id
+        private Long userId;
+        private String name;
+
+        public Long getUserId() {
+            return userId;
+        }
+
+        public void setUserId(final Long userId) {
+            this.userId = userId;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public String getComputedSummary() {
+            return userId + ":" + name;
+        }
+
+        public boolean isNamed() {
+            return name != null && !name.isEmpty();
+        }
+    }
+
+    @Test
+    public void testMergeIgnoredPropNames_IncludesReadOnlyProperties() {
+        final java.util.Set<String> ignored = DaoUtil.mergeIgnoredPropNames(ReadOnlyPropEntity.class, List.of("userId"), List.of("name"));
+
+        assertTrue(ignored.contains("userId"));
+        assertTrue(ignored.contains("name"));
+        assertTrue(ignored.contains("computedSummary"));
+        assertTrue(ignored.contains("named"));
     }
 }

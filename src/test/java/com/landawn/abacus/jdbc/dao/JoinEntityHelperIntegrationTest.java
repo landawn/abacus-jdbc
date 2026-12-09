@@ -38,6 +38,7 @@ import com.landawn.abacus.jdbc.annotation.DaoConfig;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.SqlDialect;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.NamingPolicy;
 import com.landawn.abacus.util.u.Optional;
 
@@ -177,6 +178,98 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
         }
     }
 
+    // Composite (two-column) one-to-many join; the referenced entity declares a table alias, which the select SQL uses to
+    // qualify its columns and the delete SQL must not.
+    @Table("comp_parent")
+    public static class CompParent {
+        @Id
+        private Long id;
+        private String tenant;
+        private String code;
+
+        @JoinedBy("tenant=CompChild.tenant, code=CompChild.parentCode")
+        private List<CompChild> children;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getTenant() {
+            return tenant;
+        }
+
+        public void setTenant(final String tenant) {
+            this.tenant = tenant;
+        }
+
+        public String getCode() {
+            return code;
+        }
+
+        public void setCode(final String code) {
+            this.code = code;
+        }
+
+        public List<CompChild> getChildren() {
+            return children;
+        }
+
+        public void setChildren(final List<CompChild> children) {
+            this.children = children;
+        }
+    }
+
+    @Table(name = "comp_child", alias = "cc")
+    public static class CompChild {
+        @Id
+        private Long id;
+        private String tenant;
+        private String parentCode;
+        private String note;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getTenant() {
+            return tenant;
+        }
+
+        public void setTenant(final String tenant) {
+            this.tenant = tenant;
+        }
+
+        public String getParentCode() {
+            return parentCode;
+        }
+
+        public void setParentCode(final String parentCode) {
+            this.parentCode = parentCode;
+        }
+
+        public String getNote() {
+            return note;
+        }
+
+        public void setNote(final String note) {
+            this.note = note;
+        }
+    }
+
+    public interface CompParentDao extends UncheckedCrudDao<CompParent, Long, CompParentDao>, UncheckedCrudJoinEntityHelper<CompParent, Long, CompParentDao> {
+    }
+
+    public interface CompChildDao extends UncheckedCrudDao<CompChild, Long, CompChildDao> {
+    }
+
     @DaoConfig(allowNullOrDefaultJoinKeys = true)
     public interface JoinUserDao extends UncheckedCrudDao<JoinUser, Long, JoinUserDao>, UncheckedCrudJoinEntityHelper<JoinUser, Long, JoinUserDao> {
     }
@@ -207,6 +300,8 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
             st.execute("CREATE TABLE IF NOT EXISTS join_user (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(64))");
             st.execute("CREATE TABLE IF NOT EXISTS join_order (id BIGINT AUTO_INCREMENT PRIMARY KEY, user_id BIGINT, amount DOUBLE)");
             st.execute("CREATE TABLE IF NOT EXISTS join_profile (id BIGINT AUTO_INCREMENT PRIMARY KEY, user_id BIGINT, label VARCHAR(64))");
+            st.execute("CREATE TABLE IF NOT EXISTS comp_parent (id BIGINT PRIMARY KEY, tenant VARCHAR(16), code VARCHAR(16))");
+            st.execute("CREATE TABLE IF NOT EXISTS comp_child (id BIGINT PRIMARY KEY, tenant VARCHAR(16), parent_code VARCHAR(16), note VARCHAR(64))");
         }
 
         userDao = JdbcUtil.createDao(JoinUserDao.class, ds);
@@ -221,6 +316,8 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
             st.execute("DROP TABLE IF EXISTS join_user");
             st.execute("DROP TABLE IF EXISTS join_order");
             st.execute("DROP TABLE IF EXISTS join_profile");
+            st.execute("DROP TABLE IF EXISTS comp_parent");
+            st.execute("DROP TABLE IF EXISTS comp_child");
         }
     }
 
@@ -231,6 +328,8 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
             st.execute("TRUNCATE TABLE join_user");
             st.execute("TRUNCATE TABLE join_order");
             st.execute("TRUNCATE TABLE join_profile");
+            st.execute("TRUNCATE TABLE comp_parent");
+            st.execute("TRUNCATE TABLE comp_child");
         }
     }
 
@@ -638,6 +737,32 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
         assertEquals(2, orderCountForUser(seeded.getId()), "nothing was deleted");
     }
 
+    // A null element among the entities is rejected before the nested scope of a several-name (or several-property join class)
+    // delete begins: it was rejected by the first single-name delete inside the scope, whose failure marked the caller's
+    // transaction rollback-only.
+    @Test
+    public void testSequentialJoinDeletes_WithANullEntity_LeaveCallerTransactionActive() throws Exception {
+        final JoinUser seeded = seedUser("SequentialNullEntity", 1.0, 2.0);
+        final CheckedJoinUserDao checkedDao = JdbcUtil.createDao(CheckedJoinUserDao.class, ds);
+        final List<JoinUser> withNull = java.util.Arrays.asList(seeded, null);
+        final List<String> names = List.of("orders", "backupOrders");
+        final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
+
+        try {
+            assertThrows(IllegalArgumentException.class, () -> userDao.deleteJoinEntities(withNull, names));
+            assertThrows(IllegalArgumentException.class, () -> checkedDao.deleteJoinEntities(withNull, names));
+            assertThrows(IllegalArgumentException.class, () -> userDao.deleteJoinEntities(withNull, JoinOrder.class));
+            assertThrows(IllegalArgumentException.class, () -> checkedDao.deleteJoinEntities(withNull, JoinOrder.class));
+
+            assertEquals(SqlTransaction.Status.ACTIVE, tran.status(), "no delete ran in a nested scope: the transaction is not rollback-only");
+            assertEquals(2, orderCountForUser(seeded.getId()), "nothing was deleted");
+
+            tran.commit();
+        } finally {
+            tran.rollbackIfNotCommitted();
+        }
+    }
+
     // Round 17 review: the sequential overloads of several names checked each name only when they reached it: an invalid
     // later name failed once the deletes of the names before it had run in their scope, which then marked the caller's
     // transaction rollback-only (a caller catching the exception could not commit), and once the loads had filled in the
@@ -1007,5 +1132,276 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
         final List<JoinUser> users4 = List.of(e);
         userDao.deleteJoinEntities(users4, List.of("orders"), DIRECT_EXECUTOR);
         assertEquals(0, orderCountForUser(e.getId()));
+    }
+
+    @Test
+    public void testLoadJoinEntitiesIfAbsent_NonCanonicalNamesRejectedAndDuplicatePropNamesDeduplicated() throws Exception {
+        final CheckedJoinUserDao checkedDao = JdbcUtil.createDao(CheckedJoinUserDao.class, ds);
+        final JoinUser seeded = seedUser("NonCanonicalAndDup", 1.0, 2.0);
+        final JoinUser loaded = userDao.getOrNull(seeded.getId(), true);
+
+        for (final String nonCanonical : List.of("ORDERS", "NAME")) {
+            assertThrows(IllegalArgumentException.class, () -> userDao.loadJoinEntitiesIfAbsent(loaded, nonCanonical));
+            assertThrows(IllegalArgumentException.class, () -> userDao.loadJoinEntitiesIfAbsent(List.of(loaded), nonCanonical));
+            assertThrows(IllegalArgumentException.class, () -> userDao.loadJoinEntitiesIfAbsent(List.<JoinUser> of(), nonCanonical));
+            assertThrows(IllegalArgumentException.class, () -> userDao.loadJoinEntitiesIfAbsent(loaded, List.of(nonCanonical)));
+            assertThrows(IllegalArgumentException.class, () -> userDao.loadJoinEntitiesIfAbsent(loaded, List.of(nonCanonical), DIRECT_EXECUTOR));
+            assertThrows(IllegalArgumentException.class, () -> checkedDao.loadJoinEntitiesIfAbsent(loaded, nonCanonical));
+            assertThrows(IllegalArgumentException.class, () -> checkedDao.loadJoinEntitiesIfAbsent(List.<JoinUser> of(), nonCanonical));
+        }
+
+        final AtomicInteger submitted = new AtomicInteger();
+        final Executor counting = task -> {
+            submitted.incrementAndGet();
+            task.run();
+        };
+        final JoinUser fresh = userDao.getOrNull(seeded.getId());
+        userDao.loadJoinEntities(fresh, List.of("orders", "orders"), counting);
+        assertEquals(1, submitted.get(), "duplicate property names must be deduplicated to a single executor task");
+        assertEquals(2, fresh.getOrders().size());
+
+        final JoinUser fresh2 = userDao.getOrNull(seeded.getId());
+        checkedDao.loadJoinEntitiesIfAbsent(List.of(fresh2), List.of("orders", "orders"), counting);
+        assertEquals(2, submitted.get(), "duplicate absent property names must be deduplicated to a single executor task");
+        assertEquals(2, fresh2.getOrders().size());
+    }
+
+    /** Wraps {@link #ds} so every SQL string passed to a {@code Connection.prepare*} method is recorded in {@code sqls}. */
+    private DataSource sqlRecordingDataSource(final List<String> sqls) {
+        return (DataSource) java.lang.reflect.Proxy.newProxyInstance(DataSource.class.getClassLoader(), new Class<?>[] { DataSource.class },
+                (dsProxy, dsMethod, dsArgs) -> {
+                    final Object result;
+                    try {
+                        result = dsMethod.invoke(ds, dsArgs);
+                    } catch (final java.lang.reflect.InvocationTargetException ex) {
+                        throw ex.getCause();
+                    }
+
+                    if (!(result instanceof Connection conn)) {
+                        return result;
+                    }
+
+                    return java.lang.reflect.Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[] { Connection.class },
+                            (connProxy, method, args) -> {
+                                if (method.getName().startsWith("prepare") && args != null && args.length > 0 && args[0] instanceof String sql) {
+                                    sqls.add(sql);
+                                }
+
+                                try {
+                                    return method.invoke(conn, args);
+                                } catch (final java.lang.reflect.InvocationTargetException ex) {
+                                    throw ex.getCause();
+                                }
+                            });
+                });
+    }
+
+    private static long countSql(final List<String> sqls, final String prefix, final String table) {
+        return sqls.stream().filter(sql -> sql.trim().toUpperCase().startsWith(prefix) && sql.toLowerCase().contains(table)).count();
+    }
+
+    // Regression: a null joinEntityClasses collection is documented as "no join entities loaded", but the duplicate-class
+    // filter dereferenced it, so getOrNull/batchGet with (Collection<Class<?>>) null threw NullPointerException.
+    @Test
+    public void testNullJoinEntityClassCollection_PlainLookupWithoutJoins() throws SQLException {
+        final JoinUser seeded = seedUser("NullClasses", 1.0, 2.0);
+        final CheckedJoinUserDao checkedDao = JdbcUtil.createDao(CheckedJoinUserDao.class, ds);
+
+        final List<JoinUser> loaded = new ArrayList<>();
+        loaded.add(userDao.getOrNull(seeded.getId(), null, (java.util.Collection<Class<?>>) null));
+        loaded.add(userDao.getOrNull(seeded.getId(), List.of("id", "name"), (java.util.Collection<Class<?>>) null));
+        loaded.addAll(userDao.batchGet(List.of(seeded.getId()), null, (java.util.Collection<Class<?>>) null, 10));
+        loaded.add(checkedDao.getOrNull(seeded.getId(), null, (java.util.Collection<Class<?>>) null));
+        loaded.add(checkedDao.getOrNull(seeded.getId(), List.of("id", "name"), (java.util.Collection<Class<?>>) null));
+        loaded.addAll(checkedDao.batchGet(List.of(seeded.getId()), null, (java.util.Collection<Class<?>>) null, 10));
+
+        assertEquals(6, loaded.size());
+
+        for (final JoinUser user : loaded) {
+            assertEquals(seeded.getId(), user.getId());
+            assertEquals("NullClasses", user.getName());
+            assertEquals(null, user.getOrders(), "no join entities may be loaded for a null class collection");
+            assertEquals(null, user.getProfileByUserId());
+        }
+    }
+
+    // A blank source property name is rejected before the empty-ids early return, checked and unchecked: it was reported only
+    // when a query ran, so the documented IllegalArgumentException depended on the contents of ids.
+    @Test
+    public void testBatchGetBlankSourceSelectPropName_RejectedEvenForEmptyIds() {
+        final CheckedJoinUserDao checkedDao = JdbcUtil.createDao(CheckedJoinUserDao.class, ds);
+        final List<String> blank = java.util.Arrays.asList("id", " ");
+
+        assertThrows(IllegalArgumentException.class, () -> userDao.batchGet(List.of(), blank, JoinOrder.class, 10));
+        assertThrows(IllegalArgumentException.class, () -> userDao.batchGet(List.of(), blank, (java.util.Collection<Class<?>>) null, 10));
+        assertThrows(IllegalArgumentException.class, () -> userDao.batchGet(List.of(), blank, true, 10));
+        assertThrows(IllegalArgumentException.class, () -> checkedDao.batchGet(List.of(), blank, JoinOrder.class, 10));
+        assertThrows(IllegalArgumentException.class, () -> checkedDao.batchGet(List.of(), blank, (java.util.Collection<Class<?>>) null, 10));
+        assertThrows(IllegalArgumentException.class, () -> checkedDao.batchGet(List.of(), blank, true, 10));
+    }
+
+    // The same join class passed twice is loaded once (one SELECT on the join table per lookup), checked and unchecked:
+    // findFirst, findOnlyOne, list, getOrNull and batchGet taking several join entity classes.
+    @Test
+    public void testDuplicateJoinEntityClass_LoadedOnce() throws SQLException {
+        final JoinUser seeded = seedUser("DupClass", 1.0);
+        final JoinProfile profile = new JoinProfile();
+        profile.setUserId(seeded.getId());
+        profile.setLabel("p");
+        profileDao.insert(profile);
+
+        final List<String> sqls = java.util.Collections.synchronizedList(new ArrayList<>());
+        final DataSource recordingDs = sqlRecordingDataSource(sqls);
+        final JoinUserDao uncheckedDao = JdbcUtil.createDao(JoinUserDao.class, recordingDs);
+        final CheckedJoinUserDao checkedDao = JdbcUtil.createDao(CheckedJoinUserDao.class, recordingDs);
+        final List<Class<?>> dupClasses = List.of(JoinProfile.class, JoinProfile.class);
+
+        final List<Throwables.Supplier<JoinUser, SQLException>> lookups = List.of( //
+                () -> uncheckedDao.findFirst(null, dupClasses, Filters.eq("id", seeded.getId())).get(),
+                () -> uncheckedDao.findOnlyOne(null, dupClasses, Filters.eq("id", seeded.getId())).get(),
+                () -> uncheckedDao.list(null, dupClasses, Filters.eq("id", seeded.getId())).get(0),
+                () -> uncheckedDao.getOrNull(seeded.getId(), null, dupClasses),
+                () -> uncheckedDao.batchGet(List.of(seeded.getId()), null, dupClasses, 10).get(0),
+                () -> checkedDao.findFirst(null, dupClasses, Filters.eq("id", seeded.getId())).get(),
+                () -> checkedDao.findOnlyOne(null, dupClasses, Filters.eq("id", seeded.getId())).get(),
+                () -> checkedDao.list(null, dupClasses, Filters.eq("id", seeded.getId())).get(0), () -> checkedDao.getOrNull(seeded.getId(), null, dupClasses),
+                () -> checkedDao.batchGet(List.of(seeded.getId()), null, dupClasses, 10).get(0));
+
+        for (int i = 0; i < lookups.size(); i++) {
+            sqls.clear();
+            final JoinUser user = lookups.get(i).get();
+            assertEquals(1, user.getProfileByUserId().size(), "lookup #" + i);
+            assertEquals(1, countSql(sqls, "SELECT", "join_profile"), "lookup #" + i + " must load the duplicated join class once: " + sqls);
+        }
+    }
+
+    // A join property name passed twice runs a single DELETE, checked and unchecked.
+    @Test
+    public void testDeleteJoinEntities_DuplicatePropNameRunsOneDelete() throws SQLException {
+        final List<String> sqls = java.util.Collections.synchronizedList(new ArrayList<>());
+        final DataSource recordingDs = sqlRecordingDataSource(sqls);
+        final JoinUserDao uncheckedDao = JdbcUtil.createDao(JoinUserDao.class, recordingDs);
+        final CheckedJoinUserDao checkedDao = JdbcUtil.createDao(CheckedJoinUserDao.class, recordingDs);
+
+        final JoinUser a = seedUser("DupDelA", 1.0, 2.0);
+        sqls.clear();
+        assertEquals(2, uncheckedDao.deleteJoinEntities(a, List.of("orders", "orders")));
+        assertEquals(1, countSql(sqls, "DELETE", "join_order"), sqls.toString());
+        assertEquals(0, orderCountForUser(a.getId()));
+
+        final JoinUser b = seedUser("DupDelB", 1.0, 2.0, 3.0);
+        sqls.clear();
+        assertEquals(3, checkedDao.deleteJoinEntities(b, List.of("orders", "orders")));
+        assertEquals(1, countSql(sqls, "DELETE", "join_order"), sqls.toString());
+        assertEquals(0, orderCountForUser(b.getId()));
+    }
+
+    // The referenced join key selected under another spelling ("USER_ID", "user_id" for the property userId) counts as
+    // selected: it is not added again under its canonical name, and the fetched rows are still matched back to their source
+    // entities (by the referenced key read from that column), for a batch (IN) select of several users and for one user.
+    @Test
+    public void testLoadJoinEntities_ReferencedKeySelectedUnderAnotherSpelling_MatchesRowsBack() throws SQLException {
+        final JoinUser a = seedUser("SpellA", 1.0, 2.0);
+        final JoinUser b = seedUser("SpellB", 3.0);
+        final JoinUser c = seedUser("SpellC");
+        final List<String> sqls = java.util.Collections.synchronizedList(new ArrayList<>());
+        final JoinUserDao recordingDao = JdbcUtil.createDao(JoinUserDao.class, sqlRecordingDataSource(sqls));
+
+        for (final String keySpelling : List.of("USER_ID", "user_id")) {
+            final List<JoinUser> users = new ArrayList<>(List.of(userDao.getOrNull(a.getId()), userDao.getOrNull(b.getId()), userDao.getOrNull(c.getId())));
+            sqls.clear();
+            recordingDao.loadJoinEntities(users, "orders", List.of(keySpelling, "amount"));
+
+            assertEquals(1, sqls.size(), sqls.toString());
+            final String selectClause = sqls.get(0).substring(0, sqls.get(0).indexOf(" FROM "));
+            assertEquals(2, selectClause.split(",").length, "the join key must not be selected twice: " + sqls);
+            assertTrue(selectClause.contains(keySpelling), sqls.toString());
+
+            assertEquals(List.of(1.0, 2.0), users.get(0).getOrders().stream().map(JoinOrder::getAmount).sorted().toList(), keySpelling);
+            assertEquals(List.of(3.0), users.get(1).getOrders().stream().map(JoinOrder::getAmount).toList(), keySpelling);
+            assertTrue(users.get(2).getOrders().isEmpty(), keySpelling);
+
+            for (int i = 0; i < 2; i++) {
+                for (final JoinOrder order : users.get(i).getOrders()) {
+                    assertEquals(users.get(i).getId().longValue(), order.getUserId(), keySpelling);
+                }
+            }
+
+            final List<JoinUser> single = new ArrayList<>(List.of(userDao.getOrNull(a.getId())));
+            recordingDao.loadJoinEntities(single, "orders", List.of(keySpelling, "amount"));
+            assertEquals(List.of(1.0, 2.0), single.get(0).getOrders().stream().map(JoinOrder::getAmount).sorted().toList(), keySpelling);
+
+            final JoinUser one = userDao.getOrNull(b.getId());
+            recordingDao.loadJoinEntities(one, "orders", List.of(keySpelling, "amount"));
+            assertEquals(List.of(3.0), one.getOrders().stream().map(JoinOrder::getAmount).toList(), keySpelling);
+            assertEquals(b.getId().longValue(), one.getOrders().get(0).getUserId(), keySpelling);
+        }
+    }
+
+    private CompParent seedCompParent(final CompParentDao parentDao, final CompChildDao childDao, final long id, final String tenant, final String code,
+            final String... notes) {
+        final CompParent parent = new CompParent();
+        parent.setId(id);
+        parent.setTenant(tenant);
+        parent.setCode(code);
+        parentDao.insert(parent);
+
+        long childId = id * 100;
+
+        for (final String note : notes) {
+            final CompChild child = new CompChild();
+            child.setId(childId++);
+            child.setTenant(tenant);
+            child.setParentCode(code);
+            child.setNote(note);
+            childDao.insert(child);
+        }
+
+        return parent;
+    }
+
+    // A composite one-to-many join selects/deletes several source entities with one statement whose condition is the
+    // single-entity condition repeated with OR. The select qualifies the columns with the referenced entity's table alias; the
+    // delete has no alias to qualify them with.
+    @Test
+    public void testCompositeJoin_BatchSelectAndDeleteSql_EndToEnd() throws SQLException {
+        final List<String> sqls = java.util.Collections.synchronizedList(new ArrayList<>());
+        final DataSource recordingDs = sqlRecordingDataSource(sqls);
+        final CompParentDao parentDao = JdbcUtil.createDao(CompParentDao.class, recordingDs);
+        final CompChildDao childDao = JdbcUtil.createDao(CompChildDao.class, ds);
+
+        final CompParent p1 = seedCompParent(parentDao, childDao, 1, "t1", "A", "t1-A-1", "t1-A-2");
+        final CompParent p2 = seedCompParent(parentDao, childDao, 2, "t2", "A", "t2-A-1");
+        final CompParent p3 = seedCompParent(parentDao, childDao, 3, "t1", "B", "t1-B-1");
+        // Same tenant and code as no parent pair: must not be matched to p1 (t1, A) or p2 (t2, A).
+        seedCompParent(parentDao, childDao, 4, "t2", "B", "t2-B-1");
+
+        final List<CompParent> parents = new ArrayList<>(List.of(p1, p2, p3));
+        sqls.clear();
+        parentDao.loadJoinEntities(parents, "children");
+
+        assertEquals(List.of("SELECT cc.id AS \"id\", cc.tenant AS \"tenant\", cc.parent_code AS \"parentCode\", cc.note AS \"note\" FROM comp_child cc"
+                + " WHERE (((cc.tenant = ?) AND (cc.parent_code = ?)) OR ((cc.tenant = ?) AND (cc.parent_code = ?)) OR ((cc.tenant = ?) AND (cc.parent_code = ?)))"),
+                sqls);
+        assertEquals(List.of("t1-A-1", "t1-A-2"), p1.getChildren().stream().map(CompChild::getNote).sorted().toList());
+        assertEquals(List.of("t2-A-1"), p2.getChildren().stream().map(CompChild::getNote).toList());
+        assertEquals(List.of("t1-B-1"), p3.getChildren().stream().map(CompChild::getNote).toList());
+
+        // With select columns that leave out the join keys, they are added in front for the matching.
+        final List<CompParent> selected = new ArrayList<>(List.of(p1, p2));
+        sqls.clear();
+        parentDao.loadJoinEntities(selected, "children", List.of("note"));
+
+        assertEquals(List.of("SELECT cc.tenant AS \"tenant\", cc.parent_code AS \"parentCode\", cc.note AS \"note\" FROM comp_child cc"
+                + " WHERE (((cc.tenant = ?) AND (cc.parent_code = ?)) OR ((cc.tenant = ?) AND (cc.parent_code = ?)))"), sqls);
+        assertEquals(List.of("t1-A-1", "t1-A-2"), selected.get(0).getChildren().stream().map(CompChild::getNote).sorted().toList());
+        assertEquals(List.of("t2-A-1"), selected.get(1).getChildren().stream().map(CompChild::getNote).toList());
+
+        sqls.clear();
+        assertEquals(3, parentDao.deleteJoinEntities(List.of(p1, p2), "children"));
+
+        assertEquals(List.of("DELETE FROM comp_child WHERE (((tenant = ?) AND (parent_code = ?)) OR ((tenant = ?) AND (parent_code = ?)))"), sqls);
+        assertEquals(2, childDao.count(Filters.alwaysTrue()));
+        assertEquals(List.of("t1-B-1", "t2-B-1"), childDao.list(Filters.alwaysTrue()).stream().map(CompChild::getNote).sorted().toList());
     }
 }

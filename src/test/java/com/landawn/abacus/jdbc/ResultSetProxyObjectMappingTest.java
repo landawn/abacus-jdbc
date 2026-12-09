@@ -760,4 +760,30 @@ class ResultSetProxyObjectMappingTest extends ResultSetProxyTestSupport {
         assertEquals("delegated", proxy.getObject(0));
         verify(delegate).getObject(0);
     }
+
+    // Label read first returns SQL NULL (index resolved, no getter cached); the index read then caches GET_DATE; the next label
+    // read adopts that getter instead of reading getObject or the metadata again.
+    @Test
+    void testGetObjectByLabel_NullThenIndexCachesGetter_LabelAdoptsIt() throws SQLException {
+        final ResultSetMetaData meta = Mockito.mock(ResultSetMetaData.class);
+        when(meta.getColumnCount()).thenReturn(1);
+        when(meta.getColumnClassName(1)).thenReturn("java.sql.Date");
+        when(delegate.getMetaData()).thenReturn(meta);
+        when(delegate.findColumn("c")).thenReturn(1);
+        final Date first = new Date(1_000L);
+        final Date second = new Date(2_000L);
+        when(delegate.getObject(1)).thenReturn(null, first);
+        when(delegate.getDate(1)).thenReturn(second);
+
+        assertNull(proxy.getObject("c"));
+        assertSame(first, proxy.getObject(1));
+        assertSame(second, proxy.getObject("c"));
+        assertSame(second, proxy.getObject("c"));
+
+        verify(delegate, times(2)).getObject(1);
+        verify(delegate, times(2)).getDate(1);
+        verify(delegate, never()).getObject("c");
+        verify(delegate, times(1)).getMetaData();
+        verify(delegate, times(1)).findColumn("c");
+    }
 }

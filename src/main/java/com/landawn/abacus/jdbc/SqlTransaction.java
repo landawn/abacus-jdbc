@@ -202,7 +202,10 @@ import com.landawn.abacus.util.Throwables;
  *       {@link JdbcUtil#callOutsideTransaction(javax.sql.DataSource, Throwables.Callable)}, which need no transaction
  *       reference: the transaction is unregistered from the thread while the command runs, so its operations on the data
  *       source acquire their own connections and commit independently (for example an audit record that must survive a
- *       rollback); the transaction is registered again afterwards. Spring transaction participation is suspended for the
+ *       rollback); afterwards only the suspended transactions still open are registered again (not one the command
+ *       completed). The {@code SqlTransaction} methods suspend everything registered for the data source: called on a
+ *       handle that has already completed, or that a newer transaction shadows, they suspend the currently registered
+ *       chain. Spring transaction participation is suspended for the
  *       data source meanwhile too, so the connections do not come from a Spring-managed transaction either, nor from
  *       Spring's synchronization of this transaction's own connection (behind a Spring
  *       {@code TransactionAwareDataSourceProxy}, they come from its target data source); work on other data sources still
@@ -962,8 +965,14 @@ public final class SqlTransaction implements AutoCloseable {
      *         the Spring-managed transaction has been marked rollback-only, so Spring rolls back the work)
      * @throws UncheckedSQLException if an SQL error occurs while restoring the enclosing scope's isolation level (the scope
      *         then stays open, so its {@link #rollbackIfNotCommitted()} can complete it), committing, or rolling back a
-     *         rollback-only transaction. A failed database commit triggers an automatic rollback; any rollback failure is
-     *         suppressed on the commit exception.
+     *         rollback-only transaction (why the commit failed is then attached as suppressed). A failed database commit
+     *         triggers an automatic rollback; any rollback failure is suppressed on the commit exception.
+     * @throws RuntimeException if this is the outermost scope of a participating transaction that is marked rollback-only,
+     *         or in which a scope opened inside this one was never completed, and marking the Spring transaction rollback-only
+     *         fails with another runtime exception (an {@link Error} from the mark propagates as well); the status is then
+     *         {@link Status#FAILED_ROLLBACK}, and an {@link IllegalStateException} saying why the commit failed is attached as
+     *         suppressed: for a scope left open, that it was never completed, and for a transaction marked rollback-only, that
+     *         it could not be rolled back
      */
     public void commit() throws IllegalStateException, UncheckedSQLException {
         _context.commit(this);
@@ -1056,9 +1065,11 @@ public final class SqlTransaction implements AutoCloseable {
     }
 
     /**
-     * Executes {@code cmd} outside of this transaction: the transaction is unregistered from the current thread while
-     * {@code cmd} runs, so operations on the data source inside it acquire their own connections and commit independently,
-     * and it is registered again afterwards (if it is still active or marked rollback-only). This library's participation in
+     * Executes {@code cmd} outside of this transaction: whatever transactions are registered on the current thread for this
+     * transaction's data source are unregistered while {@code cmd} runs (this transaction with any it shadows, or the newer
+     * transaction shadowing it, also when this one has already completed), so operations on the data source inside it acquire
+     * their own connections and commit independently. Afterwards those transactions are registered again, except the ones
+     * that completed while {@code cmd} ran (nothing is registered again if all of them did). This library's participation in
      * Spring-managed transactions is also suspended for the transaction's data source while {@code cmd} runs, so those
      * connections come neither from a Spring transaction this transaction participates in nor, while Spring's transaction
      * synchronization is active, from Spring's binding of this transaction's own connection to the thread. Work on other
@@ -1077,9 +1088,13 @@ public final class SqlTransaction implements AutoCloseable {
      * @param cmd the {@code Runnable} to be executed outside of this transaction, must not be {@code null}
      * @throws IllegalStateException if called from a thread other than the transaction's owner thread, or if, after
      *         {@code cmd} completes normally, another transaction has been opened on this thread for the same data source and
-     *         was not closed: it is rolled back, as by {@link #rollbackIfNotCommitted()} of its outermost scope, and this
-     *         transaction registered again (if {@code cmd} throws, that condition is attached to its exception as a suppressed
-     *         exception)
+     *         was not closed. A rollback of that transaction is attempted (also when {@code cmd} throws), as by
+     *         {@link #rollbackIfNotCommitted()} of its outermost scope; if it fails (the database {@code ROLLBACK} fails, or a
+     *         participating transaction cannot mark its Spring-managed transaction rollback-only), that transaction ends in
+     *         {@link Status#FAILED_ROLLBACK}, and any failure the rollback throws is attached to the
+     *         {@code IllegalStateException} as a suppressed exception. The transactions unregistered for {@code cmd} are
+     *         registered again as described above. If {@code cmd} throws, the {@code IllegalStateException} (with any rollback
+     *         failure attached) is attached to its exception as a suppressed exception instead
      * @throws IllegalArgumentException if {@code cmd} is {@code null}
      * @throws E if the {@code Runnable} throws an exception
      */

@@ -72,4 +72,38 @@ class AbstractQueryReviewFixTest extends AbstractQueryTestSupport {
         assertSame(failure, assertThrows(AssertionError.class, () -> query.close()));
         verify(preparedStatement).close();
     }
+
+    // A submission to the caller's own executor must not touch JdbcUtil's default executor: AsyncExecutor.getExecutor() is
+    // synchronized, creates the default pool on first use and throws once that executor is shut down. Holding its monitor in
+    // another thread makes such a call block, so a regression times out here instead of passing.
+    @Test
+    void callAsyncWithCustomExecutorDoesNotTouchDefaultAsyncExecutor() throws Exception {
+        final java.util.concurrent.CountDownLatch held = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        final Thread holder = new Thread(() -> {
+            synchronized (JdbcUtil.asyncExecutor) {
+                held.countDown();
+
+                try {
+                    release.await();
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }, "default-async-executor-holder");
+        holder.setDaemon(true);
+        holder.start();
+        held.await();
+
+        try {
+            org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(10), () -> {
+                assertEquals(7, query.closeAfterExecution(false).callAsync(q -> 7, Runnable::run).get());
+                assertEquals(null, query.runAsync(q -> {
+                }, Runnable::run).get());
+            });
+        } finally {
+            release.countDown();
+            holder.join(10_000);
+        }
+    }
 }

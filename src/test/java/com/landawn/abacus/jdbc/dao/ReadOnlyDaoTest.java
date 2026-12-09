@@ -129,6 +129,23 @@ public class ReadOnlyDaoTest extends TestBase {
     }
 
     @Test
+    public void testPrepareSqlGate_BlankNamedSqlIsIllegalArgument() throws SQLException {
+        final TestReadOnlyDao dao = createDao();
+
+        // Blank named SQL is documented (and rejected by a full DAO's SQL parsing) as an IAE, not a
+        // misleading "Only SELECT queries ..." UOE.
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> dao.prepareNamedQuery("   ")).getMessage().contains("'namedSql'"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> dao.prepareNamedQueryForLargeResult(" \t\n ")).getMessage().contains("'namedSql'"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> dao.prepareNamedQuery("")).getMessage().contains("'namedSql'"));
+
+        // prepareQuery documents IAE only for null/empty SQL (a full DAO passes blank SQL to the driver), so blank
+        // plain SQL is still no SELECT for the read-only gate.
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> dao.prepareQuery("")).getMessage().contains("'sql'"));
+        assertThrows(UnsupportedOperationException.class, () -> dao.prepareQuery("   "));
+        assertThrows(UnsupportedOperationException.class, () -> dao.prepareQueryForLargeResult("   "));
+    }
+
+    @Test
     public void testQueryForSingleColumn_BlankPropNameNamesTheDeclaredParameter() throws SQLException {
         final TestReadOnlyDao dao = createDao();
         final Condition cond = Filters.eq("id", 1);

@@ -43,6 +43,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -274,7 +275,7 @@ final class DaoImpl {
      * Marks whether the current thread is already executing inside a DAO method invocation, so nested DAO calls
      * can be distinguished from outermost ones (e.g. for {@code @Handler} invocation semantics).
      */
-    static final ThreadLocal<Boolean> isInDaoMethod_TL = ThreadLocal.withInitial(() -> false);
+    static final ThreadLocal<Boolean> isInDaoMethod_TL = new ThreadLocal<>();
 
     // Active only while an opted-in cached invocation executes; explicit method policies still apply.
     private static final ThreadLocal<Boolean> suppressInheritedResultCaching_TL = new ThreadLocal<>();
@@ -454,11 +455,13 @@ final class DaoImpl {
          * candidate on every scan (see {@code isDataSourceOverridden}).
          */
         final boolean dataSourceOverridden;
+        final boolean targetEntityClassOverridden;
         // Set by pool hits and cleared by eviction scans; a lost update only changes which entry is evicted.
         volatile boolean recentlyUsed;
 
         PooledDao(final DaoCacheKey key, final DaoBase dao, final Class<?> daoInterface, final Class<?> entityClass, final String tableName,
-                final Map<String, JoinInfo> joinBeanInfo, final Jdbc.DaoCache createdCache, final Logger daoLogger, final boolean dataSourceOverridden) {
+                final Map<String, JoinInfo> joinBeanInfo, final Jdbc.DaoCache createdCache, final Logger daoLogger, final boolean dataSourceOverridden,
+                final boolean targetEntityClassOverridden) {
             this.key = key;
             this.dao = dao;
             this.daoInterface = daoInterface;
@@ -468,6 +471,7 @@ final class DaoImpl {
             this.createdCache = createdCache;
             this.daoLogger = daoLogger;
             this.dataSourceOverridden = dataSourceOverridden;
+            this.targetEntityClassOverridden = targetEntityClassOverridden;
         }
     }
 
@@ -645,7 +649,7 @@ final class DaoImpl {
                 }
 
                 parsedSql = sqlMapper.get(id);
-                sql = parsedSql.parameterizedSql();
+                sql = mappedSql(parsedSql);
 
                 final Map<String, String> attrs = sqlMapper.attributes(id);
 
@@ -667,13 +671,105 @@ final class DaoImpl {
             // SqlParser handles parenthesized queries and CTEs (WITH ... SELECT / WITH ... INSERT),
             // which naive prefix checks misclassified (a CTE SELECT would fail DAO init, or worse,
             // silently execute via update() when the return type looked like an update count).
-            final String trimmedSql = Strings.trim(sql);
+            final String trimmedSql = normalizeQuerySql(sql);
             final boolean isSelect = SqlParser.isSelectQuery(trimmedSql);
             final boolean isInsert = SqlParser.isInsertQuery(trimmedSql);
 
+            // WHY the un-normalized sql: the QueryInfo constructor normalizes it (to the same trimmedSql), and normalizing an
+            // already normalized "SELECT 1;;" again would strip a second semicolon; at most one is stripped, as in 4.10.0.
             return new QueryInfo(sql, parsedSql, queryTimeout, fetchSize, isBatch, batchSize, queryOperation, isSingleParameter,
                     tmp.injectCurrentTimeParameters(), isSelect, isInsert, isProcedure, tmp.fragmentsContainNamedParameters());
         });
+    }
+
+    /**
+     * Trims leading and trailing whitespace and strips at most one trailing semicolon, trimming again afterwards. The
+     * semicolon ending a procedural block (see {@link #isProceduralBlock(String)}) is kept.
+     */
+    private static String normalizeQuerySql(final String sql) {
+        if (sql == null) {
+            return null;
+        }
+
+        final String trimmed = Strings.trim(sql);
+
+        if (!trimmed.endsWith(";")) {
+            return trimmed;
+        }
+
+        final String withoutSemicolon = Strings.trim(trimmed.substring(0, trimmed.length() - 1));
+
+        // WHY: the ';' after the END of a PL/SQL block is part of the block, not a statement separator: Oracle rejects an
+        // anonymous block sent as "BEGIN p(?); END" (PLS-00103).
+        return isProceduralBlock(withoutSemicolon) ? trimmed : withoutSemicolon;
+    }
+
+    /**
+     * Returns the SQL of a {@link SqlMapper} entry to execute: its parameterized form, or, for a procedural block ending
+     * with a semicolon, the original text normalized as inline {@code @Query} SQL is (see {@link #normalizeQuerySql(String)}).
+     *
+     * <p>WHY: {@link ParsedSql#parameterizedSql()} strips every trailing semicolon, also the one ending a block, and
+     * converts no parameters in a block (its first keyword is no data operation), so the original text differs from it
+     * only by its trailing semicolons. The block is tested after normalization, which strips at most one semicolon:
+     * {@code "BEGIN p(?); END;;"} runs as {@code "BEGIN p(?); END;"}, as inline; tested on the text before only its last
+     * semicolon, it was no block and ran as {@code "BEGIN p(?); END"} (PLS-00103).</p>
+     */
+    private static String mappedSql(final ParsedSql parsedSql) {
+        final String normalized = normalizeQuerySql(parsedSql.originalSql());
+
+        return normalized.endsWith(";") && isProceduralBlock(Strings.trim(normalized.substring(0, normalized.length() - 1))) ? normalized
+                : parsedSql.parameterizedSql();
+    }
+
+    /**
+     * Tells whether {@code sql} (the text before its trailing semicolon) is a procedural block: its first keyword,
+     * after whitespace, comments and any Oracle block labels ({@code <<outer>>}), is {@code BEGIN} or {@code DECLARE},
+     * and it ends with the word {@code END}, optionally followed by one block label ({@code END my_block}). A PostgreSQL
+     * {@code BEGIN} or {@code BEGIN TRANSACTION} is not a block.
+     *
+     * <p>A stored-program definition ({@code CREATE [OR REPLACE] PROCEDURE/FUNCTION/PACKAGE/TRIGGER ... END;}) is
+     * deliberately no block: such definitions end differently per database (a PostgreSQL body ends with
+     * {@code $$ LANGUAGE ...}, a MySQL one may be a single statement), and a semicolon kept after one is not accepted
+     * uniformly by every driver, so it loses its semicolon as other SQL does (see {@code Query#value()}).</p>
+     *
+     * <p>The semicolon of a block is kept on every database, and none is added: a block for a driver that rejects the
+     * final semicolon is written without it.</p>
+     */
+    private static boolean isProceduralBlock(final String sql) {
+        final SqlParser.TokenCursor cursor = SqlParser.cursor(sql);
+
+        if (!cursor.next()) {
+            return false;
+        }
+
+        // WHY: an Oracle block may be labelled ("<<outer>> BEGIN ... END outer"); the tokenizer yields "<<", the label
+        // and ">>" as separate tokens. No SQL statement starts with "<<", so the labels cannot hide another statement.
+        while ("<<".equals(cursor.token())) {
+            if (!cursor.next() || !isBlockLabel(cursor.token()) || !cursor.next() || !">>".equals(cursor.token()) || !cursor.next()) {
+                return false;
+            }
+        }
+
+        if (!("BEGIN".equalsIgnoreCase(cursor.token()) || "DECLARE".equalsIgnoreCase(cursor.token()))) {
+            return false;
+        }
+
+        String last = null;
+        String beforeLast = null;
+
+        while (cursor.next()) {
+            beforeLast = last;
+            last = cursor.token();
+        }
+
+        return "END".equalsIgnoreCase(last) || ("END".equalsIgnoreCase(beforeLast) && isBlockLabel(last));
+    }
+
+    /** Tells whether {@code token} may be a block label after {@code END}: a plain or double-quoted identifier. */
+    private static boolean isBlockLabel(final String token) {
+        final char first = token.charAt(0);
+
+        return first == '"' || first == '_' || Character.isLetter(first);
     }
 
     /**
@@ -740,6 +836,24 @@ final class DaoImpl {
 
     /** Binds a bean or map argument to a named query via {@link NamedQuery#setParameters(Object)}. */
     private static final Jdbc.BiParametersSetter<NamedQuery, Object> objParamsSetter = NamedQuery::setParameters; // NOSONAR
+
+    /**
+     * Stream twin of {@link AbstractQuery#configureForLargeResult()}: the forward fetch-direction hint and a non-negative fetch size
+     * below {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_STREAM} raised to that default.
+     * Larger or negative (driver streaming, such as MySQL's {@code Integer.MIN_VALUE}) fetch sizes are kept.
+     */
+    // WHY: the former statement-level setter wrote straight to the statement, so closing the query did not restore the fetch
+    // direction/size, and a pooled or cached statement was handed back still configured for streaming. The query's own setters
+    // record the original values and closeStatement() restores them.
+    private static final Throwables.BiConsumer<AbstractQuery<?, ?>, PreparedStatement, SQLException> trackedStmtSetterForStream = (q, stmt) -> {
+        q.setFetchDirectionToForward();
+
+        final int fetchSize = stmt.getFetchSize();
+
+        if (fetchSize >= 0 && fetchSize < JdbcUtil.DEFAULT_FETCH_SIZE_FOR_STREAM) {
+            q.setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_STREAM);
+        }
+    };
 
     /**
      * Method-name prefixes identifying single-result (non-list) queries when the declared {@link QueryOperation}
@@ -905,7 +1019,9 @@ final class DaoImpl {
      * </ul>
      *
      * @param method the DAO method to inspect
-     * @param returnType the return type of the method
+     * @param daoTypeBindings type-variable bindings accumulated across the DAO interface hierarchy, used to resolve
+     *        the element types of the generic return type and of a trailing row-mapper parameter
+     * @param returnType the (effective) return type of the method
      * @param queryOperation the operation type declared for the method ({@link QueryOperation#DEFAULT} when not explicitly specified)
      * @param fullClassMethodName the fully qualified class and method name, used for error messages
      * @return {@code true} if the method should be dispatched as a list query, {@code false} otherwise
@@ -913,8 +1029,8 @@ final class DaoImpl {
      *         type is neither a {@link Collection} type nor one of the supported exemptions
      *         ({@code Map} via {@link MappedByKey}, {@code Tuple2} for procedures with out parameters)
      */
-    private static boolean isListQuery(final Method method, final Class<?> returnType, final QueryOperation queryOperation, final String fullClassMethodName)
-            throws UnsupportedOperationException {
+    private static boolean isListQuery(final Method method, final Map<TypeVariable<?>, Type> daoTypeBindings, final Class<?> returnType,
+            final QueryOperation queryOperation, final String fullClassMethodName) throws UnsupportedOperationException {
         final String methodName = method.getName();
         final Class<?>[] paramTypes = method.getParameterTypes();
         final int paramLen = paramTypes.length;
@@ -950,8 +1066,8 @@ final class DaoImpl {
             }
 
             // Check if return type is generic List type.
-            if (method.getGenericReturnType() instanceof final ParameterizedType parameterizedReturnType) {
-                final java.lang.reflect.Type returnTypeArg = parameterizedReturnType.getActualTypeArguments()[0];
+            if (resolveBoundType(method.getGenericReturnType(), daoTypeBindings) instanceof final ParameterizedType parameterizedReturnType) {
+                final java.lang.reflect.Type returnTypeArg = resolveBoundType(parameterizedReturnType.getActualTypeArguments()[0], daoTypeBindings);
                 final Class<?> paramClassInReturnType = returnTypeArg instanceof Class ? (Class<?>) returnTypeArg
                         : (returnTypeArg instanceof ParameterizedType ? (Class<?>) ((ParameterizedType) returnTypeArg).getRawType() : null);
 
@@ -960,7 +1076,7 @@ final class DaoImpl {
                                 || Jdbc.BiRowMapper.class.isAssignableFrom(paramTypes[paramLen - 1]))
                         && method.getGenericParameterTypes()[paramLen - 1] instanceof final ParameterizedType rowMapperType) {
 
-                    final java.lang.reflect.Type mapperTypeArg = rowMapperType.getActualTypeArguments()[0];
+                    final java.lang.reflect.Type mapperTypeArg = resolveBoundType(rowMapperType.getActualTypeArguments()[0], daoTypeBindings);
                     final Class<?> paramClassInRowMapper = mapperTypeArg instanceof Class ? (Class<?>) mapperTypeArg
                             : (mapperTypeArg instanceof ParameterizedType ? (Class<?>) ((ParameterizedType) mapperTypeArg).getRawType() : null);
 
@@ -996,18 +1112,22 @@ final class DaoImpl {
      * its name starts with {@code exists}/{@code exist}/{@code notExists}/{@code notExist} followed by an upper-case
      * letter or nothing, and it has no trailing row-mapper or result-extractor parameter.
      *
-     * @param method the DAO method to inspect
+     * <p>The return type is judged by {@code returnType} instead of the declared one: for a method declared on a
+     * generic DAO interface, the return type with the DAO's type variables resolved (e.g. {@code Boolean} for a
+     * declared {@code R} bound to {@code Boolean}).</p>
+     *
+     * @param method the DAO method to inspect (its name and parameter types are used)
+     * @param returnType the effective return type of the method
      * @param queryOperation the operation type declared for the method
      * @param fullClassMethodName the fully qualified class and method name, used for error messages
      * @return {@code true} if the method should be dispatched as an exists query
-     * @throws UnsupportedOperationException if {@link QueryOperation#exists} is declared but the return type is not
+     * @throws UnsupportedOperationException if {@link QueryOperation#exists} is declared but {@code returnType} is not
      *         {@code boolean} or {@code Boolean}
      */
-    private static boolean isExistsQuery(final Method method, final QueryOperation queryOperation, final String fullClassMethodName)
+    private static boolean isExistsQuery(final Method method, final Class<?> returnType, final QueryOperation queryOperation, final String fullClassMethodName)
             throws UnsupportedOperationException {
         final String methodName = method.getName();
         final Class<?>[] paramTypes = method.getParameterTypes();
-        final Class<?> returnType = method.getReturnType();
         final int paramLen = paramTypes.length;
 
         final boolean isBooleanReturnType = boolean.class.equals(returnType) || Boolean.class.equals(returnType);
@@ -1217,6 +1337,8 @@ final class DaoImpl {
      * @param <R> the result type
      * @param entityClass the entity class of the DAO
      * @param method the DAO method to build the query function for
+     * @param daoTypeBindings type-variable bindings accumulated across the DAO interface hierarchy, used to resolve
+     *        the method's return type and its generic element types
      * @param mappedByKey the property name from {@code @MappedByKey}, or {@code null}
      * @param mergedByIds the id property names from {@code @MergedById}, or {@code null}
      * @param prefixFieldMap the column-prefix-to-field mapping used for result mapping, or {@code null}
@@ -1236,20 +1358,21 @@ final class DaoImpl {
      */
     @SuppressWarnings("rawtypes")
     private static <R> Throwables.BiFunction<AbstractQuery, Object[], R, SQLException> createQueryFunctionByMethod(final Class<?> entityClass,
-            final Method method, final String mappedByKey, final List<String> mergedByIds, final Map<String, String> prefixFieldMap,
-            final boolean fetchColumnByEntityClass, final boolean hasRowMapperOrExtractor, final boolean hasRowFilter, final QueryOperation queryOperation,
-            final boolean isProcedure, final String fullClassMethodName) throws UnsupportedOperationException, IllegalArgumentException {
+            final Method method, final Map<TypeVariable<?>, Type> daoTypeBindings, final String mappedByKey, final List<String> mergedByIds,
+            final Map<String, String> prefixFieldMap, final boolean fetchColumnByEntityClass, final boolean hasRowMapperOrExtractor, final boolean hasRowFilter,
+            final QueryOperation queryOperation, final boolean isProcedure, final String fullClassMethodName)
+            throws UnsupportedOperationException, IllegalArgumentException {
         final Class<?>[] paramTypes = method.getParameterTypes();
-        final Class<?> returnType = resolveQueryReturnType(method.getReturnType());
-        final Class<?> firstReturnEleType = getFirstReturnEleType(method);
-        final Class<?> secondReturnEleType = getSecondReturnEleType(method);
-        final Class<?> firstReturnEleEleType = getFirstReturnEleEleType(method);
-        final Class<?> firstReturnEleEleEleType = getFirstReturnEleEleEleType(method);
+        final Class<?> returnType = resolveQueryReturnType(effectiveMethodReturnType(method, daoTypeBindings));
+        final Class<?> firstReturnEleType = getFirstReturnEleType(method, daoTypeBindings);
+        final Class<?> secondReturnEleType = getSecondReturnEleType(method, daoTypeBindings);
+        final Class<?> firstReturnEleEleType = getFirstReturnEleEleType(method, daoTypeBindings);
+        final Class<?> firstReturnEleEleEleType = getFirstReturnEleEleEleType(method, daoTypeBindings);
 
         final int paramLen = paramTypes.length;
         final Class<?> lastParamType = paramLen == 0 ? null : paramTypes[paramLen - 1];
-        final boolean isListQuery = isListQuery(method, returnType, queryOperation, fullClassMethodName);
-        final boolean isExists = isExistsQuery(method, queryOperation, fullClassMethodName);
+        final boolean isListQuery = isListQuery(method, daoTypeBindings, returnType, queryOperation, fullClassMethodName);
+        final boolean isExists = isExistsQuery(method, effectiveMethodReturnType(method, daoTypeBindings), queryOperation, fullClassMethodName);
 
         // A Tuple2 return type for QueryOperation.query is only handled on the procedure path (result
         // sets + OUT parameters); accepting it for a plain query would silently fall through to the
@@ -1304,7 +1427,8 @@ final class DaoImpl {
             if (Tuple2.class.isAssignableFrom(returnType)
                     && (secondReturnEleType == null || !secondReturnEleType.isAssignableFrom(Jdbc.OutParamResult.class))) {
                 throw new UnsupportedOperationException("The second type argument of the procedure return type in method: " + fullClassMethodName
-                        + " must be Jdbc.OutParamResult (or a supertype). It can't be: " + method.getGenericReturnType());
+                        + " must be Jdbc.OutParamResult (or a supertype). It can't be: "
+                        + resolveBoundTypeDeeply(method.getGenericReturnType(), daoTypeBindings));
             }
 
             if (queryOperation == QueryOperation.executeAndGetOutParameters) {
@@ -1721,18 +1845,22 @@ final class DaoImpl {
             }
             final Function<Object, Object> keyExtractor = propInfo::getPropValue;
             final List<String> mergedByKey = N.isEmpty(mergedByIds) ? N.asList(mappedByKey) : mergedByIds;
+            final Supplier<Map<Object, Object>> mapSupplier = lazyMapSupplier(targetMapClass);
 
             return (preparedQuery, args) -> {
                 final Dataset dataset = (Dataset) preparedQuery.query(Jdbc.ResultExtractor.toDataset(targetEntityClass, prefixFieldMap));
                 final List<Object> entities = dataset.toMergedEntities(mergedByKey, dataset.columnNames(), prefixFieldMap, targetEntityClass);
 
-                return (R) Stream.of(entities).toMap(keyExtractor, Fn.identity(), Suppliers.ofMap(targetMapClass));
+                return (R) Stream.of(entities).toMap(keyExtractor, Fn.identity(), mapSupplier);
             };
         } else if (N.notEmpty(mergedByIds)) {
             if (Collection.class.isAssignableFrom(returnType) || u.Optional.class.isAssignableFrom(returnType)) {
                 // As for @MappedByKey: the declared element type may be a supertype, but only the entity is instantiable.
                 final Class<?> targetEntityClass = entityClass;
                 final boolean isCollection = Collection.class.isAssignableFrom(returnType);
+                // Created whenever the return type is a Collection (it is lazy, resolved on first use): the copy below is taken whenever
+                // the merged list's class is not assignable to the return type, which does not depend on ArrayList being assignable.
+                final Supplier<Collection<Object>> collectionSupplier = isCollection ? lazyCollectionSupplier((Class<Collection>) returnType) : null;
 
                 return (preparedQuery, args) -> {
                     final Dataset dataset = (Dataset) preparedQuery.query(Jdbc.ResultExtractor.toDataset(targetEntityClass, prefixFieldMap));
@@ -1742,7 +1870,7 @@ final class DaoImpl {
                         if (returnType.isAssignableFrom(mergedEntities.getClass())) {
                             return (R) mergedEntities;
                         } else {
-                            final Collection<Object> c = N.newCollection((Class<Collection>) returnType);
+                            final Collection<Object> c = collectionSupplier.get();
                             c.addAll(mergedEntities);
 
                             return (R) toDeclaredCollectionType(c, returnType);
@@ -1771,8 +1899,10 @@ final class DaoImpl {
             if (returnType.equals(List.class)) {
                 return (preparedQuery, args) -> (R) preparedQuery.list(BiRowMapper.to(firstReturnEleType, prefixFieldMap));
             } else {
-                return (preparedQuery, args) -> (R) toDeclaredCollectionType(preparedQuery.stream(BiRowMapper.to(firstReturnEleType, prefixFieldMap))
-                        .toCollection(Suppliers.ofCollection((Class<Collection>) returnType)), returnType);
+                final Supplier<Collection<Object>> collectionSupplier = lazyCollectionSupplier((Class<Collection>) returnType);
+
+                return (preparedQuery, args) -> (R) toDeclaredCollectionType(
+                        preparedQuery.stream(BiRowMapper.to(firstReturnEleType, prefixFieldMap)).toCollection(collectionSupplier), returnType);
             }
         } else if (Dataset.class.isAssignableFrom(returnType)) {
             if (fetchColumnByEntityClass) {
@@ -1867,6 +1997,88 @@ final class DaoImpl {
         });
     }
 
+    /**
+     * Checks that the field name of every {@code prefix=fieldName} entry of a method's {@code @PrefixFieldMapping} names a
+     * property of the class the rows are mapped into.
+     *
+     * <p>WHY: the field name was never checked. A typo or a nested path ({@code "c=billing.city"}, which the 4.10.0 Javadoc
+     * gave as an example and which never worked) resolves to no property, so the entry was dropped: a
+     * {@code @MergedById}/{@code @MappedByKey} method returned its entities without the nested object and without any
+     * exception, and a method mapping each row failed at its first call, on the column carrying the prefix.</p>
+     *
+     * <p>The field name is looked up as the mappers look it up (leniently, see {@code BeanInfo.getPropInfo}). A method
+     * mapping each row, or reading a {@code Dataset} through the entity class, applies the entries to the properties of
+     * {@code targetClass} only (to the leading segment of a column label); the merge of a
+     * {@code @MergedById}/{@code @MappedByKey} method applies them at every nesting level, so with
+     * {@code includeNestedBeans} the field name may also name a property of a bean nested in {@code targetClass}.
+     * Nothing is checked when {@code targetClass} is not a bean class: the mapping then fails (or is ignored) as before.</p>
+     *
+     * @param prefixFieldMap the parsed, non-empty prefix-to-field-name mapping
+     * @param targetClass the class the method's rows are mapped into, or {@code null} if unknown
+     * @param includeNestedBeans whether a property of a bean (or of the bean elements of a collection) nested in
+     *        {@code targetClass} is accepted too
+     * @param fullClassMethodName the fully qualified class and method name, used for the error message
+     * @throws IllegalArgumentException if a field name resolves to no such property
+     */
+    private static void checkPrefixFieldNames(final Map<String, String> prefixFieldMap, final Class<?> targetClass, final boolean includeNestedBeans,
+            final String fullClassMethodName) throws IllegalArgumentException {
+        if (targetClass == null || !Beans.isBeanClass(targetClass)) {
+            return;
+        }
+
+        for (final Map.Entry<String, String> entry : prefixFieldMap.entrySet()) {
+            final String fieldName = entry.getValue();
+
+            if (fieldName == null || !isPropOfBean(targetClass, fieldName, includeNestedBeans)) {
+                throw new IllegalArgumentException("The field name of the entry: \"" + entry.getKey() + "=" + fieldName
+                        + "\" configured by @PrefixFieldMapping on method: " + fullClassMethodName + " is not a property of class: "
+                        + ClassUtil.getCanonicalClassName(targetClass) + (includeNestedBeans ? " (or of a bean nested in it)" : "")
+                        + ". It must name a direct property: a nested path belongs in the column alias after the prefix");
+            }
+        }
+    }
+
+    /**
+     * Returns whether {@code propName} resolves to a property of {@code beanClass} or, with {@code includeNestedBeans}, of
+     * a bean class reachable from it through bean-typed properties and collections of beans (the nesting levels a merge
+     * into {@code beanClass} descends into).
+     *
+     * @param beanClass the root bean class
+     * @param propName the property name to resolve
+     * @param includeNestedBeans whether the nested bean classes are searched too
+     * @return {@code true} if a searched bean class has such a property
+     */
+    private static boolean isPropOfBean(final Class<?> beanClass, final String propName, final boolean includeNestedBeans) {
+        if (ParserUtil.getBeanInfo(beanClass).getPropInfo(propName) != null) {
+            return true;
+        } else if (!includeNestedBeans) {
+            return false;
+        }
+
+        final Set<Class<?>> visitedClasses = new HashSet<>();
+        final ArrayDeque<Class<?>> pendingClasses = new ArrayDeque<>();
+        visitedClasses.add(beanClass);
+        pendingClasses.add(beanClass);
+
+        while (!pendingClasses.isEmpty()) {
+            for (final PropInfo propInfo : ParserUtil.getBeanInfo(pendingClasses.poll()).propInfoList) {
+                final com.landawn.abacus.type.Type<?> propBeanType = propInfo.type.isCollection() ? propInfo.type.elementType() : propInfo.type;
+
+                if (propBeanType == null || !propBeanType.isBean() || !visitedClasses.add(propBeanType.javaType())) {
+                    continue;
+                }
+
+                if (ParserUtil.getBeanInfo(propBeanType.javaType()).getPropInfo(propName) != null) {
+                    return true;
+                }
+
+                pendingClasses.add(propBeanType.javaType());
+            }
+        }
+
+        return false;
+    }
+
     // Fails DAO creation instead of every invocation when a raw or wildcard generic return type (e.g.
     // List, Stream, Nullable<?>) leaves the element type unresolved.
     /**
@@ -1953,28 +2165,122 @@ final class DaoImpl {
         return declaredReturnType;
     }
 
+    private static Class<?> effectiveMethodReturnType(final Method method, final Map<TypeVariable<?>, Type> daoTypeBindings) {
+        if (!daoTypeBindings.isEmpty() && method.getGenericReturnType() instanceof TypeVariable<?>) {
+            final Class<?> resolved = rawClassOfBoundType(method.getGenericReturnType(), daoTypeBindings);
+
+            if (resolved != null) {
+                return resolved;
+            }
+        }
+
+        return method.getReturnType();
+    }
+
+    /**
+     * Returns the method's parameter types with each parameter declared by a type variable of a parameterized DAO super-interface
+     * (e.g. {@code T} in {@code interface Base<T> { void insertOne(T entity); }}) resolved through {@code daoTypeBindings};
+     * any other parameter, or one whose variable is unbound, keeps its erasure.
+     *
+     * @param method the DAO method
+     * @param daoTypeBindings type-variable bindings accumulated across the DAO interface hierarchy
+     * @return the effective parameter types (the erased array itself when nothing is resolved)
+     */
+    private static Class<?>[] effectiveMethodParameterTypes(final Method method, final Map<TypeVariable<?>, Type> daoTypeBindings) {
+        final Class<?>[] erasedTypes = method.getParameterTypes();
+
+        if (daoTypeBindings.isEmpty() || erasedTypes.length == 0) {
+            return erasedTypes;
+        }
+
+        final Type[] genericTypes = method.getGenericParameterTypes();
+        Class<?>[] result = erasedTypes;
+
+        // getGenericParameterTypes() may omit synthetic/implicit parameters; only map positions when the lengths agree.
+        for (int i = 0, len = genericTypes.length == erasedTypes.length ? erasedTypes.length : 0; i < len; i++) {
+            if (genericTypes[i] instanceof TypeVariable<?>) {
+                final Class<?> resolved = rawClassOfBoundType(genericTypes[i], daoTypeBindings);
+
+                if (resolved != null && resolved != erasedTypes[i] && erasedTypes[i].isAssignableFrom(resolved)) {
+                    if (result == erasedTypes) {
+                        result = erasedTypes.clone();
+                    }
+
+                    result[i] = resolved;
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private static Class<?> rawClassOfBoundType(final Type type, final Map<TypeVariable<?>, Type> daoTypeBindings) {
+        if (type == null) {
+            return null;
+        }
+
+        final Type resolved = resolveBoundType(type, daoTypeBindings);
+
+        if (resolved instanceof final Class<?> cls) {
+            return cls;
+        } else if (resolved instanceof final ParameterizedType pt && pt.getRawType() instanceof final Class<?> rawCls) {
+            return rawCls;
+        }
+
+        return null;
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static Supplier<Collection<Object>> lazyCollectionSupplier(final Class<? extends Collection> returnType) {
+        // Resolve on first invocation rather than at proxy creation so an uninstantiable Collection subtype on an
+        // unused method does not reject createDao, and an invocation failure still runs inside the query cleanup block.
+        final AtomicReference<Supplier<? extends Collection<Object>>> ref = new AtomicReference<>();
+
+        return () -> {
+            Supplier<? extends Collection<Object>> supplier = ref.get();
+
+            if (supplier == null) {
+                supplier = Suppliers.ofCollection(returnType);
+                ref.compareAndSet(null, supplier);
+            }
+
+            return supplier.get();
+        };
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static Supplier<Map<Object, Object>> lazyMapSupplier(final Class<? extends Map> returnType) {
+        final AtomicReference<Supplier<? extends Map<Object, Object>>> ref = new AtomicReference<>();
+
+        return () -> {
+            Supplier<? extends Map<Object, Object>> supplier = ref.get();
+
+            if (supplier == null) {
+                supplier = Suppliers.ofMap(returnType);
+                ref.compareAndSet(null, supplier);
+            }
+
+            return supplier.get();
+        };
+    }
+
     /**
      * Resolves the raw class of the first type argument of the method's generic return type (e.g. {@code User} in
-     * {@code List<User>} or the key type in {@code Map<K, V>}).
+     * {@code List<User>} or the key type in {@code Map<K, V>}), applying {@code daoTypeBindings} when the method is
+     * inherited from a parameterized super-interface.
      *
      * @param method the method whose generic return type is inspected
+     * @param daoTypeBindings type-variable bindings accumulated across the DAO interface hierarchy
      * @return the raw class of the first type argument, or {@code null} if the return type is not parameterized or
      *         the argument cannot be resolved to a class
      */
-    private static Class<?> getFirstReturnEleType(final Method method) {
-        final java.lang.reflect.Type genericReturnType = method.getGenericReturnType();
-
-        final ParameterizedType parameterizedReturnType = genericReturnType instanceof ParameterizedType ? (ParameterizedType) genericReturnType : null;
-
-        final java.lang.reflect.Type firstActualTypeArgument = parameterizedReturnType == null || N.isEmpty(parameterizedReturnType.getActualTypeArguments())
-                ? null
+    private static Class<?> getFirstReturnEleType(final Method method, final Map<TypeVariable<?>, Type> daoTypeBindings) {
+        final Type genericReturnType = resolveBoundType(method.getGenericReturnType(), daoTypeBindings);
+        final ParameterizedType parameterizedReturnType = genericReturnType instanceof final ParameterizedType pt ? pt : null;
+        final Type firstActualTypeArgument = parameterizedReturnType == null || N.isEmpty(parameterizedReturnType.getActualTypeArguments()) ? null
                 : parameterizedReturnType.getActualTypeArguments()[0];
 
-        return firstActualTypeArgument == null ? null
-                : (firstActualTypeArgument instanceof Class ? (Class<?>) firstActualTypeArgument
-                        : (firstActualTypeArgument instanceof ParameterizedType && ((ParameterizedType) firstActualTypeArgument).getRawType() instanceof Class
-                                ? (Class<?>) ((ParameterizedType) firstActualTypeArgument).getRawType()
-                                : null));
+        return rawClassOfBoundType(firstActualTypeArgument, daoTypeBindings);
     }
 
     /**
@@ -1982,23 +2288,17 @@ final class DaoImpl {
      * {@code Map<K, V>} or the second element of a {@code Tuple2}).
      *
      * @param method the method whose generic return type is inspected
+     * @param daoTypeBindings type-variable bindings accumulated across the DAO interface hierarchy
      * @return the raw class of the second type argument, or {@code null} if there is no second type argument or it
      *         cannot be resolved to a class
      */
-    private static Class<?> getSecondReturnEleType(final Method method) {
-        final java.lang.reflect.Type genericReturnType = method.getGenericReturnType();
-
-        final ParameterizedType parameterizedReturnType = genericReturnType instanceof ParameterizedType ? (ParameterizedType) genericReturnType : null;
-
-        final java.lang.reflect.Type secondActualTypeArgument = parameterizedReturnType == null || N.len(parameterizedReturnType.getActualTypeArguments()) < 2
-                ? null
+    private static Class<?> getSecondReturnEleType(final Method method, final Map<TypeVariable<?>, Type> daoTypeBindings) {
+        final Type genericReturnType = resolveBoundType(method.getGenericReturnType(), daoTypeBindings);
+        final ParameterizedType parameterizedReturnType = genericReturnType instanceof final ParameterizedType pt ? pt : null;
+        final Type secondActualTypeArgument = parameterizedReturnType == null || N.len(parameterizedReturnType.getActualTypeArguments()) < 2 ? null
                 : parameterizedReturnType.getActualTypeArguments()[1];
 
-        return secondActualTypeArgument == null ? null
-                : (secondActualTypeArgument instanceof Class ? (Class<?>) secondActualTypeArgument
-                        : (secondActualTypeArgument instanceof ParameterizedType && ((ParameterizedType) secondActualTypeArgument).getRawType() instanceof Class
-                                ? (Class<?>) ((ParameterizedType) secondActualTypeArgument).getRawType()
-                                : null));
+        return rawClassOfBoundType(secondActualTypeArgument, daoTypeBindings);
     }
 
     /**
@@ -2006,29 +2306,21 @@ final class DaoImpl {
      * type argument (e.g. {@code User} in {@code List<List<User>>}).
      *
      * @param method the method whose generic return type is inspected
+     * @param daoTypeBindings type-variable bindings accumulated across the DAO interface hierarchy
      * @return the raw class at the second nesting level, or {@code null} if the return type is not parameterized two
      *         levels deep or the type cannot be resolved to a class
      */
-    private static Class<?> getFirstReturnEleEleType(final Method method) {
-        final java.lang.reflect.Type genericReturnType = method.getGenericReturnType();
+    private static Class<?> getFirstReturnEleEleType(final Method method, final Map<TypeVariable<?>, Type> daoTypeBindings) {
+        final Type genericReturnType = resolveBoundType(method.getGenericReturnType(), daoTypeBindings);
+        final ParameterizedType parameterizedReturnType = genericReturnType instanceof final ParameterizedType pt ? pt : null;
+        final Type firstActualTypeArgument = parameterizedReturnType == null || N.isEmpty(parameterizedReturnType.getActualTypeArguments()) ? null
+                : resolveBoundType(parameterizedReturnType.getActualTypeArguments()[0], daoTypeBindings);
 
-        final ParameterizedType parameterizedReturnType = genericReturnType instanceof ParameterizedType ? (ParameterizedType) genericReturnType : null;
-
-        final java.lang.reflect.Type firstActualTypeArgument = parameterizedReturnType == null || N.isEmpty(parameterizedReturnType.getActualTypeArguments())
-                ? null
-                : parameterizedReturnType.getActualTypeArguments()[0];
-
-        if (!(firstActualTypeArgument instanceof ParameterizedType) || N.isEmpty(((ParameterizedType) firstActualTypeArgument).getActualTypeArguments())) {
+        if (!(firstActualTypeArgument instanceof final ParameterizedType firstPt) || N.isEmpty(firstPt.getActualTypeArguments())) {
             return null;
         }
 
-        final java.lang.reflect.Type firstReturnEleEleType = ((ParameterizedType) firstActualTypeArgument).getActualTypeArguments()[0];
-
-        return firstReturnEleEleType == null ? null
-                : (firstReturnEleEleType instanceof Class ? (Class<?>) firstReturnEleEleType
-                        : (firstReturnEleEleType instanceof ParameterizedType && ((ParameterizedType) firstReturnEleEleType).getRawType() instanceof Class
-                                ? (Class<?>) ((ParameterizedType) firstReturnEleEleType).getRawType()
-                                : null));
+        return rawClassOfBoundType(firstPt.getActualTypeArguments()[0], daoTypeBindings);
     }
 
     /**
@@ -2036,32 +2328,28 @@ final class DaoImpl {
      * first type argument of the first type argument (e.g. {@code User} in {@code List<List<List<User>>>}).
      *
      * @param method the method whose generic return type is inspected
+     * @param daoTypeBindings type-variable bindings accumulated across the DAO interface hierarchy
      * @return the raw class at the third nesting level, or {@code null} if the return type is not parameterized three
      *         levels deep or the type cannot be resolved to a class
      */
-    private static Class<?> getFirstReturnEleEleEleType(final Method method) {
-        final java.lang.reflect.Type genericReturnType = method.getGenericReturnType();
-        final ParameterizedType parameterizedReturnType = genericReturnType instanceof ParameterizedType ? (ParameterizedType) genericReturnType : null;
-        final java.lang.reflect.Type firstActualTypeArgument = parameterizedReturnType == null || N.isEmpty(parameterizedReturnType.getActualTypeArguments())
-                ? null
-                : parameterizedReturnType.getActualTypeArguments()[0];
+    private static Class<?> getFirstReturnEleEleEleType(final Method method, final Map<TypeVariable<?>, Type> daoTypeBindings) {
+        final Type genericReturnType = resolveBoundType(method.getGenericReturnType(), daoTypeBindings);
+        final ParameterizedType parameterizedReturnType = genericReturnType instanceof final ParameterizedType pt ? pt : null;
+        final Type firstActualTypeArgument = parameterizedReturnType == null || N.isEmpty(parameterizedReturnType.getActualTypeArguments()) ? null
+                : resolveBoundType(parameterizedReturnType.getActualTypeArguments()[0], daoTypeBindings);
 
-        if (!(firstActualTypeArgument instanceof ParameterizedType firstParameterizedType) || N.isEmpty(firstParameterizedType.getActualTypeArguments())) {
+        if (!(firstActualTypeArgument instanceof final ParameterizedType firstParameterizedType)
+                || N.isEmpty(firstParameterizedType.getActualTypeArguments())) {
             return null;
         }
 
-        final java.lang.reflect.Type secondLevelType = firstParameterizedType.getActualTypeArguments()[0];
+        final Type secondLevelType = resolveBoundType(firstParameterizedType.getActualTypeArguments()[0], daoTypeBindings);
 
-        if (!(secondLevelType instanceof ParameterizedType secondParameterizedType) || N.isEmpty(secondParameterizedType.getActualTypeArguments())) {
+        if (!(secondLevelType instanceof final ParameterizedType secondParameterizedType) || N.isEmpty(secondParameterizedType.getActualTypeArguments())) {
             return null;
         }
 
-        final java.lang.reflect.Type thirdLevelType = secondParameterizedType.getActualTypeArguments()[0];
-
-        return thirdLevelType instanceof Class ? (Class<?>) thirdLevelType
-                : (thirdLevelType instanceof ParameterizedType && ((ParameterizedType) thirdLevelType).getRawType() instanceof Class
-                        ? (Class<?>) ((ParameterizedType) thirdLevelType).getRawType()
-                        : null);
+        return rawClassOfBoundType(secondParameterizedType.getActualTypeArguments()[0], daoTypeBindings);
     }
 
     /**
@@ -2072,16 +2360,19 @@ final class DaoImpl {
      * otherwise by {@code prepareQuery} after fragment expansion, and for batch rows through the add-batch action. With
      * auto-binding disabled nothing binds them automatically; they are bound like any other named parameter. The
      * {@code @Bind} names of a non-procedure named query are validated eagerly here, at
-     * proxy-creation time; names introduced by SQL fragments are resolved when the expanded query is prepared.
+     * proxy-creation time; names introduced by SQL fragments are resolved when the expanded query is prepared. The
+     * {@code @Bind} names of a named procedure call are not matched against its SQL, but are rejected here when one is a
+     * reserved system-time parameter and auto-binding is enabled (a procedure call with positional {@code ?} parameters
+     * is not checked: no current time is bound into it).
      *
      * @param queryInfo the parsed metadata of the method's SQL query
      * @param fullClassMethodName the fully qualified class and method name, used for error messages
      * @param method the DAO method
      * @param paramTypes the method's parameter types
      * @param paramLen the number of method parameters
-     * @param fragmentParamLen the number of {@code @SqlFragment}/{@code @SqlFragmentList}/{@code @BindList} parameters (not used
-     *        to build the setter: {@code stmtParamIndexes} already excludes the fragment parameters and includes the
-     *        {@code @BindList} ones)
+     * @param fragmentParamLen the number of {@code @SqlFragment}/{@code @SqlFragmentList}/{@code @BindList} parameters (only
+     *        consulted to tell whether fragments may change the SQL: {@code stmtParamIndexes} already excludes the fragment
+     *        parameters and includes the {@code @BindList} ones)
      * @param stmtParamIndexes indexes of the method parameters that bind to statement parameters
      * @param bindListParamFlags flags, parallel to {@code stmtParamIndexes} (indexed by statement-parameter position,
      *        not by method-parameter index), marking the statement parameters annotated with {@code @BindList}
@@ -2089,12 +2380,17 @@ final class DaoImpl {
      * @return the parameters setter, or {@link Jdbc.BiParametersSetter#DO_NOTHING} when there is nothing to bind
      * @throws UnsupportedOperationException if a {@code ParametersSetter}/{@code BiParametersSetter}/
      *         {@code TriParametersSetter} method parameter is used (not enabled at present), if a procedure parameter
-     *         cannot be bound (an empty {@code @Bind} name, {@code @Bind} on only some parameters, or a single
-     *         bean/record/{@code EntityId} parameter bound neither by name nor as a single parameter), if a single
+     *         cannot be bound (an empty {@code @Bind} name, {@code @Bind} on only some parameters, a {@code @Bind} name of
+     *         a named procedure call that is a reserved system-time parameter ({@code now}, {@code sysTime} or
+     *         {@code sysDate}) while their auto-binding is enabled, or a single bean/record/{@code EntityId} parameter
+     *         bound neither by name nor as a single parameter), if a single
      *         named-query parameter has an empty {@code @Bind} name or, without {@code @Bind} and
      *         {@code collectionAsSingleParameter}, is not a bean, record,
-     *         {@code Map} or {@code EntityId}, if one of several named-query parameters lacks {@code @Bind}, or if
-     *         named-parameter bindings are invalid
+     *         {@code Map} or {@code EntityId}, if a single named-query parameter without {@code @Bind} and with
+     *         {@code collectionAsSingleParameter} meets static named SQL (fragments cannot add named parameters, or the
+     *         method has no fragment parameters) that does not have exactly one named parameter besides the auto-set
+     *         system-time parameters, if one of several named-query
+     *         parameters lacks {@code @Bind}, or if named-parameter bindings are invalid
      */
     @SuppressWarnings("rawtypes")
     private static Jdbc.BiParametersSetter<AbstractQuery, Object[]> createParametersSetter(final QueryInfo queryInfo, final String fullClassMethodName,
@@ -2121,7 +2417,9 @@ final class DaoImpl {
                 validateNamedParameterBindings(queryInfo, java.util.Collections.emptyList(), fullClassMethodName);
             }
         } else if (queryInfo.isBatch) { //NOSONAR
-            // ignore
+            // The rows of the batch collection are bound by the batch call itself: element-wise by addBatchParameters, or, with
+            // collectionAsSingleParameter, by the setter of createSingleBatchParameterSetter (or, when fragments may add named
+            // parameters, bindSingleBatchParameter with the name expandSingleBatchParameterSql resolves per call).
         } else if (stmtParamLen == 1) {
             final Class<?> paramTypeOne = paramTypes[stmtParamIndexes[0]];
 
@@ -2136,6 +2434,12 @@ final class DaoImpl {
                 final String paramName = bind == null ? null : bind.value();
 
                 if (Strings.isNotEmpty(paramName)) {
+                    // Procedures skip validateNamedParameterBindings (see above), but the injected time is bound after the
+                    // arguments, so a @Bind("now") value would be overwritten at every call: reject it as for other SQL.
+                    if (queryInfo.isNamedQuery && queryInfo.autoSetSysTimeParam) {
+                        checkNoReservedSysTimeBinding(N.asList(paramName), fullClassMethodName);
+                    }
+
                     parametersSetter = (preparedQuery, args) -> ((CallableQuery) preparedQuery).setObject(paramName, args[stmtParamIndexes[0]]);
                 } else if (queryInfo.isSingleParameter) {
                     parametersSetter = (preparedQuery, args) -> preparedQuery.setObject(1, args[stmtParamIndexes[0]]);
@@ -2165,7 +2469,23 @@ final class DaoImpl {
                     validateNamedParameterBindings(queryInfo, N.asList(paramName), fullClassMethodName);
                     parametersSetter = (preparedQuery, args) -> ((NamedQuery) preparedQuery).setObject(paramName, args[stmtParamIndexes[0]]);
                 } else if (queryInfo.isSingleParameter) {
-                    parametersSetter = (preparedQuery, args) -> preparedQuery.setObject(1, args[stmtParamIndexes[0]]);
+                    // WHY fragmentParamLen: without fragment parameters the static SQL is the SQL of every call, so a mismatch
+                    // is rejected here instead of failing every call, also when fragmentsContainNamedParameters is set.
+                    if (!queryInfo.fragmentsContainNamedParameters || fragmentParamLen == 0) {
+                        final List<String> sqlParamNames = queryInfo.parsedSql.namedParameters();
+                        // Bind by parameter name rather than positional index 1 so repeated occurrences of the
+                        // single named parameter and leading auto-injected system-time parameters are bound properly.
+                        final String singleParamName = singleNonSystemParameterName(queryInfo, sqlParamNames);
+
+                        if (singleParamName == null) {
+                            throw new UnsupportedOperationException(singleParameterMismatchMessage(queryInfo, sqlParamNames, fullClassMethodName));
+                        }
+
+                        parametersSetter = (preparedQuery, args) -> ((NamedQuery) preparedQuery).setObject(singleParamName, args[stmtParamIndexes[0]]);
+                    } else {
+                        // Checked by prepareQuery on the expanded SQL before the statement is prepared (see FragmentSingleParameterSetter).
+                        parametersSetter = new FragmentSingleParameterSetter(queryInfo, stmtParamIndexes[0], fullClassMethodName);
+                    }
                 } else if (Beans.isBeanClass(paramTypeOne) || Beans.isRecordClass(paramTypeOne)) {
                     parametersSetter = (preparedQuery, args) -> ((NamedQuery) preparedQuery).setParameters(args[stmtParamIndexes[0]]);
                 } else if (Map.class.isAssignableFrom(paramTypeOne)) {
@@ -2247,6 +2567,11 @@ final class DaoImpl {
                                     + "]: @Bind on a procedure parameter must specify a non-empty name when named binding is used"
                                     + " (bind every parameter with a non-empty @Bind, or none of them for positional binding)");
                         }
+                    }
+
+                    // As for the single-parameter procedure above: the injected time would overwrite a @Bind("now") value.
+                    if (queryInfo.isNamedQuery && queryInfo.autoSetSysTimeParam) {
+                        checkNoReservedSysTimeBinding(N.asList(paramNames), fullClassMethodName);
                     }
 
                     parametersSetter = (preparedQuery, args) -> {
@@ -2368,6 +2693,173 @@ final class DaoImpl {
     }
 
     /**
+     * Builds the setter that binds one element of the batch collection of a {@code collectionAsSingleParameter} batch
+     * method as one value. Positional SQL and procedure calls bind it at index 1. Named (non-procedure) SQL binds it by
+     * the name of its only named parameter, ignoring the reserved system-time parameters when they are auto-set (the
+     * add-batch action of {@code prepareQuery} binds those for each row). That name is resolved here from the static SQL;
+     * when fragments may add named parameters (and the method has fragment parameters) it is only known per invocation,
+     * so {@code null} is returned and each batch call binds by the name {@link #expandSingleBatchParameterSql} resolves
+     * (and checks) on its expanded SQL.
+     *
+     * <p>WHY by name: binding at index 1 put each row's value on the first named marker, so with a leading
+     * {@code :now} the value was overwritten by the injected time and the real parameter stayed unbound, and a
+     * repeated parameter ({@code WHERE a = :x OR b = :x}) got the value only at its first occurrence. The non-batch
+     * path of {@link #createParametersSetter} binds by name for the same reason.</p>
+     *
+     * @param queryInfo the parsed metadata of the method's SQL query
+     * @param hasFragmentParams whether the method has {@code @SqlFragment}/{@code @SqlFragmentList}/{@code @BindList}
+     *        parameters, which may change the SQL per invocation
+     * @param fullClassMethodName the fully qualified class and method name, used for error messages
+     * @return the setter for one batch element, or {@code null} for named (non-procedure) SQL whose fragments may add
+     *         named parameters, when the method has fragment parameters ({@code hasFragmentParams})
+     * @throws UnsupportedOperationException if the static named SQL (fragments cannot add named parameters, or the method
+     *         has no fragment parameters) does not have exactly one named parameter besides the auto-set system-time
+     *         parameters
+     */
+    @SuppressWarnings("rawtypes")
+    private static Jdbc.BiParametersSetter<AbstractQuery, Object> createSingleBatchParameterSetter(final QueryInfo queryInfo, final boolean hasFragmentParams,
+            final String fullClassMethodName) throws UnsupportedOperationException {
+        if (!queryInfo.isNamedQuery || queryInfo.isProcedure) {
+            return ColumnOne.SET_OBJECT;
+        }
+
+        // WHY hasFragmentParams: without fragment parameters the static SQL is the SQL of every call, so a mismatch is rejected
+        // at DAO creation, also when fragmentsContainNamedParameters is set (every call failed instead).
+        if (queryInfo.fragmentsContainNamedParameters && hasFragmentParams) {
+            return null;
+        }
+
+        final String singleParamName = singleNonSystemParameterName(queryInfo, queryInfo.parsedSql.namedParameters());
+
+        if (singleParamName == null) {
+            throw new UnsupportedOperationException(singleBatchParameterMismatchMessage(queryInfo, queryInfo.parsedSql.namedParameters(), fullClassMethodName));
+        }
+
+        return bindSingleBatchParameter(singleParamName);
+    }
+
+    /**
+     * Returns the setter binding one element of a {@code collectionAsSingleParameter} batch to the named parameter
+     * {@code paramName} (at every occurrence).
+     *
+     * @param paramName the only non-system named parameter of the SQL
+     * @return the setter for one batch element
+     */
+    @SuppressWarnings("rawtypes")
+    private static Jdbc.BiParametersSetter<AbstractQuery, Object> bindSingleBatchParameter(final String paramName) {
+        return (preparedQuery, value) -> ((NamedQuery) preparedQuery).setObject(paramName, value);
+    }
+
+    /**
+     * Returns the only distinct named parameter in {@code paramNames}, ignoring the reserved system-time parameters
+     * when {@code queryInfo} auto-sets them.
+     *
+     * @param queryInfo the parsed metadata of the method's SQL query
+     * @param paramNames the named parameters of the SQL, in order and possibly repeated
+     * @return the only distinct non-system named parameter, or {@code null} if there is none or more than one
+     */
+    private static String singleNonSystemParameterName(final QueryInfo queryInfo, final List<String> paramNames) {
+        String result = null;
+
+        for (int i = 0, size = paramNames.size(); i < size; i++) {
+            final String paramName = paramNames.get(i);
+
+            if (queryInfo.autoSetSysTimeParam
+                    && (JdbcUtil.PN_NOW.equals(paramName) || JdbcUtil.PN_SYS_TIME.equals(paramName) || JdbcUtil.PN_SYS_DATE.equals(paramName))) {
+                continue;
+            }
+
+            if (result == null) {
+                result = paramName;
+            } else if (!result.equals(paramName)) {
+                return null;
+            }
+        }
+
+        return result;
+    }
+
+    private static String singleBatchParameterMismatchMessage(final QueryInfo queryInfo, final List<String> paramNames, final String fullClassMethodName) {
+        return "In method: " + fullClassMethodName
+                + ", a batch method with collectionAsSingleParameter binds each element by name and requires exactly one non-system named SQL parameter, but found: "
+                + nonSystemParameterNames(queryInfo, paramNames);
+    }
+
+    private static String singleParameterMismatchMessage(final QueryInfo queryInfo, final List<String> paramNames, final String fullClassMethodName) {
+        return "In method: " + fullClassMethodName
+                + ", collectionAsSingleParameter without @Bind requires exactly one non-system named SQL parameter, but found: "
+                + nonSystemParameterNames(queryInfo, paramNames);
+    }
+
+    /**
+     * Binds the sole argument of a non-batch {@code collectionAsSingleParameter} method without {@code @Bind} on named
+     * (non-procedure) SQL whose fragments may add named parameters: by the only non-system named parameter of the
+     * expanded SQL, at every occurrence.
+     *
+     * <p>WHY a class: {@code prepareQuery} recognizes it and checks the expanded SQL through
+     * {@link #resolveParamName(List)} before it obtains a connection and prepares the statement, as the batch methods
+     * do (see {@link #expandSingleBatchParameterSql}); checked only by the setter, a mismatch was found after the statement
+     * had been prepared.</p>
+     */
+    @SuppressWarnings("rawtypes")
+    private static final class FragmentSingleParameterSetter implements Jdbc.BiParametersSetter<AbstractQuery, Object[]> {
+        private final QueryInfo queryInfo;
+        private final int argIndex;
+        private final String fullClassMethodName;
+
+        FragmentSingleParameterSetter(final QueryInfo queryInfo, final int argIndex, final String fullClassMethodName) {
+            this.queryInfo = queryInfo;
+            this.argIndex = argIndex;
+            this.fullClassMethodName = fullClassMethodName;
+        }
+
+        /**
+         * Returns the named parameter the argument is bound to.
+         *
+         * @param paramNames the named parameters of the expanded SQL, in order and possibly repeated
+         * @return the only distinct non-system named parameter
+         * @throws IllegalArgumentException if the expanded SQL does not have exactly one non-system named parameter
+         */
+        String resolveParamName(final List<String> paramNames) throws IllegalArgumentException {
+            // WHY the shared scan: it allocates nothing on success, while a set of the names was built on every call.
+            final String singleParamName = singleNonSystemParameterName(queryInfo, paramNames);
+
+            if (singleParamName == null) {
+                throw new IllegalArgumentException(singleParameterMismatchMessage(queryInfo, paramNames, fullClassMethodName));
+            }
+
+            return singleParamName;
+        }
+
+        @Override
+        public void accept(final AbstractQuery preparedQuery, final Object[] args) throws SQLException {
+            final NamedQuery namedQuery = (NamedQuery) preparedQuery;
+
+            namedQuery.setObject(resolveParamName(namedQuery.parameterNames()), args[argIndex]);
+        }
+    }
+
+    /**
+     * Returns the distinct named parameters in {@code paramNames}, in order, without the reserved system-time parameters
+     * when {@code queryInfo} auto-sets them; for the message of a single-parameter mismatch.
+     *
+     * @param queryInfo the parsed metadata of the method's SQL query
+     * @param paramNames the named parameters of the SQL, in order and possibly repeated
+     * @return the distinct non-system named parameters
+     */
+    private static Set<String> nonSystemParameterNames(final QueryInfo queryInfo, final List<String> paramNames) {
+        final Set<String> requiredParamNames = new LinkedHashSet<>(paramNames);
+
+        if (queryInfo.autoSetSysTimeParam) {
+            requiredParamNames.remove(JdbcUtil.PN_NOW);
+            requiredParamNames.remove(JdbcUtil.PN_SYS_TIME);
+            requiredParamNames.remove(JdbcUtil.PN_SYS_DATE);
+        }
+
+        return requiredParamNames;
+    }
+
+    /**
      * Validates the {@code @Bind} names of a named-query method: every name must be non-empty, no two method
      * parameters may bind to the same name, and the bound names must exactly cover the named parameters in the SQL
      * (excluding the reserved system-time parameters when they are auto-set). When fragments may add named
@@ -2376,9 +2868,10 @@ final class DaoImpl {
      * @param queryInfo the parsed metadata of the method's SQL query
      * @param boundParamNames the {@code @Bind} names declared on the method's parameters
      * @param fullClassMethodName the fully qualified class and method name, used for error messages
-     * @throws UnsupportedOperationException if a binding name is empty or duplicated, if a named parameter of the SQL
-     *         (other than an auto-set system-time parameter) has no binding, or, unless fragments may add named
-     *         parameters, if a binding name has no matching named parameter in the SQL
+     * @throws UnsupportedOperationException if a binding name is empty or duplicated, if {@code injectCurrentTimeParameters}
+     *         is enabled and a binding name is a reserved system-time parameter ({@code now}, {@code sysTime} or
+     *         {@code sysDate}), if a named parameter of the SQL (other than an auto-set system-time parameter) has no
+     *         binding, or, unless fragments may add named parameters, if a binding name has no matching named parameter in the SQL
      */
     private static void validateNamedParameterBindings(final QueryInfo queryInfo, final Collection<String> boundParamNames, final String fullClassMethodName)
             throws UnsupportedOperationException {
@@ -2405,6 +2898,8 @@ final class DaoImpl {
         final Set<String> requiredSqlParamNameSet = new HashSet<>(sqlParamNameSet);
 
         if (queryInfo.autoSetSysTimeParam) {
+            checkNoReservedSysTimeBinding(boundParamNameSet, fullClassMethodName);
+
             requiredSqlParamNameSet.remove(JdbcUtil.PN_NOW);
             requiredSqlParamNameSet.remove(JdbcUtil.PN_SYS_TIME);
             requiredSqlParamNameSet.remove(JdbcUtil.PN_SYS_DATE);
@@ -2417,6 +2912,23 @@ final class DaoImpl {
         if (N.notEmpty(missingParamNames) || N.notEmpty(extraParamNames)) {
             throw new UnsupportedOperationException("In method: " + fullClassMethodName
                     + ", named SQL parameters and @Bind names do not match. Missing bindings: " + missingParamNames + "; extra bindings: " + extraParamNames);
+        }
+    }
+
+    /**
+     * Rejects a {@code @Bind} name that is a reserved system-time parameter ({@code now}, {@code sysTime} or
+     * {@code sysDate}); called only when {@code injectCurrentTimeParameters} applies, because the injected current time
+     * is bound after the method arguments and would silently overwrite the caller's value.
+     *
+     * @param boundParamNames the {@code @Bind} names declared on the method's parameters
+     * @param fullClassMethodName the fully qualified class and method name, used for error messages
+     * @throws UnsupportedOperationException if a binding name is a reserved system-time parameter
+     */
+    private static void checkNoReservedSysTimeBinding(final Collection<String> boundParamNames, final String fullClassMethodName)
+            throws UnsupportedOperationException {
+        if (boundParamNames.contains(JdbcUtil.PN_NOW) || boundParamNames.contains(JdbcUtil.PN_SYS_TIME) || boundParamNames.contains(JdbcUtil.PN_SYS_DATE)) {
+            throw new UnsupportedOperationException("In method: " + fullClassMethodName
+                    + ", cannot manually bind reserved system-time parameters (:now, :sysTime, :sysDate) when injectCurrentTimeParameters is enabled");
         }
     }
 
@@ -2628,12 +3140,13 @@ final class DaoImpl {
             JdbcUtil.normalizeMetadataIdentifierParts(metadata, daoParts, daoDelimited);
 
             // A database that keeps the written spelling but matches identifiers case-insensitively (e.g. SQL Server)
-            // resolves "Users" and "users" to one table; comparing them exactly treated the DAO's own table as another.
-            final boolean ignoreCase = !folded && !metadata.supportsMixedCaseIdentifiers()
-                    && (!(N.contains(insertDelimited, true) || N.contains(daoDelimited, true)) || !metadata.supportsMixedCaseQuotedIdentifiers());
+            // resolves "Users" and "users" to one table; compare case-sensitivity per identifier part so a quoted schema
+            // does not force case-sensitive comparison on an unquoted table name (or vice versa).
+            final boolean mixedCaseUnquoted = metadata.supportsMixedCaseIdentifiers();
+            final boolean mixedCaseQuoted = metadata.supportsMixedCaseQuotedIdentifiers();
 
             if (insertParts.length == daoParts.length) {
-                return sameIdentifierParts(insertParts, daoParts, ignoreCase);
+                return sameIdentifierParts(insertParts, insertDelimited, daoParts, daoDelimited, folded, mixedCaseUnquoted, mixedCaseQuoted);
             }
 
             // An explicit qualifier may name the current namespace or an entirely different table. Resolve it on the
@@ -2641,26 +3154,45 @@ final class DaoImpl {
             final boolean hasSchemas = metadata.supportsSchemasInTableDefinitions();
             final String schema = hasSchemas ? JdbcUtil.getCurrentSchema(conn) : null;
             final String catalog = metadata.supportsCatalogsInTableDefinitions() ? conn.getCatalog() : null;
-            return sameIdentifierParts(qualifyTable(insertParts, hasSchemas, catalog, schema), qualifyTable(daoParts, hasSchemas, catalog, schema), ignoreCase);
+            return sameIdentifierParts(qualifyTable(insertParts, hasSchemas, catalog, schema), qualifyDelimited(insertDelimited, hasSchemas),
+                    qualifyTable(daoParts, hasSchemas, catalog, schema), qualifyDelimited(daoDelimited, hasSchemas), folded, mixedCaseUnquoted,
+                    mixedCaseQuoted);
         } catch (final IllegalArgumentException e) {
             // Unexpanded fragments and dialect-specific target syntax are not entity-table matches.
             return false;
         }
     }
 
-    /** Compares identifier parts ({@code null} for an absent catalog/schema), ignoring case if the database does. */
-    private static boolean sameIdentifierParts(final String[] a, final String[] b, final boolean ignoreCase) {
-        if (!ignoreCase || a.length != b.length) {
-            return Arrays.equals(a, b);
+    /** Compares identifier parts ({@code null} for an absent catalog/schema), honoring per-part quoting and database case rules. */
+    private static boolean sameIdentifierParts(final String[] a, final boolean[] aDelimited, final String[] b, final boolean[] bDelimited, final boolean folded,
+            final boolean mixedCaseUnquoted, final boolean mixedCaseQuoted) {
+        if (a.length != b.length) {
+            return false;
         }
 
         for (int i = 0; i < a.length; i++) {
-            if (a[i] == null ? b[i] != null : !a[i].equalsIgnoreCase(b[i])) {
+            final boolean anyDelimited = aDelimited[i] || bDelimited[i];
+            final boolean partIgnoreCase = anyDelimited ? !mixedCaseQuoted : (!folded && !mixedCaseUnquoted);
+
+            if (a[i] == null ? b[i] != null : !(partIgnoreCase ? a[i].equalsIgnoreCase(b[i]) : a[i].equals(b[i]))) {
                 return false;
             }
         }
 
         return true;
+    }
+
+    /** Expands per-part delimiter flags to match {@link #qualifyTable(String[], boolean, String, String)}. */
+    private static boolean[] qualifyDelimited(final boolean[] delimited, final boolean hasSchemas) {
+        if (delimited.length >= 3) {
+            return delimited;
+        }
+
+        final boolean[] qualified = { false, false, delimited[delimited.length - 1] };
+        if (delimited.length == 2) {
+            qualified[hasSchemas ? 1 : 0] = delimited[0];
+        }
+        return qualified;
     }
 
     /** Fills omitted catalog/schema components with the connection's already-resolved namespace. */
@@ -2754,10 +3286,13 @@ final class DaoImpl {
 
             while (columns.next()) {
                 // getColumns takes patterns; also filter returned identifiers in case a driver cannot escape wildcards.
+                // A row whose TABLE_CAT or TABLE_SCHEM is null is accepted: a driver that does not report the catalog or
+                // schema (or a database without one) cannot contradict the requested one, and skipping its rows left the
+                // primary key unfound, so no generated-key column could be chosen.
                 final String catalog = columns.getString("TABLE_CAT");
                 final String schema = columns.getString("TABLE_SCHEM");
                 if (!table[2].equals(columns.getString("TABLE_NAME")) || (table[0] != null && catalog != null && !table[0].equals(catalog))
-                        || (table[1] != null && !table[1].equals(schema))) {
+                        || (table[1] != null && schema != null && !table[1].equals(schema))) {
                     continue;
                 }
 
@@ -2800,6 +3335,91 @@ final class DaoImpl {
     }
 
     /**
+     * The SQL of one DAO method invocation with its fragments substituted: the text to prepare and, for a named query,
+     * its parse (otherwise the method's static parse), and, when expanded by {@link #expandSingleBatchParameterSql}, the
+     * named parameter each element of the {@code collectionAsSingleParameter} batch is bound to ({@code null} otherwise).
+     */
+    private record ExpandedSql(String query, ParsedSql parsedSql, String singleBatchParamName) {
+    }
+
+    /**
+     * Substitutes the SQL-fragment arguments of one invocation into the method's SQL, re-parsing the result of a named query.
+     *
+     * @param queryInfo the parsed metadata of the method's SQL query
+     * @param args the invocation arguments
+     * @param fragmentParamIndexes indexes of the SQL-fragment parameters, or {@code null}
+     * @param fragmentAnnos the fragment annotations and their placeholders, or {@code null}
+     * @param fragmentMappers mappers converting fragment argument values to SQL text, or {@code null}
+     * @return the expanded SQL (the static SQL when the method has no fragments)
+     * @throws ParsingException if a fragment argument value whose type renders as JSON cannot be converted to SQL text
+     * @throws UncheckedIOException if rendering such a fragment value as JSON fails while reading a value
+     * @throws IllegalArgumentException if the SQL left after fragment substitution cannot be parsed
+     */
+    private static ExpandedSql expandSql(final QueryInfo queryInfo, final Object[] args, final int[] fragmentParamIndexes,
+            final Tuple2<Annotation, String>[] fragmentAnnos, final BiFunction<Annotation, Object, String>[] fragmentMappers)
+            throws ParsingException, UncheckedIOException, IllegalArgumentException {
+        String query = queryInfo.sql;
+        ParsedSql parsedSql = queryInfo.parsedSql;
+
+        if (N.notEmpty(fragmentAnnos)) {
+            // SQL referenced by id (SqlMapper/@SqlScript) is held in QueryInfo in its parameterized form ("?"
+            // markers). A named query must expand its fragments on the original text, or the re-parse below
+            // would lose its named parameters.
+            if (queryInfo.isNamedQuery && !queryInfo.isProcedure) {
+                query = parsedSql.originalSql();
+            }
+
+            for (int i = 0, len = fragmentAnnos.length; i < len; i++) {
+                query = Strings.replaceAll(query, fragmentAnnos[i]._2, fragmentMappers[i].apply(fragmentAnnos[i]._1, args[fragmentParamIndexes[i]]));
+            }
+
+            if (queryInfo.isNamedQuery) {
+                parsedSql = ParsedSql.parse(query);
+                query = parsedSql.originalSql();
+            }
+        }
+
+        return new ExpandedSql(query, parsedSql, null);
+    }
+
+    /**
+     * Expands the SQL of one invocation of a batch method with {@code collectionAsSingleParameter} and
+     * {@code fragmentsContainNamedParameters} (named, non-procedure SQL) and checks that it has exactly one named parameter
+     * besides the auto-set system-time parameters, the parameter each batch element is bound to.
+     *
+     * <p>WHY before the batch's transaction scope begins: a mismatch is an argument error, like the other argument checks
+     * of the batch call, so it is rejected before the statement is prepared and before a failure could mark an enclosing
+     * Spring transaction rollback-only. It is also checked for a {@code null} or empty batch, which executes no
+     * statement, as the other argument checks are. The name resolved here is the one every element of this call is bound
+     * to, so it is not looked up again per element.</p>
+     *
+     * @param queryInfo the parsed metadata of the method's SQL query
+     * @param args the invocation arguments
+     * @param fragmentParamIndexes indexes of the SQL-fragment parameters, or {@code null}
+     * @param fragmentAnnos the fragment annotations and their placeholders, or {@code null}
+     * @param fragmentMappers mappers converting fragment argument values to SQL text, or {@code null}
+     * @param fullClassMethodName the fully qualified class and method name, used for error messages
+     * @return the expanded SQL, to be prepared by {@code prepareQuery} without expanding the fragments again, with the
+     *         resolved {@linkplain ExpandedSql#singleBatchParamName() parameter name} the batch elements are bound to
+     * @throws ParsingException if a fragment argument value whose type renders as JSON cannot be converted to SQL text
+     * @throws UncheckedIOException if rendering such a fragment value as JSON fails while reading a value
+     * @throws IllegalArgumentException if the expanded SQL cannot be parsed or does not have exactly one non-system named parameter
+     */
+    private static ExpandedSql expandSingleBatchParameterSql(final QueryInfo queryInfo, final Object[] args, final int[] fragmentParamIndexes,
+            final Tuple2<Annotation, String>[] fragmentAnnos, final BiFunction<Annotation, Object, String>[] fragmentMappers, final String fullClassMethodName)
+            throws ParsingException, UncheckedIOException, IllegalArgumentException {
+        final ExpandedSql expandedSql = expandSql(queryInfo, args, fragmentParamIndexes, fragmentAnnos, fragmentMappers);
+        final List<String> paramNames = expandedSql.parsedSql().namedParameters();
+        final String singleParamName = singleNonSystemParameterName(queryInfo, paramNames);
+
+        if (singleParamName == null) {
+            throw new IllegalArgumentException(singleBatchParameterMismatchMessage(queryInfo, paramNames, fullClassMethodName));
+        }
+
+        return new ExpandedSql(expandedSql.query(), expandedSql.parsedSql(), singleParamName);
+    }
+
+    /**
      * Creates and configures the {@link AbstractQuery} for one DAO method invocation: substitutes SQL-fragment
      * parameters into the SQL text, opens a parameterized, named, or callable query against the DAO's data source,
      * registers procedure out parameters, applies fetch direction/size and query timeout derived from the query
@@ -2828,8 +3448,9 @@ final class DaoImpl {
      *         verbatim, not serialized as JSON
      * @throws UncheckedIOException if rendering such a fragment value as JSON fails while reading a value
      * @throws IllegalArgumentException if the SQL left after fragment substitution cannot be parsed, if a bound name
-     *         has no matching named parameter in the expanded SQL, or if an argument value has a type that cannot be
-     *         bound to a named parameter
+     *         has no matching named parameter in the expanded SQL, if the expanded SQL of a {@code collectionAsSingleParameter}
+     *         argument without {@code @Bind} does not have exactly one non-system named parameter (checked before the
+     *         statement is prepared), or if an argument value has a type that cannot be bound to a named parameter
      * @throws UncheckedSQLException if acquiring a required database connection fails
      * @throws SQLException if preparing or configuring the query, or binding its parameters, fails
      */
@@ -2841,7 +3462,31 @@ final class DaoImpl {
             final boolean isExistsQueryMethod, final boolean isSingleReturnTypeMethod, final boolean isListQueryMethod)
             throws ParsingException, UncheckedIOException, IllegalArgumentException, UncheckedSQLException, SQLException {
         return prepareQuery(proxy, queryInfo, mergedByIdAnno, returnType, args, fragmentParamIndexes, fragmentAnnos, fragmentMappers, returnGeneratedKeys,
-                generatedKeyColumnNames, outParameterList, parametersSetter, isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod, null);
+                generatedKeyColumnNames, outParameterList, parametersSetter, isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod, false, null);
+    }
+
+    @SuppressWarnings({ "rawtypes", "unused" })
+    private static AbstractQuery prepareQuery(final DaoBase proxy, final QueryInfo queryInfo, final MergedById mergedByIdAnno, final Class<?> returnType,
+            final Object[] args, final int[] fragmentParamIndexes, final Tuple2<Annotation, String>[] fragmentAnnos,
+            final BiFunction<Annotation, Object, String>[] fragmentMappers, final boolean returnGeneratedKeys, final String[] generatedKeyColumnNames,
+            final List<OutParameter> outParameterList, final Jdbc.BiParametersSetter<AbstractQuery, Object[]> parametersSetter,
+            final boolean isExistsQueryMethod, final boolean isSingleReturnTypeMethod, final boolean isListQueryMethod, final boolean isUniqueSingleQueryMethod)
+            throws ParsingException, UncheckedIOException, IllegalArgumentException, UncheckedSQLException, SQLException {
+        return prepareQuery(proxy, queryInfo, mergedByIdAnno, returnType, args, fragmentParamIndexes, fragmentAnnos, fragmentMappers, returnGeneratedKeys,
+                generatedKeyColumnNames, outParameterList, parametersSetter, isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod,
+                isUniqueSingleQueryMethod, null);
+    }
+
+    @SuppressWarnings({ "rawtypes", "unused" })
+    private static AbstractQuery prepareQuery(final DaoBase proxy, final QueryInfo queryInfo, final MergedById mergedByIdAnno, final Class<?> returnType,
+            final Object[] args, final int[] fragmentParamIndexes, final Tuple2<Annotation, String>[] fragmentAnnos,
+            final BiFunction<Annotation, Object, String>[] fragmentMappers, final boolean returnGeneratedKeys, final String[] generatedKeyColumnNames,
+            final List<OutParameter> outParameterList, final Jdbc.BiParametersSetter<AbstractQuery, Object[]> parametersSetter,
+            final boolean isExistsQueryMethod, final boolean isSingleReturnTypeMethod, final boolean isListQueryMethod, final CustomInsertKeys generatedKeys)
+            throws ParsingException, UncheckedIOException, IllegalArgumentException, UncheckedSQLException, SQLException {
+        return prepareQuery(proxy, queryInfo, mergedByIdAnno, returnType, args, fragmentParamIndexes, fragmentAnnos, fragmentMappers, returnGeneratedKeys,
+                generatedKeyColumnNames, outParameterList, parametersSetter, isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod, false,
+                generatedKeys);
     }
 
     // The optional key reader follows the same destination decision as the statement's requested key columns.
@@ -2851,28 +3496,33 @@ final class DaoImpl {
             final Object[] args, final int[] fragmentParamIndexes, final Tuple2<Annotation, String>[] fragmentAnnos,
             final BiFunction<Annotation, Object, String>[] fragmentMappers, final boolean returnGeneratedKeys, final String[] generatedKeyColumnNames,
             final List<OutParameter> outParameterList, final Jdbc.BiParametersSetter<AbstractQuery, Object[]> parametersSetter,
-            final boolean isExistsQueryMethod, final boolean isSingleReturnTypeMethod, final boolean isListQueryMethod, final CustomInsertKeys generatedKeys)
+            final boolean isExistsQueryMethod, final boolean isSingleReturnTypeMethod, final boolean isListQueryMethod, final boolean isUniqueSingleQueryMethod,
+            final CustomInsertKeys generatedKeys) throws ParsingException, UncheckedIOException, IllegalArgumentException, UncheckedSQLException, SQLException {
+        return prepareQuery(proxy, queryInfo, mergedByIdAnno, returnType, args, fragmentParamIndexes, fragmentAnnos, fragmentMappers, returnGeneratedKeys,
+                generatedKeyColumnNames, outParameterList, parametersSetter, isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod,
+                isUniqueSingleQueryMethod, generatedKeys, null);
+    }
+
+    /**
+     * Like the other {@code prepareQuery} overloads, but prepares {@code expandedSql}, the method's SQL with its fragments
+     * already substituted by {@link #expandSql} for these {@code args}, when it is not {@code null}.
+     */
+    @SuppressWarnings({ "rawtypes", "unused" })
+    private static AbstractQuery prepareQuery(final DaoBase proxy, final QueryInfo queryInfo, final MergedById mergedByIdAnno, final Class<?> returnType,
+            final Object[] args, final int[] fragmentParamIndexes, final Tuple2<Annotation, String>[] fragmentAnnos,
+            final BiFunction<Annotation, Object, String>[] fragmentMappers, final boolean returnGeneratedKeys, final String[] generatedKeyColumnNames,
+            final List<OutParameter> outParameterList, final Jdbc.BiParametersSetter<AbstractQuery, Object[]> parametersSetter,
+            final boolean isExistsQueryMethod, final boolean isSingleReturnTypeMethod, final boolean isListQueryMethod, final boolean isUniqueSingleQueryMethod,
+            final CustomInsertKeys generatedKeys, final ExpandedSql expandedSql)
             throws ParsingException, UncheckedIOException, IllegalArgumentException, UncheckedSQLException, SQLException {
         final QueryOperation queryOperation = queryInfo.queryOperation;
-        String query = queryInfo.sql;
-        ParsedSql parsedSql = queryInfo.parsedSql;
+        final ExpandedSql expanded = expandedSql != null ? expandedSql : expandSql(queryInfo, args, fragmentParamIndexes, fragmentAnnos, fragmentMappers);
+        final String query = expanded.query();
+        final ParsedSql parsedSql = expanded.parsedSql();
 
-        if (N.notEmpty(fragmentAnnos)) {
-            // SQL referenced by id (SqlMapper/@SqlScript) is held in QueryInfo in its parameterized form ("?"
-            // markers). A named query must expand its fragments on the original text, or the re-parse below
-            // would lose its named parameters.
-            if (queryInfo.isNamedQuery && !queryInfo.isProcedure) {
-                query = parsedSql.originalSql();
-            }
-
-            for (int i = 0, len = fragmentAnnos.length; i < len; i++) {
-                query = Strings.replaceAll(query, fragmentAnnos[i]._2, fragmentMappers[i].apply(fragmentAnnos[i]._1, args[fragmentParamIndexes[i]]));
-            }
-
-            if (N.notEmpty(parsedSql.namedParameters()) || parsedSql.parameterCount() == 0) {
-                parsedSql = ParsedSql.parse(query);
-                query = parsedSql.originalSql();
-            }
+        // An argument error: rejected before a connection is obtained and the statement prepared (see FragmentSingleParameterSetter).
+        if (parametersSetter instanceof final FragmentSingleParameterSetter singleParameterSetter) {
+            singleParameterSetter.resolveParamName(parsedSql.namedParameters());
         }
 
         AbstractQuery preparedQuery = null;
@@ -2922,19 +3572,19 @@ final class DaoImpl {
                 preparedQuery.setFetchSize(queryInfo.fetchSize);
             } else if (queryInfo.isSelect) {
                 if (mergedByIdAnno != null) {
-                    preparedQuery.configureStatement(JdbcUtil.stmtSetterForBigQueryResult); // @MergedById may fetch a large multi-row result set to merge
-                } else if (queryOperation == QueryOperation.findOnlyOne || queryOperation == QueryOperation.queryForUnique) {
+                    preparedQuery.configureForLargeResult(); // @MergedById may fetch a large multi-row result set to merge
+                } else if (queryOperation == QueryOperation.findOnlyOne || queryOperation == QueryOperation.queryForUnique || isUniqueSingleQueryMethod) {
                     preparedQuery.setFetchSize(2);
                 } else if (queryOperation == QueryOperation.findFirst || queryOperation == QueryOperation.queryForSingle
                         || queryOperation == QueryOperation.exists || isExistsQueryMethod || isSingleReturnTypeMethod) {
                     preparedQuery.setFetchSize(1);
                 } else if (queryOperation == QueryOperation.stream || queryOperation == QueryOperation.streamAll || Stream.class.isAssignableFrom(returnType)) {
-                    preparedQuery.configureStatement(JdbcUtil.stmtSetterForStream);
+                    preparedQuery.configureStatement(trackedStmtSetterForStream);
                 } else if (queryOperation == QueryOperation.list || queryOperation == QueryOperation.listAll || queryOperation == QueryOperation.query
                         || queryOperation == QueryOperation.queryAll || isListQueryMethod) {
-                    preparedQuery.configureStatement(JdbcUtil.stmtSetterForBigQueryResult);
+                    preparedQuery.configureForLargeResult();
                 } else if (queryOperation == QueryOperation.DEFAULT && (Dataset.class.isAssignableFrom(returnType))) {
-                    preparedQuery.configureStatement(JdbcUtil.stmtSetterForBigQueryResult);
+                    preparedQuery.configureForLargeResult();
                 }
             }
 
@@ -3256,6 +3906,23 @@ final class DaoImpl {
                 }
 
                 i++;
+            } else if (ch == '$' && i + 1 < len && Character.isDigit(sql.charAt(i + 1))) {
+                // PostgreSQL positional parameter ($1, $2, ...), unless followed by non-digit identifier characters.
+                i++;
+
+                while (i < len && Character.isDigit(sql.charAt(i))) {
+                    i++;
+                }
+
+                if (i < len && (Character.isLetter(sql.charAt(i)) || sql.charAt(i) == '_' || sql.charAt(i) == '$')) {
+                    while (i < len && (Character.isLetterOrDigit(sql.charAt(i)) || sql.charAt(i) == '_' || sql.charAt(i) == '$')) {
+                        i++;
+                    }
+
+                    word = sql.substring(tokenStart, i);
+                } else {
+                    isParameter = true;
+                }
             } else if (Character.isLetterOrDigit(ch) || ch == '_' || ch == '$') {
                 while (i < len && (Character.isLetterOrDigit(sql.charAt(i)) || sql.charAt(i) == '_' || sql.charAt(i) == '$')) {
                     i++;
@@ -3382,6 +4049,8 @@ final class DaoImpl {
      * an explicit ID as the generated key (H2, PostgreSQL, Oracle) hands back the ID the entity was inserted with. Writing it
      * back changed nothing, while inside a transaction the write first took a snapshot of the entity's ID, kept until the
      * transaction ended (see {@link EnclosingIdSnapshot}). A composite ID may come back partial, and is always written.
+     * An array ID (such as {@code byte[]}) is compared by its elements: the driver hands back another array instance with
+     * the same content.
      *
      * @param entity the inserted entity
      * @param id the ID returned for it
@@ -3390,7 +4059,9 @@ final class DaoImpl {
      * @return {@code true} if writing {@code id} back would change nothing
      */
     private static boolean holdsReturnedId(final Object entity, final Object id, final boolean isOneId, final Function<Object, Object> idGetter) {
-        return isOneId && N.equals(idGetter.apply(entity), id);
+        // WHY deepEquals: Objects.equals compares arrays by identity, so an explicit array ID never counted as held: the
+        // returned array replaced the entity's own instance, and in a transaction the write registered an ID snapshot.
+        return isOneId && Objects.deepEquals(idGetter.apply(entity), id);
     }
 
     /**
@@ -3550,7 +4221,7 @@ final class DaoImpl {
             // The key that names the table only, as for a write whose arguments can't be serialized. No result: the update
             // stands for every write of the transaction on the table, so it invalidates the table whatever a single write changed
             // (with a result of zero rows, a built-in cache skips the update of a built-in write).
-            final String tableKey = Strings.concat(JdbcUtil.CACHE_KEY_SEPARATOR, tableName, JdbcUtil.CACHE_KEY_SEPARATOR);
+            final String tableKey = Strings.concat(JdbcUtil.CACHE_KEY_SEPARATOR, JdbcUtil.encodeCacheKeySegment(tableName), JdbcUtil.CACHE_KEY_SEPARATOR);
 
             JdbcUtil.runAfterCommit(dataSource, new CacheUpdateKey(cache, tableName), () -> {
                 CacheGenerations.invalidating(tableName);
@@ -3572,7 +4243,8 @@ final class DaoImpl {
     private static void invalidateStoredResult(final Jdbc.DaoCache cache, final String tableName, final String cacheKey,
             @SuppressWarnings("rawtypes") final DaoBase proxy, final Object[] args, final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> methodSignature) {
         if (cache instanceof Jdbc.DefaultDaoCache || cache instanceof Jdbc.DaoCacheByMap) {
-            cache.update(Strings.concat(JdbcUtil.CACHE_KEY_SEPARATOR, tableName, JdbcUtil.CACHE_KEY_SEPARATOR), null, proxy, null, methodSignature);
+            cache.update(Strings.concat(JdbcUtil.CACHE_KEY_SEPARATOR, JdbcUtil.encodeCacheKeySegment(tableName), JdbcUtil.CACHE_KEY_SEPARATOR), null, proxy,
+                    null, methodSignature);
         } else {
             cache.update(cacheKey, null, proxy, args, methodSignature);
         }
@@ -3721,7 +4393,7 @@ final class DaoImpl {
      * it had fetched before the write. WHY a fixed number: one generation per table name, kept for the JVM's life, grew without
      * limit for DAOs created per table name (a table per tenant or per day).</p>
      */
-    private static final class CacheGenerations {
+    static final class CacheGenerations {
         private static final int SLOTS = 1024; // a power of two
         private static final AtomicLongArray byTable = new AtomicLongArray(SLOTS);
         private static final AtomicLong allTables = new AtomicLong();
@@ -3730,14 +4402,7 @@ final class DaoImpl {
             // utility class
         }
 
-        /**
-         * Returns the generation of {@code tableName}: names that {@link String#equalsIgnoreCase(String)} takes for equal
-         * share one.
-         *
-         * @param tableName the table name, or {@code null}
-         * @return the index of its generation
-         */
-        static int slotOf(final String tableName) {
+        static int hashIgnoreCase(final String tableName) {
             int h = 0;
 
             if (tableName != null) {
@@ -3750,6 +4415,19 @@ final class DaoImpl {
                     i += Character.charCount(codePoint);
                 }
             }
+
+            return h;
+        }
+
+        /**
+         * Returns the generation of {@code tableName}: names that {@link String#equalsIgnoreCase(String)} takes for equal
+         * share one.
+         *
+         * @param tableName the table name, or {@code null}
+         * @return the index of its generation
+         */
+        static int slotOf(final String tableName) {
+            final int h = hashIgnoreCase(tableName);
 
             return (h ^ (h >>> 16)) & (SLOTS - 1);
         }
@@ -3770,18 +4448,18 @@ final class DaoImpl {
 
     /**
      * Identifies the update of a built-in DAO cache for a table after a commit (see
-     * {@link #runCacheUpdateAfterCommit}): equal for the same cache instance and table.
+     * {@link #runCacheUpdateAfterCommit}): equal for the same cache instance and table (ignoring case, matching built-in cache invalidation).
      */
-    private record CacheUpdateKey(Jdbc.DaoCache cache, String tableName) {
+    record CacheUpdateKey(Jdbc.DaoCache cache, String tableName) {
         @Override
         public boolean equals(final Object obj) {
             // The cache's identity: two DaoCacheByMap records over equal maps are equal, yet distinct caches.
-            return obj instanceof final CacheUpdateKey other && other.cache == cache && Objects.equals(other.tableName, tableName);
+            return obj instanceof final CacheUpdateKey other && other.cache == cache && Strings.equalsIgnoreCase(other.tableName, tableName);
         }
 
         @Override
         public int hashCode() {
-            return System.identityHashCode(cache) * 31 + Objects.hashCode(tableName);
+            return System.identityHashCode(cache) * 31 + CacheGenerations.hashIgnoreCase(tableName);
         }
     }
 
@@ -3795,6 +4473,20 @@ final class DaoImpl {
     private static boolean isDataSourceOverridden(final Class<?> daoInterface) {
         try {
             return !Modifier.isAbstract(daoInterface.getMethod("dataSource").getModifiers());
+        } catch (final NoSuchMethodException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Returns whether {@code daoInterface} overrides {@code targetEntityClass()} with a default method.
+     *
+     * @param daoInterface the DAO interface
+     * @return {@code true} if its {@code targetEntityClass()} is not abstract
+     */
+    private static boolean isTargetEntityClassOverridden(final Class<?> daoInterface) {
+        try {
+            return !Modifier.isAbstract(daoInterface.getMethod("targetEntityClass").getModifiers());
         } catch (final NoSuchMethodException e) {
             return false;
         }
@@ -3952,14 +4644,22 @@ final class DaoImpl {
     @SuppressWarnings("rawtypes")
     private static Jdbc.BiRowMapper<Object> getIdExtractor(final Holder<Jdbc.BiRowMapper<Object>> idExtractorHolder,
             final Jdbc.BiRowMapper<Object> defaultIdExtractor, final DaoBase dao) {
+        // WHY the unlocked first read is safe: Holder's value field is volatile (abacus-common), so this double-checked
+        // locking publishes the resolved extractor safely; it only spares the lock once the extractor is resolved.
         Jdbc.BiRowMapper<Object> keyExtractor = idExtractorHolder.value();
 
         if (keyExtractor == null) {
-            // idExtractor() is declared on CrudInsertOps, so this covers every insert-capable CRUD
-            // variant (for example NonUpdateCrudDao), but not read-only CRUD DAOs.
-            keyExtractor = N.defaultIfNull((Jdbc.BiRowMapper<Object>) DaoUtil.getDeclaredIdExtractor(dao), defaultIdExtractor);
+            synchronized (idExtractorHolder) {
+                keyExtractor = idExtractorHolder.value();
 
-            idExtractorHolder.setValue(keyExtractor);
+                if (keyExtractor == null) {
+                    // idExtractor() is declared on CrudInsertOps, so this covers every insert-capable CRUD
+                    // variant (for example NonUpdateCrudDao), but not read-only CRUD DAOs.
+                    keyExtractor = N.defaultIfNull((Jdbc.BiRowMapper<Object>) DaoUtil.getDeclaredIdExtractor(dao), defaultIdExtractor);
+
+                    idExtractorHolder.setValue(keyExtractor);
+                }
+            }
         }
 
         return keyExtractor;
@@ -4034,13 +4734,28 @@ final class DaoImpl {
      * "No default constructor found". Left untyped, such an element is rebuilt from its runtime shape instead
      * (a sorted one keeps its comparator, an ordinary one becomes the JSON default container).</p>
      *
+     * <p>A resolved declared type that a type variable of the method's return type is bound to by the DAO yields to the
+     * class its elements share, see {@link #boundRuntimeTypeOr}: the bound type is then only the fallback for elements of
+     * different classes. (A bound abstract bean class is no fallback: it never gets here as a declared type, see
+     * {@link #eraseUninstantiableBoundBeanClasses}.)</p>
+     *
+     * <p>A shared class the copy cannot build is not named: a container class without a constructor the parser can call,
+     * or a bean class it cannot construct (no no-argument constructor, all-arguments constructor or builder, or an
+     * anonymous class), see {@link #jsonConstructibleContainerClasses}. Such beans keep the declared type (the parser's
+     * untyped form, a {@code Map}, where there is none).</p>
+     *
+     * <p>Beans left without a type here (they are of different classes) are copied one by one, each as its own class, see
+     * {@link #holdsRuntimeTypedJsonBean}.</p>
+     *
      * @param declaredType the declared element type, or {@code null} if unknown
      * @param elements the runtime elements to inspect
+     * @param boundTypes what the DAO binds the type variables of the method's return type to
      * @return the type to deserialize the elements as, or {@code null} if none could be determined
      */
-    private static com.landawn.abacus.type.Type<?> resolvedOrRuntimeType(final com.landawn.abacus.type.Type<?> declaredType, final Iterable<?> elements) {
+    private static com.landawn.abacus.type.Type<?> resolvedOrRuntimeType(final com.landawn.abacus.type.Type<?> declaredType, final Iterable<?> elements,
+            final JsonBoundTypes boundTypes) {
         if (declaredType != null && !Object.class.equals(declaredType.javaType())) {
-            return declaredType;
+            return boundRuntimeTypeOr(declaredType, elements, boundTypes);
         }
 
         final Class<?> elementClass = uniformElementClass(elements);
@@ -4049,21 +4764,131 @@ final class DaoImpl {
             return declaredType;
         }
 
-        final com.landawn.abacus.type.Type<?> runtimeType = N.typeOf(elementClass);
+        // Not a container or bean class the parser cannot construct: its elements stay untyped (see the Javadoc).
+        return jsonConstructibleContainerClasses.get(elementClass) ? N.typeOf(elementClass) : declaredType;
+    }
 
-        return isUsableJsonElementType(runtimeType) ? runtimeType : declaredType;
+    /**
+     * Returns the type to read {@code elements} as in a position of the resolved type {@code declaredType}:
+     * {@code declaredType} itself, unless the position is declared through a type variable that the DAO binds (see
+     * {@link JsonBoundTypes}) and the non-{@code null} elements share one proper subclass of the declared class that the
+     * copy can build (see {@link #jsonConstructibleContainerClasses}). Then it is
+     * <ul>
+     * <li>the type of that class, for a declared type whose class a type variable is bound to, also with type arguments
+     * (a uniform {@code [Dog, Dog]} of a {@code List<T>} with {@code T} bound to {@code Animal} is read as {@code Dog}s,
+     * and so are {@code FancyBox}es for {@code T} bound to {@code Box<String>}, see
+     * {@link #boundTypeVariableClasses});</li>
+     * <li>that container class with the type arguments of the declared type, for a parameterized collection or map type
+     * a type variable is bound to (the {@code LinkedHashMap} rows of a {@code List<T>} with {@code T} bound to
+     * {@code Map<String, Object>} are read as {@code LinkedHashMap<String, Object>}).</li>
+     * </ul>
+     * The rule holds at any depth of the result: for the elements of a collection, the values of a map and the value of
+     * an {@code Optional}/{@code Nullable}, each container being looked at on its own.
+     *
+     * <p>WHY: 4.10.0 left a {@code List<T>}/{@code Map<String, T>}/{@code Optional<T>} declared on a generic intermediate
+     * interface unresolved and typed its elements by their shared runtime class, so a uniform {@code [Dog, Dog]} for
+     * {@code T = Animal} came back as {@code Dog}s, and rows that were {@code LinkedHashMap}s (or sets that were
+     * {@code TreeSet}s) for {@code T = Map<String, Object>} kept their class and iteration order. The bound type, now
+     * resolved, must not replace that: Dog-only properties were lost, and the rows came back as {@code HashMap}s, in
+     * another column order than the uncached call had returned. Below the root, where 4.10.0 read such elements untyped,
+     * the bound type alone would likewise return the elements of a {@code Map<String, List<T>>} cut down to it.</p>
+     *
+     * @param declaredType the resolved type of the position, or {@code null} if unknown
+     * @param elements the runtime elements, map values or held value of one container
+     * @param boundTypes what the DAO binds the type variables of the method's return type to
+     * @return the type to deserialize the elements as; {@code declaredType} itself if the position does not yield
+     */
+    private static com.landawn.abacus.type.Type<?> boundRuntimeTypeOr(final com.landawn.abacus.type.Type<?> declaredType, final Iterable<?> elements,
+            final JsonBoundTypes boundTypes) {
+        if (declaredType == null || boundTypes.isEmpty()) {
+            return declaredType;
+        }
+
+        final Class<?> declaredClass = declaredType.javaType();
+        final ParameterizedType boundContainerType = boundTypes.containerTypes().get(declaredType);
+
+        // Object stands for an erased bound class (see isRuntimeTypedJsonPosition), which has its own rules.
+        if (boundContainerType == null && (Object.class.equals(declaredClass) || !boundTypes.classes().contains(declaredClass))) {
+            return declaredType;
+        }
+
+        final Class<?> elementClass = uniformElementClass(elements);
+
+        if (elementClass == null || elementClass == declaredClass || !declaredClass.isAssignableFrom(elementClass)
+                || !jsonConstructibleContainerClasses.get(elementClass)) {
+            return declaredType;
+        }
+
+        if (boundContainerType == null) {
+            return N.typeOf(elementClass);
+        }
+
+        // The class the parser builds for the declared interface anyway.
+        if ((declaredClass == Map.class && elementClass == HashMap.class) || (declaredClass == Set.class && elementClass == HashSet.class)
+                || ((declaredClass == List.class || declaredClass == Collection.class) && elementClass == ArrayList.class)) {
+            return declaredType;
+        }
+
+        return runtimeContainerTypeOr(declaredType, elementClass, boundContainerType);
+    }
+
+    /**
+     * Returns the type of the container class {@code containerClass} with the type arguments of {@code boundContainerType}
+     * (the declaration of {@code declaredType}), so that a copy read as it keeps both the class of the source container
+     * and the declared element (key/value) types; {@code declaredType} if no such type can be built.
+     */
+    private static com.landawn.abacus.type.Type<?> runtimeContainerTypeOr(final com.landawn.abacus.type.Type<?> declaredType, final Class<?> containerClass,
+            final ParameterizedType boundContainerType) {
+        try {
+            // The type factory reads the arguments as the element (key/value) types of the named container class, whatever
+            // type parameters that class declares itself.
+            return com.landawn.abacus.type.Type.of(new ResolvedParameterizedType(containerClass, boundContainerType.getActualTypeArguments(), null));
+        } catch (final RuntimeException e) {
+            return declaredType;
+        }
+    }
+
+    /**
+     * Returns whether {@code type} is the type of one of the library's immutable container classes that the JSON parser
+     * and {@link #copyJsonContainerTree} know how to rebuild by class identity: a class the parser has an
+     * {@code ImmutableList}, {@code ImmutableSet} or {@code ImmutableMap} type for (also the sorted and navigable variants
+     * and the library's own list implementations), or {@code ImmutableCollection} or {@code ImmutableBiMap} itself, which
+     * the parser builds through registered factories. Another subclass of {@code ImmutableCollection}, such as the
+     * package-private one {@code N.slice(Collection, int, int)} returns for a collection that is not a {@code List}, is
+     * not one of them.
+     *
+     * @param type the type of the class to check
+     * @return {@code true} if the parser rebuilds the class by name
+     */
+    private static boolean isKnownJsonImmutableContainer(final com.landawn.abacus.type.Type<?> type) {
+        // WHY by type: every subclass of ImmutableCollection counted, but the parser rebuilds only the classes it has a type
+        // or a factory for, so a result (or the elements of an untyped position) of such a subclass without a no-argument
+        // constructor was named as its own class, and every call of the method failed ("No default constructor found in
+        // class: ...Iterables.Slice"), the first, uncached one included.
+        final Class<?> cls = type.javaType();
+
+        return type instanceof com.landawn.abacus.type.ImmutableListType || type instanceof com.landawn.abacus.type.ImmutableSetType
+                || type instanceof com.landawn.abacus.type.ImmutableMapType || cls == com.landawn.abacus.util.ImmutableCollection.class
+                || cls == com.landawn.abacus.util.ImmutableBiMap.class;
     }
 
     /**
      * Returns whether {@code type} can be named as a JSON element type: any type the parser does not treat as a
-     * container (scalars, beans, and application-registered types with their own string form), a library immutable
-     * wrapper (rebuilt by name), or a named container class with a no-argument constructor the parser can call.
+     * container (scalars, beans, and application-registered types with their own string form), one of the library's
+     * immutable containers the parser rebuilds by name ({@code ImmutableList}, {@code ImmutableSet}, {@code ImmutableMap}
+     * and their variants, see {@link #isKnownJsonImmutableContainer}), or a named container class with a no-argument
+     * constructor the parser can call. Another container class implementing the {@link com.landawn.abacus.util.Immutable}
+     * marker, or another subclass of {@code ImmutableCollection}, is judged like any other container class.
      *
      * @param type the type resolved for the runtime class shared by the elements
      * @return {@code true} if the copy can deserialize elements as {@code type}
      */
     private static boolean isUsableJsonElementType(final com.landawn.abacus.type.Type<?> type) {
-        if (!(type.isCollection() || type.isMap()) || com.landawn.abacus.util.Immutable.class.isAssignableFrom(type.javaType())) {
+        // WHY not every Immutable: any class may implement the marker, and the parser rebuilds by name only the library's
+        // own immutable containers. An application (or anonymous) container implementing it without a no-argument constructor
+        // the parser can call was named as the element type (or kept as a non-public root's class), so every call of the
+        // method failed ("No default constructor found ..."); now it is rebuilt as the default container of its kind.
+        if (!(type.isCollection() || type.isMap()) || isKnownJsonImmutableContainer(type)) {
             return true;
         }
 
@@ -4161,6 +4986,183 @@ final class DaoImpl {
     }
 
     /**
+     * Like {@link #logDaoMethodPerf(Logger, String, PerfLog, long)}, run after the DAO method (and its transaction cleanup)
+     * finished: a failure of the logging itself (a failing logger or appender) propagates when the method succeeded, and is
+     * attached as suppressed to {@code failure} when the method failed. WHY: run in a {@code finally}, a logging failure
+     * replaced the method's own failure, as a failing handler {@code afterInvoke} does not. A {@link VirtualMachineError}
+     * from the logging propagates also when the method failed, with {@code failure} attached to it as suppressed (see
+     * {@link #keepPrimaryFailure(Throwable, Throwable)}).
+     *
+     * @param daoLogger the logger of the DAO class
+     * @param simpleClassMethodName the simple class and method name included in the log message
+     * @param perfLogAnno the effective {@code @PerfLog} annotation supplying the threshold
+     * @param startTimeNanos the invocation start time in {@link System#nanoTime()} units
+     * @param failure the failure the DAO method or its transaction cleanup is propagating, or {@code null} if none
+     */
+    private static void logDaoMethodPerf(final Logger daoLogger, final String simpleClassMethodName, final PerfLog perfLogAnno, final long startTimeNanos,
+            final Throwable failure) {
+        if (failure == null) {
+            logDaoMethodPerf(daoLogger, simpleClassMethodName, perfLogAnno, startTimeNanos);
+            return;
+        }
+
+        try {
+            logDaoMethodPerf(daoLogger, simpleClassMethodName, perfLogAnno, startTimeNanos);
+        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
+            if (keepPrimaryFailure(failure, e) instanceof final VirtualMachineError vmError && vmError != failure) {
+                throw vmError;
+            }
+        }
+    }
+
+    /**
+     * Decides which of two failures of a DAO method's wrap-up (the method's own failure, its performance log, the restore of
+     * the thread's SQL-log settings, a handler's {@code afterInvoke}, the cache updates after a write, the put-back of
+     * generated IDs) propagates, and attaches the other one to it as suppressed: {@code primary} stays
+     * primary, unless {@code later} is a {@link VirtualMachineError} and {@code primary} is not.
+     *
+     * <p>WHY: a {@code VirtualMachineError} thrown by the performance log or a restore was attached as suppressed to the
+     * method's (or the other restore's) failure, so a caller catching that failure went on after a {@code StackOverflowError}
+     * or {@code OutOfMemoryError}; the cleanup helpers of {@code JdbcUtil} rethrow one. And an {@link InterruptedException}
+     * thrown without being declared (Kotlin, a sneaky throw from a logger or appender) took the thread's interrupt request
+     * with it when it ended up as a suppressed exception: only a first restore failure re-set the flag, a second one (or the
+     * method's own failure, now suppressed on a {@code VirtualMachineError}) did not.</p>
+     *
+     * @param primary the failure propagating so far, or {@code null} if none
+     * @param later the failure caught after it; not {@code null}
+     * @return the failure to propagate: {@code later} if {@code primary} is {@code null} or {@code later} is a
+     *         {@code VirtualMachineError} and {@code primary} is not, otherwise {@code primary}
+     */
+    private static Throwable keepPrimaryFailure(final Throwable primary, final Throwable later) {
+        if (primary == null || primary == later) {
+            return later;
+        }
+
+        final boolean laterWins = later instanceof VirtualMachineError && !(primary instanceof VirtualMachineError);
+        final Throwable propagating = laterWins ? later : primary;
+        final Throwable suppressed = laterWins ? primary : later;
+
+        if (suppressed instanceof InterruptedException) {
+            Thread.currentThread().interrupt();
+        }
+
+        propagating.addSuppressed(suppressed);
+
+        return propagating;
+    }
+
+    /**
+     * The thread's SQL-log and SQL-performance-log settings a {@code @SqlLogEnabled}/{@code @PerfLog} DAO method
+     * applies for its invocation, with the settings they replace.
+     *
+     * <p>WHY: the setters log a changed setting at DEBUG level, so a failing logger or appender can throw from any of
+     * them. {@link #apply()} is called inside the invocation's {@code try} and {@link #finish} in its {@code finally},
+     * which restores each setting even when the DAO performance log or the other restore fails: applied before the
+     * {@code try}, or restored one after the other without a {@code finally}, a failing setter left the thread with
+     * the annotation's SQL-log setting.</p>
+     */
+    private static final class ThreadSqlLogSettings {
+        private final SqlLogEnabled sqlLogAnno;
+        private final PerfLog perfLogAnno;
+        private final boolean prevSqlLogEnabled;
+        private final int prevMaxSqlLogLength;
+        private final long prevSqlPerfLogThresholdMillis;
+        private final int prevMaxPerfSqlLogLength;
+
+        /**
+         * Captures the current thread's settings.
+         *
+         * @param sqlLogAnno the effective {@code @SqlLogEnabled}, or {@code null} to leave the SQL-log setting alone
+         * @param perfLogAnno the effective {@code @PerfLog}, or {@code null} to leave the SQL-performance-log setting alone
+         */
+        ThreadSqlLogSettings(final SqlLogEnabled sqlLogAnno, final PerfLog perfLogAnno) {
+            this.sqlLogAnno = sqlLogAnno;
+            this.perfLogAnno = perfLogAnno;
+
+            final SqlLogConfig sqlLogConfig = JdbcUtil.sqlLogConfig();
+            prevSqlLogEnabled = sqlLogConfig.isEnabled;
+            prevMaxSqlLogLength = sqlLogConfig.maxSqlLogLength;
+
+            final SqlLogConfig sqlPerfLogConfig = JdbcUtil.sqlPerfLogConfig();
+            prevSqlPerfLogThresholdMillis = sqlPerfLogConfig.sqlPerfLogThresholdMillis;
+            prevMaxPerfSqlLogLength = sqlPerfLogConfig.maxSqlLogLength;
+        }
+
+        /** Applies the annotations' settings to the current thread. */
+        void apply() {
+            if (sqlLogAnno != null) {
+                JdbcUtil.setSqlLogEnabled(sqlLogAnno.value(), sqlLogAnno.maxSqlLogLength());
+            }
+
+            if (perfLogAnno != null) {
+                JdbcUtil.setSqlPerfLogThresholdMillis(perfLogAnno.sqlPerfLogThresholdMillis(), perfLogAnno.maxSqlLogLength());
+            }
+        }
+
+        /**
+         * Writes the DAO performance log (with {@code @PerfLog}) and restores the captured settings, each restore also
+         * when the log or the other restore fails. A failure of either is attached as suppressed to {@code failure}
+         * when the invocation is failing, and propagates otherwise (the first one, with a later one suppressed). A
+         * {@link VirtualMachineError} of either propagates in both cases, after both restores ran, with {@code failure}
+         * and the other failures attached to it as suppressed; the thread's interrupt flag is re-set for an
+         * {@link InterruptedException} that ends up suppressed (see {@link DaoImpl#keepPrimaryFailure(Throwable, Throwable)}).
+         *
+         * @param daoLogger the logger of the DAO class
+         * @param simpleClassMethodName the simple class and method name included in the performance log
+         * @param startTimeNanos the invocation start time in {@link System#nanoTime()} units
+         * @param failure the failure the invocation is propagating, or {@code null} if none
+         * @throws Throwable a failure of the performance log or a restore when {@code failure} is {@code null}, or a
+         *         {@code VirtualMachineError} of either
+         */
+        void finish(final Logger daoLogger, final String simpleClassMethodName, final long startTimeNanos, final Throwable failure) throws Throwable {
+            Throwable propagating = failure;
+
+            try {
+                if (perfLogAnno != null) {
+                    logDaoMethodPerf(daoLogger, simpleClassMethodName, perfLogAnno, startTimeNanos, failure);
+                }
+            } catch (final Throwable e) { //NOSONAR - thrown only when failure is null, or a VirtualMachineError holding it
+                propagating = e;
+                throw e;
+            } finally {
+                restore(propagating);
+            }
+        }
+
+        private void restore(final Throwable failure) throws Throwable {
+            Throwable restoreFailure = null;
+
+            if (perfLogAnno != null) {
+                try {
+                    JdbcUtil.setSqlPerfLogThresholdMillis(prevSqlPerfLogThresholdMillis, prevMaxPerfSqlLogLength);
+                } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
+                    restoreFailure = e;
+                }
+            }
+
+            if (sqlLogAnno != null) {
+                try {
+                    JdbcUtil.setSqlLogEnabled(prevSqlLogEnabled, prevMaxSqlLogLength);
+                } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
+                    restoreFailure = keepPrimaryFailure(restoreFailure, e);
+                }
+            }
+
+            if (restoreFailure == null) {
+                return;
+            }
+
+            // Both settings are restored by now: only then does a restore failure propagate, when the invocation succeeded or
+            // the failure is a VirtualMachineError (which then holds the invocation's failure as suppressed).
+            final Throwable propagating = keepPrimaryFailure(failure, restoreFailure);
+
+            if (propagating != failure) {
+                throw propagating;
+            }
+        }
+    }
+
+    /**
      * Resolves the table name used for generated CRUD SQL: the explicit {@code targetTableName} when non-empty,
      * otherwise the entity's declared table name, otherwise the entity class's simple name converted with
      * {@code namingPolicy}.
@@ -4192,7 +5194,8 @@ final class DaoImpl {
     private static <T extends Condition> T checkCondForPaginate(final T cond) throws IllegalArgumentException {
         N.checkArgNotNull(cond, "Condition for \"paginate\" cannot be null");
 
-        if (cond instanceof OrderBy || (cond instanceof Criteria && ((Criteria) cond).orderBy() != null) || hasTopLevelOrderBy(cond.toString())) {
+        if (cond instanceof OrderBy || (cond instanceof final Criteria criteria && criteria.orderBy() != null)
+                || (cond instanceof final SqlExpression expr ? hasTopLevelOrderBy(expr.literal()) : hasTopLevelOrderBy(cond.toString()))) {
             // okay, has order by
         } else {
             throw new IllegalArgumentException("Condition for \"paginate\" must have \"orderBy\"");
@@ -4206,36 +5209,112 @@ final class DaoImpl {
      * {@code "column = expression"} SET expression (see {@link #isRawSetExpression(String)}). An unknown name would otherwise
      * reach the database as an invalid column and fail there with a SQL error.
      *
+     * <p>Returns the names to build and bind the UPDATE with: each property spelled by its own name, a raw SET expression
+     * as given (see {@link #canonicalPropNames}).</p>
+     *
      * @param propNamesToUpdate the property names to update
      * @param entityInfo the entity's bean info
+     * @return {@code propNamesToUpdate} itself if every property is spelled by its own name, otherwise a new list in the
+     *         same order
      * @throws IllegalArgumentException if an element is {@code null} or names no property of the entity
      */
-    private static void checkPropNamesToUpdate(final Collection<String> propNamesToUpdate, final BeanInfo entityInfo) throws IllegalArgumentException {
+    private static Collection<String> checkPropNamesToUpdate(final Collection<String> propNamesToUpdate, final BeanInfo entityInfo)
+            throws IllegalArgumentException {
+        boolean isCanonical = true;
+
         for (final String propName : propNamesToUpdate) {
-            if (propName == null || (!isRawSetExpression(propName) && entityInfo.getPropInfo(propName) == null)) {
+            if (propName == null) {
                 throw new IllegalArgumentException(
                         "No property found with name: " + propName + " in class: " + ClassUtil.getCanonicalClassName(entityInfo.clazz));
             }
+
+            if (!isRawSetExpression(propName)) {
+                final PropInfo propInfo = entityInfo.getPropInfo(propName);
+
+                if (propInfo == null) {
+                    throw new IllegalArgumentException(
+                            "No property found with name: " + propName + " in class: " + ClassUtil.getCanonicalClassName(entityInfo.clazz));
+                }
+
+                isCanonical = isCanonical && propInfo.name.equals(propName);
+            }
         }
+
+        return isCanonical ? propNamesToUpdate : canonicalPropNames(propNamesToUpdate, entityInfo, true);
     }
 
     /**
-     * Checks that {@code propNamesToInsert} is not {@code null} or empty and has no {@code null} or blank element, which the
-     * INSERT builder rejects. WHY here: a batch insert/save builds its INSERT only for non-empty entities, so it skipped
-     * this validation for an empty collection, while the single-entity insert/save always failed.
+     * Returns the validated {@code propNames} with every element replaced by the name of the property it resolves to; with
+     * {@code keepRawSetExpressions}, a raw SET expression (see {@link #isRawSetExpression(String)}) stays as given. The
+     * caller's collection is not modified.
+     *
+     * <p>WHY: the bean info resolves a name leniently (ignoring case and underscores, by column name, alias or accessor
+     * name), and the entity is bound through it, but the SQL builder maps only a property's own name to its column and
+     * renders any other spelling as a column converted by the naming policy. So {@code "FIRSTNAME"} for the property
+     * {@code firstName} passed the validation and failed in the database ({@code Column "FIRSTNAME" not found} for
+     * {@code INSERT INTO t (firstname) ...}), a {@code @Column}-mapped property named by another of its spellings was written
+     * to the column of that spelling instead of its own, and {@code "ID"} did not count as the ID property, so
+     * {@code generateId()} was skipped. The upserts and {@code refresh} resolve the names the same way.</p>
+     *
+     * @param propNames the property names, each already checked to resolve to a property (or to be a raw SET expression)
+     * @param entityInfo the entity's bean info
+     * @param keepRawSetExpressions whether a raw SET expression may occur and is kept as given
+     * @return a new list of the canonical names, in the iteration order of {@code propNames}
+     */
+    private static List<String> canonicalPropNames(final Collection<String> propNames, final BeanInfo entityInfo, final boolean keepRawSetExpressions) {
+        final List<String> result = new ArrayList<>(propNames.size());
+
+        for (final String propName : propNames) {
+            result.add(keepRawSetExpressions && isRawSetExpression(propName) ? propName : entityInfo.getPropInfo(propName).name);
+        }
+
+        return result;
+    }
+
+    /**
+     * Checks that {@code propNamesToInsert} is not {@code null} or empty, has no {@code null} or blank element, which the
+     * INSERT builder rejects, and names only properties of the entity class. WHY here: a batch insert/save builds its INSERT
+     * only for non-empty entities, so it skipped this validation for an empty collection, while the single-entity
+     * insert/save always failed.
+     *
+     * <p>Returns the names to build and bind the INSERT with (and to look for the ID properties in): each property spelled
+     * by its own name (see {@link #canonicalPropNames}).</p>
      *
      * @param propNamesToInsert the property names to insert
      * @param argName the name of the parameter, for the message
-     * @throws IllegalArgumentException if {@code propNamesToInsert} is {@code null} or empty or has a {@code null} or blank element
+     * @param entityInfo the entity's bean info, or {@code null} to skip the property check
+     * @return {@code propNamesToInsert} itself if every property is spelled by its own name (or {@code entityInfo} is
+     *         {@code null}), otherwise a new list in the same order
+     * @throws IllegalArgumentException if {@code propNamesToInsert} is {@code null} or empty or has a {@code null} or blank element,
+     *         or an element names no property of the entity
      */
-    private static void checkPropNamesToInsert(final Collection<String> propNamesToInsert, final String argName) throws IllegalArgumentException {
+    private static Collection<String> checkPropNamesToInsert(final Collection<String> propNamesToInsert, final String argName, final BeanInfo entityInfo)
+            throws IllegalArgumentException {
         N.checkArgNotEmpty(propNamesToInsert, argName);
+
+        boolean isCanonical = true;
 
         for (final String propName : propNamesToInsert) {
             if (Strings.isBlank(propName)) {
                 throw new IllegalArgumentException("'" + argName + "' cannot contain a null or blank element: " + propNamesToInsert);
             }
+
+            // WHY: the INSERT builder renders an unknown name as a column as it is, so it was rejected only by the database (an
+            // invalid column) or, for a column that exists, when the entity was bound ("No property found ..."), and never for
+            // empty entities. The message is the binding's, as checkPropNamesToUpdate's is.
+            if (entityInfo != null) {
+                final PropInfo propInfo = entityInfo.getPropInfo(propName);
+
+                if (propInfo == null) {
+                    throw new IllegalArgumentException(
+                            "No property found with name: " + propName + " in class: " + ClassUtil.getCanonicalClassName(entityInfo.clazz));
+                }
+
+                isCanonical = isCanonical && propInfo.name.equals(propName);
+            }
         }
+
+        return isCanonical ? propNamesToInsert : canonicalPropNames(propNamesToInsert, entityInfo, false);
     }
 
     /**
@@ -4313,8 +5392,13 @@ final class DaoImpl {
      * IDs of rows that don't exist. IDs read back from the database are only assigned once the insert succeeded, and a later
      * rollback of an enclosing transaction is handled by the action registered with it.
      *
+     * <p>A failure of the restore is attached to {@code failure} as suppressed (see
+     * {@link #keepPrimaryFailure(Throwable, Throwable)}), unless it is a {@link VirtualMachineError} and {@code failure} is
+     * not: that error is thrown instead, with {@code failure} attached to it as suppressed.</p>
+     *
      * @param generatedIdRestorer restores the ID values captured before the IDs were generated; {@code null} if none were generated
      * @param failure the failure of the insert, to which a failure of the restore is attached
+     * @throws VirtualMachineError a {@code VirtualMachineError} of the restore, when {@code failure} is not one
      */
     private static void restoreGeneratedIds(final Runnable generatedIdRestorer, final Throwable failure) {
         if (generatedIdRestorer == null) {
@@ -4325,12 +5409,10 @@ final class DaoImpl {
             generatedIdRestorer.run();
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             // WHY Throwable: an undeclared checked exception of an ID getter or setter replaced the insert's own failure.
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-
-            if (e != failure) {
-                failure.addSuppressed(e);
+            // WHY keepPrimaryFailure: a VirtualMachineError of an ID accessor was attached as suppressed to the insert's
+            // ordinary failure, so a caller catching that went on after a StackOverflowError or OutOfMemoryError.
+            if (keepPrimaryFailure(failure, e) instanceof final VirtualMachineError vmError && vmError != failure) {
+                throw vmError;
             }
         }
     }
@@ -4363,7 +5445,7 @@ final class DaoImpl {
      * @return the key as the declared type
      */
     private static Object convertGeneratedKey(final Object key, final Class<?> declaredType) {
-        return declaredType == null || key == null || declaredType.isInstance(key) ? key : N.convert(key, declaredType);
+        return declaredType == null || key == null || ClassUtil.wrap(declaredType).isInstance(key) ? key : N.convert(key, declaredType);
     }
 
     /**
@@ -4411,24 +5493,38 @@ final class DaoImpl {
     /**
      * Returns the class a declared type stands for: the class itself, the raw class of a parameterized type, or the (single)
      * upper bound of a wildcard or type variable, resolved recursively; {@code null} if it has none (an unbounded or
-     * multiply-bounded wildcard/type variable resolves to {@code Object} or {@code null}).
+     * multiply-bounded wildcard/type variable resolves to {@code Object} or {@code null}). A type variable bound in
+     * {@code bindings}, at any level, stands for its binding.
      *
      * @param type the declared type
+     * @param bindings type-variable bindings accumulated across the DAO interface hierarchy
      * @return the class, or {@code null} if it cannot be resolved
      */
-    private static Class<?> classOf(final Type type) {
-        if (type instanceof final Class<?> cls) {
+    private static Class<?> classOf(final Type type, final Map<TypeVariable<?>, Type> bindings) {
+        return classOf(type, bindings, 0);
+    }
+
+    private static Class<?> classOf(final Type type, final Map<TypeVariable<?>, Type> bindings, final int depth) {
+        // WHY the bindings at every level: the bound of a wildcard (Collection<? extends T>) or of a method type variable
+        // (<E extends T>) may be a type variable of a parameterized DAO super-interface; its declared bound (Object) made a
+        // batch of such rows bound to the DAO entity unrecognised as an entity batch, so its null rows were inserted.
+        final Type resolvedType = resolveBoundType(type, bindings);
+
+        if (resolvedType instanceof final Class<?> cls) {
             return cls;
-        } else if (type instanceof final ParameterizedType pt) {
+        } else if (resolvedType instanceof final ParameterizedType pt) {
             return pt.getRawType() instanceof final Class<?> rawCls ? rawCls : null;
-        } else if (type instanceof final WildcardType wt) {
+        } else if (depth > 32) {
+            // Cyclic bindings: stop at a depth no declared type reaches.
+            return null;
+        } else if (resolvedType instanceof final WildcardType wt) {
             final Type[] upperBounds = wt.getUpperBounds();
 
-            return upperBounds.length == 1 ? classOf(upperBounds[0]) : null;
-        } else if (type instanceof final TypeVariable<?> tv) {
+            return upperBounds.length == 1 ? classOf(upperBounds[0], bindings, depth + 1) : null;
+        } else if (resolvedType instanceof final TypeVariable<?> tv) {
             final Type[] bounds = tv.getBounds();
 
-            return bounds.length == 1 ? classOf(bounds[0]) : null;
+            return bounds.length == 1 ? classOf(bounds[0], bindings, depth + 1) : null;
         }
 
         return null;
@@ -4501,6 +5597,7 @@ final class DaoImpl {
         int depth = 0;
         boolean balanced = true;
         boolean previousWasOrder = false;
+        boolean previousWasDot = false;
         boolean found = false;
 
         for (final String token : SqlParser.tokenize(sql)) {
@@ -4516,11 +5613,33 @@ final class DaoImpl {
                 found = true;
             }
 
-            previousWasOrder = depth == 0 && "ORDER".equalsIgnoreCase(token);
+            previousWasOrder = depth == 0 && !previousWasDot && "ORDER".equalsIgnoreCase(token);
+            // WHY also a token ending with '.': the tokenizer splits "t. order" into "t." and "order" (and "t . order" into
+            // "t", "." and "order"); either way "order" is a qualified column, not the ORDER keyword. A numeric literal
+            // such as "1." is no qualifier.
+            previousWasDot = depth == 0
+                    && (".".equals(token) || (token.length() > 1 && token.charAt(token.length() - 1) == '.' && !Character.isDigit(token.charAt(0))));
         }
 
         return balanced && depth == 0 ? found : ORDER_BY_WORDS.matcher(sql).find();
     }
+
+    private static final BiFunction<Annotation, Object, String> FRAGMENT_PARAM_MAPPER = (anno, param) -> N.stringOf(param);
+    // Elements are joined verbatim: serializing them as JSON would escape quoted identifiers such as
+    // "\"FIRST_NAME\"" into \"FIRST_NAME\" (and backslashes/control characters), producing invalid SQL.
+    private static final BiFunction<Annotation, Object, String> ARRAY_SQL_FRAGMENT_LIST_PARAM_MAPPER = (anno,
+            param) -> param == null || Array.getLength(param) == 0 ? ""
+                    : Strings.join(IntStream.range(0, Array.getLength(param)).mapToObj(i -> N.stringOf(Array.get(param, i))).toList(), SK.COMMA_SPACE);
+    private static final BiFunction<Annotation, Object, String> COLL_SQL_FRAGMENT_LIST_PARAM_MAPPER = (anno, param) -> param == null ? ""
+            : Strings.join(Stream.of((Collection<?>) param).map(N::stringOf).toList(), SK.COMMA_SPACE);
+    private static final BiFunction<Annotation, Object, String> ARRAY_BIND_LIST_PARAM_MAPPER = (anno, param) -> param == null || Array.getLength(param) == 0
+            ? ""
+            : Strings.repeat(SK.QUESTION_MARK, Array.getLength(param), SK.COMMA_SPACE, ((BindList) anno).prefixForNonEmpty(),
+                    ((BindList) anno).suffixForNonEmpty());
+    private static final BiFunction<Annotation, Object, String> COLL_BIND_LIST_PARAM_MAPPER = (anno,
+            param) -> param == null || ((Collection<?>) param).isEmpty() ? ""
+                    : Strings.repeat(SK.QUESTION_MARK, N.size((Collection<?>) param), SK.COMMA_SPACE, ((BindList) anno).prefixForNonEmpty(),
+                            ((BindList) anno).suffixForNonEmpty());
 
     /**
      * Finds the SQL-fragment annotation ({@code @SqlFragment}, {@code @SqlFragmentList}, or {@code @BindList})
@@ -4531,24 +5650,35 @@ final class DaoImpl {
      * @param fullClassMethodName the fully qualified class and method name, used for error messages
      * @return the fragment annotation and its placeholder name
      * @throws UnsupportedOperationException if the fragment annotation value is empty and the parameter name cannot
-     *         be resolved
+     *         be resolved, if the value is whitespace only or a pair of braces around nothing or whitespace
+     *         ({@code "{}"}, {@code "{ }"}), or if multiple fragment annotations are declared on the same parameter
      * @throws IllegalArgumentException if the parameter carries none of the supported fragment annotations
      */
     private static Tuple2<Annotation, String> resolveFragmentAnnoAndPlaceholder(final Method method, final int paramIndex, final String fullClassMethodName)
             throws UnsupportedOperationException, IllegalArgumentException {
         final Annotation[] annotations = method.getParameterAnnotations()[paramIndex];
+        Annotation matched = null;
+        String configuredValue = null;
 
         for (final Annotation annotation : annotations) {
-            if (annotation.annotationType().equals(SqlFragment.class)) {
-                return Tuple.of(annotation, normalizeSqlFragmentPlaceholder(((SqlFragment) annotation).value(), method, paramIndex, fullClassMethodName,
-                        annotation.annotationType()));
-            } else if (annotation.annotationType().equals(SqlFragmentList.class)) {
-                return Tuple.of(annotation, normalizeSqlFragmentPlaceholder(((SqlFragmentList) annotation).value(), method, paramIndex, fullClassMethodName,
-                        annotation.annotationType()));
-            } else if (annotation.annotationType().equals(BindList.class)) {
-                return Tuple.of(annotation,
-                        normalizeSqlFragmentPlaceholder(((BindList) annotation).value(), method, paramIndex, fullClassMethodName, annotation.annotationType()));
+            final Class<? extends Annotation> annoType = annotation.annotationType();
+
+            if (annoType.equals(SqlFragment.class) || annoType.equals(SqlFragmentList.class) || annoType.equals(BindList.class)) {
+                // WHY rejected: the first fragment annotation declared on the parameter was used and the others were ignored
+                // silently, so a placeholder of theirs stayed in the SQL unexpanded.
+                if (matched != null) {
+                    throw new UnsupportedOperationException("Multiple SQL fragment annotations (@" + matched.annotationType().getSimpleName() + ", @"
+                            + annoType.getSimpleName() + ") cannot be combined on parameter[" + paramIndex + "] in method: " + fullClassMethodName);
+                }
+
+                matched = annotation;
+                configuredValue = annoType.equals(SqlFragment.class) ? ((SqlFragment) annotation).value()
+                        : (annoType.equals(SqlFragmentList.class) ? ((SqlFragmentList) annotation).value() : ((BindList) annotation).value());
             }
+        }
+
+        if (matched != null) {
+            return Tuple.of(matched, normalizeSqlFragmentPlaceholder(configuredValue, method, paramIndex, fullClassMethodName, matched.annotationType()));
         }
 
         throw new IllegalArgumentException("Parameter[" + paramIndex + "] in method: " + fullClassMethodName
@@ -4567,7 +5697,8 @@ final class DaoImpl {
      * @param annotationType the fragment annotation type, used for error messages
      * @return the placeholder name enclosed in braces
      * @throws UnsupportedOperationException if no name can be derived (empty value and parameter names not
-     *         available, or a still-empty placeholder)
+     *         available), if the name is blank (whitespace only), or if it is already enclosed in braces with nothing but
+     *         whitespace between them ({@code {}} or {@code { }})
      */
     private static String normalizeSqlFragmentPlaceholder(final String configuredName, final Method method, final int paramIndex,
             final String fullClassMethodName, final Class<? extends Annotation> annotationType) throws UnsupportedOperationException {
@@ -4584,12 +5715,24 @@ final class DaoImpl {
             placeholderName = parameter.getName();
         }
 
-        if (Strings.isEmpty(placeholderName)) {
+        // WHY isBlank (and the brace check below): a whitespace-only value, or braces around nothing ("{}", "{ }"), names no
+        // parameter but was accepted as the placeholder: it failed DAO creation as "not found in sql", or, when the SQL held
+        // those very characters (e.g. PostgreSQL's empty array literal '{}'), had the argument spliced into them.
+        if (Strings.isBlank(placeholderName)) {
             throw new UnsupportedOperationException(
                     "Empty placeholder name in @" + annotationType.getSimpleName() + " on parameter[" + paramIndex + "] in method: " + fullClassMethodName);
         }
 
-        return placeholderName.charAt(0) == '{' && placeholderName.charAt(placeholderName.length() - 1) == '}' ? placeholderName : "{" + placeholderName + "}";
+        if (placeholderName.charAt(0) == '{' && placeholderName.charAt(placeholderName.length() - 1) == '}') {
+            if (placeholderName.length() <= 2 || Strings.isBlank(placeholderName.substring(1, placeholderName.length() - 1))) {
+                throw new UnsupportedOperationException(
+                        "Empty placeholder name in @" + annotationType.getSimpleName() + " on parameter[" + paramIndex + "] in method: " + fullClassMethodName);
+            }
+
+            return placeholderName;
+        }
+
+        return "{" + placeholderName + "}";
     }
 
     /**
@@ -4604,7 +5747,7 @@ final class DaoImpl {
      *         from {@code daoInterface}
      */
     private static Type[] resolveDaoTypeArguments(final Class<?> daoInterface, final boolean crudDao) {
-        return resolveDaoTypeArguments(daoInterface, new HashMap<>(), crudDao);
+        return resolveDaoTypeArguments(daoInterface, Map.of(), crudDao);
     }
 
     /**
@@ -4620,10 +5763,11 @@ final class DaoImpl {
      */
     private static Type[] resolveDaoTypeArguments(final Type type, final Map<TypeVariable<?>, Type> inheritedBindings, final boolean crudDao) {
         final Class<?> rawType;
-        final Map<TypeVariable<?>, Type> bindings = new HashMap<>(inheritedBindings);
+        final Map<TypeVariable<?>, Type> bindings;
 
         if (type instanceof final ParameterizedType parameterizedType && parameterizedType.getRawType() instanceof final Class<?> cls) {
             rawType = cls;
+            bindings = new HashMap<>(inheritedBindings);
             final TypeVariable<?>[] typeParameters = rawType.getTypeParameters();
             final Type[] actualTypeArguments = parameterizedType.getActualTypeArguments();
 
@@ -4632,6 +5776,7 @@ final class DaoImpl {
             }
         } else if (type instanceof final Class<?> cls) {
             rawType = cls;
+            bindings = inheritedBindings;
         } else {
             return null;
         }
@@ -4662,6 +5807,99 @@ final class DaoImpl {
     }
 
     /**
+     * Collects all generic type-variable bindings across {@code daoInterface}'s super-interface hierarchy so custom
+     * {@code @Query} methods declared on intermediate generic DAO interfaces resolve concrete return and element types.
+     */
+    private static Map<TypeVariable<?>, Type> collectDaoTypeBindings(final Class<?> daoInterface) {
+        final Map<TypeVariable<?>, Type> collected = new HashMap<>();
+        collectDaoTypeBindings(daoInterface, Map.of(), collected);
+        return collected.isEmpty() ? Map.of() : Map.copyOf(collected);
+    }
+
+    private static void collectDaoTypeBindings(final Type type, final Map<TypeVariable<?>, Type> inheritedBindings,
+            final Map<TypeVariable<?>, Type> collected) {
+        final Class<?> rawType;
+        final Map<TypeVariable<?>, Type> bindings;
+
+        if (type instanceof final ParameterizedType parameterizedType && parameterizedType.getRawType() instanceof final Class<?> cls) {
+            rawType = cls;
+            bindings = new HashMap<>(inheritedBindings);
+            final TypeVariable<?>[] typeParameters = rawType.getTypeParameters();
+            final Type[] actualTypeArguments = parameterizedType.getActualTypeArguments();
+
+            for (int i = 0; i < Math.min(typeParameters.length, actualTypeArguments.length); i++) {
+                final Type resolved = resolveBoundType(actualTypeArguments[i], inheritedBindings);
+                bindings.put(typeParameters[i], resolved);
+                collected.putIfAbsent(typeParameters[i], resolved);
+            }
+        } else if (type instanceof final Class<?> cls) {
+            rawType = cls;
+            bindings = inheritedBindings;
+        } else {
+            return;
+        }
+
+        for (final Type genericInterface : rawType.getGenericInterfaces()) {
+            collectDaoTypeBindings(genericInterface, bindings, collected);
+        }
+    }
+
+    /**
+     * Builds the method-name test of a type-level annotation's {@code filter()} entries (@Handler, @PerfLog, @SqlLogEnabled,
+     * @CacheResult, @RefreshCache): a method name matches an entry when it starts with it (case-insensitive) or matches it
+     * as a regular expression. Entries are tested in order up to the first match, and the regex of an entry is compiled
+     * when it is first reached, then reused for the other methods of the DAO.
+     *
+     * <p>WHY compiled on first use, not up front: an entry is a prefix or a regex, so it may not compile as a regex, which
+     * only fails (with a {@code PatternSyntaxException}) a method that reaches it, as in 4.10.0: up-front compilation
+     * failed {@code createDao} for {@code filter = {".*", "get("}}, whose {@code "get("} no method reaches. A failed
+     * compilation is not cached, so it fails every method that reaches it.</p>
+     */
+    private static Predicate<String> compileMethodNameFilter(final String[] filters) {
+        if (N.isEmpty(filters)) {
+            return Fn.alwaysFalse();
+        }
+
+        final List<String> entries = new ArrayList<>(filters.length);
+
+        for (final String filter : filters) {
+            if (Strings.isNotEmpty(filter)) {
+                entries.add(filter);
+            }
+        }
+
+        if (entries.isEmpty()) {
+            return Fn.alwaysFalse();
+        }
+
+        // Atomic: the methods of a DAO are processed in parallel, and a Pattern is not safely published by a plain array.
+        final AtomicReferenceArray<Pattern> patterns = new AtomicReferenceArray<>(entries.size());
+
+        return methodName -> {
+            for (int i = 0, len = entries.size(); i < len; i++) {
+                final String entry = entries.get(i);
+
+                if (Strings.startsWithIgnoreCase(methodName, entry)) {
+                    return true;
+                }
+
+                Pattern pattern = patterns.get(i);
+
+                if (pattern == null) {
+                    pattern = Pattern.compile(entry);
+                    patterns.set(i, pattern);
+                }
+
+                if (pattern.matcher(methodName).matches()) {
+                    return true;
+                }
+            }
+
+            return false;
+        };
+    }
+
+    /**
      * Follows a chain of type-variable bindings to the concrete bound type, guarding against cyclic bindings.
      * A type that is not a type variable, or whose variable is unbound, is returned unchanged.
      *
@@ -4670,6 +5908,10 @@ final class DaoImpl {
      * @return the resolved type
      */
     private static Type resolveBoundType(final Type type, final Map<TypeVariable<?>, Type> bindings) {
+        if (!(type instanceof TypeVariable<?>) || bindings.isEmpty()) {
+            return type;
+        }
+
         Type resolvedType = type;
         final Set<Type> visitedTypes = new HashSet<>();
 
@@ -4684,6 +5926,538 @@ final class DaoImpl {
         }
 
         return resolvedType;
+    }
+
+    /**
+     * Like {@link #resolveBoundType}, but also substitutes the bound type variables nested in the type arguments of a
+     * parameterized type (and its owner), in the component type of a generic array and in the bounds of a wildcard, so
+     * {@code List<T>} declared on a generic intermediate DAO interface becomes {@code List<Animal>} (and
+     * {@code List<? extends T>} becomes {@code List<? extends Animal>}) for a DAO binding {@code T} to {@code Animal}.
+     * Unbound type variables are left as they are; a type with nothing to substitute is returned itself.
+     *
+     * @param type the type to resolve
+     * @param bindings the accumulated type-variable bindings
+     * @return the resolved type
+     */
+    static Type resolveBoundTypeDeeply(final Type type, final Map<TypeVariable<?>, Type> bindings) {
+        return bindings.isEmpty() ? type : resolveBoundTypeDeeply(type, bindings, 0);
+    }
+
+    /**
+     * Returns the classes that the type variables occurring in {@code type} (also nested in type arguments, owner types,
+     * generic array components and the upper bounds of wildcards) are bound to by {@code bindings}, as
+     * {@link #resolveBoundTypeDeeply} substitutes them: the class a type variable is bound to, or, for a type variable
+     * bound to a parameterized type or generic array ({@code R = List<Animal>}), the classes among its type arguments and
+     * component types, at any depth, and the raw class of each parameterized type there that the JSON parser reads as a
+     * bean or has no type for ({@code Box<String>}, {@code Comparable<Long>}); not the raw class of a collection or map
+     * type (see {@link #boundContainerTypes}) or of another type the parser reads itself ({@code Map.Entry<String, Long>}).
+     * {@code Object} is never one of them. A type variable that is unbound, or bound to a wildcard, contributes no class.
+     *
+     * @param type the type to inspect
+     * @param bindings the accumulated type-variable bindings
+     * @return the bound classes, possibly empty
+     */
+    static Set<Class<?>> boundTypeVariableClasses(final Type type, final Map<TypeVariable<?>, Type> bindings) {
+        if (bindings.isEmpty()) {
+            return java.util.Collections.emptySet();
+        }
+
+        final Set<Class<?>> result = new HashSet<>();
+        collectBoundTypeVariableClasses(type, bindings, result, null, 0, false);
+
+        return result.isEmpty() ? java.util.Collections.emptySet() : result;
+    }
+
+    /**
+     * Returns the parameterized collection and map types that the type variables occurring in {@code type} are bound to
+     * by {@code bindings} ({@code Map<String, Object>} for {@code T} bound to it, and the {@code List<Animal>} nested in a
+     * binding {@code Map<String, List<Animal>>} as well), each as {@link #resolveBoundTypeDeeply} and
+     * {@link #eraseUninstantiableBoundBeanClasses} leave it in the method's return type, keyed by the JSON type declared
+     * for such a position, and by that of a wildcard bounded by it (the {@code ? extends T} of a
+     * {@code List<? extends T>}). The JSON cache copy rebuilds an element of such a position as the container class the
+     * elements share, with these type arguments (see {@link #boundRuntimeTypeOr}).
+     *
+     * @param type the type to inspect
+     * @param bindings the accumulated type-variable bindings
+     * @param boundClasses the classes bound to the type variables of {@code type} (see {@link #boundTypeVariableClasses})
+     * @return the bound container types by their JSON type, possibly empty
+     */
+    static Map<com.landawn.abacus.type.Type<?>, ParameterizedType> boundContainerTypes(final Type type, final Map<TypeVariable<?>, Type> bindings,
+            final Set<Class<?>> boundClasses) {
+        if (bindings.isEmpty()) {
+            return java.util.Collections.emptyMap();
+        }
+
+        final List<ParameterizedType> containerBindings = new ArrayList<>();
+        collectBoundTypeVariableClasses(type, bindings, new HashSet<>(), containerBindings, 0, false);
+
+        if (containerBindings.isEmpty()) {
+            return java.util.Collections.emptyMap();
+        }
+
+        final Map<com.landawn.abacus.type.Type<?>, ParameterizedType> result = new HashMap<>();
+
+        for (final ParameterizedType containerBinding : containerBindings) {
+            if (eraseUninstantiableBoundBeanClasses(resolveBoundTypeDeeply(containerBinding, bindings),
+                    boundClasses) instanceof final ParameterizedType declaredContainerType) {
+                result.put(com.landawn.abacus.type.Type.of(declaredContainerType), declaredContainerType);
+                // A wildcard bounded by the type is read as the type: without this key, the LinkedHashMap rows of a
+                // List<? extends T>, which 4.10.0 (leaving the wildcard unresolved) typed by their class, came back as HashMaps.
+                result.put(com.landawn.abacus.type.Type.of(new ResolvedWildcardType(new Type[] { declaredContainerType }, new Type[0])), declaredContainerType);
+            }
+        }
+
+        return result;
+    }
+
+    /**
+     * Adds the classes of {@link #boundTypeVariableClasses} found in {@code type} to {@code result}, and the parameterized
+     * collection and map types of {@link #boundContainerTypes} to {@code containerBindings} if that is not {@code null};
+     * {@code inBinding} tells whether {@code type} is (part of) the type a type variable is bound to, whose classes and
+     * container types are the ones collected.
+     */
+    private static void collectBoundTypeVariableClasses(final Type type, final Map<TypeVariable<?>, Type> bindings, final Set<Class<?>> result,
+            final List<ParameterizedType> containerBindings, final int depth, final boolean inBinding) {
+        // Same depth guard as resolveBoundTypeDeeply, against a binding that refers back to its own variable.
+        if (depth > 32) {
+            return;
+        }
+
+        if (type instanceof TypeVariable<?>) {
+            final Type resolvedType = resolveBoundType(type, bindings);
+
+            if (resolvedType != type) {
+                collectBoundTypeVariableClasses(resolvedType, bindings, result, containerBindings, depth + 1, true);
+            }
+        } else if (type instanceof final Class<?> cls) {
+            // WHY not Object (the Object of a binding Map<String, Object>, the bound of a Comparable<?>, or T = Object): in the
+            // bound classes it stands for an erased bound class (see isRuntimeTypedJsonPosition), so every Object position
+            // below the root was copied by runtime class, unlike the same position declared directly (a bean among the
+            // values of a row came back as itself instead of a Map), and each of its values was inspected on every copy.
+            if (inBinding && cls != Object.class) {
+                result.add(cls);
+            }
+        } else if (type instanceof final ParameterizedType parameterizedType) {
+            // WHY the type arguments of a binding: 4.10.0 left a return type R (or Map<String, R>) with R = List<Animal>
+            // unresolved, as it left a List<T>, so the Animal of that binding yields to a uniform runtime subclass too (see
+            // boundRuntimeTypeOr). Not the raw class: a List position typed as the runtime ArrayList would lose its
+            // element type. A bound collection or map type is recorded with its type arguments instead, so that it can yield
+            // to the container class its elements share without losing them: read as the declared Map<String, Object>, rows
+            // that were LinkedHashMaps came back as HashMaps, in another column order than the uncached call had returned.
+            if (inBinding && parameterizedType.getRawType() instanceof final Class<?> rawClass) {
+                if (Collection.class.isAssignableFrom(rawClass) || Map.class.isAssignableFrom(rawClass)) {
+                    if (containerBindings != null) {
+                        containerBindings.add(parameterizedType);
+                    }
+                } else if (Beans.isBeanClass(rawClass) || N.typeOf(rawClass).isObject()) {
+                    // WHY the raw class of a generic bean (Box<String>, an abstract ABox<String>) or of an interface the parser
+                    // has no type for (Comparable<Long>, HasValue<String>): 4.10.0 left T unresolved and read uniform elements
+                    // as their runtime class. Without it, the bound type was not erased where the parser cannot build it, nor
+                    // yielded to a shared subclass: every call failed for an abstract class or an interface ("No all
+                    // arguments constructor found", "Unsupported class"), and cache hits cut a FancyBox down to a Box. Not
+                    // that of another type the parser reads itself (Map.Entry<String, Long>, Pair<String, Long>): typed by
+                    // the raw runtime class, its Long values would come back as Integers.
+                    result.add(rawClass);
+                }
+            }
+
+            for (final Type typeArg : parameterizedType.getActualTypeArguments()) {
+                collectBoundTypeVariableClasses(typeArg, bindings, result, containerBindings, depth + 1, inBinding);
+            }
+
+            if (parameterizedType.getOwnerType() instanceof ParameterizedType) {
+                collectBoundTypeVariableClasses(parameterizedType.getOwnerType(), bindings, result, containerBindings, depth + 1, inBinding);
+            }
+        } else if (type instanceof final GenericArrayType genericArrayType) {
+            collectBoundTypeVariableClasses(genericArrayType.getGenericComponentType(), bindings, result, containerBindings, depth + 1, inBinding);
+        } else if (type instanceof final WildcardType wildcardType) {
+            // The T of a List<? extends T> is bound as the T of a List<T> is.
+            for (final Type upperBound : wildcardType.getUpperBounds()) {
+                collectBoundTypeVariableClasses(upperBound, bindings, result, containerBindings, depth + 1, inBinding);
+            }
+        }
+    }
+
+    /**
+     * What the DAO binds the type variables in the return type of a method of a generic intermediate interface to, as far
+     * as the JSON cache copy of the method's results needs it.
+     *
+     * @param classes the classes bound to the type variables (see {@link #boundTypeVariableClasses}), and {@code Object}
+     *        if it stands for one of them in the declared type (see {@link #eraseUninstantiableBoundBeanClasses})
+     * @param containerTypes the parameterized collection and map types bound to the type variables, by their JSON type
+     *        (see {@link #boundContainerTypes})
+     */
+    private record JsonBoundTypes(Set<Class<?>> classes, Map<com.landawn.abacus.type.Type<?>, ParameterizedType> containerTypes) {
+        /** A return type without bound type variables. */
+        static final JsonBoundTypes NONE = new JsonBoundTypes(java.util.Collections.emptySet(), java.util.Collections.emptyMap());
+
+        boolean isEmpty() {
+            return classes.isEmpty() && containerTypes.isEmpty();
+        }
+    }
+
+    /**
+     * Replaces, in the type arguments of {@code type} at any depth (also in the component types of generic arrays and the
+     * upper bounds of wildcards there), each class of {@code boundClasses} that the JSON parser reads as a bean but cannot
+     * instantiate (an abstract class or an interface with bean properties), also with type arguments
+     * ({@code ABox<String>}), by {@code Object}, so that position is typed from the runtime result (see
+     * {@link #resolvedOrRuntimeType}). An array of such a class, or of an interface or abstract class of
+     * {@code boundClasses} that the parser has no type for (also with type arguments, {@code HasValue<String>[]}), becomes
+     * an {@code Object} array of the same depth. A wildcard that {@link #resolveBoundTypeDeeply} bounded by a bean class of
+     * {@code boundClasses}, with or without type arguments ({@code ? extends T}), becomes {@code Object} too, also for a
+     * concrete class: it declares that subclasses are expected.
+     *
+     * <p>WHY: 4.10.0 left a {@code List<T>} declared on a generic intermediate interface unresolved, copying uniform
+     * elements as their runtime class and others untyped (as Maps). Typed as an abstract {@code T}, a list of different
+     * subclasses (and any element nested deeper, such as in a {@code Map<String, List<T>>}) would fail every call of the
+     * method, the first, uncached one included ("No all arguments constructor found in class ..."). Left untyped, each such
+     * element is copied as its own class (see {@link #holdsRuntimeTypedJsonBean}) rather than as a Map.</p>
+     *
+     * @param type the return type resolved by {@link #resolveBoundTypeDeeply}
+     * @param boundClasses the classes bound to its type variables (see {@link #boundTypeVariableClasses})
+     * @return {@code type}, or a copy with those type arguments replaced
+     */
+    static Type eraseUninstantiableBoundBeanClasses(final Type type, final Set<Class<?>> boundClasses) {
+        // A class at the top is no type argument.
+        return boundClasses.isEmpty() || type instanceof Class ? type : eraseUninstantiableBoundBeanClasses(type, boundClasses, 0);
+    }
+
+    private static Type eraseUninstantiableBoundBeanClasses(final Type type, final Set<Class<?>> boundClasses, final int depth) {
+        // Same depth guard as resolveBoundTypeDeeply.
+        if (depth > 32) {
+            return type;
+        }
+
+        if (type instanceof final Class<?> cls) {
+            Class<?> componentClass = cls;
+            int dimensions = 0;
+
+            while (componentClass.isArray()) {
+                componentClass = componentClass.getComponentType();
+                dimensions++;
+            }
+
+            // WHY arrays: resolveBoundTypeDeeply turns the T[] of a List<T[]> or Map<String, T[]> into the array class of the
+            // bound class, which was not erased, so the parser was told to build the abstract class and every call of the
+            // method failed, the first, uncached one included. 4.10.0 left T[] unresolved and read it as an Object[]. An
+            // array of an interface the parser has no type for failed likewise: its elements, read untyped (as Maps),
+            // cannot be stored in it. (Not in an array, such a class marks a position copied by runtime class, see
+            // isRuntimeTypedJsonPosition.)
+            if (!((boundClasses.contains(componentClass) || boundClasses.contains(cls))
+                    && (componentClass.isInterface() || Modifier.isAbstract(componentClass.getModifiers()))
+                    && (Beans.isBeanClass(componentClass) || (dimensions > 0 && N.typeOf(componentClass).isObject())))) {
+                return cls;
+            }
+
+            Class<?> erasedClass = Object.class;
+
+            for (int i = 0; i < dimensions; i++) {
+                erasedClass = Array.newInstance(erasedClass, 0).getClass();
+            }
+
+            return erasedClass;
+        } else if (type instanceof final ParameterizedType parameterizedType) {
+            // WHY a parameterized type of such a class (T = ABox<String>, with ABox abstract): it was read as that class, so
+            // every call of the method failed, the first, uncached one included; 4.10.0 left T unresolved. Not at the top,
+            // as for a class: a result declared as T is copied as its runtime class.
+            if (depth > 0 && parameterizedType.getRawType() instanceof final Class<?> rawClass && boundClasses.contains(rawClass)
+                    && (rawClass.isInterface() || Modifier.isAbstract(rawClass.getModifiers())) && Beans.isBeanClass(rawClass)) {
+                return Object.class;
+            }
+
+            final Type[] typeArgs = parameterizedType.getActualTypeArguments();
+            boolean changed = false;
+
+            for (int i = 0; i < typeArgs.length; i++) {
+                final Type erased = eraseUninstantiableBoundBeanClasses(typeArgs[i], boundClasses, depth + 1);
+
+                if (erased != typeArgs[i]) {
+                    typeArgs[i] = erased;
+                    changed = true;
+                }
+            }
+
+            return changed ? new ResolvedParameterizedType(parameterizedType.getRawType(), typeArgs, parameterizedType.getOwnerType()) : parameterizedType;
+        } else if (type instanceof final GenericArrayType genericArrayType) {
+            final Type componentType = genericArrayType.getGenericComponentType();
+            // WHY: an array of a parameterized interface or abstract class the parser has no type for (the T[] of a List<T[]>
+            // with T = HasValue<String>) failed every call, as one of such a class does (see above): its elements, read
+            // untyped (as Maps), cannot be stored in it. 4.10.0 read it as an Object[].
+            final Type erasedComponentType = componentType instanceof final ParameterizedType parameterizedComponentType
+                    && parameterizedComponentType.getRawType() instanceof final Class<?> rawComponentClass && boundClasses.contains(rawComponentClass)
+                    && (rawComponentClass.isInterface() || Modifier.isAbstract(rawComponentClass.getModifiers())) && N.typeOf(rawComponentClass).isObject()
+                            ? Object.class
+                            : eraseUninstantiableBoundBeanClasses(componentType, boundClasses, depth + 1);
+
+            if (erasedComponentType == componentType) {
+                return genericArrayType;
+            }
+
+            return erasedComponentType instanceof final Class<?> componentClass ? Array.newInstance(componentClass, 0).getClass()
+                    : new ResolvedGenericArrayType(erasedComponentType);
+        } else if (type instanceof final WildcardType wildcardType && wildcardType.getLowerBounds().length == 0 && wildcardType.getUpperBounds().length == 1) {
+            final Type upperBound = wildcardType.getUpperBounds()[0];
+            // A generic bean class bound with its type arguments (T = Box<String>) counts as the class.
+            final Type upperBoundClass = upperBound instanceof final ParameterizedType parameterizedUpperBound ? parameterizedUpperBound.getRawType()
+                    : upperBound;
+
+            // WHY: the List<? extends T> of a Map<String, List<? extends T>> stayed unresolved, so its beans came back as Maps,
+            // which a caller reading them as T could not use (ClassCastException). Typed as a concrete T, elements of
+            // different subclasses would be cut down to T, also those of a top-level List<? extends T>, which are copied as
+            // their own classes. Only for a wildcard whose type variable was substituted: one declared with a concrete class
+            // is read as declared.
+            if (wildcardType instanceof ResolvedWildcardType && upperBoundClass instanceof final Class<?> boundClass && !boundClass.isArray()
+                    && boundClasses.contains(boundClass) && Beans.isBeanClass(boundClass)) {
+                return Object.class;
+            }
+
+            final Type erasedUpperBound = eraseUninstantiableBoundBeanClasses(upperBound, boundClasses, depth + 1);
+
+            return erasedUpperBound == upperBound ? wildcardType
+                    : Object.class.equals(erasedUpperBound) ? Object.class : new ResolvedWildcardType(new Type[] { erasedUpperBound }, new Type[0]);
+        }
+
+        return type;
+    }
+
+    private static Type resolveBoundTypeDeeply(final Type type, final Map<TypeVariable<?>, Type> bindings, final int depth) {
+        final Type resolvedType = resolveBoundType(type, bindings);
+
+        // A binding that refers back to its own variable through a type argument would recurse forever: stop at a depth no
+        // declared return type reaches and keep that part unresolved.
+        if (depth > 32) {
+            return resolvedType;
+        }
+
+        if (resolvedType instanceof final ParameterizedType parameterizedType) {
+            final Type[] typeArgs = parameterizedType.getActualTypeArguments();
+            final Type[] resolvedTypeArgs = new Type[typeArgs.length];
+            boolean changed = false;
+
+            for (int i = 0; i < typeArgs.length; i++) {
+                resolvedTypeArgs[i] = resolveBoundTypeDeeply(typeArgs[i], bindings, depth + 1);
+                changed |= resolvedTypeArgs[i] != typeArgs[i];
+            }
+
+            final Type ownerType = parameterizedType.getOwnerType();
+            final Type resolvedOwnerType = ownerType == null ? null : resolveBoundTypeDeeply(ownerType, bindings, depth + 1);
+
+            return changed || resolvedOwnerType != ownerType
+                    ? new ResolvedParameterizedType(parameterizedType.getRawType(), resolvedTypeArgs, resolvedOwnerType)
+                    : parameterizedType;
+        } else if (resolvedType instanceof final GenericArrayType genericArrayType) {
+            final Type componentType = genericArrayType.getGenericComponentType();
+            final Type resolvedComponentType = resolveBoundTypeDeeply(componentType, bindings, depth + 1);
+
+            if (resolvedComponentType == componentType) {
+                return genericArrayType;
+            }
+
+            return resolvedComponentType instanceof final Class<?> componentClass ? Array.newInstance(componentClass, 0).getClass()
+                    : new ResolvedGenericArrayType(resolvedComponentType);
+        } else if (resolvedType instanceof final WildcardType wildcardType) {
+            // WHY: a wildcard kept its type variable, so the T of a Map<String, List<? extends T>> was never bound for the
+            // JSON cache copy (see eraseUninstantiableBoundBeanClasses).
+            final Type[] upperBounds = wildcardType.getUpperBounds();
+            final Type[] lowerBounds = wildcardType.getLowerBounds();
+            final Type[] resolvedUpperBounds = new Type[upperBounds.length];
+            final Type[] resolvedLowerBounds = new Type[lowerBounds.length];
+            boolean changed = false;
+
+            for (int i = 0; i < upperBounds.length; i++) {
+                resolvedUpperBounds[i] = resolveBoundTypeDeeply(upperBounds[i], bindings, depth + 1);
+                changed |= resolvedUpperBounds[i] != upperBounds[i];
+            }
+
+            for (int i = 0; i < lowerBounds.length; i++) {
+                resolvedLowerBounds[i] = resolveBoundTypeDeeply(lowerBounds[i], bindings, depth + 1);
+                changed |= resolvedLowerBounds[i] != lowerBounds[i];
+            }
+
+            return changed ? new ResolvedWildcardType(resolvedUpperBounds, resolvedLowerBounds) : wildcardType;
+        }
+
+        return resolvedType;
+    }
+
+    /**
+     * A {@link ParameterizedType} whose type arguments were substituted by {@link #resolveBoundTypeDeeply}; equal to any
+     * {@code ParameterizedType} with the same raw type, owner type and type arguments, as the JDK's implementation is.
+     */
+    private static final class ResolvedParameterizedType implements ParameterizedType {
+        private final Type rawType;
+        private final Type[] actualTypeArguments;
+        private final Type ownerType;
+
+        ResolvedParameterizedType(final Type rawType, final Type[] actualTypeArguments, final Type ownerType) {
+            this.rawType = rawType;
+            this.actualTypeArguments = actualTypeArguments;
+            this.ownerType = ownerType;
+        }
+
+        @Override
+        public Type[] getActualTypeArguments() {
+            return actualTypeArguments.clone();
+        }
+
+        @Override
+        public Type getRawType() {
+            return rawType;
+        }
+
+        @Override
+        public Type getOwnerType() {
+            return ownerType;
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof final ParameterizedType other && rawType.equals(other.getRawType()) && Objects.equals(ownerType, other.getOwnerType())
+                    && Arrays.equals(actualTypeArguments, other.getActualTypeArguments());
+        }
+
+        @Override
+        public int hashCode() {
+            return Arrays.hashCode(actualTypeArguments) ^ Objects.hashCode(ownerType) ^ rawType.hashCode();
+        }
+
+        @Override
+        public String toString() {
+            // WHY: formatted as the JDK's ParameterizedTypeImpl does, so the resolved owner's type arguments are named
+            // ("Outer<String>$Inner<Long>"); rawType.getTypeName() alone dropped them ("Outer$Inner<Long>").
+            final StringBuilder sb = new StringBuilder();
+
+            if (ownerType != null) {
+                sb.append(ownerType.getTypeName()).append('$');
+
+                if (rawType instanceof final Class<?> rawClass) {
+                    if (ownerType instanceof final ParameterizedType parameterizedOwner
+                            && parameterizedOwner.getRawType() instanceof final Class<?> ownerClass) {
+                        // The simple name of the nested type: its binary name without the owner's prefix.
+                        sb.append(rawClass.getName().replace(ownerClass.getName() + "$", ""));
+                    } else {
+                        sb.append(rawClass.getSimpleName());
+                    }
+                } else {
+                    sb.append(rawType.getTypeName());
+                }
+            } else {
+                sb.append(rawType instanceof final Class<?> rawClass ? rawClass.getName() : rawType.getTypeName());
+            }
+
+            if (actualTypeArguments.length > 0) {
+                sb.append('<');
+
+                for (int i = 0; i < actualTypeArguments.length; i++) {
+                    if (i > 0) {
+                        sb.append(", ");
+                    }
+
+                    sb.append(actualTypeArguments[i].getTypeName());
+                }
+
+                sb.append('>');
+            }
+
+            return sb.toString();
+        }
+    }
+
+    /**
+     * A {@link GenericArrayType} whose component type was substituted by {@link #resolveBoundTypeDeeply}; equal to any
+     * {@code GenericArrayType} with the same component type, as the JDK's implementation is.
+     * WHY a class: a lambda had the identity {@code equals}/{@code hashCode} and a lambda class name as its
+     * {@code toString()}/{@code getTypeName()}, so a resolved {@code List<T[]>} equaled no JDK {@code List<Map<String, Long>[]>}
+     * and was named {@code List<DaoImpl$$Lambda...>} (e.g. in diagnostics); {@code Type.of(...)} reads the component type
+     * structurally and was not affected.
+     */
+    private static final class ResolvedGenericArrayType implements GenericArrayType {
+        private final Type genericComponentType;
+
+        ResolvedGenericArrayType(final Type genericComponentType) {
+            this.genericComponentType = genericComponentType;
+        }
+
+        @Override
+        public Type getGenericComponentType() {
+            return genericComponentType;
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof final GenericArrayType other && genericComponentType.equals(other.getGenericComponentType());
+        }
+
+        @Override
+        public int hashCode() {
+            return genericComponentType.hashCode();
+        }
+
+        @Override
+        public String toString() {
+            return genericComponentType.getTypeName() + "[]";
+        }
+    }
+
+    /**
+     * A {@link WildcardType} whose bounds were substituted by {@link #resolveBoundTypeDeeply}; equal to any
+     * {@code WildcardType} with the same bounds, and named as the JDK's implementation is.
+     */
+    private static final class ResolvedWildcardType implements WildcardType {
+        private final Type[] upperBounds;
+        private final Type[] lowerBounds;
+
+        ResolvedWildcardType(final Type[] upperBounds, final Type[] lowerBounds) {
+            this.upperBounds = upperBounds;
+            this.lowerBounds = lowerBounds;
+        }
+
+        @Override
+        public Type[] getUpperBounds() {
+            return upperBounds.clone();
+        }
+
+        @Override
+        public Type[] getLowerBounds() {
+            return lowerBounds.clone();
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof final WildcardType other && Arrays.equals(lowerBounds, other.getLowerBounds())
+                    && Arrays.equals(upperBounds, other.getUpperBounds());
+        }
+
+        @Override
+        public int hashCode() {
+            return Arrays.hashCode(lowerBounds) ^ Arrays.hashCode(upperBounds);
+        }
+
+        @Override
+        public String toString() {
+            final Type[] bounds;
+            final StringBuilder sb = new StringBuilder();
+
+            if (lowerBounds.length > 0) {
+                bounds = lowerBounds;
+                sb.append("? super ");
+            } else if (upperBounds.length > 0 && !Object.class.equals(upperBounds[0])) {
+                bounds = upperBounds;
+                sb.append("? extends ");
+            } else {
+                return "?";
+            }
+
+            for (int i = 0; i < bounds.length; i++) {
+                if (i > 0) {
+                    sb.append(" & ");
+                }
+
+                sb.append(bounds[i].getTypeName());
+            }
+
+            return sb.toString();
+        }
     }
 
     /**
@@ -4757,16 +6531,19 @@ final class DaoImpl {
      *        {@link UnsupportedOperationException}
      * @param executor an optional {@link Executor} for asynchronous operations; if {@code null}, the default async executor is used
      * @return a proxy instance implementing the specified DAO interface
-     * @throws IllegalArgumentException if {@code daoInterface} is {@code null} or is not an interface, if {@code ds}
-     *         is {@code null}, if {@code dsl} is {@code null}, if {@code dsl}'s SQL policy is neither {@code null}
+     * @throws IllegalArgumentException if {@code daoInterface} is {@code null}, is not an interface or does not extend
+     *         {@link DaoBase}, if {@code ds} is {@code null}, if {@code dsl} is {@code null}, if {@code dsl}'s SQL policy is neither {@code null}
      *         nor {@link SqlPolicy#PARAMETERIZED_SQL}, if no {@code inputDaoCache} is supplied and the {@code @Cache}
      *         implementation does not declare an {@code (int, long)} constructor, if the same SQL id is defined more
      *         than once across {@code sqlMapper}, {@code @SqlSource} files and {@code @SqlScript} fields, if an SQL id
      *         is not a valid Java identifier, if an XML SQL mapper file referenced by {@code @SqlSource} cannot be found
-     *         or holds an invalid SQL definition, if the DAO interface has invalid annotation configurations or
+     *         or holds an invalid SQL definition, if a {@code @SqlScript} field or a {@link Jdbc.Handler} field of the DAO
+     *         interface is {@code null}, if the DAO interface has invalid annotation configurations or
      *         generic type arguments (e.g. a {@code Map} 'ID' type, or a composite 'ID' bean/record class lacking one of the
-     *         entity's id properties), or if it extends a read-only (or non-update) DAO interface together with a
-     *         write-capable one ({@code Dao}/{@code NonUpdateDao} or a CRUD/{@code Unchecked} variant) whose operations it forbids
+     *         entity's id properties), if it extends a join-entity helper without the corresponding DAO interface (a
+     *         join-delete-capable helper without {@code Dao}, a CRUD join helper without a CRUD read DAO), or if it extends
+     *         a read-only (or non-update) DAO interface together with a write-capable one ({@code Dao}/{@code NonUpdateDao}
+     *         or a CRUD/{@code Unchecked} variant) whose operations it forbids
      * @throws UncheckedSQLException if obtaining database product info from {@code ds} fails
      * @throws UncheckedIOException if an XML SQL mapper file referenced by {@code @SqlSource} cannot be read
      * @throws ParsingException if an XML SQL mapper file referenced by {@code @SqlSource} is not well-formed XML or
@@ -4774,9 +6551,13 @@ final class DaoImpl {
      * @throws UnsupportedOperationException if a DAO method uses an unsupported annotation configuration, an
      *         incompatible return type for the declared {@link QueryOperation}, or a feature not yet enabled
      *         (e.g., cache on a non-cacheable interface that supports update/delete operations, or a
-     *         {@code RowMapper}/{@code ResultExtractor} parameter on a custom {@code @Query} method), if {@code @Cache}
-     *         declares a negative {@code capacity} or {@code evictDelayMillis}, or if an enabled {@code @RefreshCache} has
-     *         no enabled {@code @CacheResult} to refresh
+     *         {@code RowMapper}/{@code ResultExtractor} parameter on a custom {@code @Query} method), if a parameter
+     *         carries more than one SQL fragment annotation ({@code @SqlFragment}, {@code @SqlFragmentList},
+     *         {@code @BindList}), if a method with {@code injectCurrentTimeParameters} enabled and named SQL (including a
+     *         named procedure call; a procedure call with positional {@code ?} parameters is not checked) binds a reserved system-time parameter
+     *         ({@code @Bind("now")}, {@code @Bind("sysTime")} or {@code @Bind("sysDate")}), if
+     *         {@code @Cache} declares a negative {@code capacity} or {@code evictDelayMillis}, or if an enabled
+     *         {@code @RefreshCache} has no enabled {@code @CacheResult} to refresh
      * @throws IllegalStateException if generated join SQL for a {@code @JoinedBy} property lacks a clause required to
      *         build the join query plans
      */
@@ -4786,6 +6567,15 @@ final class DaoImpl {
             UncheckedIOException, ParsingException, UnsupportedOperationException, IllegalStateException {
         N.checkArgNotNull(daoInterface, cs.daoInterface);
         N.checkArgument(daoInterface.isInterface(), "'daoInterface' must be an interface. It can't be {}", daoInterface);
+        if (!DaoBase.class.isAssignableFrom(daoInterface)) {
+            if (DaoUtil.isJoinEntityReadOps(daoInterface)) {
+                throw new IllegalArgumentException("Dao interface: " + ClassUtil.getCanonicalClassName(daoInterface)
+                        + " extending JoinEntityHelper/CrudJoinEntityHelper must also extend a corresponding read Dao interface"
+                        + " (e.g. Dao/CrudDao or ReadOnlyDao/ReadOnlyCrudDao)");
+            }
+
+            throw new IllegalArgumentException("'daoInterface' must extend DaoBase. It can't be " + daoInterface);
+        }
         N.checkArgNotNull(ds, cs.ds);
         N.checkArgNotNull(dsl, cs.dsl);
         N.checkArgument(dsl.sqlDialect().sqlPolicy() == null || dsl.sqlDialect().sqlPolicy() == SqlPolicy.PARAMETERIZED_SQL,
@@ -4828,6 +6618,7 @@ final class DaoImpl {
         // reads and deletes to another database when the source DAO overrides dataSource().
         // WHY: those checks used the DAO's own data source while the statements ran on the overriding one.
         final boolean dataSourceOverridden = isDataSourceOverridden(daoInterface);
+        final boolean targetEntityClassOverridden = isTargetEntityClassOverridden(daoInterface);
         final Function<DaoBase, javax.sql.DataSource> workDataSourceOf = dataSourceOverridden ? DaoBase::dataSource : proxy -> primaryDataSource;
         final RoutedCacheIds routedCacheIds = dataSourceOverridden ? new RoutedCacheIds(daoId) : null;
         final SqlDialect.ProductInfo dbProductInfo = JdbcUtil.getDBProductInfo(ds);
@@ -4912,7 +6703,16 @@ final class DaoImpl {
                     throw new IllegalArgumentException(
                             "Two fields annotated with @SqlScript have the same id (or name): " + a + "," + b + " in Dao class: " + daoClassName);
                 })
-                .toMap(it -> it._1, Fn.ff(it -> (String) (it._2.get(null))));
+                .toMap(it -> it._1, Fn.ff(it -> {
+                    final String script = (String) it._2.get(null);
+
+                    // WHY: a null script failed later, in ParsedSql.parse, with a message naming neither the field nor the DAO.
+                    if (script == null) {
+                        throw new IllegalArgumentException("Field annotated with @SqlScript must not be null: " + it._2 + " in Dao class " + daoInterface);
+                    }
+
+                    return script;
+                }));
 
         if (N.notEmpty(sqlScriptMap)) {
             if (daoLogger.isInfoEnabled()) {
@@ -4940,6 +6740,7 @@ final class DaoImpl {
         }
 
         final Type[] typeArguments = resolveDaoTypeArguments(daoInterface, isCrudDao);
+        final Map<TypeVariable<?>, Type> daoTypeBindings = collectDaoTypeBindings(daoInterface);
 
         if (isCrudDao && N.notEmpty(typeArguments) && typeArguments.length >= 2
                 && Map.class.isAssignableFrom(
@@ -5255,19 +7056,25 @@ final class DaoImpl {
             pq.setObject(oneIdPropName, idPropInfo.getPropValue(entity), idPropInfo.dbType);
         } : (pq, entity) -> pq.settParameters(entity, objParamsSetter);
 
-        // Every type-level @CacheResult/@RefreshCache, in interface order (the DAO interface first): like @PerfLog and
-        // @SqlLogEnabled, a method uses the first one whose filter matches its name (resolved per method below).
-        final List<CacheResult> daoClassCacheResultAnnos = new ArrayList<>(1);
-        final List<RefreshCache> daoClassRefreshCacheAnnos = new ArrayList<>(1);
+        // Every type-level @CacheResult/@RefreshCache/@SqlLogEnabled/@PerfLog, in interface order (the DAO interface first):
+        // a method uses the first one whose filter matches its name (see compileMethodNameFilter for the regex compilation).
+        final List<Tuple2<CacheResult, Predicate<String>>> daoClassCacheResultAnnos = new ArrayList<>(1);
+        final List<Tuple2<RefreshCache, Predicate<String>>> daoClassRefreshCacheAnnos = new ArrayList<>(1);
+        final List<Tuple2<SqlLogEnabled, Predicate<String>>> daoClassSqlLogAnnos = new ArrayList<>(1);
+        final List<Tuple2<PerfLog, Predicate<String>>> daoClassPerfLogAnnos = new ArrayList<>(1);
         com.landawn.abacus.jdbc.annotation.Cache tmpDaoClassCacheAnno = null;
 
         for (final Class<?> itf : allInterfaces) {
             for (final Annotation anno : itf.getAnnotations()) {
-                if (anno instanceof CacheResult cr) {
-                    daoClassCacheResultAnnos.add(cr);
-                } else if (anno instanceof RefreshCache rc) {
-                    daoClassRefreshCacheAnnos.add(rc);
-                } else if (tmpDaoClassCacheAnno == null && anno instanceof com.landawn.abacus.jdbc.annotation.Cache ca) {
+                if (anno instanceof final CacheResult cr) {
+                    daoClassCacheResultAnnos.add(Tuple.of(cr, compileMethodNameFilter(cr.filter())));
+                } else if (anno instanceof final RefreshCache rc) {
+                    daoClassRefreshCacheAnnos.add(Tuple.of(rc, compileMethodNameFilter(rc.filter())));
+                } else if (anno instanceof final SqlLogEnabled sl) {
+                    daoClassSqlLogAnnos.add(Tuple.of(sl, compileMethodNameFilter(sl.filter())));
+                } else if (anno instanceof final PerfLog pl) {
+                    daoClassPerfLogAnnos.add(Tuple.of(pl, compileMethodNameFilter(pl.filter())));
+                } else if (tmpDaoClassCacheAnno == null && anno instanceof final com.landawn.abacus.jdbc.annotation.Cache ca) {
                     tmpDaoClassCacheAnno = ca;
                 }
             }
@@ -5276,11 +7083,12 @@ final class DaoImpl {
         final AtomicBoolean hasCacheResult = new AtomicBoolean(false);
         final AtomicBoolean hasRefreshCache = new AtomicBoolean(false);
 
-        final List<Handler> daoClassHandlerList = Stream.of(allInterfaces)
+        final List<Tuple2<Handler, Predicate<String>>> daoClassHandlerList = Stream.of(allInterfaces)
                 .reversed()
                 .flatMapArray(Class::getAnnotations)
                 .filter(anno -> anno.annotationType().equals(Handler.class) || anno.annotationType().equals(Handlers.class))
                 .flatmap(anno -> anno.annotationType().equals(Handler.class) ? N.asList((Handler) anno) : N.toList(((Handlers) anno).value()))
+                .map(h -> Tuple.of(h, compileMethodNameFilter(h.filter())))
                 .toList();
 
         final Map<String, Jdbc.Handler<?>> daoClassHandlerMap = Stream.of(allInterfaces)
@@ -5294,7 +7102,17 @@ final class DaoImpl {
                 .distinctBy(Field::getName, (a, b) -> {
                     throw new IllegalArgumentException("Two Handler fields have the same id (or name): " + a + "," + b + " in Dao class: " + daoClassName);
                 })
-                .toMap(Field::getName, Fn.ff(it -> (Jdbc.Handler<?>) it.get(null)));
+                .toMap(Field::getName, Fn.ff(it -> {
+                    final Jdbc.Handler<?> handler = (Jdbc.Handler<?>) it.get(null);
+
+                    // WHY: a null field was registered as the handler of its name, so a @Handler(qualifier) naming it failed with
+                    // the misleading "No handler found/registered", and one no method named was accepted silently.
+                    if (handler == null) {
+                        throw new IllegalArgumentException("Handler field must not be null: " + it + " in Dao class " + daoInterface);
+                    }
+
+                    return handler;
+                }));
 
         final com.landawn.abacus.jdbc.annotation.Cache daoClassCacheAnno = tmpDaoClassCacheAnno;
 
@@ -5319,7 +7137,7 @@ final class DaoImpl {
         // always-empty cache, and that configuration is rejected below anyway. A DefaultDaoCache is backed by a pool that
         // registers a JVM shutdown hook and a periodic eviction task, so it must not be created for every DAO proxy (e.g.
         // every CrudDao).
-        final boolean isDaoCacheUsed = daoClassCacheAnno != null || Stream.of(daoClassCacheResultAnnos).anyMatch(CacheResult::enabled)
+        final boolean isDaoCacheUsed = daoClassCacheAnno != null || Stream.of(daoClassCacheResultAnnos).anyMatch(tp -> tp._1.enabled())
                 || Stream.of(sqlMethods).anyMatch(m -> {
                     final CacheResult cacheResult = m.getAnnotation(CacheResult.class);
 
@@ -5355,11 +7173,12 @@ final class DaoImpl {
                             + ClassUtil.getCanonicalClassName(daoInterface) + " which extends JoinEntityHelper interface");
         }
 
-        if ((DaoUtil.isJoinEntityReadOps(daoInterface) && !DaoBase.class.isAssignableFrom(daoInterface))
-                || (DaoUtil.isCrudJoinEntityReadOps(daoInterface) && !DaoUtil.isCrudReadOps(daoInterface))) {
+        // (A JoinEntityHelper without DaoBase never gets here: createDao rejects a non-DaoBase interface up front.)
+        if ((DaoUtil.isCrudJoinEntityReadOps(daoInterface) && !DaoUtil.isCrudReadOps(daoInterface))
+                || (DaoUtil.isJoinEntityDeleteOps(daoInterface) && !Dao.class.isAssignableFrom(daoInterface))) {
             throw new IllegalArgumentException("Dao interface: " + ClassUtil.getCanonicalClassName(daoInterface)
-                    + " extending JoinEntityHelper/CrudJoinEntityHelper must also extend a corresponding read Dao interface"
-                    + " (e.g. Dao/CrudDao or ReadOnlyDao/ReadOnlyCrudDao)");
+                    + " extending JoinEntityHelper/CrudJoinEntityHelper must also extend a corresponding read/write Dao interface"
+                    + " (e.g. Dao/CrudDao for delete-capable helpers, or ReadOnlyDao/ReadOnlyCrudDao for read-only helpers)");
         }
 
         final Predicate<Object> isNotEmptyResult = ret -> {
@@ -5387,26 +7206,33 @@ final class DaoImpl {
             // ran for it, and a cache wrapper matching it recursed (its transaction checks call proxy.dataSource()).
             final boolean isNonDBOperation = findInheritedAnnotation(method, NonDBOperation.class) != null;
 
-            // Single, unified method-name filter rule shared by every type-level filter() element
-            // (@Handler, @PerfLog, @SqlLogEnabled, @CacheResult, @RefreshCache): an entry matches when the
-            // method name starts with it (case-insensitive prefix) or when it matches the full name as a regex.
-            final Predicate<String> filterByMethodName = it -> Strings.isNotEmpty(it)
-                    && (Strings.startsWithIgnoreCase(method.getName(), it) || Pattern.matches(it, method.getName()));
-
             final Class<?> declaringClass = method.getDeclaringClass();
             final String methodName = method.getName();
             final String simpleClassMethodName = declaringClass.getSimpleName() + "." + methodName;
             final String fullClassMethodName = ClassUtil.getCanonicalClassName(declaringClass) + "." + methodName;
-            final Class<?>[] paramTypes = method.getParameterTypes();
+            // WHY: a method of a generic intermediate interface (interface Base<T> { @Query(...) void insertOne(T entity); }) was bound by
+            // its erased parameter type (Object), so a bean/Map/EntityId argument of a named query was rejected at createDao although its
+            // return type and inserted-entity type were already resolved through daoTypeBindings. The PARAMETER types of methods declared
+            // in the library's dao package (Dao, CrudDao, CrudReadOps, join helpers, ...) keep their erasure: the built-in dispatch below
+            // matches the declared (erased) signatures. The RETURN type follows a narrower rule on purpose: only the non-CRUD operation
+            // interfaces (DaoUtil.isDaoOperationDeclaringClass) keep it erased, so that a CRUD method such as CrudReadOps.gett (T) is
+            // seen with its bound type (User) by the cache checks and the JSON cache copy (jsonRootCopyClass); no built-in dispatch
+            // condition reads effectiveReturnType. Don't "align" the two rules without checking both uses.
+            final Class<?>[] paramTypes = !declaringClass.getPackageName().equals(DaoBase.class.getPackageName())
+                    ? effectiveMethodParameterTypes(method, daoTypeBindings)
+                    : method.getParameterTypes();
             final Class<?> returnType = method.getReturnType();
+            final Class<?> effectiveReturnType = !DaoUtil.isDaoOperationDeclaringClass(declaringClass) ? effectiveMethodReturnType(method, daoTypeBindings)
+                    : returnType;
             // the collection type returned for an Iterable/ImmutableCollection return type of a custom query method
-            final Class<?> queryReturnType = resolveQueryReturnType(returnType);
+            final Class<?> queryReturnType = resolveQueryReturnType(effectiveReturnType);
             final int paramLen = paramTypes.length;
+            QueryInfo resolvedQueryInfo = null;
 
             final boolean fetchColumnByEntityClass = Stream.of(method.getAnnotations())
                     .select(FetchColumnByEntityClass.class)
                     .map(FetchColumnByEntityClass::value)
-                    .onEach(it -> N.checkArgument(Dataset.class.isAssignableFrom(returnType),
+                    .onEach(it -> N.checkArgument(Dataset.class.isAssignableFrom(effectiveReturnType),
                             "@FetchColumnByEntityClass is not supported for method: {} because its return type is not Dataset", fullClassMethodName))
                     .first()
                     .orElse(fetchColumnByEntityClassForDatasetQuery);
@@ -5419,7 +7245,7 @@ final class DaoImpl {
                 sqlList = new ArrayList<>(Stream.of(queryAnno.value())
                         .map(Fn.strip())
                         .filter(Fn.notEmpty())
-                        .map(it -> newSqlMapper.get(it) == null ? it : newSqlMapper.get(it).parameterizedSql())
+                        .map(it -> newSqlMapper.get(it) == null ? it : mappedSql(newSqlMapper.get(it)))
                         .toList());
 
                 for (final String id : queryAnno.id()) {
@@ -5431,10 +7257,10 @@ final class DaoImpl {
                         throw new IllegalArgumentException("No predefined SQL found by id: " + id);
                     }
 
-                    sqlList.add(newSqlMapper.get(id).parameterizedSql());
+                    sqlList.add(mappedSql(newSqlMapper.get(id)));
                 }
 
-                sqlList.replaceAll(sql -> sql.endsWith(";") ? sql.substring(0, sql.length() - 1) : sql);
+                sqlList.replaceAll(DaoImpl::normalizeQuerySql);
             }
 
             final String[] sqls = N.isEmpty(sqlList) ? N.EMPTY_STRING_ARRAY : sqlList.toArray(new String[0]);
@@ -5467,8 +7293,8 @@ final class DaoImpl {
             final boolean prepareSqlIsParsed = prepareSqlGate != 0 && paramTypes[0].equals(ParsedSql.class);
             // The gated overloads declare their SQL parameter as 'namedSql' on prepareNamedQuery/prepareNamedQueryForLargeResult
             // and as 'sql' on prepareQuery/prepareQueryForLargeResult, so name it the same way JdbcUtil does.
-            final String prepareSqlArgName = prepareSqlGate == 0 ? null
-                    : (methodName.equals("prepareNamedQuery") || methodName.equals("prepareNamedQueryForLargeResult") ? cs.namedSql : cs.sql);
+            final boolean prepareSqlIsNamed = methodName.equals("prepareNamedQuery") || methodName.equals("prepareNamedQueryForLargeResult");
+            final String prepareSqlArgName = prepareSqlGate == 0 ? null : (prepareSqlIsNamed ? cs.namedSql : cs.sql);
 
             if (!Modifier.isAbstract(method.getModifiers())) {
                 final MethodHandle methodHandle = createMethodHandle(method).asFixedArity()
@@ -5484,8 +7310,12 @@ final class DaoImpl {
                             sqlToCheck = ((ParsedSql) args[0]).originalSql();
                         } else {
                             // Validated before the SQL-kind check so null/empty SQL fails with the same IAE
-                            // a full DAO would throw, not a misleading "Only SELECT ..." UOE.
-                            sqlToCheck = N.checkArgNotEmpty((String) args[0], prepareSqlArgName);
+                            // a full DAO would throw, not a misleading "Only SELECT ..." UOE. Named SQL is parsed by
+                            // a full DAO (ParsedSql), which rejects blank SQL too; plain SQL is only checked for
+                            // emptiness there (a blank statement reaches the driver), so blank plain SQL stays a
+                            // non-SELECT statement here.
+                            sqlToCheck = prepareSqlIsNamed ? N.checkArgNotBlank((String) args[0], prepareSqlArgName)
+                                    : N.checkArgNotEmpty((String) args[0], prepareSqlArgName);
                         }
 
                         if (prepareSqlGate == 1) {
@@ -5549,7 +7379,7 @@ final class DaoImpl {
                     return proxy.prepareNamedQuery(sp.query()).settParameters(sp.parameters(), collParamsSetter);
                 });
             } else {
-                final boolean isStreamReturn = Stream.class.isAssignableFrom(returnType);
+                final boolean isStreamReturn = Stream.class.isAssignableFrom(effectiveReturnType);
                 final boolean throwsSQLException = Stream.of(method.getExceptionTypes()).anyMatch(e -> e.isAssignableFrom(SQLException.class));
                 // A declared common supertype of both (Exception/Throwable) already counts as 'throws SQLException'; counting it
                 // as 'throws UncheckedSQLException' too made 'throws Exception' fail as declaring both.
@@ -5576,10 +7406,10 @@ final class DaoImpl {
                     } else if (methodName.equals("save") && paramLen == 2 && Collection.class.isAssignableFrom(paramTypes[1])) {
                         call = (proxy, args) -> {
                             final Object entity = args[0];
-                            final Collection<String> propNamesToSave = (Collection<String>) args[1];
 
                             N.checkArgNotNull(entity, cs.entity);
-                            checkPropNamesToInsert(propNamesToSave, cs.propNamesToSave);
+                            // The names as the properties are named, for the builder below (see canonicalPropNames).
+                            final Collection<String> propNamesToSave = checkPropNamesToInsert((Collection<String>) args[1], cs.propNamesToSave, entityInfo);
 
                             final String namedInsertSql = namedInsertSqlBuilderFunc.apply(propNamesToSave).build().query();
 
@@ -5591,7 +7421,8 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String namedInsertSql = (String) args[0];
                             final Object entity = args[1];
-                            N.checkArgNotEmpty(namedInsertSql, cs.namedInsertSql);
+                            // Not blank, as prepareNamedQuery rejects it: the same exception for a null entity too.
+                            N.checkArgNotBlank(namedInsertSql, cs.namedInsertSql);
                             N.checkArgNotNull(entity, cs.entity);
 
                             proxy.prepareNamedQuery(namedInsertSql).settParameters(entity, objParamsSetter).update();
@@ -5609,59 +7440,71 @@ final class DaoImpl {
                                 return null;
                             }
 
-                            if (!isNoId) {
-                                final boolean hasDefaultIdEntity = N.anyMatch(entities, entity -> isDefaultIdTester.test(idGetter.apply(entity)));
-                                final boolean hasExplicitIdEntity = N.anyMatch(entities, entity -> !isDefaultIdTester.test(idGetter.apply(entity)));
+                            boolean hasDefaultIdEntity = false;
+                            boolean hasExplicitIdEntity = false;
 
-                                if (hasDefaultIdEntity && hasExplicitIdEntity) {
-                                    // A single JDBC batch cannot alternate between the INSERT shape that omits the ID and the one that includes it.
-                                    // Execute contiguous same-shape runs so explicit IDs do not force null/default IDs into the ID column, while preserving write order.
-                                    final SqlTransaction tran = JdbcUtil.beginTransaction(proxy.dataSource());
-                                    Throwable failure = null;
+                            // WHY every element is checked before the first write (also in the other batchSave overloads): a null
+                            // element was rejected only where the ID getter or the binding of its chunk reached it, which for
+                            // entities mixing default and explicit IDs, or without an ID, was inside the transaction scope, after
+                            // the earlier runs (chunks) had been sent.
+                            for (final Object entity : entities) {
+                                N.checkArgNotNull(entity, cs.entity);
 
-                                    try {
-                                        try (NamedQuery withoutIdQuery = proxy.prepareNamedQuery(namedInsertWithoutIdSQL).closeAfterExecution(false);
-                                             NamedQuery withIdQuery = proxy.prepareNamedQuery(namedInsertWithIdSQL).closeAfterExecution(false)) {
-                                            final List<Object> run = new ArrayList<>(Math.min(batchSize, entities.size()));
-                                            boolean runUsesDefaultIdSql = isDefaultIdTester.test(idGetter.apply(N.firstOrNullIfEmpty(entities)));
-
-                                            for (final Object entity : entities) {
-                                                final boolean entityUsesDefaultIdSql = isDefaultIdTester.test(idGetter.apply(entity));
-
-                                                if (entityUsesDefaultIdSql != runUsesDefaultIdSql && !run.isEmpty()) {
-                                                    (runUsesDefaultIdSql ? withoutIdQuery : withIdQuery).addBatchParameters(run).batchUpdate();
-                                                    run.clear();
-                                                }
-
-                                                runUsesDefaultIdSql = entityUsesDefaultIdSql;
-                                                run.add(entity);
-
-                                                if (run.size() == batchSize) {
-                                                    (runUsesDefaultIdSql ? withoutIdQuery : withIdQuery).addBatchParameters(run).batchUpdate();
-                                                    run.clear();
-                                                }
-                                            }
-
-                                            if (!run.isEmpty()) {
-                                                (runUsesDefaultIdSql ? withoutIdQuery : withIdQuery).addBatchParameters(run).batchUpdate();
-                                            }
-                                        }
-
-                                        tran.commit();
-                                    } catch (final Throwable e) { //NOSONAR
-                                        failure = e;
-                                        throw e;
-                                    } finally {
-                                        JdbcUtil.rollbackAfterTransactionCommand(tran, failure);
+                                if (!isNoId) {
+                                    if (isDefaultIdTester.test(idGetter.apply(entity))) {
+                                        hasDefaultIdEntity = true;
+                                    } else {
+                                        hasExplicitIdEntity = true;
                                     }
-
-                                    return null;
                                 }
                             }
 
-                            final ParsedSql namedInsertSql = isNoId || N.allMatch(entities, entity -> isDefaultIdTester.test(idGetter.apply(entity)))
-                                    ? namedInsertWithoutIdSQL
-                                    : namedInsertWithIdSQL;
+                            if (!isNoId && hasDefaultIdEntity && hasExplicitIdEntity) {
+                                // A single JDBC batch cannot alternate between the INSERT shape that omits the ID and the one that includes it.
+                                // Execute contiguous same-shape runs so explicit IDs do not force null/default IDs into the ID column, while preserving write order.
+                                final SqlTransaction tran = JdbcUtil.beginTransaction(proxy.dataSource());
+                                Throwable failure = null;
+
+                                try {
+                                    try (NamedQuery withoutIdQuery = proxy.prepareNamedQuery(namedInsertWithoutIdSQL).closeAfterExecution(false);
+                                         NamedQuery withIdQuery = proxy.prepareNamedQuery(namedInsertWithIdSQL).closeAfterExecution(false)) {
+                                        final List<Object> run = new ArrayList<>(Math.min(batchSize, entities.size()));
+                                        boolean runUsesDefaultIdSql = isDefaultIdTester.test(idGetter.apply(N.firstOrNullIfEmpty(entities)));
+
+                                        for (final Object entity : entities) {
+                                            final boolean entityUsesDefaultIdSql = isDefaultIdTester.test(idGetter.apply(entity));
+
+                                            if (entityUsesDefaultIdSql != runUsesDefaultIdSql && !run.isEmpty()) {
+                                                (runUsesDefaultIdSql ? withoutIdQuery : withIdQuery).addBatchParameters(run).batchUpdate();
+                                                run.clear();
+                                            }
+
+                                            runUsesDefaultIdSql = entityUsesDefaultIdSql;
+                                            run.add(entity);
+
+                                            if (run.size() == batchSize) {
+                                                (runUsesDefaultIdSql ? withoutIdQuery : withIdQuery).addBatchParameters(run).batchUpdate();
+                                                run.clear();
+                                            }
+                                        }
+
+                                        if (!run.isEmpty()) {
+                                            (runUsesDefaultIdSql ? withoutIdQuery : withIdQuery).addBatchParameters(run).batchUpdate();
+                                        }
+                                    }
+
+                                    tran.commit();
+                                } catch (final Throwable e) { //NOSONAR
+                                    failure = e;
+                                    throw e;
+                                } finally {
+                                    JdbcUtil.rollbackAfterTransactionCommand(tran, failure);
+                                }
+
+                                return null;
+                            }
+
+                            final ParsedSql namedInsertSql = isNoId || !hasExplicitIdEntity ? namedInsertWithoutIdSQL : namedInsertWithIdSQL;
 
                             if (entities.size() == 1) {
                                 proxy.prepareNamedQuery(namedInsertSql).addBatchParameters(entities).batchUpdate();
@@ -5695,14 +7538,20 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final Collection<?> entities = (Collection<Object>) args[0];
 
-                            final Collection<String> propNamesToSave = (Collection<String>) args[1];
-                            checkPropNamesToInsert(propNamesToSave, cs.propNamesToSave);
+                            // The names as the properties are named, for the builder below (see canonicalPropNames).
+                            final Collection<String> propNamesToSave = checkPropNamesToInsert((Collection<String>) args[1], cs.propNamesToSave, entityInfo);
 
                             final int batchSize = (Integer) args[2];
                             N.checkArgPositive(batchSize, cs.batchSize);
 
                             if (N.isEmpty(entities)) {
                                 return null;
+                            }
+
+                            // As in batchSave(entities, batchSize): a null element was rejected only when its chunk was bound, after
+                            // the earlier chunks had been sent (an INSERT with a single parameter saved it as a NULL row instead).
+                            for (final Object entity : entities) {
+                                N.checkArgNotNull(entity, cs.entity);
                             }
 
                             final String namedInsertSql = namedInsertSqlBuilderFunc.apply(propNamesToSave).build().query();
@@ -5740,7 +7589,10 @@ final class DaoImpl {
                             final String namedInsertSql = (String) args[0];
                             final Collection<?> entities = (Collection<Object>) args[1];
                             final int batchSize = (Integer) args[2];
-                            N.checkArgNotEmpty(namedInsertSql, cs.namedInsertSql);
+                            // WHY not blank: named SQL is parsed, which rejects blank SQL with an IllegalArgumentException; checked
+                            // only for emptiness, whitespace-only SQL failed the SQL-kind check below with a misleading
+                            // UnsupportedOperationException on a non-update DAO, and was accepted for an empty collection.
+                            N.checkArgNotBlank(namedInsertSql, cs.namedInsertSql);
                             N.checkArgPositive(batchSize, cs.batchSize);
 
                             // Checked here as batchInsert(namedInsertSql, ...) does, before the empty-collection return: the proxy's
@@ -5751,6 +7603,12 @@ final class DaoImpl {
 
                             if (N.isEmpty(entities)) {
                                 return null;
+                            }
+
+                            // As in batchSave(entities, batchSize): a null element was rejected only when its chunk was bound, after
+                            // the earlier chunks had been sent (an INSERT with a single parameter saved it as a NULL row instead).
+                            for (final Object entity : entities) {
+                                N.checkArgNotNull(entity, cs.entity);
                             }
 
                             if (entities.size() == 1) {
@@ -5942,7 +7800,9 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            // WHY blank (here and in the other single-property query handlers): documented as rejected, as
+                            // list/stream reject it; a blank name passed the empty check and reached the SQL builder.
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
 
                             final Condition limitedCond = handleLimit(cond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -5954,7 +7814,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
 
                             final Condition limitedCond = handleLimit(cond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -5966,7 +7826,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
 
                             final Condition limitedCond = handleLimit(cond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -5978,7 +7838,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
 
                             final Condition limitedCond = handleLimit(cond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -5990,7 +7850,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
 
                             final Condition limitedCond = handleLimit(cond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -6002,7 +7862,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
 
                             final Condition limitedCond = handleLimit(cond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -6014,7 +7874,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
 
                             final Condition limitedCond = handleLimit(cond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -6026,7 +7886,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
 
                             final Condition limitedCond = handleLimit(cond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -6038,7 +7898,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
 
                             final Condition limitedCond = handleLimit(cond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -6050,7 +7910,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
 
                             final Condition limitedCond = handleLimit(cond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -6062,7 +7922,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
 
                             final Condition limitedCond = handleLimit(cond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -6074,7 +7934,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
 
                             final Condition limitedCond = handleLimit(cond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -6086,7 +7946,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
 
                             final Condition limitedCond = handleLimit(cond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -6099,7 +7959,7 @@ final class DaoImpl {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
                             final Class<?> targetValueType = (Class) args[2];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
                             N.checkArgNotNull(targetValueType, cs.targetValueType);
 
@@ -6116,7 +7976,7 @@ final class DaoImpl {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
                             final Class<?> targetValueType = (Class) args[2];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
                             N.checkArgNotNull(targetValueType, cs.targetValueType);
 
@@ -6133,7 +7993,7 @@ final class DaoImpl {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
                             final Jdbc.RowMapper<?> rowMapper = (Jdbc.RowMapper<?>) args[2];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
                             N.checkArgNotNull(rowMapper, cs.rowMapper);
 
@@ -6150,7 +8010,7 @@ final class DaoImpl {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
                             final Class<?> targetValueType = (Class) args[2];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
                             N.checkArgNotNull(targetValueType, cs.targetValueType);
 
@@ -6167,7 +8027,7 @@ final class DaoImpl {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
                             final Class<?> targetValueType = (Class) args[2];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
                             N.checkArgNotNull(targetValueType, cs.targetValueType);
 
@@ -6184,7 +8044,7 @@ final class DaoImpl {
                             final String singleSelectPropName = (String) args[0];
                             final Condition cond = (Condition) args[1];
                             final Jdbc.RowMapper<?> rowMapper = (Jdbc.RowMapper<?>) args[2];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(cond, cs.cond);
                             N.checkArgNotNull(rowMapper, cs.rowMapper);
 
@@ -6217,14 +8077,11 @@ final class DaoImpl {
 
                             if (fetchColumnByEntityClass) {
                                 return proxy.prepareQuery(sp.query())
-                                        .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                        .configureForLargeResult()
                                         .settParameters(sp.parameters(), collParamsSetter)
                                         .query(Jdbc.ResultExtractor.toDataset(entityClass));
                             } else {
-                                return proxy.prepareQuery(sp.query())
-                                        .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
-                                        .settParameters(sp.parameters(), collParamsSetter)
-                                        .query();
+                                return proxy.prepareQuery(sp.query()).configureForLargeResult().settParameters(sp.parameters(), collParamsSetter).query();
                             }
                         };
                     } else if (methodName.equals("query") && paramLen == 2 && paramTypes[0].equals(Collection.class) && paramTypes[1].equals(Condition.class)) {
@@ -6237,14 +8094,11 @@ final class DaoImpl {
 
                             if (fetchColumnByEntityClass) {
                                 return proxy.prepareQuery(sp.query())
-                                        .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                        .configureForLargeResult()
                                         .settParameters(sp.parameters(), collParamsSetter)
                                         .query(Jdbc.ResultExtractor.toDataset(entityClass));
                             } else {
-                                return proxy.prepareQuery(sp.query())
-                                        .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
-                                        .settParameters(sp.parameters(), collParamsSetter)
-                                        .query();
+                                return proxy.prepareQuery(sp.query()).configureForLargeResult().settParameters(sp.parameters(), collParamsSetter).query();
                             }
                         };
                     } else if (methodName.equals("query") && paramLen == 2 && paramTypes[0].equals(Condition.class)
@@ -6258,7 +8112,7 @@ final class DaoImpl {
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectFromSqlBuilderFunc.apply(limitedCond);
                             return proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                    .configureForLargeResult()
                                     .settParameters(sp.parameters(), collParamsSetter)
                                     .query(resultExtractor);
                         };
@@ -6274,7 +8128,7 @@ final class DaoImpl {
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectSqlBuilderFunc.apply(selectPropNames, limitedCond).build();
                             return proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                    .configureForLargeResult()
                                     .settParameters(sp.parameters(), collParamsSetter)
                                     .query(resultExtractor);
                         };
@@ -6289,7 +8143,7 @@ final class DaoImpl {
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectFromSqlBuilderFunc.apply(limitedCond);
                             return proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                    .configureForLargeResult()
                                     .settParameters(sp.parameters(), collParamsSetter)
                                     .query(resultExtractor);
                         };
@@ -6305,7 +8159,7 @@ final class DaoImpl {
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectSqlBuilderFunc.apply(selectPropNames, limitedCond).build();
                             return proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                    .configureForLargeResult()
                                     .settParameters(sp.parameters(), collParamsSetter)
                                     .query(resultExtractor);
                         };
@@ -6329,7 +8183,7 @@ final class DaoImpl {
                                     .map(it -> {
                                         try {
                                             final Dataset ret = proxy.prepareQuery(sp.query())
-                                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                                    .configureForLargeResult()
                                                     .setFetchSize(pageSize)
                                                     .settParameters(sp.parameters(), collParamsSetter)
                                                     .settParameters(it.value(), paramSetter)
@@ -6364,7 +8218,7 @@ final class DaoImpl {
                                     .map(it -> {
                                         try {
                                             final Object ret = proxy.prepareQuery(sp.query())
-                                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                                    .configureForLargeResult()
                                                     .setFetchSize(pageSize)
                                                     .settParameters(sp.parameters(), collParamsSetter)
                                                     .settParameters(it.value(), paramSetter)
@@ -6399,7 +8253,7 @@ final class DaoImpl {
                                     .map(it -> {
                                         try {
                                             final Object ret = proxy.prepareQuery(sp.query())
-                                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                                    .configureForLargeResult()
                                                     .setFetchSize(pageSize)
                                                     .settParameters(sp.parameters(), collParamsSetter)
                                                     .settParameters(it.value(), paramSetter)
@@ -6436,7 +8290,7 @@ final class DaoImpl {
                                     .map(it -> {
                                         try {
                                             final Dataset ret = proxy.prepareQuery(sp.query())
-                                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                                    .configureForLargeResult()
                                                     .setFetchSize(pageSize)
                                                     .settParameters(sp.parameters(), collParamsSetter)
                                                     .settParameters(it.value(), paramSetter)
@@ -6473,7 +8327,7 @@ final class DaoImpl {
                                     .map(it -> {
                                         try {
                                             final Object ret = proxy.prepareQuery(sp.query())
-                                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                                    .configureForLargeResult()
                                                     .setFetchSize(pageSize)
                                                     .settParameters(sp.parameters(), collParamsSetter)
                                                     .settParameters(it.value(), paramSetter)
@@ -6510,7 +8364,7 @@ final class DaoImpl {
                                     .map(it -> {
                                         try {
                                             final Object ret = proxy.prepareQuery(sp.query())
-                                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                                    .configureForLargeResult()
                                                     .setFetchSize(pageSize)
                                                     .settParameters(sp.parameters(), collParamsSetter)
                                                     .settParameters(it.value(), paramSetter)
@@ -6532,10 +8386,7 @@ final class DaoImpl {
 
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectFromSqlBuilderFunc.apply(limitedCond);
-                            return proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
-                                    .settParameters(sp.parameters(), collParamsSetter)
-                                    .list(entityClass);
+                            return proxy.prepareQuery(sp.query()).configureForLargeResult().settParameters(sp.parameters(), collParamsSetter).list(entityClass);
                         };
                     } else if (methodName.equals("list") && paramLen == 2 && paramTypes[0].equals(Condition.class)
                             && paramTypes[1].equals(Jdbc.RowMapper.class)) {
@@ -6547,10 +8398,7 @@ final class DaoImpl {
 
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectFromSqlBuilderFunc.apply(limitedCond);
-                            return proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
-                                    .settParameters(sp.parameters(), collParamsSetter)
-                                    .list(rowMapper);
+                            return proxy.prepareQuery(sp.query()).configureForLargeResult().settParameters(sp.parameters(), collParamsSetter).list(rowMapper);
                         };
                     } else if (methodName.equals("list") && paramLen == 2 && paramTypes[0].equals(Condition.class)
                             && paramTypes[1].equals(Jdbc.BiRowMapper.class)) {
@@ -6562,10 +8410,7 @@ final class DaoImpl {
 
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectFromSqlBuilderFunc.apply(limitedCond);
-                            return proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
-                                    .settParameters(sp.parameters(), collParamsSetter)
-                                    .list(rowMapper);
+                            return proxy.prepareQuery(sp.query()).configureForLargeResult().settParameters(sp.parameters(), collParamsSetter).list(rowMapper);
                         };
                     } else if (methodName.equals("list") && paramLen == 3 && paramTypes[0].equals(Condition.class) && paramTypes[1].equals(Jdbc.RowFilter.class)
                             && paramTypes[2].equals(Jdbc.RowMapper.class)) {
@@ -6580,7 +8425,7 @@ final class DaoImpl {
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectFromSqlBuilderFunc.apply(limitedCond);
                             return proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                    .configureForLargeResult()
                                     .settParameters(sp.parameters(), collParamsSetter)
                                     .list(rowFilter, rowMapper);
                         };
@@ -6597,7 +8442,7 @@ final class DaoImpl {
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectFromSqlBuilderFunc.apply(limitedCond);
                             return proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                    .configureForLargeResult()
                                     .settParameters(sp.parameters(), collParamsSetter)
                                     .list(rowFilter, rowMapper);
                         };
@@ -6609,10 +8454,7 @@ final class DaoImpl {
 
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectSqlBuilderFunc.apply(selectPropNames, limitedCond).build();
-                            return proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
-                                    .settParameters(sp.parameters(), collParamsSetter)
-                                    .list(entityClass);
+                            return proxy.prepareQuery(sp.query()).configureForLargeResult().settParameters(sp.parameters(), collParamsSetter).list(entityClass);
                         };
                     } else if (methodName.equals("list") && paramLen == 3 && paramTypes[0].equals(Collection.class) && paramTypes[1].equals(Condition.class)
                             && paramTypes[2].equals(Jdbc.RowMapper.class)) {
@@ -6625,10 +8467,7 @@ final class DaoImpl {
 
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectSqlBuilderFunc.apply(selectPropNames, limitedCond).build();
-                            return proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
-                                    .settParameters(sp.parameters(), collParamsSetter)
-                                    .list(rowMapper);
+                            return proxy.prepareQuery(sp.query()).configureForLargeResult().settParameters(sp.parameters(), collParamsSetter).list(rowMapper);
                         };
                     } else if (methodName.equals("list") && paramLen == 3 && paramTypes[0].equals(Collection.class) && paramTypes[1].equals(Condition.class)
                             && paramTypes[2].equals(Jdbc.BiRowMapper.class)) {
@@ -6641,10 +8480,7 @@ final class DaoImpl {
 
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectSqlBuilderFunc.apply(selectPropNames, limitedCond).build();
-                            return proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
-                                    .settParameters(sp.parameters(), collParamsSetter)
-                                    .list(rowMapper);
+                            return proxy.prepareQuery(sp.query()).configureForLargeResult().settParameters(sp.parameters(), collParamsSetter).list(rowMapper);
                         };
                     } else if (methodName.equals("list") && paramLen == 4 && paramTypes[0].equals(Collection.class) && paramTypes[1].equals(Condition.class)
                             && paramTypes[2].equals(Jdbc.RowFilter.class) && paramTypes[3].equals(Jdbc.RowMapper.class)) {
@@ -6660,7 +8496,7 @@ final class DaoImpl {
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectSqlBuilderFunc.apply(selectPropNames, limitedCond).build();
                             return proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                    .configureForLargeResult()
                                     .settParameters(sp.parameters(), collParamsSetter)
                                     .list(rowFilter, rowMapper);
                         };
@@ -6678,7 +8514,7 @@ final class DaoImpl {
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectSqlBuilderFunc.apply(selectPropNames, limitedCond).build();
                             return proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                    .configureForLargeResult()
                                     .settParameters(sp.parameters(), collParamsSetter)
                                     .list(rowFilter, rowMapper);
                         };
@@ -6693,7 +8529,7 @@ final class DaoImpl {
                             final Supplier<Stream> supplier = () -> {
                                 try {
                                     return proxy.prepareQuery(sp.query())
-                                            .configureStatement(JdbcUtil.stmtSetterForStream)
+                                            .configureStatement(trackedStmtSetterForStream)
                                             .settParameters(sp.parameters(), collParamsSetter)
                                             .stream(entityClass);
                                 } catch (final SQLException e) {
@@ -6717,7 +8553,7 @@ final class DaoImpl {
                             final Supplier<Stream> supplier = () -> {
                                 try {
                                     return proxy.prepareQuery(sp.query())
-                                            .configureStatement(JdbcUtil.stmtSetterForStream)
+                                            .configureStatement(trackedStmtSetterForStream)
                                             .settParameters(sp.parameters(), collParamsSetter)
                                             .stream(rowMapper);
                                 } catch (final SQLException e) {
@@ -6741,7 +8577,7 @@ final class DaoImpl {
                             final Supplier<Stream> supplier = () -> {
                                 try {
                                     return proxy.prepareQuery(sp.query())
-                                            .configureStatement(JdbcUtil.stmtSetterForStream)
+                                            .configureStatement(trackedStmtSetterForStream)
                                             .settParameters(sp.parameters(), collParamsSetter)
                                             .stream(rowMapper);
                                 } catch (final SQLException e) {
@@ -6767,7 +8603,7 @@ final class DaoImpl {
                             final Supplier<Stream> supplier = () -> {
                                 try {
                                     return proxy.prepareQuery(sp.query())
-                                            .configureStatement(JdbcUtil.stmtSetterForStream)
+                                            .configureStatement(trackedStmtSetterForStream)
                                             .settParameters(sp.parameters(), collParamsSetter)
                                             .stream(rowFilter, rowMapper);
                                 } catch (final SQLException e) {
@@ -6793,7 +8629,7 @@ final class DaoImpl {
                             final Supplier<Stream> supplier = () -> {
                                 try {
                                     return proxy.prepareQuery(sp.query())
-                                            .configureStatement(JdbcUtil.stmtSetterForStream)
+                                            .configureStatement(trackedStmtSetterForStream)
                                             .settParameters(sp.parameters(), collParamsSetter)
                                             .stream(rowFilter, rowMapper);
                                 } catch (final SQLException e) {
@@ -6816,7 +8652,7 @@ final class DaoImpl {
                             final Supplier<Stream> supplier = () -> {
                                 try {
                                     return proxy.prepareQuery(sp.query())
-                                            .configureStatement(JdbcUtil.stmtSetterForStream)
+                                            .configureStatement(trackedStmtSetterForStream)
                                             .settParameters(sp.parameters(), collParamsSetter)
                                             .stream(entityClass);
                                 } catch (final SQLException e) {
@@ -6841,7 +8677,7 @@ final class DaoImpl {
                             final Supplier<Stream> supplier = () -> {
                                 try {
                                     return proxy.prepareQuery(sp.query())
-                                            .configureStatement(JdbcUtil.stmtSetterForStream)
+                                            .configureStatement(trackedStmtSetterForStream)
                                             .settParameters(sp.parameters(), collParamsSetter)
                                             .stream(rowMapper);
                                 } catch (final SQLException e) {
@@ -6866,7 +8702,7 @@ final class DaoImpl {
                             final Supplier<Stream> supplier = () -> {
                                 try {
                                     return proxy.prepareQuery(sp.query())
-                                            .configureStatement(JdbcUtil.stmtSetterForStream)
+                                            .configureStatement(trackedStmtSetterForStream)
                                             .settParameters(sp.parameters(), collParamsSetter)
                                             .stream(rowMapper);
                                 } catch (final SQLException e) {
@@ -6893,7 +8729,7 @@ final class DaoImpl {
                             final Supplier<Stream> supplier = () -> {
                                 try {
                                     return proxy.prepareQuery(sp.query())
-                                            .configureStatement(JdbcUtil.stmtSetterForStream)
+                                            .configureStatement(trackedStmtSetterForStream)
                                             .settParameters(sp.parameters(), collParamsSetter)
                                             .stream(rowFilter, rowMapper);
                                 } catch (final SQLException e) {
@@ -6920,7 +8756,7 @@ final class DaoImpl {
                             final Supplier<Stream> supplier = () -> {
                                 try {
                                     return proxy.prepareQuery(sp.query())
-                                            .configureStatement(JdbcUtil.stmtSetterForStream)
+                                            .configureStatement(trackedStmtSetterForStream)
                                             .settParameters(sp.parameters(), collParamsSetter)
                                             .stream(rowFilter, rowMapper);
                                 } catch (final SQLException e) {
@@ -6940,10 +8776,7 @@ final class DaoImpl {
 
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectFromSqlBuilderFunc.apply(limitedCond);
-                            proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
-                                    .settParameters(sp.parameters(), collParamsSetter)
-                                    .forEach(rowConsumer);
+                            proxy.prepareQuery(sp.query()).configureForLargeResult().settParameters(sp.parameters(), collParamsSetter).forEach(rowConsumer);
                             return null;
                         };
                     } else if (methodName.equals("forEach") && paramLen == 2 && paramTypes[0].equals(Condition.class)
@@ -6956,10 +8789,7 @@ final class DaoImpl {
 
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectFromSqlBuilderFunc.apply(limitedCond);
-                            proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
-                                    .settParameters(sp.parameters(), collParamsSetter)
-                                    .forEach(rowConsumer);
+                            proxy.prepareQuery(sp.query()).configureForLargeResult().settParameters(sp.parameters(), collParamsSetter).forEach(rowConsumer);
                             return null;
                         };
                     } else if (methodName.equals("forEach") && paramLen == 3 && paramTypes[0].equals(Condition.class)
@@ -6975,7 +8805,7 @@ final class DaoImpl {
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectFromSqlBuilderFunc.apply(limitedCond);
                             proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                    .configureForLargeResult()
                                     .settParameters(sp.parameters(), collParamsSetter)
                                     .forEach(rowFilter, rowConsumer);
                             return null;
@@ -6993,7 +8823,7 @@ final class DaoImpl {
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectFromSqlBuilderFunc.apply(limitedCond);
                             proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                    .configureForLargeResult()
                                     .settParameters(sp.parameters(), collParamsSetter)
                                     .forEach(rowFilter, rowConsumer);
                             return null;
@@ -7009,10 +8839,7 @@ final class DaoImpl {
 
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectSqlBuilderFunc.apply(selectPropNames, limitedCond).build();
-                            proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
-                                    .settParameters(sp.parameters(), collParamsSetter)
-                                    .forEach(rowConsumer);
+                            proxy.prepareQuery(sp.query()).configureForLargeResult().settParameters(sp.parameters(), collParamsSetter).forEach(rowConsumer);
                             return null;
                         };
                     } else if (methodName.equals("forEach") && paramLen == 3 && paramTypes[0].equals(Collection.class) && paramTypes[1].equals(Condition.class)
@@ -7026,10 +8853,7 @@ final class DaoImpl {
 
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectSqlBuilderFunc.apply(selectPropNames, limitedCond).build();
-                            proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
-                                    .settParameters(sp.parameters(), collParamsSetter)
-                                    .forEach(rowConsumer);
+                            proxy.prepareQuery(sp.query()).configureForLargeResult().settParameters(sp.parameters(), collParamsSetter).forEach(rowConsumer);
                             return null;
                         };
                     } else if (methodName.equals("forEach") && paramLen == 4 && paramTypes[0].equals(Collection.class) && paramTypes[1].equals(Condition.class)
@@ -7046,7 +8870,7 @@ final class DaoImpl {
                             final Condition limitedCond = handleLimit(cond, -1, false);
                             final SP sp = selectSqlBuilderFunc.apply(selectPropNames, limitedCond).build();
                             proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                    .configureForLargeResult()
                                     .settParameters(sp.parameters(), collParamsSetter)
                                     .forEach(rowFilter, rowConsumer);
                             return null;
@@ -7066,7 +8890,7 @@ final class DaoImpl {
                             final SP sp = selectSqlBuilderFunc.apply(selectPropNames, limitedCond).build();
 
                             proxy.prepareQuery(sp.query())
-                                    .configureStatement(JdbcUtil.stmtSetterForBigQueryResult)
+                                    .configureForLargeResult()
                                     .settParameters(sp.parameters(), collParamsSetter)
                                     .forEach(rowFilter, rowConsumer);
                             return null;
@@ -7090,15 +8914,16 @@ final class DaoImpl {
                             && Collection.class.isAssignableFrom(paramTypes[1]) && Condition.class.isAssignableFrom(paramTypes[2])) {
                         call = (proxy, args) -> {
                             final Object entity = args[0];
-                            final Collection<String> propNamesToUpdate = (Collection<String>) args[1];
+                            final Collection<String> givenPropNamesToUpdate = (Collection<String>) args[1];
                             final Condition cond = (Condition) args[2];
 
                             N.checkArgNotNull(entity, cs.entity);
-                            N.checkArgNotEmpty(propNamesToUpdate, cs.propNamesToUpdate);
+                            N.checkArgNotEmpty(givenPropNamesToUpdate, cs.propNamesToUpdate);
                             N.checkArgNotNull(cond, cs.cond);
                             // Validated before the UPDATE SQL is built, as the CrudDao twins do: an unknown (or null) name used to be
                             // rejected only after the query builder had run on it, so a builder failure could mask the property error.
-                            checkPropNamesToUpdate(propNamesToUpdate, entityInfo);
+                            // The names as the properties are named, for the builder and the binding below (see canonicalPropNames).
+                            final Collection<String> propNamesToUpdate = checkPropNamesToUpdate(givenPropNamesToUpdate, entityInfo);
 
                             final SP sp = parameterizedUpdateFunc.apply(tableName, entityClass).set(propNamesToUpdate).append(cond).build();
 
@@ -7118,7 +8943,11 @@ final class DaoImpl {
                                 int columnIndex = 1;
 
                                 for (final PropInfo propInfo : propInfosToBind) {
-                                    propInfo.dbType.set(stmt, columnIndex++, propInfo.getPropValue(p));
+                                    final Object propValue = propInfo.getPropValue(p);
+                                    // As the other bean binders: a stream held by a property without a type handler of its own
+                                    // (Object, Closeable, a type variable, ...) is bound as a stream, by the built-in stream or
+                                    // reader type; its ObjectType bound it with setObject.
+                                    NamedQuery.resolveBeanPropDbType(propInfo, propValue).set(stmt, columnIndex++, propValue);
                                 }
 
                                 if (sp.parameters().size() > 0) {
@@ -7239,9 +9068,10 @@ final class DaoImpl {
                     } else if (methodName.equals("insert") && paramLen == 2 && Collection.class.isAssignableFrom(paramTypes[1])) {
                         call = (proxy, args) -> {
                             final Object entity = args[0];
-                            final Collection<String> propNamesToInsert = (Collection<String>) args[1];
                             N.checkArgNotNull(entity, cs.entity);
-                            checkPropNamesToInsert(propNamesToInsert, cs.propNamesToInsert);
+                            // The names as the properties are named, for the builder and the ID-property test below (see
+                            // canonicalPropNames).
+                            final Collection<String> propNamesToInsert = checkPropNamesToInsert((Collection<String>) args[1], cs.propNamesToInsert, entityInfo);
 
                             final Jdbc.BiRowMapper<Object> keyExtractor = getIdExtractor(idExtractorHolder, idExtractor, proxy);
                             // Puts back the ID this call writes onto the entity if a transaction it runs in is rolled back later.
@@ -7295,7 +9125,10 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String namedInsertSql = (String) args[0];
                             final Object entity = args[1];
-                            N.checkArgNotEmpty(namedInsertSql, cs.namedInsertSql);
+                            // WHY not blank: named SQL is parsed, which rejects blank SQL with an IllegalArgumentException; checked
+                            // only for emptiness, whitespace-only SQL failed the SQL-kind check below with a misleading
+                            // UnsupportedOperationException on a non-update DAO.
+                            N.checkArgNotBlank(namedInsertSql, cs.namedInsertSql);
                             N.checkArgNotNull(entity, cs.entity);
 
                             // The SQL is prepared through JdbcUtil (a non-update DAO's type has no generated-keys prepare overload),
@@ -7583,9 +9416,10 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final Collection<?> entities = (Collection<Object>) args[0];
 
-                            final Collection<String> propNamesToInsert = (Collection<String>) args[1];
                             final int batchSize = (Integer) args[2];
-                            checkPropNamesToInsert(propNamesToInsert, cs.propNamesToInsert);
+                            // The names as the properties are named, for the builder and the ID-property test below (see
+                            // canonicalPropNames); resolved once for the whole batch.
+                            final Collection<String> propNamesToInsert = checkPropNamesToInsert((Collection<String>) args[1], cs.propNamesToInsert, entityInfo);
                             N.checkArgPositive(batchSize, cs.batchSize);
 
                             final Jdbc.BiRowMapper<Object> keyExtractor = getIdExtractor(idExtractorHolder, idExtractor, proxy);
@@ -7716,7 +9550,8 @@ final class DaoImpl {
                             final Collection<?> entities = (Collection<Object>) args[1];
                             final int batchSize = (Integer) args[2];
 
-                            N.checkArgNotEmpty(namedInsertSql, cs.namedInsertSql);
+                            // Not blank, as in insert(namedInsertSql, entity); also rejected for an empty collection.
+                            N.checkArgNotBlank(namedInsertSql, cs.namedInsertSql);
                             N.checkArgPositive(batchSize, cs.batchSize);
 
                             // See insert(namedInsertSql, entity): the proxy's SQL-kind gate is bypassed here too.
@@ -7849,7 +9684,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
 
                             final Condition limitedCond = handleLimit(idCond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -7861,7 +9696,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
 
                             final Condition limitedCond = handleLimit(idCond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -7873,7 +9708,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
 
                             final Condition limitedCond = handleLimit(idCond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -7885,7 +9720,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
 
                             final Condition limitedCond = handleLimit(idCond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -7897,7 +9732,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
 
                             final Condition limitedCond = handleLimit(idCond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -7909,7 +9744,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
 
                             final Condition limitedCond = handleLimit(idCond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -7921,7 +9756,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
 
                             final Condition limitedCond = handleLimit(idCond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -7933,7 +9768,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
 
                             final Condition limitedCond = handleLimit(idCond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -7945,7 +9780,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
 
                             final Condition limitedCond = handleLimit(idCond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -7957,7 +9792,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
 
                             final Condition limitedCond = handleLimit(idCond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -7969,7 +9804,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
 
                             final Condition limitedCond = handleLimit(idCond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -7981,7 +9816,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
 
                             final Condition limitedCond = handleLimit(idCond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -7993,7 +9828,7 @@ final class DaoImpl {
                         call = (proxy, args) -> {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
 
                             final Condition limitedCond = handleLimit(idCond, addLimitForSingleQuery ? 1 : -1, limitRequiresOrderBy);
@@ -8006,7 +9841,7 @@ final class DaoImpl {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
                             final Class<?> targetValueType = (Class) args[2];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
                             N.checkArgNotNull(targetValueType, cs.targetValueType);
 
@@ -8020,7 +9855,7 @@ final class DaoImpl {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
                             final Class<?> targetValueType = (Class) args[2];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
                             N.checkArgNotNull(targetValueType, cs.targetValueType);
 
@@ -8034,7 +9869,7 @@ final class DaoImpl {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
                             final Jdbc.RowMapper<?> rowMapper = (Jdbc.RowMapper<?>) args[2];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
                             N.checkArgNotNull(rowMapper, cs.rowMapper);
 
@@ -8051,7 +9886,7 @@ final class DaoImpl {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
                             final Class<?> targetValueType = (Class) args[2];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
                             N.checkArgNotNull(targetValueType, cs.targetValueType);
 
@@ -8065,7 +9900,7 @@ final class DaoImpl {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
                             final Class<?> targetValueType = (Class) args[2];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
                             N.checkArgNotNull(targetValueType, cs.targetValueType);
 
@@ -8079,7 +9914,7 @@ final class DaoImpl {
                             final String singleSelectPropName = (String) args[0];
                             final Object id = args[1];
                             final Jdbc.RowMapper<?> rowMapper = (Jdbc.RowMapper<?>) args[2];
-                            N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+                            N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
                             N.checkArgNotNull(id, cs.id);
                             N.checkArgNotNull(rowMapper, cs.rowMapper);
 
@@ -8155,10 +9990,11 @@ final class DaoImpl {
                     } else if (methodName.equals("update") && paramLen == 2 && !Map.class.equals(paramTypes[0]) && Collection.class.equals(paramTypes[1])) {
                         call = (proxy, args) -> {
                             final Object entity = args[0];
-                            final Collection<String> propNamesToUpdate = (Collection<String>) args[1];
+                            final Collection<String> givenPropNamesToUpdate = (Collection<String>) args[1];
                             N.checkArgNotNull(entity, cs.entity);
-                            N.checkArgNotEmpty(propNamesToUpdate, cs.propNamesToUpdate);
-                            checkPropNamesToUpdate(propNamesToUpdate, entityInfo);
+                            N.checkArgNotEmpty(givenPropNamesToUpdate, cs.propNamesToUpdate);
+                            // The names as the properties are named, for the builder below (see canonicalPropNames).
+                            final Collection<String> propNamesToUpdate = checkPropNamesToUpdate(givenPropNamesToUpdate, entityInfo);
 
                             final String query = namedUpdateFunc.apply(tableName, entityClass).set(propNamesToUpdate).where(idCond).build().query();
                             final Jdbc.BiParametersSetter<NamedQuery, Object> renamedIdParamsSetter = renamedIdParamsSetterFunc.apply(query);
@@ -8188,7 +10024,17 @@ final class DaoImpl {
                             final int batchSize = (Integer) args[1];
                             N.checkArgPositive(batchSize, cs.batchSize);
 
-                            if (N.isEmpty(entities) || (namedUpdateByIdSQL == null)) {
+                            if (N.isEmpty(entities)) {
+                                return 0;
+                            }
+
+                            // WHY: a null element was rejected only when its chunk was bound, after the earlier chunks were written,
+                            // and never for an entity class without updatable non-ID properties, as update(null) is rejected.
+                            for (final Object entity : entities) {
+                                N.checkArgNotNull(entity, cs.entity);
+                            }
+
+                            if (namedUpdateByIdSQL == null) {
                                 return 0;
                             }
 
@@ -8224,15 +10070,24 @@ final class DaoImpl {
                     } else if (methodName.equals("batchUpdate") && paramLen == 3 && int.class.equals(paramTypes[2])) {
                         call = (proxy, args) -> {
                             final Collection<Object> entities = (Collection<Object>) args[0];
-                            final Collection<String> propNamesToUpdate = (Collection<String>) args[1];
+                            final Collection<String> givenPropNamesToUpdate = (Collection<String>) args[1];
                             final int batchSize = (Integer) args[2];
 
-                            N.checkArgNotEmpty(propNamesToUpdate, cs.propNamesToUpdate);
-                            checkPropNamesToUpdate(propNamesToUpdate, entityInfo);
+                            N.checkArgNotEmpty(givenPropNamesToUpdate, cs.propNamesToUpdate);
+                            // The names as the properties are named, for the builder below (see canonicalPropNames); resolved once
+                            // for the whole batch.
+                            final Collection<String> propNamesToUpdate = checkPropNamesToUpdate(givenPropNamesToUpdate, entityInfo);
                             N.checkArgPositive(batchSize, cs.batchSize);
 
                             if (N.isEmpty(entities)) {
                                 return 0;
+                            }
+
+                            // WHY: as in batchUpdate(entities, batchSize), a null element was rejected only when its chunk was bound,
+                            // after the earlier chunks were written; when every name to update was a raw SET expression (such as
+                            // "version = version + 1"), a null element was not rejected at all, but bound as id = NULL.
+                            for (final Object entity : entities) {
+                                N.checkArgNotNull(entity, cs.entity);
                             }
 
                             final String query = namedUpdateFunc.apply(tableName, entityClass).set(propNamesToUpdate).where(idCond).build().query();
@@ -8287,8 +10142,12 @@ final class DaoImpl {
                     } else if ((methodName.equals("batchDelete") || methodName.equals("batchDeleteByIds")) && paramLen == 2
                             && int.class.equals(paramTypes[1])) {
 
-                        final Jdbc.BiParametersSetter<NamedQuery, Object> paramSetter = methodName.equals("batchDeleteByIds") ? idParamSetter
-                                : idParamSetterByEntity;
+                        final boolean byIds = methodName.equals("batchDeleteByIds");
+                        final Jdbc.BiParametersSetter<NamedQuery, Object> paramSetter = byIds ? idParamSetter : idParamSetterByEntity;
+                        // A null single-property id stays accepted: it is bound as 'id = NULL' and deletes no row (documented on
+                        // CrudDao, locked by DaoImplIntegrationTest). Only the elements the setter rejects anyway are pre-checked.
+                        final boolean checkNullElements = !byIds || !isOneId;
+                        final String elementArgName = byIds ? cs.id : cs.entity;
 
                         call = (proxy, args) -> {
                             final Collection<Object> idsOrEntities = (Collection) args[0];
@@ -8297,6 +10156,14 @@ final class DaoImpl {
 
                             if (N.isEmpty(idsOrEntities)) {
                                 return 0;
+                            }
+
+                            // WHY: a null entity (or null composite id) was rejected only when its chunk was bound, after the earlier
+                            // chunks were deleted in the transaction scope (inside a Spring transaction, marking it rollback-only).
+                            if (checkNullElements) {
+                                for (final Object idOrEntity : idsOrEntities) {
+                                    N.checkArgNotNull(idOrEntity, elementArgName);
+                                }
                             }
 
                             if (idsOrEntities.size() == 1) {
@@ -8348,6 +10215,8 @@ final class DaoImpl {
 
                             N.checkArgument(propJoinInfo != null, "No join entity property found by name: \"{}\" in class: {}", joinEntityPropName,
                                     ClassUtil.getCanonicalClassName(entityClass));
+                            // WHY up front: as the collection overload below; a blank name is an argument error whatever is loaded.
+                            DaoUtil.checkJoinSelectPropNames(selectPropNames);
 
                             final Tuple2<Function<Collection<String>, String>, Jdbc.BiParametersSetter<PreparedStatement, Object>> tp = propJoinInfo
                                     .selectSqlPlan(parameterizedDsl);
@@ -8398,13 +10267,26 @@ final class DaoImpl {
                             N.checkArgNotEmpty(joinEntityPropName, cs.joinEntityPropName);
 
                             final JoinInfo propJoinInfo = JoinInfo.getPropJoinInfo(daoInterface, entityClass, tableName, joinEntityPropName);
+                            // WHY before the empty return: a null, empty or blank select name was rejected only by the SQL builder,
+                            // once a join query was built, so an empty collection accepted it (the outcome depended on the data).
+                            DaoUtil.checkJoinSelectPropNames(selectPropNames);
+
+                            // WHY here: the property name is validated above also for empty input, and an empty input returns before
+                            // the join DAO is looked up, so it neither resolves a DAO nor logs a missing one.
+                            if (N.isEmpty(entities)) {
+                                return null;
+                            }
+
+                            // WHY up front: a null element would otherwise fail only when its chunk is bound, after the join
+                            // entities of the earlier chunks were already loaded into their owners.
+                            for (final Object entity : entities) {
+                                N.checkArgNotNull(entity, cs.entity);
+                            }
 
                             final DaoBase<?, ?> joinEntityDao = getApplicableDaoForJoinEntity(propJoinInfo.referencedEntityClass, workDataSourceOf.apply(proxy),
                                     proxy);
 
-                            if (N.isEmpty(entities)) {
-                                // Do nothing.
-                            } else if (entities.size() == 1) {
+                            if (entities.size() == 1) {
                                 final Object first = N.firstOrNullIfEmpty(entities);
 
                                 final Tuple2<Function<Collection<String>, String>, Jdbc.BiParametersSetter<PreparedStatement, Object>> tp = propJoinInfo
@@ -8549,12 +10431,29 @@ final class DaoImpl {
 
                             final JoinInfo propJoinInfo = JoinInfo.getPropJoinInfo(daoInterface, entityClass, tableName, joinEntityPropName);
 
+                            // WHY here: the property name is validated above also for empty input, and an empty input returns before
+                            // the join DAO is looked up, so it neither resolves a DAO nor logs a missing one.
+                            if (N.isEmpty(entities)) {
+                                return 0;
+                            }
+
+                            // WHY up front: a null element would otherwise fail only when its chunk is bound, after the earlier
+                            // chunks were deleted inside the transaction scope below (inside a Spring transaction, marking it
+                            // rollback-only); now no partial work starts.
+                            // WHY the join keys are read here too: a null or default join key that the DAO does not allow (see
+                            // @DaoConfig(allowNullOrDefaultJoinKeys)) was rejected only while its DELETE was bound, inside that
+                            // scope, so this argument error marked the caller's transaction rollback-only, which the single-entity
+                            // form does not. JoinInfo.checkJoinKeys applies the binding's own rule and throws its
+                            // IllegalArgumentException, as the join delete interfaces do before the scopes they open.
+                            for (final Object entity : entities) {
+                                N.checkArgNotNull(entity, cs.entity);
+                                propJoinInfo.checkJoinKeys(entity);
+                            }
+
                             final DaoBase<?, ?> joinEntityDao = getApplicableDaoForJoinEntity(propJoinInfo.referencedEntityClass, workDataSourceOf.apply(proxy),
                                     proxy, true);
 
-                            if (N.isEmpty(entities)) {
-                                return 0;
-                            } else if (entities.size() == 1) {
+                            if (entities.size() == 1) {
                                 final Object first = N.firstOrNullIfEmpty(entities);
 
                                 final Tuple3<String, String, Jdbc.BiParametersSetter<PreparedStatement, Object>> tp = propJoinInfo
@@ -8616,18 +10515,19 @@ final class DaoImpl {
                         };
                     }
                 } else {
-                    if (java.util.Optional.class.isAssignableFrom(returnType) || java.util.OptionalInt.class.isAssignableFrom(returnType)
-                            || java.util.OptionalLong.class.isAssignableFrom(returnType) || java.util.OptionalDouble.class.isAssignableFrom(returnType)) {
-                        throw new UnsupportedOperationException("the return type of the method: " + fullClassMethodName + " can't be: " + returnType
+                    if (java.util.Optional.class.isAssignableFrom(effectiveReturnType) || java.util.OptionalInt.class.isAssignableFrom(effectiveReturnType)
+                            || java.util.OptionalLong.class.isAssignableFrom(effectiveReturnType)
+                            || java.util.OptionalDouble.class.isAssignableFrom(effectiveReturnType)) {
+                        throw new UnsupportedOperationException("the return type of the method: " + fullClassMethodName + " can't be: " + effectiveReturnType
                                 + ". Please use the OptionalXXX classes defined in com.landawn.abacus.util.u");
                     }
 
                     // No dispatch produces these: they fell through to the single-value dispatch, which read the first column
                     // as the stream/iterator and failed every call. Only the abacus Stream is supported for lazy results.
-                    if (java.util.stream.BaseStream.class.isAssignableFrom(returnType) || Iterator.class.isAssignableFrom(returnType)
-                            || (BaseStream.class.isAssignableFrom(returnType) && !Stream.class.isAssignableFrom(returnType))
-                            || Seq.class.isAssignableFrom(returnType)) {
-                        throw new UnsupportedOperationException("the return type of the method: " + fullClassMethodName + " can't be: " + returnType
+                    if (java.util.stream.BaseStream.class.isAssignableFrom(effectiveReturnType) || Iterator.class.isAssignableFrom(effectiveReturnType)
+                            || (BaseStream.class.isAssignableFrom(effectiveReturnType) && !Stream.class.isAssignableFrom(effectiveReturnType))
+                            || Seq.class.isAssignableFrom(effectiveReturnType)) {
+                        throw new UnsupportedOperationException("the return type of the method: " + fullClassMethodName + " can't be: " + effectiveReturnType
                                 + ". Please use com.landawn.abacus.util.stream.Stream or a Collection type");
                     }
 
@@ -8660,9 +10560,10 @@ final class DaoImpl {
                     // and isLargeUpdate explicitly recognizes Long.class for QueryOperation.DEFAULT — keeping the predicate
                     // primitive-only meant those wrapper branches were unreachable and update @Query methods declared with
                     // Integer/Long/Boolean returns failed at the QueryOperation.DEFAULT dispatch with the "Unsupported combination" error.
-                    final boolean isUpdateReturnType = isUpdateReturnType(returnType);
+                    final boolean isUpdateReturnType = isUpdateReturnType(effectiveReturnType);
 
                     final QueryInfo queryInfo = sqlAnnoMap.get(sqlAnno.annotationType()).apply(sqlAnno, newSqlMapper);
+                    resolvedQueryInfo = queryInfo;
                     final String query = N.checkArgNotEmpty(queryInfo.sql, "sql can't be null or empty");
                     final ParsedSql parsedSql = queryInfo.parsedSql;
                     final boolean isBatch = queryInfo.isBatch;
@@ -8673,7 +10574,7 @@ final class DaoImpl {
                     final boolean isUpdate = !queryInfo.isSelect && !queryInfo.isInsert && (queryOperation == QueryOperation.update
                             || queryOperation == QueryOperation.largeUpdate || (queryOperation == QueryOperation.DEFAULT && isUpdateReturnType));
 
-                    final boolean isQuery = isExecutedAsQuery(queryInfo, returnType);
+                    final boolean isQuery = isExecutedAsQuery(queryInfo, effectiveReturnType);
 
                     // op = update/largeUpdate is only honored for a statement that is not a SELECT. On a plain SELECT it was
                     // silently ignored and the method ran as a query, so an int return got the first column of the first row
@@ -8850,24 +10751,6 @@ final class DaoImpl {
                         }
                     }
 
-                    final BiFunction<Annotation, Object, String> fragmentParamMapper = (anno, param) -> N.stringOf(param);
-                    // Elements are joined verbatim: serializing them as JSON would escape quoted identifiers such as
-                    // "\"FIRST_NAME\"" into \"FIRST_NAME\" (and backslashes/control characters), producing invalid SQL.
-                    final BiFunction<Annotation, Object, String> arraySqlFragmentListParamMapper = (anno, param) -> param == null || Array.getLength(param) == 0
-                            ? ""
-                            : Strings.join(IntStream.range(0, Array.getLength(param)).mapToObj(i -> N.stringOf(Array.get(param, i))).toList(), SK.COMMA_SPACE);
-                    final BiFunction<Annotation, Object, String> collSqlFragmentListParamMapper = (anno, param) -> param == null ? ""
-                            : Strings.join(Stream.of((Collection<?>) param).map(N::stringOf).toList(), SK.COMMA_SPACE);
-
-                    final BiFunction<Annotation, Object, String> arrayBindListParamMapper = (anno, param) -> param == null || Array.getLength(param) == 0 ? ""
-                            : Strings.repeat(SK.QUESTION_MARK, Array.getLength(param), SK.COMMA_SPACE, ((BindList) anno).prefixForNonEmpty(),
-                                    ((BindList) anno).suffixForNonEmpty());
-
-                    final BiFunction<Annotation, Object, String> collBindListParamMapper = (anno, param) -> param == null || ((Collection) param).size() == 0
-                            ? ""
-                            : Strings.repeat(SK.QUESTION_MARK, N.size((Collection) param), SK.COMMA_SPACE, ((BindList) anno).prefixForNonEmpty(),
-                                    ((BindList) anno).suffixForNonEmpty());
-
                     final Tuple2<Annotation, String>[] fragmentAnnos = IntStream.of(fragmentParamIndexes)
                             .mapToObj(i -> resolveFragmentAnnoAndPlaceholder(method, i, fullClassMethodName))
                             .toArray(Tuple2[]::new);
@@ -8903,11 +10786,12 @@ final class DaoImpl {
                     final BiFunction<Annotation, Object, String>[] fragmentMappers = IntStream.of(fragmentParamIndexes)
                             .mapToObj(i -> Stream.of(method.getParameterAnnotations()[i]).map(Annotation::annotationType).map(it -> {
                                 if (SqlFragment.class.isAssignableFrom(it)) {
-                                    return fragmentParamMapper;
+                                    return FRAGMENT_PARAM_MAPPER;
                                 } else if (SqlFragmentList.class.isAssignableFrom(it)) {
-                                    return Collection.class.isAssignableFrom(paramTypes[i]) ? collSqlFragmentListParamMapper : arraySqlFragmentListParamMapper;
+                                    return Collection.class.isAssignableFrom(paramTypes[i]) ? COLL_SQL_FRAGMENT_LIST_PARAM_MAPPER
+                                            : ARRAY_SQL_FRAGMENT_LIST_PARAM_MAPPER;
                                 } else if (BindList.class.isAssignableFrom(it)) {
-                                    return Collection.class.isAssignableFrom(paramTypes[i]) ? collBindListParamMapper : arrayBindListParamMapper;
+                                    return Collection.class.isAssignableFrom(paramTypes[i]) ? COLL_BIND_LIST_PARAM_MAPPER : ARRAY_BIND_LIST_PARAM_MAPPER;
                                 } else {
                                     return null;
                                 }
@@ -8945,15 +10829,22 @@ final class DaoImpl {
                         mayInsertEntity = false;
                         insertsEntitiesByDeclaration = false;
                     } else {
-                        final java.lang.reflect.Type insertedParamGenericType = method.getGenericParameterTypes()[stmtParamIndexes[0]];
-                        final java.lang.reflect.Type insertedParamType = !isBatch ? paramTypes[stmtParamIndexes[0]]
+                        final java.lang.reflect.Type insertedParamGenericType = resolveBoundType(method.getGenericParameterTypes()[stmtParamIndexes[0]],
+                                daoTypeBindings);
+                        final java.lang.reflect.Type insertedParamType = !isBatch ? insertedParamGenericType
                                 : (insertedParamGenericType instanceof final ParameterizedType pt && N.len(pt.getActualTypeArguments()) == 1
-                                        ? pt.getActualTypeArguments()[0]
+                                        ? resolveBoundType(pt.getActualTypeArguments()[0], daoTypeBindings)
                                         : null);
                         // WHY: resolved as a class or a parameterized type only, a wildcard-bounded element type
                         // (Collection<? extends Entity>) counted as unresolvable, so such a batch holding only null rows was never
                         // recognised as an entity batch and its null rows were inserted instead of being rejected.
-                        final Class<?> insertedParamClass = classOf(insertedParamType);
+                        // WHY the erased fallback for a single (non-batch) argument: classOf has no class for a generic array type
+                        // (T[], List<String>[]), and "unresolvable" counted as a possible entity, so a void INSERT into another table
+                        // taking such an array requested the DAO entity's key columns (H2: Column "id" not found). The erased class
+                        // decides, as it did before the parameter types were resolved through daoTypeBindings.
+                        final Class<?> resolvedInsertedParamClass = classOf(insertedParamType, daoTypeBindings);
+                        final Class<?> insertedParamClass = resolvedInsertedParamClass == null && !isBatch ? paramTypes[stmtParamIndexes[0]]
+                                : resolvedInsertedParamClass;
 
                         // WHY: an interface the entity class does not implement (e.g. a Serializable element bound) was taken as
                         // excluding the entity, but a subclass of a non-final entity class may implement any interface and is a
@@ -8972,7 +10863,7 @@ final class DaoImpl {
                     // Which columns are requested follows the resolved destination (see prepareQuery). Requesting keys
                     // unconditionally made a void INSERT into another table fail on drivers that validate the requested
                     // column names (e.g. H2: 'Column "id" not found').
-                    final boolean returnGeneratedKeys = !isNoId && queryInfo.isInsert && (!void.class.equals(returnType) || mayInsertEntity);
+                    final boolean returnGeneratedKeys = !isNoId && queryInfo.isInsert && (!void.class.equals(effectiveReturnType) || mayInsertEntity);
 
                     // Only a Map is exempt for positional procedure SQL: its keys are bound through the driver's named callable
                     // setters. A bean/record/EntityId still cannot supply positional procedure parameters, even with @Bind.
@@ -9084,16 +10975,20 @@ final class DaoImpl {
                                     + " in method: " + fullClassMethodName + ". It must be QueryOperation.DEFAULT or QueryOperation.list");
                         }
 
-                        final Class<?> firstReturnEleType = getFirstReturnEleType(method);
-                        final Class<?> secondReturnEleType = getSecondReturnEleType(method);
+                        final Class<?> firstReturnEleType = getFirstReturnEleType(method, daoTypeBindings);
+                        final Class<?> secondReturnEleType = getSecondReturnEleType(method, daoTypeBindings);
 
-                        if (!(Map.class.isAssignableFrom(returnType)
+                        if (!(Map.class.isAssignableFrom(effectiveReturnType)
                                 && (firstReturnEleType != null && firstReturnEleType.isAssignableFrom(ClassUtil.wrap(mappedByKeyPropInfo.clazz)))
                                 && (secondReturnEleType != null) && secondReturnEleType.isAssignableFrom(entityClass))) {
+                            // WHY the resolved type is named, here and in the return-type messages below: the checks read the type
+                            // the DAO binds a generic intermediate interface's type variable to, but the message printed the
+                            // declared one ("It can't be: M").
                             throw new IllegalArgumentException("The return type of method(" + fullClassMethodName
                                     + ") annotated by @MappedByKey must be: Map<K, V> with concrete (non-wildcard) type arguments, K being "
                                     + ClassUtil.getSimpleClassName(ClassUtil.wrap(mappedByKeyPropInfo.clazz)) + " or a supertype and V being "
-                                    + ClassUtil.getSimpleClassName(entityClass) + " or a supertype. It can't be: " + method.getGenericReturnType());
+                                    + ClassUtil.getSimpleClassName(entityClass) + " or a supertype. It can't be: "
+                                    + resolveBoundTypeDeeply(method.getGenericReturnType(), daoTypeBindings));
                         }
 
                         final Class<? extends Map> mapClass = mappedByKeyAnno.mapClass();
@@ -9102,10 +10997,10 @@ final class DaoImpl {
                         // declared return type (for example LinkedHashMap). Without this check a method that
                         // returned LinkedHashMap while using the default HashMap factory initialized normally,
                         // then failed with ClassCastException only after the query had executed.
-                        if (!returnType.isAssignableFrom(mapClass)) {
+                        if (!effectiveReturnType.isAssignableFrom(mapClass)) {
                             throw new IllegalArgumentException("The mapClass: " + ClassUtil.getCanonicalClassName(mapClass)
                                     + " configured by @MappedByKey on method: " + fullClassMethodName + " is not assignable to the declared return type: "
-                                    + ClassUtil.getCanonicalClassName(returnType));
+                                    + ClassUtil.getCanonicalClassName(effectiveReturnType));
                         }
 
                         if (mapClass.isInterface() || Modifier.isAbstract(mapClass.getModifiers())) {
@@ -9158,18 +11053,19 @@ final class DaoImpl {
                                         + ". It must be QueryOperation.DEFAULT, QueryOperation.findFirst, QueryOperation.findOnlyOne or QueryOperation.list");
                             }
 
-                            final Class<?> firstReturnEleType = getFirstReturnEleType(method);
+                            final Class<?> firstReturnEleType = getFirstReturnEleType(method, daoTypeBindings);
 
                             // java.util.Optional return types are already rejected unconditionally above,
                             // so only u.Optional can reach here.
                             if (!(((Collection.class.isAssignableFrom(queryReturnType)
                                     && (queryOperation == QueryOperation.list || queryOperation == QueryOperation.DEFAULT))
-                                    || (u.Optional.class.isAssignableFrom(returnType) && (queryOperation == QueryOperation.findFirst
+                                    || (u.Optional.class.isAssignableFrom(effectiveReturnType) && (queryOperation == QueryOperation.findFirst
                                             || queryOperation == QueryOperation.findOnlyOne || queryOperation == QueryOperation.DEFAULT)))
                                     && (firstReturnEleType != null && firstReturnEleType.isAssignableFrom(entityClass)))) {
                                 throw new IllegalArgumentException("The return type of method(" + fullClassMethodName
                                         + ") annotated by @MergedById must be: Optional/List/Collection with a concrete (non-wildcard) element type that is "
-                                        + ClassUtil.getSimpleClassName(entityClass) + " or a supertype. It can't be: " + method.getGenericReturnType());
+                                        + ClassUtil.getSimpleClassName(entityClass) + " or a supertype. It can't be: "
+                                        + resolveBoundTypeDeeply(method.getGenericReturnType(), daoTypeBindings));
                             }
                         }
                     }
@@ -9188,42 +11084,75 @@ final class DaoImpl {
                                     + ". It must be QueryOperation.DEFAULT, QueryOperation.findFirst, QueryOperation.findOnlyOne, QueryOperation.list, QueryOperation.stream and QueryOperation.query");
                         }
 
-                        final Class<?> firstReturnEleType = getFirstReturnEleType(method);
+                        final Class<?> firstReturnEleType = getFirstReturnEleType(method, daoTypeBindings);
 
-                        if (!(Strings.isNotEmpty(mappedByKey) || N.notEmpty(mergedByIds) || Dataset.class.isAssignableFrom(returnType)
-                                || entityClass.isAssignableFrom(returnType)
+                        if (!(Strings.isNotEmpty(mappedByKey) || N.notEmpty(mergedByIds) || Dataset.class.isAssignableFrom(effectiveReturnType)
+                                || entityClass.isAssignableFrom(effectiveReturnType)
                                 || (firstReturnEleType != null && firstReturnEleType.isAssignableFrom(entityClass)))) {
                             throw new IllegalArgumentException("The return type of method(" + fullClassMethodName
                                     + ") annotated by @PrefixFieldMapping must be: Optional/List/Collection/Stream with a concrete (non-wildcard) element type that is "
                                     + ClassUtil.getSimpleClassName(entityClass) + " or a supertype, Dataset, or " + ClassUtil.getSimpleClassName(entityClass)
-                                    + ". It can't be: " + method.getGenericReturnType());
+                                    + ". It can't be: " + resolveBoundTypeDeeply(method.getGenericReturnType(), daoTypeBindings));
                         }
 
                         // A Dataset is only built through the entity class (where the prefix mapping applies) when
                         // fetchColumnByEntityClass is enabled; otherwise the annotation would be silently ignored.
-                        if (Dataset.class.isAssignableFrom(returnType) && !fetchColumnByEntityClass) {
+                        if (Dataset.class.isAssignableFrom(effectiveReturnType) && !fetchColumnByEntityClass) {
                             throw new IllegalArgumentException("@PrefixFieldMapping on the Dataset-returning method (" + fullClassMethodName
                                     + ") requires fetchColumnByEntityClass=true (see @FetchColumnByEntityClass/DaoConfig)");
                         }
+
+                        // The class the rows are mapped into (see createQueryFunctionByMethod): a @MappedByKey/@MergedById method
+                        // merges, and a Dataset method reads, through the DAO's entity class; any other method maps each row into
+                        // the declared type, the return type itself or its element type. Only the merge applies the entries at
+                        // nested levels: a Dataset method maps the leading segment of a label onto a property of the entity class
+                        // (see JdbcUtil.checkPrefix). WHY: a nested-level entry ("c=city" for the label "a.c.code") was accepted on
+                        // a Dataset method and then ignored, the column being read untyped.
+                        final boolean mergesThroughEntityClass = Strings.isNotEmpty(mappedByKey) || N.notEmpty(mergedByIds);
+                        final boolean mapsThroughEntityClass = mergesThroughEntityClass || Dataset.class.isAssignableFrom(effectiveReturnType);
+
+                        checkPrefixFieldNames(prefixFieldMap,
+                                mapsThroughEntityClass ? entityClass
+                                        : (entityClass.isAssignableFrom(effectiveReturnType) ? effectiveReturnType : firstReturnEleType),
+                                mergesThroughEntityClass, fullClassMethodName);
                     }
 
                     final Jdbc.BiParametersSetter<AbstractQuery, Object[]> parametersSetter = createParametersSetter(queryInfo, fullClassMethodName, method,
                             paramTypes, paramLen, fragmentParamLen, stmtParamIndexes, bindListParamFlags, stmtParamLen);
+                    // The single named parameter such a batch binds its elements to is only known once the fragments are expanded:
+                    // expanded (and checked) before the batch's transaction scope begins, see expandSingleBatchParameterSql,
+                    // which resolves the name each call binds by.
+                    // Without fragment parameters the static SQL is checked at DAO creation (see createSingleBatchParameterSetter).
+                    final boolean expandsSingleBatchParameterSql = isBatch && isSingleParameter && queryInfo.isNamedQuery && !queryInfo.isProcedure
+                            && queryInfo.fragmentsContainNamedParameters && fragmentParamLen > 0;
+                    // null when expandsSingleBatchParameterSql.
+                    final Jdbc.BiParametersSetter<AbstractQuery, Object> staticSingleBatchParameterSetter = isBatch && isSingleParameter
+                            ? createSingleBatchParameterSetter(queryInfo, fragmentParamLen > 0, fullClassMethodName)
+                            : null;
 
                     // Constant per method: computed once here so prepareQuery does not re-derive them reflectively on every invocation.
-                    final boolean isExistsQueryMethod = isExistsQuery(method, queryOperation, fullClassMethodName);
+                    final boolean isExistsQueryMethod = isExistsQuery(method, effectiveReturnType, queryOperation, fullClassMethodName);
                     final boolean isSingleReturnTypeMethod = isSingleReturnType(queryReturnType);
-                    final boolean isListQueryMethod = isListQuery(method, queryReturnType, queryOperation, fullClassMethodName);
+                    final boolean isListQueryMethod = isListQuery(method, daoTypeBindings, queryReturnType, queryOperation, fullClassMethodName);
+                    // The unique query's fetch size of 2 (the first default prepareQuery applies to a SELECT, after an explicit
+                    // @Query(fetchSize) and @MergedById's large-result setting), which 4.10.0 set only for an explicit
+                    // QueryOperation.findOnlyOne/queryForUnique, also applies to a QueryOperation.DEFAULT method by its name prefix.
+                    // WHY the multi-row return types are excluded: that prefix check reads only the name, but a Stream or Dataset
+                    // method is dispatched as a multi-row query whatever its name, so one named e.g. "findOnlyOneOrMoreByStatus"
+                    // keeps its streaming or large-result fetch size instead of getting 2. A Collection return with a single-query
+                    // prefix stays: it maps the one row to a collection (see isListQuery and singleQueryPrefix).
+                    final boolean isUniqueSingleQueryMethod = (isFindOnlyOne(method, queryOperation) || isQueryForUnique(method, queryOperation))
+                            && !(isListQueryMethod || BaseStream.class.isAssignableFrom(queryReturnType) || Dataset.class.isAssignableFrom(queryReturnType));
 
                     if (isQuery) {
                         final Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException> queryFunc = createQueryFunctionByMethod(entityClass, method,
-                                mappedByKey, mergedByIds, prefixFieldMap, fetchColumnByEntityClass, hasRowMapperOrResultExtractor, hasRowFilter, queryOperation,
-                                isProcedure, fullClassMethodName);
+                                daoTypeBindings, mappedByKey, mergedByIds, prefixFieldMap, fetchColumnByEntityClass, hasRowMapperOrResultExtractor,
+                                hasRowFilter, queryOperation, isProcedure, fullClassMethodName);
 
                         call = (proxy, args) -> {
                             final AbstractQuery preparedQuery = prepareQuery(proxy, queryInfo, mergedByIdAnno, queryReturnType, args, fragmentParamIndexes,
                                     fragmentAnnos, fragmentMappers, returnGeneratedKeys, generatedKeyColumnNames, outParameterList, parametersSetter,
-                                    isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod);
+                                    isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod, isUniqueSingleQueryMethod);
 
                             try {
                                 return queryFunc.apply(preparedQuery, args);
@@ -9237,9 +11166,9 @@ final class DaoImpl {
                             }
                         };
                     } else if (queryInfo.isInsert) {
-                        if (isNoId && !returnType.isAssignableFrom(void.class)) {
+                        if (isNoId && !effectiveReturnType.isAssignableFrom(void.class)) {
                             throw new UnsupportedOperationException("The return type of insert operations(" + fullClassMethodName
-                                    + ") for no id entities only can be: void. It can't be: " + returnType);
+                                    + ") for no id entities only can be: void. It can't be: " + effectiveReturnType);
                         }
 
                         // A non-CRUD DAO declares no ID type, but the ids it returns still have one: the id property's type, or
@@ -9252,23 +11181,24 @@ final class DaoImpl {
                                 : (idClass != null || isNoId ? idClass : (isOneId ? idPropInfo.clazz : EntityId.class));
 
                         if (!isBatch) {
-                            final boolean isOptionalIdReturn = u.Optional.class.equals(returnType);
-                            final Class<?> declaredIdReturnType = isOptionalIdReturn ? getFirstReturnEleType(method) : returnType;
+                            final boolean isOptionalIdReturn = u.Optional.class.equals(effectiveReturnType);
+                            final Class<?> declaredIdReturnType = isOptionalIdReturn ? getFirstReturnEleType(method, daoTypeBindings) : effectiveReturnType;
 
-                            if (mayInsertEntity && !(returnType.equals(void.class) || (declaredIdReturnType != null
+                            if (mayInsertEntity && !(effectiveReturnType.equals(void.class) || (declaredIdReturnType != null
                                     && (returnedIdClass == null || ClassUtil.wrap(declaredIdReturnType).isAssignableFrom(ClassUtil.wrap(returnedIdClass)))))) {
                                 throw new UnsupportedOperationException("The return type of insert operations(" + fullClassMethodName
                                         + ") only can be: void, the 'ID' type (or a supertype), or Optional<ID>. It can't be: "
-                                        + method.getGenericReturnType());
+                                        + resolveBoundTypeDeeply(method.getGenericReturnType(), daoTypeBindings));
                             }
 
                             // Entity arguments keep their ID contract; other arguments return the declared key type.
-                            final TriFunction<Optional<Object>, Object, Boolean, ?> insertResultConverter = void.class.equals(returnType)
+                            final TriFunction<Optional<Object>, Object, Boolean, ?> insertResultConverter = void.class.equals(effectiveReturnType)
                                     ? (ret, entity, isEntity) -> null
                                     : (isOptionalIdReturn
                                             ? (ret, entity, isEntity) -> isEntity ? ret : ret.map(key -> convertGeneratedKey(key, declaredIdReturnType))
                                             : (ret, entity, isEntity) -> isEntity ? ret.orElseGet(() -> idGetter.apply(entity)) //NOSONAR
-                                                    : ret.map(key -> convertGeneratedKey(key, declaredIdReturnType)).orElse(N.defaultValueOf(returnType)));
+                                                    : ret.map(key -> convertGeneratedKey(key, declaredIdReturnType))
+                                                            .orElse(N.defaultValueOf(effectiveReturnType)));
 
                             call = (proxy, args) -> {
                                 // Only the DAO entity carries the id property a generated key is written to (and read from);
@@ -9279,9 +11209,9 @@ final class DaoImpl {
                                 if (!returnGeneratedKeys) {
                                     // No generated key was requested, so none can be read back: calling getGeneratedKeys() anyway
                                     // fails on drivers that require keys to be requested up front (e.g. MySQL Connector/J).
-                                    prepareQuery(proxy, queryInfo, mergedByIdAnno, returnType, args, fragmentParamIndexes, fragmentAnnos, fragmentMappers,
-                                            returnGeneratedKeys, generatedKeyColumnNames, outParameterList, parametersSetter, isExistsQueryMethod,
-                                            isSingleReturnTypeMethod, isListQueryMethod).update();
+                                    prepareQuery(proxy, queryInfo, mergedByIdAnno, effectiveReturnType, args, fragmentParamIndexes, fragmentAnnos,
+                                            fragmentMappers, returnGeneratedKeys, generatedKeyColumnNames, outParameterList, parametersSetter,
+                                            isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod).update();
 
                                     return insertResultConverter.apply(Optional.empty(), entity, isEntity);
                                 }
@@ -9290,7 +11220,7 @@ final class DaoImpl {
                                 // The argument's class does not identify the INSERT destination. Entity arguments used
                                 // as audit/copy parameters must neither use the entity extractor nor receive the other ID.
                                 final CustomInsertKeys generatedKeys = new CustomInsertKeys(entityKeyExtractor, isDefaultIdTester, declaredIdReturnType,
-                                        returnType == void.class);
+                                        effectiveReturnType == void.class);
                                 final Jdbc.BiRowMapper<Object> keyExtractor = generatedKeys;
                                 final Predicate<Object> defaultKeyTester = generatedKeys::isDefault;
 
@@ -9299,7 +11229,7 @@ final class DaoImpl {
                                         ? new EnclosingIdSnapshot(workDataSourceOf.apply(proxy), List.of(entity), idPropNameList, entityInfo)
                                         : null;
 
-                                final Optional<Object> id = prepareQuery(proxy, queryInfo, mergedByIdAnno, returnType, args, fragmentParamIndexes,
+                                final Optional<Object> id = prepareQuery(proxy, queryInfo, mergedByIdAnno, effectiveReturnType, args, fragmentParamIndexes,
                                         fragmentAnnos, fragmentMappers, returnGeneratedKeys, generatedKeyColumnNames, outParameterList, parametersSetter,
                                         isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod, generatedKeys).insert(keyExtractor, defaultKeyTester);
 
@@ -9315,14 +11245,16 @@ final class DaoImpl {
                                 return insertResultConverter.apply(id, entity, isEntity && generatedKeys.entityTable);
                             };
                         } else {
-                            final boolean canReturnArrayList = List.class.isAssignableFrom(returnType) && returnType.isAssignableFrom(ArrayList.class);
-                            final Class<?> declaredBatchIdType = canReturnArrayList ? getFirstReturnEleType(method) : null;
+                            final boolean canReturnArrayList = List.class.isAssignableFrom(effectiveReturnType)
+                                    && effectiveReturnType.isAssignableFrom(ArrayList.class);
+                            final Class<?> declaredBatchIdType = canReturnArrayList ? getFirstReturnEleType(method, daoTypeBindings) : null;
 
                             // A batch INSERT that cannot insert the DAO entity still needs a List return type: its keys come back as a List.
-                            if (!(returnType.equals(void.class) || (canReturnArrayList && (!mayInsertEntity || (declaredBatchIdType != null
+                            if (!(effectiveReturnType.equals(void.class) || (canReturnArrayList && (!mayInsertEntity || (declaredBatchIdType != null
                                     && (returnedIdClass == null || ClassUtil.wrap(declaredBatchIdType).isAssignableFrom(ClassUtil.wrap(returnedIdClass)))))))) {
-                                throw new UnsupportedOperationException("The return type of batch insert operations(" + fullClassMethodName
-                                        + ") only can be: void/List<ID>. It can't be: " + method.getGenericReturnType());
+                                throw new UnsupportedOperationException(
+                                        "The return type of batch insert operations(" + fullClassMethodName + ") only can be: void/List<ID>. It can't be: "
+                                                + resolveBoundTypeDeeply(method.getGenericReturnType(), daoTypeBindings));
                             }
 
                             call = (proxy, args) -> {
@@ -9339,6 +11271,15 @@ final class DaoImpl {
 
                                 N.checkArgPositive(batchSize, cs.batchSize);
 
+                                // Checked before the transaction scope begins, also for a null or empty batch (see expandSingleBatchParameterSql).
+                                final ExpandedSql expandedSql = expandsSingleBatchParameterSql
+                                        ? expandSingleBatchParameterSql(queryInfo, args, fragmentParamIndexes, fragmentAnnos, fragmentMappers,
+                                                fullClassMethodName)
+                                        : null;
+                                final Jdbc.BiParametersSetter<AbstractQuery, Object> singleBatchParameterSetter = expandedSql == null
+                                        ? staticSingleBatchParameterSetter
+                                        : bindSingleBatchParameter(expandedSql.singleBatchParamName());
+
                                 // Only DAO entities carry the id property generated keys are written to (see the non-batch branch). Whether
                                 // the batch holds DAO entities is decided by the declared element type or, failing that, by its first
                                 // non-null row: decided by the first row, a leading null row disguised an entity batch as a non-entity
@@ -9353,7 +11294,7 @@ final class DaoImpl {
                                 final Jdbc.BiRowMapper<Object> entityKeyExtractor = returnGeneratedKeys ? getIdExtractor(idExtractorHolder, idExtractor, proxy)
                                         : null;
                                 final CustomInsertKeys generatedKeys = returnGeneratedKeys
-                                        ? new CustomInsertKeys(entityKeyExtractor, isDefaultIdTester, declaredBatchIdType, returnType == void.class)
+                                        ? new CustomInsertKeys(entityKeyExtractor, isDefaultIdTester, declaredBatchIdType, effectiveReturnType == void.class)
                                         : null;
                                 final Jdbc.BiRowMapper<Object> keyExtractor = generatedKeys == null ? entityKeyExtractor : generatedKeys;
                                 final Predicate<Object> defaultKeyTester = generatedKeys == null ? isDefaultIdTester : generatedKeys::isDefault;
@@ -9383,15 +11324,15 @@ final class DaoImpl {
                                     AbstractQuery preparedQuery = null;
 
                                     if (isSingleParameter) {
-                                        preparedQuery = prepareQuery(proxy, queryInfo, mergedByIdAnno, returnType, args, fragmentParamIndexes, fragmentAnnos,
-                                                fragmentMappers, returnGeneratedKeys, generatedKeyColumnNames, outParameterList, parametersSetter,
-                                                isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod, generatedKeys)
-                                                        .addBatchParameters(batchParameters, ColumnOne.SET_OBJECT);
+                                        preparedQuery = prepareQuery(proxy, queryInfo, mergedByIdAnno, effectiveReturnType, args, fragmentParamIndexes,
+                                                fragmentAnnos, fragmentMappers, returnGeneratedKeys, generatedKeyColumnNames, outParameterList,
+                                                parametersSetter, isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod, false, generatedKeys,
+                                                expandedSql).addBatchParameters(batchParameters, singleBatchParameterSetter);
                                     } else {
-                                        preparedQuery = prepareQuery(proxy, queryInfo, mergedByIdAnno, returnType, args, fragmentParamIndexes, fragmentAnnos,
-                                                fragmentMappers, returnGeneratedKeys, generatedKeyColumnNames, outParameterList, parametersSetter,
-                                                isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod, generatedKeys)
-                                                        .addBatchParameters(batchParameters);
+                                        preparedQuery = prepareQuery(proxy, queryInfo, mergedByIdAnno, effectiveReturnType, args, fragmentParamIndexes,
+                                                fragmentAnnos, fragmentMappers, returnGeneratedKeys, generatedKeyColumnNames, outParameterList,
+                                                parametersSetter, isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod, false, generatedKeys,
+                                                expandedSql).addBatchParameters(batchParameters);
                                     }
 
                                     ids = executeCustomBatchInsert(preparedQuery, returnGeneratedKeys, keyExtractor, defaultKeyTester);
@@ -9403,16 +11344,17 @@ final class DaoImpl {
                                     Throwable failure = null;
 
                                     try {
-                                        try (AbstractQuery preparedQuery = prepareQuery(proxy, queryInfo, mergedByIdAnno, returnType, args,
+                                        try (AbstractQuery preparedQuery = prepareQuery(proxy, queryInfo, mergedByIdAnno, effectiveReturnType, args,
                                                 fragmentParamIndexes, fragmentAnnos, fragmentMappers, returnGeneratedKeys, generatedKeyColumnNames,
-                                                outParameterList, parametersSetter, isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod,
-                                                generatedKeys).closeAfterExecution(false)) {
+                                                outParameterList, parametersSetter, isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod, false,
+                                                generatedKeys, expandedSql).closeAfterExecution(false)) {
 
                                             if (isSingleParameter) {
                                                 ids = Seq.of(batchParameters)
                                                         .split(batchSize)
-                                                        .flatmap(bp -> executeCustomBatchInsert(preparedQuery.addBatchParameters(bp, ColumnOne.SET_OBJECT),
-                                                                returnGeneratedKeys, keyExtractor, defaultKeyTester))
+                                                        .flatmap(
+                                                                bp -> executeCustomBatchInsert(preparedQuery.addBatchParameters(bp, singleBatchParameterSetter),
+                                                                        returnGeneratedKeys, keyExtractor, defaultKeyTester))
                                                         .toList();
                                             } else {
                                                 ids = Seq.of((Collection<List<?>>) (Collection) batchParameters)
@@ -9484,31 +11426,31 @@ final class DaoImpl {
                                     throw failureAfterCommit;
                                 }
 
-                                if (void.class.equals(returnType)) {
+                                if (void.class.equals(effectiveReturnType)) {
                                     return null;
                                 }
 
-                                return returnType.isInstance(ids) ? ids : new ArrayList<>(ids);
+                                return effectiveReturnType.isInstance(ids) ? ids : new ArrayList<>(ids);
                             };
                         }
                     } else if (isUpdate) {
                         if (!isUpdateReturnType) {
                             throw new UnsupportedOperationException("The return type of update/delete operations(" + fullClassMethodName
-                                    + ") only can be: int/Integer/long/Long/boolean/Boolean/void. It can't be: " + returnType);
+                                    + ") only can be: int/Integer/long/Long/boolean/Boolean/void. It can't be: " + effectiveReturnType);
                         }
 
-                        final LongFunction<?> updateResultConverter = void.class.equals(returnType) ? updatedRecordCount -> null
-                                : (Boolean.class.equals(ClassUtil.wrap(returnType)) ? updatedRecordCount -> updatedRecordCount > 0
-                                        : (Integer.class.equals(ClassUtil.wrap(returnType)) ? Numbers::toIntExact : LongFunction.identity()));
+                        final LongFunction<?> updateResultConverter = void.class.equals(effectiveReturnType) ? updatedRecordCount -> null
+                                : (Boolean.class.equals(ClassUtil.wrap(effectiveReturnType)) ? updatedRecordCount -> updatedRecordCount > 0
+                                        : (Integer.class.equals(ClassUtil.wrap(effectiveReturnType)) ? Numbers::toIntExact : LongFunction.identity()));
 
-                        final boolean isLargeUpdate = queryOperation == QueryOperation.largeUpdate
-                                || (queryOperation == QueryOperation.DEFAULT && (returnType.equals(long.class) || returnType.equals(Long.class)));
+                        final boolean isLargeUpdate = queryOperation == QueryOperation.largeUpdate || (queryOperation == QueryOperation.DEFAULT
+                                && (effectiveReturnType.equals(long.class) || effectiveReturnType.equals(Long.class)));
 
                         if (!isBatch) {
                             call = (proxy, args) -> {
-                                final AbstractQuery preparedQuery = prepareQuery(proxy, queryInfo, mergedByIdAnno, returnType, args, fragmentParamIndexes,
-                                        fragmentAnnos, fragmentMappers, returnGeneratedKeys, generatedKeyColumnNames, outParameterList, parametersSetter,
-                                        isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod);
+                                final AbstractQuery preparedQuery = prepareQuery(proxy, queryInfo, mergedByIdAnno, effectiveReturnType, args,
+                                        fragmentParamIndexes, fragmentAnnos, fragmentMappers, returnGeneratedKeys, generatedKeyColumnNames, outParameterList,
+                                        parametersSetter, isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod);
 
                                 final long updatedRecordCount = isLargeUpdate ? preparedQuery.largeUpdate() : preparedQuery.update();
 
@@ -9530,6 +11472,15 @@ final class DaoImpl {
 
                                 N.checkArgPositive(batchSize, cs.batchSize);
 
+                                // Checked before the transaction scope begins, also for a null or empty batch (see expandSingleBatchParameterSql).
+                                final ExpandedSql expandedSql = expandsSingleBatchParameterSql
+                                        ? expandSingleBatchParameterSql(queryInfo, args, fragmentParamIndexes, fragmentAnnos, fragmentMappers,
+                                                fullClassMethodName)
+                                        : null;
+                                final Jdbc.BiParametersSetter<AbstractQuery, Object> singleBatchParameterSetter = expandedSql == null
+                                        ? staticSingleBatchParameterSetter
+                                        : bindSingleBatchParameter(expandedSql.singleBatchParamName());
+
                                 long updatedRecordCount = 0;
 
                                 if (N.isEmpty(batchParameters)) {
@@ -9538,14 +11489,15 @@ final class DaoImpl {
                                     AbstractQuery preparedQuery = null;
 
                                     if (isSingleParameter) {
-                                        preparedQuery = prepareQuery(proxy, queryInfo, mergedByIdAnno, returnType, args, fragmentParamIndexes, fragmentAnnos,
-                                                fragmentMappers, returnGeneratedKeys, generatedKeyColumnNames, outParameterList, parametersSetter,
-                                                isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod).addBatchParameters(batchParameters,
-                                                        ColumnOne.SET_OBJECT);
+                                        preparedQuery = prepareQuery(proxy, queryInfo, mergedByIdAnno, effectiveReturnType, args, fragmentParamIndexes,
+                                                fragmentAnnos, fragmentMappers, returnGeneratedKeys, generatedKeyColumnNames, outParameterList,
+                                                parametersSetter, isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod, false, null, expandedSql)
+                                                        .addBatchParameters(batchParameters, singleBatchParameterSetter);
                                     } else {
-                                        preparedQuery = prepareQuery(proxy, queryInfo, mergedByIdAnno, returnType, args, fragmentParamIndexes, fragmentAnnos,
-                                                fragmentMappers, returnGeneratedKeys, generatedKeyColumnNames, outParameterList, parametersSetter,
-                                                isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod).addBatchParameters(batchParameters);
+                                        preparedQuery = prepareQuery(proxy, queryInfo, mergedByIdAnno, effectiveReturnType, args, fragmentParamIndexes,
+                                                fragmentAnnos, fragmentMappers, returnGeneratedKeys, generatedKeyColumnNames, outParameterList,
+                                                parametersSetter, isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod, false, null, expandedSql)
+                                                        .addBatchParameters(batchParameters);
                                     }
 
                                     if (isLargeUpdate) {
@@ -9561,17 +11513,19 @@ final class DaoImpl {
                                     Throwable failure = null;
 
                                     try {
-                                        try (AbstractQuery preparedQuery = prepareQuery(proxy, queryInfo, mergedByIdAnno, returnType, args,
+                                        try (AbstractQuery preparedQuery = prepareQuery(proxy, queryInfo, mergedByIdAnno, effectiveReturnType, args,
                                                 fragmentParamIndexes, fragmentAnnos, fragmentMappers, returnGeneratedKeys, generatedKeyColumnNames,
-                                                outParameterList, parametersSetter, isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod)
-                                                        .closeAfterExecution(false)) {
+                                                outParameterList, parametersSetter, isExistsQueryMethod, isSingleReturnTypeMethod, isListQueryMethod, false,
+                                                null, expandedSql).closeAfterExecution(false)) {
 
                                             if (isSingleParameter) {
                                                 updatedRecordCount = Seq.of(batchParameters)
                                                         .split(batchSize) //
                                                         .sumLong(bp -> isLargeUpdate
-                                                                ? sumUpdateCounts(preparedQuery.addBatchParameters(bp, ColumnOne.SET_OBJECT).largeBatchUpdate())
-                                                                : sumUpdateCounts(preparedQuery.addBatchParameters(bp, ColumnOne.SET_OBJECT).batchUpdate()));
+                                                                ? sumUpdateCounts(
+                                                                        preparedQuery.addBatchParameters(bp, singleBatchParameterSetter).largeBatchUpdate())
+                                                                : sumUpdateCounts(
+                                                                        preparedQuery.addBatchParameters(bp, singleBatchParameterSetter).batchUpdate()));
                                             } else {
                                                 updatedRecordCount = Seq.of((Collection<List<?>>) (Collection) batchParameters)
                                                         .split(batchSize) //
@@ -9596,7 +11550,7 @@ final class DaoImpl {
                         }
                     } else {
                         throw new UnsupportedOperationException("Unsupported combination of SQL kind, QueryOperation (" + queryOperation + ") and return type ("
-                                + returnType + ") in method: " + fullClassMethodName);
+                                + effectiveReturnType + ") in method: " + fullClassMethodName);
                     }
                 }
 
@@ -9632,8 +11586,8 @@ final class DaoImpl {
 
                 if (transactionalAnno != null && transactionalAnno.propagation() != Propagation.SUPPORTS
                         && transactionalAnno.propagation() != Propagation.MANDATORY
-                        && (BaseStream.class.isAssignableFrom(returnType) || java.util.stream.BaseStream.class.isAssignableFrom(returnType)
-                                || Seq.class.isAssignableFrom(returnType) || Iterator.class.isAssignableFrom(returnType))) {
+                        && (BaseStream.class.isAssignableFrom(effectiveReturnType) || java.util.stream.BaseStream.class.isAssignableFrom(effectiveReturnType)
+                                || Seq.class.isAssignableFrom(effectiveReturnType) || Iterator.class.isAssignableFrom(effectiveReturnType))) {
                     // REQUIRED/REQUIRES_NEW can complete an invocation-owned transaction before consumption.
                     // NOT_SUPPORTED/NEVER enforce a non-transactional context only for the invocation, but lazy query
                     // setup can occur later after an outer transaction is restored or a new one starts. SUPPORTS and
@@ -9650,19 +11604,13 @@ final class DaoImpl {
                 //                       + fullClassMethodName);
                 //    }
 
-                final SqlLogEnabled daoClassSqlLogAnno = Stream.of(allInterfaces)
-                        .flatMapArray(Class::getAnnotations)
-                        .select(SqlLogEnabled.class)
-                        .filter(it -> Stream.of(it.filter()).anyMatch(filterByMethodName))
+                final SqlLogEnabled daoClassSqlLogAnno = Stream.of(daoClassSqlLogAnnos)
+                        .filter(tp -> tp._2.test(methodName))
+                        .map(tp -> tp._1)
                         .first()
                         .orElseNull();
 
-                final PerfLog daoClassPerfLogAnno = Stream.of(allInterfaces)
-                        .flatMapArray(Class::getAnnotations)
-                        .select(PerfLog.class)
-                        .filter(it -> Stream.of(it.filter()).anyMatch(filterByMethodName))
-                        .first()
-                        .orElseNull();
+                final PerfLog daoClassPerfLogAnno = Stream.of(daoClassPerfLogAnnos).filter(tp -> tp._2.test(methodName)).map(tp -> tp._1).first().orElseNull();
 
                 final SqlLogEnabled sqlLogAnno = Stream.of(method.getAnnotations()).select(SqlLogEnabled.class).last().orElse(daoClassSqlLogAnno);
                 final PerfLog perfLogAnno = Stream.of(method.getAnnotations()).select(PerfLog.class).last().orElse(daoClassPerfLogAnno);
@@ -9679,37 +11627,19 @@ final class DaoImpl {
                 if (transactionalAnno == null || transactionalAnno.propagation() == Propagation.SUPPORTS) {
                     if (hasSqlLogAnno || hasPerfLogAnno) {
                         call = (proxy, args) -> {
-                            final SqlLogConfig sqlLogConfig = JdbcUtil.sqlLogConfig();
-                            final boolean prevSqlLogEnabled = sqlLogConfig.isEnabled;
-                            final int prevMaxSqlLogLength = sqlLogConfig.maxSqlLogLength;
-                            final SqlLogConfig sqlPerfLogConfig = JdbcUtil.sqlPerfLogConfig();
-                            final long prevMinExecutionTimeForSqlPerfLog = sqlPerfLogConfig.sqlPerfLogThresholdMillis;
-                            final int prevMaxPerfSqlLogLength = sqlPerfLogConfig.maxSqlLogLength;
-
-                            if (hasSqlLogAnno) {
-                                JdbcUtil.setSqlLogEnabled(sqlLogAnno.value(), sqlLogAnno.maxSqlLogLength());
-                            }
-
-                            if (hasPerfLogAnno) {
-                                JdbcUtil.setSqlPerfLogThresholdMillis(perfLogAnno.sqlPerfLogThresholdMillis(), perfLogAnno.maxSqlLogLength());
-                            }
-
+                            final ThreadSqlLogSettings logSettings = new ThreadSqlLogSettings(sqlLogAnno, perfLogAnno);
                             final long startTimeNanos = hasPerfLogAnno ? System.nanoTime() : -1;
+                            Throwable failure = null;
 
                             try {
+                                logSettings.apply();
+
                                 return tmp.apply(proxy, args);
+                            } catch (final Throwable e) { //NOSONAR
+                                failure = e;
+                                throw e;
                             } finally {
-                                if (hasPerfLogAnno) {
-                                    logDaoMethodPerf(daoLogger, simpleClassMethodName, perfLogAnno, startTimeNanos);
-                                }
-
-                                if (hasPerfLogAnno) {
-                                    JdbcUtil.setSqlPerfLogThresholdMillis(prevMinExecutionTimeForSqlPerfLog, prevMaxPerfSqlLogLength);
-                                }
-
-                                if (hasSqlLogAnno) {
-                                    JdbcUtil.setSqlLogEnabled(prevSqlLogEnabled, prevMaxSqlLogLength);
-                                }
+                                logSettings.finish(daoLogger, simpleClassMethodName, startTimeNanos, failure);
                             }
                         };
                     } else {
@@ -9725,21 +11655,7 @@ final class DaoImpl {
                                         + transactionalAnno.propagation() + ") must be called in a transaction.");
                             }
 
-                            final SqlLogConfig sqlLogConfig = JdbcUtil.sqlLogConfig();
-                            final boolean prevSqlLogEnabled = sqlLogConfig.isEnabled;
-                            final int prevMaxSqlLogLength = sqlLogConfig.maxSqlLogLength;
-                            final SqlLogConfig sqlPerfLogConfig = JdbcUtil.sqlPerfLogConfig();
-                            final long prevMinExecutionTimeForSqlPerfLog = sqlPerfLogConfig.sqlPerfLogThresholdMillis;
-                            final int prevMaxPerfSqlLogLength = sqlPerfLogConfig.maxSqlLogLength;
-
-                            if (hasSqlLogAnno) {
-                                JdbcUtil.setSqlLogEnabled(sqlLogAnno.value(), sqlLogAnno.maxSqlLogLength());
-                            }
-
-                            if (hasPerfLogAnno) {
-                                JdbcUtil.setSqlPerfLogThresholdMillis(perfLogAnno.sqlPerfLogThresholdMillis(), perfLogAnno.maxSqlLogLength());
-                            }
-
+                            final ThreadSqlLogSettings logSettings = new ThreadSqlLogSettings(sqlLogAnno, perfLogAnno);
                             final long startTimeNanos = hasPerfLogAnno ? System.nanoTime() : -1;
 
                             SqlTransaction tran = null;
@@ -9747,6 +11663,8 @@ final class DaoImpl {
                             Throwable failure = null;
 
                             try {
+                                logSettings.apply();
+
                                 // Participates in a Spring-managed transaction that owns the data source (see JdbcUtil.beginTransaction).
                                 tran = JdbcUtil.beginTransaction(dataSource, transactionalAnno.isolationLevel());
 
@@ -9757,19 +11675,18 @@ final class DaoImpl {
                                 failure = e;
                                 throw e;
                             } finally {
+                                // The failure propagating after the transaction cleanup: the method's, or the cleanup's own.
+                                Throwable propagatingFailure = failure;
+
                                 try {
                                     if (tran != null) {
                                         JdbcUtil.rollbackAfterTransactionCommand(tran, failure);
                                     }
+                                } catch (final Throwable e) { //NOSONAR
+                                    propagatingFailure = e;
+                                    throw e;
                                 } finally {
-                                    if (hasPerfLogAnno) {
-                                        logDaoMethodPerf(daoLogger, simpleClassMethodName, perfLogAnno, startTimeNanos);
-                                        JdbcUtil.setSqlPerfLogThresholdMillis(prevMinExecutionTimeForSqlPerfLog, prevMaxPerfSqlLogLength);
-                                    }
-
-                                    if (hasSqlLogAnno) {
-                                        JdbcUtil.setSqlLogEnabled(prevSqlLogEnabled, prevMaxSqlLogLength);
-                                    }
+                                    logSettings.finish(daoLogger, simpleClassMethodName, startTimeNanos, propagatingFailure);
                                 }
                             }
 
@@ -9809,21 +11726,7 @@ final class DaoImpl {
 
                         return JdbcUtil.callOutsideTransaction(dataSource, () -> {
                             if (hasSqlLogAnno || hasPerfLogAnno) {
-                                final SqlLogConfig sqlLogConfig = JdbcUtil.sqlLogConfig();
-                                final boolean prevSqlLogEnabled = sqlLogConfig.isEnabled;
-                                final int prevMaxSqlLogLength = sqlLogConfig.maxSqlLogLength;
-                                final SqlLogConfig sqlPerfLogConfig = JdbcUtil.sqlPerfLogConfig();
-                                final long prevMinExecutionTimeForSqlPerfLog = sqlPerfLogConfig.sqlPerfLogThresholdMillis;
-                                final int prevMaxPerfSqlLogLength = sqlPerfLogConfig.maxSqlLogLength;
-
-                                if (hasSqlLogAnno) {
-                                    JdbcUtil.setSqlLogEnabled(sqlLogAnno.value(), sqlLogAnno.maxSqlLogLength());
-                                }
-
-                                if (hasPerfLogAnno) {
-                                    JdbcUtil.setSqlPerfLogThresholdMillis(perfLogAnno.sqlPerfLogThresholdMillis(), perfLogAnno.maxSqlLogLength());
-                                }
-
+                                final ThreadSqlLogSettings logSettings = new ThreadSqlLogSettings(sqlLogAnno, perfLogAnno);
                                 final long startTimeNanos = hasPerfLogAnno ? System.nanoTime() : -1;
 
                                 SqlTransaction tran = null;
@@ -9831,7 +11734,9 @@ final class DaoImpl {
                                 Throwable failure = null;
 
                                 try {
-                                    tran = JdbcUtil.beginTransaction(proxy.dataSource(), transactionalAnno.isolationLevel());
+                                    logSettings.apply();
+
+                                    tran = JdbcUtil.beginTransaction(dataSource, transactionalAnno.isolationLevel());
                                     result = tmp.apply(proxy, args);
 
                                     tran.commit();
@@ -9839,25 +11744,24 @@ final class DaoImpl {
                                     failure = e;
                                     throw e;
                                 } finally {
+                                    // The failure propagating after the transaction cleanup: the method's, or the cleanup's own.
+                                    Throwable propagatingFailure = failure;
+
                                     try {
                                         if (tran != null) {
                                             JdbcUtil.rollbackAfterTransactionCommand(tran, failure);
                                         }
+                                    } catch (final Throwable e) { //NOSONAR
+                                        propagatingFailure = e;
+                                        throw e;
                                     } finally {
-                                        if (hasPerfLogAnno) {
-                                            logDaoMethodPerf(daoLogger, simpleClassMethodName, perfLogAnno, startTimeNanos);
-                                            JdbcUtil.setSqlPerfLogThresholdMillis(prevMinExecutionTimeForSqlPerfLog, prevMaxPerfSqlLogLength);
-                                        }
-
-                                        if (hasSqlLogAnno) {
-                                            JdbcUtil.setSqlLogEnabled(prevSqlLogEnabled, prevMaxSqlLogLength);
-                                        }
+                                        logSettings.finish(daoLogger, simpleClassMethodName, startTimeNanos, propagatingFailure);
                                     }
                                 }
 
                                 return result;
                             } else {
-                                final SqlTransaction tran = JdbcUtil.beginTransaction(proxy.dataSource(), transactionalAnno.isolationLevel());
+                                final SqlTransaction tran = JdbcUtil.beginTransaction(dataSource, transactionalAnno.isolationLevel());
                                 Object result = null;
                                 Throwable failure = null;
 
@@ -9887,37 +11791,19 @@ final class DaoImpl {
 
                         if (hasSqlLogAnno || hasPerfLogAnno) {
                             return JdbcUtil.callOutsideTransaction(dataSource, () -> {
-                                final SqlLogConfig sqlLogConfig = JdbcUtil.sqlLogConfig();
-                                final boolean prevSqlLogEnabled = sqlLogConfig.isEnabled;
-                                final int prevMaxSqlLogLength = sqlLogConfig.maxSqlLogLength;
-                                final SqlLogConfig sqlPerfLogConfig = JdbcUtil.sqlPerfLogConfig();
-                                final long prevMinExecutionTimeForSqlPerfLog = sqlPerfLogConfig.sqlPerfLogThresholdMillis;
-                                final int prevMaxPerfSqlLogLength = sqlPerfLogConfig.maxSqlLogLength;
-
-                                if (hasSqlLogAnno) {
-                                    JdbcUtil.setSqlLogEnabled(sqlLogAnno.value(), sqlLogAnno.maxSqlLogLength());
-                                }
-
-                                if (hasPerfLogAnno) {
-                                    JdbcUtil.setSqlPerfLogThresholdMillis(perfLogAnno.sqlPerfLogThresholdMillis(), perfLogAnno.maxSqlLogLength());
-                                }
-
+                                final ThreadSqlLogSettings logSettings = new ThreadSqlLogSettings(sqlLogAnno, perfLogAnno);
                                 final long startTimeNanos = hasPerfLogAnno ? System.nanoTime() : -1;
+                                Throwable failure = null;
 
                                 try {
+                                    logSettings.apply();
+
                                     return tmp.apply(proxy, args);
+                                } catch (final Throwable e) { //NOSONAR
+                                    failure = e;
+                                    throw e;
                                 } finally {
-                                    if (hasPerfLogAnno) {
-                                        logDaoMethodPerf(daoLogger, simpleClassMethodName, perfLogAnno, startTimeNanos);
-                                    }
-
-                                    if (hasPerfLogAnno) {
-                                        JdbcUtil.setSqlPerfLogThresholdMillis(prevMinExecutionTimeForSqlPerfLog, prevMaxPerfSqlLogLength);
-                                    }
-
-                                    if (hasSqlLogAnno) {
-                                        JdbcUtil.setSqlLogEnabled(prevSqlLogEnabled, prevMaxSqlLogLength);
-                                    }
+                                    logSettings.finish(daoLogger, simpleClassMethodName, startTimeNanos, failure);
                                 }
                             });
                         } else {
@@ -9934,13 +11820,14 @@ final class DaoImpl {
                 // @PerfLog/@SqlLogEnabled), even when that one is disabled: a sub-interface's disabled annotation opts its
                 // matching methods out of a super-interface's.
                 final CacheResult daoClassCacheResultAnno = Strings.containsAnyIgnoreCase(method.getName(), "page", "paginate") ? null
-                        : Stream.of(daoClassCacheResultAnnos).filter(it -> N.anyMatch(it.filter(), filterByMethodName)).first().orElseNull();
+                        : Stream.of(daoClassCacheResultAnnos).filter(tp -> tp._2.test(methodName)).map(tp -> tp._1).first().orElseNull();
                 final CacheResult cacheResultAnno = methodCacheResultAnno != null ? (methodCacheResultAnno.enabled() ? methodCacheResultAnno : null)
                         : (daoClassCacheResultAnno != null && daoClassCacheResultAnno.enabled() ? daoClassCacheResultAnno : null);
 
                 final RefreshCache methodRefreshCacheAnno = Stream.of(method.getAnnotations()).select(RefreshCache.class).last().orElseNull();
                 final RefreshCache daoClassRefreshCacheAnno = Stream.of(daoClassRefreshCacheAnnos)
-                        .filter(it -> N.anyMatch(it.filter(), filterByMethodName))
+                        .filter(tp -> tp._2.test(methodName))
+                        .map(tp -> tp._1)
                         .first()
                         .orElseNull();
                 final RefreshCache refreshResultAnno = methodRefreshCacheAnno != null ? (methodRefreshCacheAnno.enabled() ? methodRefreshCacheAnno : null)
@@ -9952,12 +11839,11 @@ final class DaoImpl {
                 // The thread-local DAO cache otherwise classifies a method only by its name prefix. A custom @Query write
                 // (INSERT/UPDATE/DELETE...) must invalidate it whatever the method is called, and must never be served from
                 // it: an UPDATE named "reset..." left stale query results behind, one named "get..." was not executed again.
-                final QueryInfo customQueryInfo = queryAnno != null && Modifier.isAbstract(method.getModifiers())
-                        ? sqlAnnoMap.get(Query.class).apply(queryAnno, newSqlMapper)
-                        : null;
+                final QueryInfo customQueryInfo = resolvedQueryInfo != null ? resolvedQueryInfo
+                        : (queryAnno != null && Modifier.isAbstract(method.getModifiers()) ? sqlAnnoMap.get(Query.class).apply(queryAnno, newSqlMapper) : null);
                 // A custom @Query is a write exactly when the custom-method dispatch executes it as an update rather than a
                 // query (same classification, e.g. a procedure with op DEFAULT and an int return is a write).
-                final boolean isCustomWriteQuery = customQueryInfo != null && !isExecutedAsQuery(customQueryInfo, returnType);
+                final boolean isCustomWriteQuery = customQueryInfo != null && !isExecutedAsQuery(customQueryInfo, effectiveReturnType);
 
                 final boolean isQueryMethod = JdbcUtil.IS_QUERY_METHOD.test(method) && !isCustomWriteQuery;
                 // An explicit SELECT remains a read even when its method name starts with "execute" or "update".
@@ -9965,7 +11851,7 @@ final class DaoImpl {
                 // Live or single-use results (streams, iterators) and void can't be cached by the local thread cache
                 // either: cloning them for the cache fails (or consumes the stream) and a cached stream can't be re-read.
                 final boolean isLocalThreadCacheableQueryMethod = isQueryMethod
-                        && Stream.of(notCacheableTypes).noneMatch(it -> it.isAssignableFrom(returnType));
+                        && Stream.of(notCacheableTypes).noneMatch(it -> it.isAssignableFrom(effectiveReturnType));
                 final boolean isAnnotatedCacheResult = cacheResultAnno != null && cacheResultAnno.enabled();
                 final boolean isAnnotatedRefreshResult = refreshResultAnno != null && refreshResultAnno.enabled();
 
@@ -9978,9 +11864,9 @@ final class DaoImpl {
                         }
                     }
 
-                    if (isAnnotatedCacheResult && Stream.of(notCacheableTypes).anyMatch(it -> it.isAssignableFrom(returnType))) {
-                        throw new UnsupportedOperationException(
-                                "The return type of method: " + simpleClassMethodName + " is not cacheable: " + method.getReturnType());
+                    if (isAnnotatedCacheResult && Stream.of(notCacheableTypes).anyMatch(it -> it.isAssignableFrom(effectiveReturnType))) {
+                        throw new UnsupportedOperationException("The return type of method: " + simpleClassMethodName + " is not cacheable: "
+                                + resolveBoundTypeDeeply(method.getGenericReturnType(), daoTypeBindings));
                     }
 
                     final CacheSerialization serialization = cacheResultAnno == null ? (kryoParser != null ? CacheSerialization.KRYO : CacheSerialization.JSON)
@@ -10004,7 +11890,8 @@ final class DaoImpl {
                         }
                     }
 
-                    final Predicate<Object> serializationNotRequired = r -> {
+                    final boolean isCacheableReadMethod = isAnnotatedCacheResult || isLocalThreadCacheableQueryMethod;
+                    final Predicate<Object> serializationNotRequired = !isCacheableReadMethod ? null : r -> {
                         final Class<?> cls = r.getClass();
                         // Immutable containers protect their structure, but their elements/values may still be mutable
                         // entities. Copy them on both cache writes and reads so callers cannot modify cached state.
@@ -10015,22 +11902,53 @@ final class DaoImpl {
                     // A JSON round trip through the runtime class alone erases generic type arguments (a cached
                     // List<User> came back as a List of Maps), so resolve the declared element/key/value types.
                     com.landawn.abacus.type.Type<?> tmpDeclaredReturnType = null;
+                    JsonBoundTypes tmpBoundTypes = JsonBoundTypes.NONE;
 
-                    if (serialization == CacheSerialization.JSON && method.getGenericReturnType() instanceof ParameterizedType) {
-                        try {
-                            tmpDeclaredReturnType = com.landawn.abacus.type.Type.of(method.getGenericReturnType());
-                        } catch (final RuntimeException e) {
-                            // Unresolvable type arguments (e.g. type variables): fall back to the runtime class below.
+                    if (isCacheableReadMethod && serialization == CacheSerialization.JSON) {
+                        // WHY deeply: a List<T>/Map<String, T> declared on a generic intermediate interface stayed unresolved (only a
+                        // top-level T was substituted). Type.of does not fail on a type variable: it reads one by its NAME, and a
+                        // name it does not know as an Object-typed position (a type variable named like one of its type aliases,
+                        // such as Date or JSON, is read as that type; unchanged from 4.10.0). So the elements were typed only
+                        // from a uniform runtime class: mixed subclasses of the bound T came back as Maps, which a caller reading
+                        // them as T could not use (ClassCastException).
+                        final Type boundGenericReturnType = resolveBoundTypeDeeply(method.getGenericReturnType(), daoTypeBindings);
+
+                        if (boundGenericReturnType instanceof ParameterizedType) {
+                            try {
+                                // The positions bound this way yield to a uniform runtime subclass (see boundRuntimeTypeOr).
+                                final Set<Class<?>> boundTypeClasses = boundTypeVariableClasses(method.getGenericReturnType(), daoTypeBindings);
+
+                                // A bound abstract bean class cannot type a copy: left to the runtime result, as in 4.10.0 (which
+                                // read elements of different subclasses back as Maps; each is now copied as its own class).
+                                final Type erasedReturnType = eraseUninstantiableBoundBeanClasses(boundGenericReturnType, boundTypeClasses);
+                                final com.landawn.abacus.type.Type<?> erasedDeclaredReturnType = com.landawn.abacus.type.Type.of(erasedReturnType);
+                                final Map<com.landawn.abacus.type.Type<?>, ParameterizedType> boundContainerTypes = boundContainerTypes(
+                                        method.getGenericReturnType(), daoTypeBindings, boundTypeClasses);
+
+                                if (erasedReturnType != boundGenericReturnType) {
+                                    // Object now stands for a bound class: a bean there is copied as its own class, also in a
+                                    // nested position (see isRuntimeTypedJsonPosition).
+                                    boundTypeClasses.add(Object.class);
+                                }
+
+                                tmpDeclaredReturnType = erasedDeclaredReturnType;
+                                tmpBoundTypes = new JsonBoundTypes(boundTypeClasses, boundContainerTypes);
+                            } catch (final RuntimeException e) {
+                                // A type the type factory rejects, such as a Map subclass declaring a single type parameter
+                                // (an unresolved type variable is not rejected, see above): the copy is typed from the runtime
+                                // result below.
+                            }
                         }
                     }
 
                     final com.landawn.abacus.type.Type<?> declaredReturnType = tmpDeclaredReturnType;
+                    final JsonBoundTypes boundTypes = tmpBoundTypes;
                     // The declared value type of a single-value holder return type (Optional<User> -> User), if any.
                     final com.landawn.abacus.type.Type<?> declaredHeldValueType = declaredReturnType != null && N.size(declaredReturnType.parameterTypes()) == 1
                             ? declaredReturnType.parameterTypes().get(0)
                             : null;
 
-                    final Function<Object, Object> cloneFunc = switch (serialization) {
+                    final Function<Object, Object> cloneFunc = !isCacheableReadMethod ? null : switch (serialization) {
                         case NONE -> Fn.identity();
                         case KRYO -> r -> {
                             if (serializationNotRequired.test(r)) {
@@ -10063,17 +11981,22 @@ final class DaoImpl {
                             // WHY: EnumMap has no no-argument constructor, so naming it as the class of the copy failed every call of
                             // a method returning one (see copyJsonEnumMap).
                             if (r instanceof final java.util.EnumMap<?, ?> enumMap) {
-                                return copyJsonEnumMap(enumMap, declaredReturnType);
+                                return copyJsonEnumMap(enumMap, declaredReturnType, null, boundTypes);
                             }
 
                             // The runtime class, unless the parser cannot construct it (e.g. List.of(...)): see jsonRootCopyClass.
-                            final Class<?> rootClass = jsonRootCopyClass(r, returnType);
+                            final Class<?> rootClass = jsonRootCopyClass(r, effectiveReturnType);
 
                             if (r instanceof Collection || r instanceof Map || r instanceof Object[] || r instanceof u.Optional || r instanceof u.Nullable
                                     || r instanceof java.util.Optional) {
                                 final Map<Object, Boolean> sortedContainers = new java.util.IdentityHashMap<>();
-                                if (requiresJsonContainerTreeCopy(r, sortedContainers)) {
-                                    return copyJsonContainerTree(r, declaredReturnType, sortedContainers, rootClass);
+                                // WHY the second check: beans of different classes in an untyped element or map-value position,
+                                // and beans in a nested position declared through a type variable bound to an abstract class,
+                                // were read back as Maps, which is not what the method returned nor what its return type
+                                // declares; the elements of a nested position declared through a type variable bound to a
+                                // concrete class were cut down to that class (see holdsRuntimeTypedJsonBean).
+                                if (requiresJsonContainerTreeCopy(r, sortedContainers) || holdsRuntimeTypedJsonBean(r, declaredReturnType, true, boundTypes)) {
+                                    return copyJsonContainerTree(r, declaredReturnType, sortedContainers, rootClass, boundTypes);
                                 }
                             }
 
@@ -10082,11 +12005,11 @@ final class DaoImpl {
                             // whole holder read the value back untyped (a cached entity came back as its JSON String), and it
                             // also turned a Nullable holding a present null (a row with a SQL NULL) into an empty one (no row).
                             if (r instanceof final u.Optional<?> opt) {
-                                return opt.isPresent() ? u.Optional.of(copyHeldValue(opt.get(), declaredHeldValueType)) : r;
+                                return opt.isPresent() ? u.Optional.of(copyHeldValue(opt.get(), declaredHeldValueType, boundTypes)) : r;
                             } else if (r instanceof final u.Nullable<?> nullable) {
-                                return nullable.isPresent() ? u.Nullable.of(copyHeldValue(nullable.get(), declaredHeldValueType)) : r;
+                                return nullable.isPresent() ? u.Nullable.of(copyHeldValue(nullable.get(), declaredHeldValueType, boundTypes)) : r;
                             } else if (r instanceof final java.util.Optional<?> jdkOpt) {
-                                return jdkOpt.isPresent() ? java.util.Optional.of(copyHeldValue(jdkOpt.get(), declaredHeldValueType)) : r;
+                                return jdkOpt.isPresent() ? java.util.Optional.of(copyHeldValue(jdkOpt.get(), declaredHeldValueType, boundTypes)) : r;
                             }
 
                             // A root java.util.Date is written in its whole-second string form: a JSON round trip dropped its
@@ -10106,12 +12029,16 @@ final class DaoImpl {
                                     ? jsonParser.serialize(r, com.landawn.abacus.parser.JsonSerConfig.create().setWriteColumnType(true))
                                     : jsonParser.serialize(r);
 
-                            // Built-in DAO methods declare generic returns such as List<T> whose type variables resolve
-                            // to Object only, so an unresolved element (or key/value) type is derived from the runtime
-                            // result instead of collapsing the cached beans into Maps.
+                            // The declared element (or key/value) type, with the DAO's type variables resolved (e.g. the T of
+                            // a built-in CrudReadOps List<T>, see declaredReturnType), is used where it is resolved (yielding to
+                            // a uniform runtime subclass of a bound T, see resolvedOrRuntimeType); a position it leaves open (a
+                            // method-level type variable, or a type that cannot be resolved) is typed from the runtime result
+                            // instead of collapsing the cached beans into Maps. (Beans such a position cannot type in one
+                            // pass, being of different classes or nested deeper, were copied above, each as its own class.)
                             if (r instanceof final Collection<?> c) {
                                 final com.landawn.abacus.type.Type<?> elementType = resolvedOrRuntimeType(
-                                        declaredReturnType != null && declaredReturnType.isCollection() ? declaredReturnType.elementType() : null, c);
+                                        declaredReturnType != null && declaredReturnType.isCollection() ? declaredReturnType.elementType() : null, c,
+                                        boundTypes);
 
                                 if (elementType != null) {
                                     return jsonParser.deserialize(json, com.landawn.abacus.parser.JsonDeserConfig.create().setElementType(elementType),
@@ -10121,9 +12048,9 @@ final class DaoImpl {
                                 final boolean isDeclaredMap = declaredReturnType != null && declaredReturnType.isMap()
                                         && N.size(declaredReturnType.parameterTypes()) == 2;
                                 final com.landawn.abacus.type.Type<?> keyType = resolvedOrRuntimeType(
-                                        isDeclaredMap ? declaredReturnType.parameterTypes().get(0) : null, m.keySet());
+                                        isDeclaredMap ? declaredReturnType.parameterTypes().get(0) : null, m.keySet(), boundTypes);
                                 final com.landawn.abacus.type.Type<?> valueType = resolvedOrRuntimeType(
-                                        isDeclaredMap ? declaredReturnType.parameterTypes().get(1) : null, m.values());
+                                        isDeclaredMap ? declaredReturnType.parameterTypes().get(1) : null, m.values(), boundTypes);
 
                                 if (keyType != null || valueType != null) {
                                     final com.landawn.abacus.parser.JsonDeserConfig config = com.landawn.abacus.parser.JsonDeserConfig.create();
@@ -10139,7 +12066,19 @@ final class DaoImpl {
                                     return jsonParser.deserialize(json, config, rootClass);
                                 }
                             } else if (declaredReturnType != null && declaredReturnType.javaType().isAssignableFrom(r.getClass())) {
-                                return jsonParser.deserialize(json, declaredReturnType);
+                                // WHY: 4.10.0 left a result declared as R, with R bound to a parameterized type (Box<String>,
+                                // ABox<String>, Comparable<Long>), unresolved and read it as its runtime class. Read as the
+                                // bound type, a cache hit cut a FancyBox down to a Box, and an abstract bean class or an
+                                // interface the parser has no type for failed every call, the first one included. The bound
+                                // type yields to the class of the result as an element's does (see boundRuntimeTypeOr); a type
+                                // the parser cannot read a result as (also one declared directly) leaves it to that class.
+                                final com.landawn.abacus.type.Type<?> rootType = boundRuntimeTypeOr(declaredReturnType, java.util.Collections.singletonList(r),
+                                        boundTypes);
+
+                                if (!rootType.isObject() && !(rootType.isBean()
+                                        && (rootType.javaType().isInterface() || Modifier.isAbstract(rootType.javaType().getModifiers())))) {
+                                    return jsonParser.deserialize(json, rootType);
+                                }
                             }
 
                             return jsonParser.deserialize(json, rootClass);
@@ -10258,8 +12197,8 @@ final class DaoImpl {
                                 // stable method/table/DAO portion so built-in and custom caches can still identify
                                 // the affected table (and custom caches still receive args/methodSignature).
                                 final String refreshCacheKey = Strings.isNotEmpty(cacheKey) ? cacheKey
-                                        : Strings.concat(fullClassMethodName, JdbcUtil.CACHE_KEY_SEPARATOR, tableName, JdbcUtil.CACHE_KEY_SEPARATOR, cacheDaoId,
-                                                JdbcUtil.CACHE_KEY_SEPARATOR);
+                                        : Strings.concat(fullClassMethodName, JdbcUtil.CACHE_KEY_SEPARATOR, JdbcUtil.encodeCacheKeySegment(tableName),
+                                                JdbcUtil.CACHE_KEY_SEPARATOR, cacheDaoId, JdbcUtil.CACHE_KEY_SEPARATOR);
 
                                 Throwable refreshFailure = null;
                                 // Only once the transaction has committed, for a write that joins it (see writeJoinsTransaction) in a
@@ -10327,19 +12266,21 @@ final class DaoImpl {
                                         if (t == invocationFailure) {
                                             // The invocation failure is already being propagated. Do not attach it
                                             // to another refresh failure and create a circular suppressed chain.
-                                        } else if (refreshFailure == null) {
-                                            refreshFailure = t;
-                                        } else if (refreshFailure != t) {
-                                            refreshFailure.addSuppressed(t);
+                                        } else {
+                                            refreshFailure = keepPrimaryFailure(refreshFailure, t);
                                         }
                                     }
                                 }
 
                                 if (refreshFailure != null) {
-                                    if (invocationFailure == null) {
-                                        throw refreshFailure;
-                                    } else if (invocationFailure != refreshFailure) {
-                                        invocationFailure.addSuppressed(refreshFailure);
+                                    // WHY keepPrimaryFailure: a VirtualMachineError of a cache update (a custom Jdbc.DaoCache) was attached
+                                    // as suppressed to the invocation's (or the other update's) ordinary failure, so a caller catching that
+                                    // went on after a StackOverflowError, and a suppressed undeclared InterruptedException lost the
+                                    // interrupt request.
+                                    final Throwable propagating = keepPrimaryFailure(invocationFailure, refreshFailure);
+
+                                    if (propagating != invocationFailure) {
+                                        throw propagating;
                                     }
                                 }
                             }
@@ -10380,7 +12321,7 @@ final class DaoImpl {
                 final List<Tuple2<Jdbc.Handler, Boolean>> handlerList = Stream.of(method.getAnnotations())
                         .filter(anno -> anno.annotationType().equals(Handler.class) || anno.annotationType().equals(Handlers.class))
                         .flatmap(anno -> anno.annotationType().equals(Handler.class) ? N.asList((Handler) anno) : N.toList(((Handlers) anno).value()))
-                        .prepend(Stream.of(daoClassHandlerList).filter(h -> Stream.of(h.filter()).anyMatch(filterByMethodName)))
+                        .prepend(Stream.of(daoClassHandlerList).filter(tp -> tp._2.test(methodName)).map(tp -> tp._1))
                         .map(handlerAnno -> {
                             final Jdbc.Handler<?> handler;
                             if (Strings.isNotEmpty(handlerAnno.qualifier())) {
@@ -10401,7 +12342,7 @@ final class DaoImpl {
                     final Throwables.BiFunction<DaoBase, Object[], ?, Throwable> temp = call;
 
                     call = (proxy, args) -> {
-                        final boolean isInDaoMethod = isInDaoMethod_TL.get();
+                        final boolean isInDaoMethod = Boolean.TRUE.equals(isInDaoMethod_TL.get());
                         final int handlerSize = N.size(handlerList);
 
                         if (isInDaoMethod) {
@@ -10457,26 +12398,21 @@ final class DaoImpl {
 
                                     if (t == failure) {
                                         // This failure is already propagated; suppressing it on a cleanup failure would create a cycle.
-                                    } else if (afterInvokeFailure == null) {
-                                        afterInvokeFailure = t;
                                     } else {
-                                        if (afterInvokeFailure != t) {
-                                            afterInvokeFailure.addSuppressed(t);
-                                        }
+                                        // WHY keepPrimaryFailure: a VirtualMachineError of an afterInvoke was attached as suppressed to the
+                                        // method's or an earlier afterInvoke's ordinary failure (a caller catching that went on after a
+                                        // StackOverflowError), and a suppressed undeclared InterruptedException lost the interrupt request.
+                                        afterInvokeFailure = keepPrimaryFailure(afterInvokeFailure, t);
                                     }
                                 }
                             }
 
-                            if (failure != null) {
-                                if (afterInvokeFailure != null) {
-                                    if (failure != afterInvokeFailure) {
-                                        failure.addSuppressed(afterInvokeFailure);
-                                    }
-                                }
+                            if (afterInvokeFailure != null) {
+                                failure = keepPrimaryFailure(failure, afterInvokeFailure);
+                            }
 
+                            if (failure != null) {
                                 throw failure;
-                            } else if (afterInvokeFailure != null) {
-                                throw afterInvokeFailure;
                             }
 
                             return result;
@@ -10527,26 +12463,19 @@ final class DaoImpl {
 
                                         if (t == failure) {
                                             // This failure is already propagated; suppressing it on a cleanup failure would create a cycle.
-                                        } else if (afterInvokeFailure == null) {
-                                            afterInvokeFailure = t;
                                         } else {
-                                            if (afterInvokeFailure != t) {
-                                                afterInvokeFailure.addSuppressed(t);
-                                            }
+                                            // WHY keepPrimaryFailure: as in the nested branch above.
+                                            afterInvokeFailure = keepPrimaryFailure(afterInvokeFailure, t);
                                         }
                                     }
                                 }
 
-                                if (failure != null) {
-                                    if (afterInvokeFailure != null) {
-                                        if (failure != afterInvokeFailure) {
-                                            failure.addSuppressed(afterInvokeFailure);
-                                        }
-                                    }
+                                if (afterInvokeFailure != null) {
+                                    failure = keepPrimaryFailure(failure, afterInvokeFailure);
+                                }
 
+                                if (failure != null) {
                                     throw failure;
-                                } else if (afterInvokeFailure != null) {
-                                    throw afterInvokeFailure;
                                 }
 
                                 return result;
@@ -10655,7 +12584,7 @@ final class DaoImpl {
         }
 
         final PooledDao pooledDao = new PooledDao(daoCacheKey, daoInstance, daoInterface, entityClass, tableName, joinBeanInfo,
-                isDaoCacheCreatedHere ? daoCacheRef.get() : null, daoLogger, dataSourceOverridden);
+                isDaoCacheCreatedHere ? daoCacheRef.get() : null, daoLogger, dataSourceOverridden, targetEntityClassOverridden);
         final PooledDao existingPooledDao;
         List<PooledDao> evictedDaos = null;
 
@@ -10844,16 +12773,26 @@ final class DaoImpl {
     }
 
     /**
-     * Whether the JSON parser can construct a non-public container class ({@link #isUsableJsonElementType}), per class.
-     * WHY cached: the check reflects on the class's constructors (copying each of them), and a result of such a class
-     * ({@code List.of(...)}, {@code Stream.toList()}, {@code Collections.unmodifiableMap(...)}) is copied on every cache
-     * read and write. A plain {@link ClassValue} is safe here, unlike for the container copy layouts: its {@code Boolean}
+     * Whether a class can be named as a JSON type of a cache copy ({@link #isUsableJsonElementType}), per class: consulted
+     * for the runtime class of a non-public or JDK root container ({@link #jsonRootCopyClass}) and for the class shared by
+     * the elements of a container ({@link #resolvedOrRuntimeType}), which may be any class (a scalar or enum is always
+     * usable; a container class or a class the parser reads as a bean only if the parser can construct it, for a bean class
+     * see {@link #runtimeTypedJsonBeanClasses}). WHY cached: for a container class the check
+     * reflects on its constructors (copying each of them), and a result of such a class ({@code List.of(...)},
+     * {@code Stream.toList()}, {@code Collections.unmodifiableMap(...)}) is copied on every cache read and write. A plain {@link ClassValue} is safe here, unlike for the container copy layouts: its {@code Boolean}
      * values reference no class of this library, so an entry on a JDK class keeps no class loader of this library reachable.
      */
     private static final ClassValue<Boolean> jsonConstructibleContainerClasses = new ClassValue<>() {
         @Override
         protected Boolean computeValue(final Class<?> type) {
-            return isUsableJsonElementType(N.typeOf(type));
+            final com.landawn.abacus.type.Type<?> jsonType = N.typeOf(type);
+
+            // WHY the bean check: every bean class counted as usable, so a list (or the value of an Optional) whose elements
+            // shared a bean class the parser cannot construct (no no-argument constructor, all-arguments constructor or
+            // builder, or an anonymous class) was typed as that class, and every call of the method failed ("No all arguments
+            // constructor found in class ..."). Not named, such beans are read as the declared type, or untyped (as Maps),
+            // as the same bean among elements of other classes is. A class with a type of its own is not read as a bean.
+            return isUsableJsonElementType(jsonType) && (!jsonType.isBean() || runtimeTypedJsonBeanClasses.get(type));
         }
     };
 
@@ -10867,7 +12806,9 @@ final class DaoImpl {
      * of its kind, if the method's return type accepts it: an {@code ArrayList}, a {@code LinkedHashSet} or a
      * {@code LinkedHashMap} (iterating like the source), or a {@code TreeSet} or {@code TreeMap} for a sorted one
      * (keeping its comparator, see
-     * {@link #copyJsonContainerTree(Object, com.landawn.abacus.type.Type, Map, Class)}). WHY: naming the runtime class
+     * {@link #copyJsonContainerTree(Object, com.landawn.abacus.type.Type, Map, Class, JsonBoundTypes)}); such an
+     * {@code ImmutableCollection} that is not a {@code Set} (see {@link #isKnownJsonImmutableContainer}) is rebuilt as an
+     * {@code ImmutableList}, if the return type accepts it. WHY: naming the runtime class
      * failed every call of the method ("No default constructor found"), after the method had returned its result.
      *
      * @param result the non-null result (or value held by an optional/nullable result) to copy
@@ -10884,6 +12825,14 @@ final class DaoImpl {
         if (!(result instanceof Collection || result instanceof Map) || (Modifier.isPublic(runtimeClass.getModifiers()) && !isJdkClass(runtimeClass))
                 || jsonConstructibleContainerClasses.get(runtimeClass)) {
             return runtimeClass;
+        }
+
+        // WHY: such a subclass of the library's ImmutableCollection (the one N.slice(Collection, int, int) returns for a
+        // collection that is not a List) failed every call, also of a method declaring ImmutableCollection, which the
+        // default ArrayList does not fit. An ImmutableList stays immutable, iterates like the source and fits every return
+        // type such a collection can be declared as.
+        if (result instanceof com.landawn.abacus.util.ImmutableCollection && !(result instanceof Set) && returnType.isAssignableFrom(ImmutableList.class)) {
+            return ImmutableList.class;
         }
 
         final Class<?> defaultClass = result instanceof java.util.SortedSet ? java.util.TreeSet.class
@@ -10919,14 +12868,17 @@ final class DaoImpl {
      * {@code null} key are flagged too: JSON writes map keys as quoted strings, so the parser would read that key back
      * as the String {@code "null"}, or fail to parse it as a typed key. So are maps holding a {@code java.util.Date}
      * key, whose quoted form has whole seconds only, and containers directly holding a value for which
-     * {@link #isExactlyCopiedJsonDateTime(Object)} holds (as an element, map key, map value or held value). Leaf values
+     * {@link #isExactlyCopiedJsonDateTime(Object)} holds (as an element, map key, map value or held value). An
+     * {@code EnumSet} or {@code EnumMap} is flagged as well: the parser cannot construct an {@code EnumSet}, and reads an
+     * {@code EnumMap} in a declared {@code Map} or untyped position back as a {@code HashMap}. Leaf values
      * are not memoized; each container's entries are inspected once per copy.</p>
      *
      * @param value the container or value to inspect
      * @param classified per-copy identity map of completed results and active paths
      * @return whether this container tree must be copied by {@code copyJsonContainerTree}: it contains a sorted
-     *         map or set with a comparator, a plain immutable set, map or bi-map wrapper, a map with a {@code null}
-     *         or {@code java.util.Date} key, or a {@code Timestamp}, {@code Calendar} or {@code java.time} value
+     *         map or set with a comparator, a plain immutable set, map or bi-map wrapper, an {@code EnumSet} or
+     *         {@code EnumMap}, a map with a {@code null} or {@code java.util.Date} key, or a {@code Timestamp},
+     *         {@code Calendar} or {@code java.time} value
      */
     private static boolean requiresJsonContainerTreeCopy(final Object value, final Map<Object, Boolean> classified) {
         if (!(value instanceof Collection || value instanceof Map || value instanceof Object[] || value instanceof u.Optional || value instanceof u.Nullable
@@ -10941,9 +12893,12 @@ final class DaoImpl {
             return result;
         }
         classified.put(value, null);
+        // WHY EnumSet/EnumMap: the parser cannot construct an EnumSet (abstract), and reads an EnumMap in a declared Map or
+        // untyped position back as a HashMap, so a nested one is copied by copyJsonContainerTree as a root one is.
         boolean requiresTreeCopy = value instanceof final java.util.SortedMap<?, ?> map && map.comparator() != null
                 || value instanceof final java.util.SortedSet<?> set && set.comparator() != null || value.getClass() == ImmutableSet.class
-                || value.getClass() == ImmutableMap.class || value.getClass() == com.landawn.abacus.util.ImmutableBiMap.class;
+                || value.getClass() == ImmutableMap.class || value.getClass() == com.landawn.abacus.util.ImmutableBiMap.class
+                || value instanceof java.util.EnumSet || value instanceof java.util.EnumMap;
         if (value instanceof final Map<?, ?> map) {
             for (final Map.Entry<?, ?> entry : map.entrySet()) {
                 // JSON writes every map key as a quoted string: a null key came back as the String "null", or failed to
@@ -10980,6 +12935,211 @@ final class DaoImpl {
     }
 
     /**
+     * Whether an element of a class is copied as that class where the JSON cache copy has no type for its position (see
+     * {@link #isRuntimeTypedJsonPosition}): a concrete bean class the JSON parser can construct. A bean class it cannot
+     * construct (no no-argument constructor, all-arguments constructor or builder, or an anonymous class) is left to the
+     * parser's untyped form (a {@code Map}), so that it does not fail the call; for the same reason such a class is not
+     * named as the type of the elements that share it (see {@link #jsonConstructibleContainerClasses}). WHY cached: the
+     * check constructs an instance (or a builder), and is made for every element of an untyped position on every cache
+     * read and write. A plain {@link ClassValue} is safe, as for {@link #jsonConstructibleContainerClasses}.
+     */
+    private static final ClassValue<Boolean> runtimeTypedJsonBeanClasses = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(final Class<?> type) {
+            if (type.isInterface() || Modifier.isAbstract(type.getModifiers()) || type.isAnonymousClass() || Enum.class.isAssignableFrom(type)
+                    || !Beans.isBeanClass(type)) {
+                return false;
+            }
+
+            try {
+                ParserUtil.getBeanInfo(type).createBeanResult();
+                return true;
+            } catch (final RuntimeException | LinkageError e) {
+                return false;
+            }
+        }
+    };
+
+    /**
+     * Returns whether a bean in a position of {@code type} is copied as its own runtime class by the JSON cache copy,
+     * because the parser would read it there untyped (as a {@code Map}):
+     * <ul>
+     * <li>an element or map value of the root result ({@code rootLevel}) whose type is unknown or {@code Object}: the
+     * position that is typed by the class the elements share, if they share one (see {@link #resolvedOrRuntimeType});</li>
+     * <li>at any depth, a position declared through a type variable that the DAO binds to a class the parser has no type
+     * for, also with type arguments: an abstract class or interface with bean properties, which the declared type holds
+     * as {@code Object} (see {@link #eraseUninstantiableBoundBeanClasses}; the bound classes then contain
+     * {@code Object}), or an interface without bean properties ({@code Comparable<Long>}); likewise a position declared
+     * as a wildcard bounded by a type variable that the DAO binds to a bean class ({@code ? extends T}), which the
+     * declared type holds as {@code Object} too.</li>
+     * </ul>
+     * Such a position may be that of the elements of a collection, the values of a map, or the value of an
+     * {@code Optional}/{@code Nullable}; the elements of an array keep what the parser reads them as. Any other untyped
+     * position below the root keeps the parser's defaults, as in 4.10.0. (A position declared through a type variable
+     * bound to a class the parser has a type for is no such position: it is read as that class, or as the subclass its
+     * elements share, see {@link #boundRuntimeTypeOr}.)
+     *
+     * @param type the resolved type of the position, or {@code null} if unknown
+     * @param rootLevel whether the position is that of the elements or map values of the root result
+     * @param boundTypes what the DAO binds the type variables of the method's return type to
+     */
+    private static boolean isRuntimeTypedJsonPosition(final com.landawn.abacus.type.Type<?> type, final boolean rootLevel, final JsonBoundTypes boundTypes) {
+        if (type == null) {
+            return rootLevel;
+        }
+
+        return type.isObject() && ((rootLevel && Object.class.equals(type.javaType())) || boundTypes.classes().contains(type.javaType()));
+    }
+
+    /**
+     * Returns the type to copy {@code value} as in a position of {@code type}: the type of its own class if it is a bean
+     * the parser can construct (see {@link #runtimeTypedJsonBeanClasses}) and the position is one where beans are copied
+     * as their own classes (see {@link #isRuntimeTypedJsonPosition}); otherwise {@code type}.
+     */
+    private static com.landawn.abacus.type.Type<?> runtimeBeanTypeOr(final com.landawn.abacus.type.Type<?> type, final Object value, final boolean rootLevel,
+            final JsonBoundTypes boundTypes) {
+        return value != null && isRuntimeTypedJsonPosition(type, rootLevel, boundTypes) && runtimeTypedJsonBeanClasses.get(value.getClass())
+                ? N.typeOf(value.getClass())
+                : type;
+    }
+
+    /**
+     * Returns the type to read all {@code elements} as in one pass: the type of the bean class they share, if they share
+     * one the parser can construct and their position is one where beans are copied as their own classes (see
+     * {@link #isRuntimeTypedJsonPosition}); otherwise {@code type}.
+     */
+    private static com.landawn.abacus.type.Type<?> uniformRuntimeBeanTypeOr(final com.landawn.abacus.type.Type<?> type, final Iterable<?> elements,
+            final boolean rootLevel, final JsonBoundTypes boundTypes) {
+        if (isRuntimeTypedJsonPosition(type, rootLevel, boundTypes)) {
+            final Class<?> elementClass = uniformElementClass(elements);
+
+            if (elementClass != null && runtimeTypedJsonBeanClasses.get(elementClass)) {
+                return N.typeOf(elementClass);
+            }
+        }
+
+        return type;
+    }
+
+    /**
+     * Returns whether the container {@code value} must be copied by {@code copyJsonContainerTree} because it holds, at
+     * any depth, a bean that is copied as its own runtime class (see {@link #isRuntimeTypedJsonPosition}) and that a
+     * single parsing pass would read back as a {@code Map}, or, below the root, elements that are read as the class they
+     * share instead of the bound type declared for them (see {@link #boundRuntimeTypeOr}), which a single parsing pass
+     * would read as that bound type.
+     *
+     * <p>The elements (map values) of the root result that share one class are not counted: the root is typed by that class
+     * in a single pass (see {@link #resolvedOrRuntimeType}), as in 4.10.0. Nor is the value held by a root
+     * {@code Optional}/{@code Nullable}, which is copied as its class (see {@link #copyHeldValue}).</p>
+     *
+     * <p>WHY: 4.10.0 read such beans back as Maps: the elements of different classes of a root collection or map (a
+     * {@code List<T>} of a generic intermediate interface holding a circle and a square for {@code T} bound to an abstract
+     * shape, or a raw or {@code List<Object>} result), and every element of a nested position declared through such a
+     * {@code T} ({@code Map<String, List<T>>}). The cached result differed from the one the method had returned and broke
+     * the declared element type (ClassCastException in the caller).</p>
+     *
+     * @param value the value to inspect; may be {@code null}
+     * @param declaredType the resolved type at this position, or {@code null} if unknown
+     * @param isRoot whether {@code value} is the root result
+     * @param boundTypes what the DAO binds the type variables of the method's return type to
+     * @return {@code true} if {@code value} is a collection, map, array or optional/nullable holding such a bean or such
+     *         elements
+     */
+    private static boolean holdsRuntimeTypedJsonBean(final Object value, final com.landawn.abacus.type.Type<?> declaredType, final boolean isRoot,
+            final JsonBoundTypes boundTypes) {
+        final boolean untyped = declaredType == null || declaredType.isObject();
+
+        if (value instanceof final Collection<?> collection) {
+            return (untyped || declaredType.isCollection())
+                    && anyRequiresRuntimeBeanTyping(collection, untyped ? null : declaredType.elementType(), isRoot, boundTypes);
+        } else if (value instanceof final Map<?, ?> map) {
+            return (untyped || (declaredType.isMap() && N.size(declaredType.parameterTypes()) == 2))
+                    && anyRequiresRuntimeBeanTyping(map.values(), untyped ? null : declaredType.parameterTypes().get(1), isRoot, boundTypes);
+        } else if (value instanceof final Object[] array) {
+            // The elements of an array keep what they are read as; only the containers among them are inspected, with the
+            // element type copyJsonContainerTree gives them.
+            final com.landawn.abacus.type.Type<?> elementType = untyped && !isRoot ? null
+                    : !untyped && declaredType.isArray() ? declaredType.elementType() : N.typeOf(value.getClass().getComponentType());
+
+            for (final Object element : array) {
+                if (holdsRuntimeTypedJsonBean(element, elementType, false, boundTypes)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        final Object held = value instanceof final u.Optional<?> optional ? optional.orElseNull()
+                : value instanceof final u.Nullable<?> nullable ? nullable.orElseNull()
+                        : value instanceof final java.util.Optional<?> optional ? optional.orElse(null) : null;
+
+        if (held == null) {
+            return false;
+        }
+
+        final com.landawn.abacus.type.Type<?> heldType = declaredType != null && N.size(declaredType.parameterTypes()) == 1
+                ? declaredType.parameterTypes().get(0)
+                : null;
+
+        // A bean held by the root result is already copied as its class (see copyHeldValue). WHY not one held below the root:
+        // only a container held by an Optional/Nullable was looked into, so a bean held by one that is itself an element or
+        // map value (List<Optional<T>>, Map<String, Optional<T>>) came back as a Map for T bound to an abstract class
+        // (ClassCastException in the caller).
+        if (!isRoot && ((isRuntimeTypedJsonPosition(heldType, false, boundTypes) && runtimeTypedJsonBeanClasses.get(held.getClass()))
+                || boundRuntimeTypeOr(heldType, java.util.Collections.singletonList(held), boundTypes) != heldType)) {
+            return true;
+        }
+
+        return (held instanceof Collection || held instanceof Map || held instanceof Object[]) && holdsRuntimeTypedJsonBean(held, heldType, false, boundTypes);
+    }
+
+    /**
+     * Returns whether any of {@code elements}, in a position of type {@code elementType}, is a bean copied as its own class
+     * (see {@link #isRuntimeTypedJsonPosition}) or a container holding one (see {@link #holdsRuntimeTypedJsonBean}), or
+     * whether, below the root, the elements are read as the class they share instead of {@code elementType} (see
+     * {@link #boundRuntimeTypeOr}).
+     *
+     * @param elements the elements or map values to inspect
+     * @param elementType the type of their position, or {@code null} if unknown
+     * @param rootLevel whether they are the elements or map values of the root result, which are typed by the class they
+     *        share, if any
+     * @param boundTypes what the DAO binds the type variables of the method's return type to
+     */
+    private static boolean anyRequiresRuntimeBeanTyping(final Iterable<?> elements, final com.landawn.abacus.type.Type<?> elementType, final boolean rootLevel,
+            final JsonBoundTypes boundTypes) {
+        final com.landawn.abacus.type.Type<?> type;
+
+        if (rootLevel) {
+            type = resolvedOrRuntimeType(elementType, elements, boundTypes);
+        } else if (boundRuntimeTypeOr(elementType, elements, boundTypes) != elementType) {
+            // WHY: the elements of a nested position declared through a type variable bound to a concrete class
+            // (Map<String, List<T>>, Optional<List<T>>, List<List<T>>) were read in the single pass as that class, so a
+            // cache hit returned the Dogs the uncached call had returned cut down to Animals; at the root they kept their
+            // shared subclass. Each such container is typed on its own by copyJsonContainerTree.
+            return true;
+        } else {
+            type = elementType;
+        }
+
+        final boolean runtimeTyped = isRuntimeTypedJsonPosition(type, rootLevel, boundTypes);
+
+        // Neither such a position nor one of containers that may hold one: the parser reads the elements as it did.
+        if (!runtimeTyped && (type == null || !(type.isCollection() || type.isMap() || type.isArray() || type.isOptionalOrNullable()))) {
+            return false;
+        }
+
+        for (final Object element : elements) {
+            if (element != null
+                    && ((runtimeTyped && runtimeTypedJsonBeanClasses.get(element.getClass())) || holdsRuntimeTypedJsonBean(element, type, false, boundTypes))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Copies only container paths containing sorted nodes or plain immutable set/map wrappers; other values retain
      * the parser's declared-type and Object/default-number behavior. Standard/library containers receive the
      * source comparator before parsing: a natural-order intermediate can reject valid non-Comparable keys or
@@ -10989,29 +13149,48 @@ final class DaoImpl {
      * their source. A map with a {@code null} key is copied entry by entry, keeping that key {@code null}; so is a
      * map with a {@code java.util.Date} key, keeping its milliseconds. A {@code Timestamp}, {@code Calendar} or
      * {@code java.time} value is copied exactly by {@link #copyJsonDateTime(Object)} in every position, so a container
-     * holding one is copied element by element (entry by entry).
+     * holding one is copied element by element (entry by entry). An {@code EnumSet} is cloned and an {@code EnumMap}
+     * is copied by {@link #copyJsonEnumMap(java.util.EnumMap, com.landawn.abacus.type.Type, Map, JsonBoundTypes)} in every position.
+     * A container holding a bean that is copied as its own class (see {@link #isRuntimeTypedJsonPosition}) is copied here
+     * too: element by element (entry by entry) unless its beans share one class. So is a container holding, below the
+     * root, elements read as the class they share instead of the bound type declared for them (see
+     * {@link #boundRuntimeTypeOr}).
      *
      * @param value the value to copy
      * @param declaredType the resolved type at this position, or null for the JSON default type
      * @param sortedContainers the classification for this source container tree by
      *        {@link #requiresJsonContainerTreeCopy(Object, Map)}: a container is flagged {@code true} if it is, or holds
-     *        at any depth, a sorted node, a plain immutable set/map wrapper, a map with a {@code null} or
-     *        {@code java.util.Date} key, or a {@code Timestamp}, {@code Calendar} or {@code java.time} value
+     *        at any depth, a sorted node, a plain immutable set/map wrapper, an {@code EnumSet} or {@code EnumMap}, a map
+     *        with a {@code null} or {@code java.util.Date} key, or a {@code Timestamp}, {@code Calendar} or
+     *        {@code java.time} value
      * @param rootClass for the root result, the class it is rebuilt as (see {@link #jsonRootCopyClass(Object, Class)}),
      *        which also enables the common-runtime-type fallback; {@code null} for a value inside it
+     * @param boundTypes what the DAO binds the type variables of the method's return type to (see
+     *        {@link #boundRuntimeTypeOr})
      * @return the JSON copy, retaining source comparators for supported standard/library containers and
      *         constructor-created comparators for custom sorted classes
      */
     @SuppressWarnings({ "rawtypes", "unchecked" })
     private static Object copyJsonContainerTree(final Object value, final com.landawn.abacus.type.Type<?> declaredType,
-            final Map<Object, Boolean> sortedContainers, final Class<?> rootClass) {
+            final Map<Object, Boolean> sortedContainers, final Class<?> rootClass, final JsonBoundTypes boundTypes) {
         final boolean inferTypes = rootClass != null;
 
         if (isExactlyCopiedJsonDateTime(value)) {
             return copyJsonDateTime(value);
         }
 
-        if (value == null || !Boolean.TRUE.equals(sortedContainers.get(value))) {
+        // An EnumSet or EnumMap anywhere in the tree is copied as a root one is (see requiresJsonContainerTreeCopy).
+        if (value instanceof final java.util.EnumSet<?> enumSet) {
+            return enumSet.clone();
+        }
+
+        if (value instanceof final java.util.EnumMap<?, ?> enumMap) {
+            return copyJsonEnumMap(enumMap, declaredType, sortedContainers, boundTypes);
+        }
+
+        // WHY the second condition: a container not flagged by requiresJsonContainerTreeCopy is read back in one pass here,
+        // which reads a bean that is to be copied as its own class (see holdsRuntimeTypedJsonBean) as a Map.
+        if (value == null || !(Boolean.TRUE.equals(sortedContainers.get(value)) || holdsRuntimeTypedJsonBean(value, declaredType, inferTypes, boundTypes))) {
             // A String reads back as an equal String in a String or untyped position; skip the round trip, which a map
             // copied entry by entry (e.g. a row holding a Timestamp) would otherwise pay for each such value.
             if (value instanceof String && (declaredType == null || declaredType.isObject() || declaredType.javaType() == String.class)) {
@@ -11033,14 +13212,15 @@ final class DaoImpl {
             final com.landawn.abacus.type.Type<?> heldType = declaredType != null && N.size(declaredType.parameterTypes()) == 1
                     ? declaredType.parameterTypes().get(0)
                     : null;
-            final Object copy = copyJsonContainerTree(held, resolvedOrRuntimeType(heldType, java.util.Collections.singletonList(held)), sortedContainers, null);
+            final Object copy = copyJsonContainerTree(held, resolvedOrRuntimeType(heldType, java.util.Collections.singletonList(held), boundTypes),
+                    sortedContainers, null, boundTypes);
             return value instanceof u.Optional ? u.Optional.of(copy) : value instanceof u.Nullable ? u.Nullable.of(copy) : java.util.Optional.of(copy);
         }
         if (value instanceof final Object[] array) {
             if (!inferTypes && (declaredType == null || declaredType.isObject())) {
                 final List<Object> copy = new ArrayList<>(array.length);
                 for (final Object element : array) {
-                    copy.add(copyJsonContainerTree(element, null, sortedContainers, null));
+                    copy.add(copyJsonContainerTree(element, null, sortedContainers, null, boundTypes));
                 }
                 return copy;
             }
@@ -11055,13 +13235,13 @@ final class DaoImpl {
                 // The root copy keeps its runtime component type, so unresolved elements must be parsed as
                 // something storable in it: a declared Object[] holding a TreeMap[] would otherwise read a
                 // natural-order member back as a Map and fail to store it.
-                elementType = resolvedOrRuntimeType(elementType, java.util.Arrays.asList(array));
+                elementType = resolvedOrRuntimeType(elementType, java.util.Arrays.asList(array), boundTypes);
                 if (elementType == null || elementType.isObject()) {
                     elementType = N.typeOf(componentClass);
                 }
             }
             for (int i = 0; i < array.length; i++) {
-                copy[i] = copyJsonContainerTree(array[i], elementType, sortedContainers, null);
+                copy[i] = copyJsonContainerTree(array[i], elementType, sortedContainers, null, boundTypes);
             }
             return copy;
         }
@@ -11093,8 +13273,17 @@ final class DaoImpl {
         if (value instanceof final Collection<?> source) {
             com.landawn.abacus.type.Type<?> elementType = declaredType != null && declaredType.isCollection() ? declaredType.elementType() : null;
             if (inferTypes || source instanceof java.util.SortedSet) {
-                elementType = resolvedOrRuntimeType(elementType, source);
+                elementType = resolvedOrRuntimeType(elementType, source, boundTypes);
+            } else {
+                // Below the root only a position declared through a bound type variable yields to the class its elements
+                // share (see anyRequiresRuntimeBeanTyping); an untyped one keeps the parser's defaults.
+                elementType = boundRuntimeTypeOr(elementType, source, boundTypes);
             }
+            // WHY: beans in a position copied by runtime class (see isRuntimeTypedJsonPosition) were read back as Maps. Those
+            // of one class are read in one pass as that class; those of different classes (or held by nested containers) are
+            // copied element by element, each as its own class.
+            elementType = uniformRuntimeBeanTypeOr(elementType, source, inferTypes, boundTypes);
+            final boolean typedByElement = anyRequiresRuntimeBeanTyping(source, elementType, inferTypes, boundTypes);
             final com.landawn.abacus.parser.JsonDeserConfig config = com.landawn.abacus.parser.JsonDeserConfig.create();
             if (elementType != null) {
                 config.setElementType(elementType);
@@ -11122,11 +13311,13 @@ final class DaoImpl {
                 copy = (Collection) jsonParser.deserialize("[]", config, containerClass);
             }
 
-            if (source.stream().noneMatch(element -> Boolean.TRUE.equals(sortedContainers.get(element)) || isExactlyCopiedJsonDateTime(element))) {
+            if (!typedByElement
+                    && source.stream().noneMatch(element -> Boolean.TRUE.equals(sortedContainers.get(element)) || isExactlyCopiedJsonDateTime(element))) {
                 jsonParser.parseInto(jsonParser.serialize(source), config, copy);
             } else {
                 for (final Object element : source) {
-                    copy.add(copyJsonContainerTree(element, elementType, sortedContainers, null));
+                    copy.add(copyJsonContainerTree(element, runtimeBeanTypeOr(elementType, element, inferTypes, boundTypes), sortedContainers, null,
+                            boundTypes));
                 }
             }
             if (verifySortedCopy) {
@@ -11151,11 +13342,17 @@ final class DaoImpl {
         com.landawn.abacus.type.Type<?> keyType = declaredMap ? declaredType.parameterTypes().get(0) : null;
         com.landawn.abacus.type.Type<?> valueType = declaredMap ? declaredType.parameterTypes().get(1) : null;
         if (inferTypes || source instanceof java.util.SortedMap) {
-            keyType = resolvedOrRuntimeType(keyType, source.keySet());
+            keyType = resolvedOrRuntimeType(keyType, source.keySet(), boundTypes);
         }
         if (inferTypes) {
-            valueType = resolvedOrRuntimeType(valueType, source.values());
+            valueType = resolvedOrRuntimeType(valueType, source.values(), boundTypes);
+        } else {
+            // As for the elements of a nested collection.
+            valueType = boundRuntimeTypeOr(valueType, source.values(), boundTypes);
         }
+        // As for the elements of a collection: bean values are copied as their own classes where their position has no type.
+        valueType = uniformRuntimeBeanTypeOr(valueType, source.values(), inferTypes, boundTypes);
+        final boolean typedByEntry = anyRequiresRuntimeBeanTyping(source.values(), valueType, inferTypes, boundTypes);
         final com.landawn.abacus.parser.JsonDeserConfig config = com.landawn.abacus.parser.JsonDeserConfig.create();
         if (keyType != null) {
             config.setMapKeyType(keyType);
@@ -11192,10 +13389,12 @@ final class DaoImpl {
         // quoted form has whole seconds only, is copied the same way (see copyJsonMapKey), and so is a map with a
         // Timestamp, Calendar or java.time key or value (see isExactlyCopiedJsonDateTime).
         final boolean hasNullOrDateKey = source.keySet().stream().anyMatch(key -> key == null || isSecondPrecisionJsonDate(key));
-        if (!hasNullOrDateKey && source.entrySet()
-                .stream()
-                .noneMatch(entry -> Boolean.TRUE.equals(sortedContainers.get(entry.getKey())) || Boolean.TRUE.equals(sortedContainers.get(entry.getValue()))
-                        || isExactlyCopiedJsonDateTime(entry.getKey()) || isExactlyCopiedJsonDateTime(entry.getValue()))) {
+        if (!hasNullOrDateKey && !typedByEntry
+                && source.entrySet()
+                        .stream()
+                        .noneMatch(entry -> Boolean.TRUE.equals(sortedContainers.get(entry.getKey()))
+                                || Boolean.TRUE.equals(sortedContainers.get(entry.getValue())) || isExactlyCopiedJsonDateTime(entry.getKey())
+                                || isExactlyCopiedJsonDateTime(entry.getValue()))) {
             jsonParser.parseInto(jsonParser.serialize(source), config, copy);
         } else {
             final com.landawn.abacus.parser.JsonDeserConfig keyConfig = com.landawn.abacus.parser.JsonDeserConfig.create();
@@ -11204,9 +13403,11 @@ final class DaoImpl {
             }
             for (final Map.Entry<?, ?> entry : source.entrySet()) {
                 final Object key = entry.getKey() == null ? null
-                        : Boolean.TRUE.equals(sortedContainers.get(entry.getKey())) ? copyJsonContainerTree(entry.getKey(), keyType, sortedContainers, null)
+                        : Boolean.TRUE.equals(sortedContainers.get(entry.getKey()))
+                                ? copyJsonContainerTree(entry.getKey(), keyType, sortedContainers, null, boundTypes)
                                 : copyJsonMapKey(entry.getKey(), keyConfig);
-                copy.put(key, copyJsonContainerTree(entry.getValue(), valueType, sortedContainers, null));
+                copy.put(key, copyJsonContainerTree(entry.getValue(), runtimeBeanTypeOr(valueType, entry.getValue(), inferTypes, boundTypes), sortedContainers,
+                        null, boundTypes));
             }
         }
         if (verifySortedCopy) {
@@ -11319,7 +13520,8 @@ final class DaoImpl {
      * Returns whether the JSON cache copy reproduces {@code value} itself, by {@link #copyJsonDateTime(Object)}, rather
      * than through the JSON parser, wherever it handles the value: as the root result, as the value held by an
      * optional/nullable wrapper, and as an element, map key or map value in the result's container tree. The parser
-     * writes a {@code java.sql.Timestamp} as epoch milliseconds in every position, dropping its sub-millisecond nanos,
+     * writes a {@code java.sql.Timestamp} with millisecond precision in every position (as an ISO-8601 string for the
+     * root value or a map key, as epoch milliseconds for an element, map value or property), dropping its sub-millisecond nanos,
      * and a {@code Calendar}, {@code ZonedDateTime}, {@code OffsetDateTime} or {@code Instant} as epoch milliseconds
      * in a collection, array or map value, dropping any sub-millisecond part and reading a zone or offset back in the
      * JVM default time zone; it cannot write some {@code java.time} types at all (e.g. {@code OffsetTime},
@@ -11361,14 +13563,19 @@ final class DaoImpl {
      * has no untyped fallback: a raw holder declares nothing, and an {@code Object} type would read the value back as
      * its JSON String. So a runtime container class the parser cannot construct (such as that of {@code List.of(...)})
      * is replaced, as for a root result, by the default container of its kind (see
-     * {@link #jsonRootCopyClass(Object, Class)}), which an unresolved declared type accepts.
+     * {@link #jsonRootCopyClass(Object, Class)}), which an unresolved declared type accepts; so is one held where a type
+     * variable bound to a parameterized collection or map type is declared (see {@link #boundRuntimeTypeOr}), if that type
+     * accepts the default container. A bean whose class the parser cannot construct (see
+     * {@link #runtimeTypedJsonBeanClasses}), held where no type is resolved, is read untyped (as a {@code Map}).
      *
      * @param value the held value; may be {@code null} (a present {@code null} of a {@code Nullable})
      * @param declaredValueType the declared value type of the holder, or {@code null} if unknown
+     * @param boundTypes what the DAO binds the type variables of the method's return type to (see
+     *        {@link #boundRuntimeTypeOr})
      * @return a copy of {@code value}, or {@code null} if {@code value} is {@code null}
      */
     @SuppressWarnings("unchecked")
-    private static Object copyHeldValue(final Object value, final com.landawn.abacus.type.Type<?> declaredValueType) {
+    private static Object copyHeldValue(final Object value, final com.landawn.abacus.type.Type<?> declaredValueType, final JsonBoundTypes boundTypes) {
         // An enum constant is its own copy, as for a root result. WHY: a constant with a body (an anonymous subclass of its
         // enum, resolved by name) of an enum the library's class loader cannot see, held in an unresolved holder (Optional<T>
         // of a built-in method), failed every call with "No class found by name".
@@ -11391,46 +13598,93 @@ final class DaoImpl {
         }
 
         if (value instanceof final java.util.EnumMap<?, ?> enumMap) {
-            return copyJsonEnumMap(enumMap, declaredValueType);
+            return copyJsonEnumMap(enumMap, declaredValueType, null, boundTypes);
         }
 
-        final com.landawn.abacus.type.Type<?> resolvedType = resolvedOrRuntimeType(declaredValueType, java.util.Collections.singletonList(value));
-        // WHY jsonRootCopyClass: a non-public container class the parser cannot construct (List.of(...), Map.of(...), an
-        // unmodifiable view) failed every call with "No default constructor"; an unresolved held type accepts any container.
-        final com.landawn.abacus.type.Type<Object> valueType = (com.landawn.abacus.type.Type<Object>) (resolvedType == null || resolvedType.isObject()
-                ? N.typeOf(jsonRootCopyClass(value, Object.class))
-                : resolvedType);
+        com.landawn.abacus.type.Type<?> resolvedType = resolvedOrRuntimeType(declaredValueType, java.util.Collections.singletonList(value), boundTypes);
 
-        return valueType.valueOf(valueType.stringOf(value));
+        if (resolvedType == null || resolvedType.isObject()) {
+            // WHY jsonRootCopyClass: a non-public container class the parser cannot construct (List.of(...), Map.of(...), an
+            // unmodifiable view) failed every call with "No default constructor"; an unresolved held type accepts any container.
+            final Class<?> copyClass = jsonRootCopyClass(value, Object.class);
+
+            // WHY: a held bean of a class the parser cannot construct was copied as that class, so every call of the method
+            // failed ("No all arguments constructor found in class ..."). It is read untyped (as a Map), as such a bean among
+            // the elements of a collection is.
+            if (!(value instanceof Collection || value instanceof Map) && !jsonConstructibleContainerClasses.get(copyClass)) {
+                return jsonParser
+                        .deserialize(jsonParser.serialize(java.util.Collections.singletonList(value)), com.landawn.abacus.parser.JsonDeserConfig.create(),
+                                List.class)
+                        .get(0);
+            }
+
+            resolvedType = N.typeOf(copyClass);
+        } else if (value instanceof Collection || value instanceof Map) {
+            // Not null only for a declared type that did not yield to the class of the value (see boundRuntimeTypeOr).
+            final ParameterizedType boundContainerType = boundTypes.containerTypes().get(resolvedType);
+
+            if (boundContainerType != null) {
+                final Class<?> copyClass = jsonRootCopyClass(value, resolvedType.javaType());
+
+                // WHY: 4.10.0 left the Optional<T> of a T bound to Map<String, Object> unresolved, so a held map of a class
+                // the parser cannot construct (an unmodifiable view of a LinkedHashMap row) was rebuilt as the default
+                // container of its kind, iterating like the source. Read as the declared Map<String, Object>, it came back
+                // as a HashMap, in another order than the uncached call had returned.
+                if (copyClass != value.getClass()) {
+                    resolvedType = runtimeContainerTypeOr(resolvedType, copyClass, boundContainerType);
+                }
+            }
+        }
+
+        final com.landawn.abacus.type.Type<Object> valueType = (com.landawn.abacus.type.Type<Object>) resolvedType;
+        // WHY the value's own type for a container rebuilt as another class (see jsonRootCopyClass): the type of an
+        // ImmutableList writes only ImmutableLists (ClassCastException), and a held ImmutableCollection the parser cannot
+        // construct is rebuilt as one. (Collection and map types write any instance of their interface alike.)
+        final com.landawn.abacus.type.Type<Object> writeType = (value instanceof Collection || value instanceof Map) && !valueType.javaType().isInstance(value)
+                ? (com.landawn.abacus.type.Type<Object>) N.typeOf(value.getClass())
+                : valueType;
+
+        return valueType.valueOf(writeType.stringOf(value));
     }
 
     /**
      * Copies an {@code EnumMap} for the JSON-serialized DAO cache as an {@code EnumMap} of the same key type: its keys are
      * enum constants, kept as they are, and each value is copied through JSON (as a map value of a JSON-copied map, see
-     * {@link #copyJsonContainerTree(Object, com.landawn.abacus.type.Type, Map, Class)}), typed by the declared value
+     * {@link #copyJsonContainerTree(Object, com.landawn.abacus.type.Type, Map, Class, JsonBoundTypes)}), typed by the declared value
      * type when it is resolved, otherwise by the values' common runtime class. The JSON parser cannot construct an
-     * {@code EnumMap}, which has no no-argument constructor.
+     * {@code EnumMap}, which has no no-argument constructor, and reads one in a declared {@code Map} or untyped
+     * position back as a {@code HashMap}.
      *
      * @param source the map to copy
      * @param declaredMapType the declared type of the map, or {@code null} if unknown
+     * @param sortedContainers the classification of the container tree holding {@code source} by
+     *        {@link #requiresJsonContainerTreeCopy(Object, Map)}, or {@code null} to classify {@code source} here
+     * @param boundTypes what the DAO binds the type variables of the method's return type to (see
+     *        {@link #boundRuntimeTypeOr})
      * @return a deep copy of {@code source}
      * @throws ParsingException if a value holds a cyclic container structure
      */
     @SuppressWarnings({ "rawtypes", "unchecked" })
-    private static java.util.EnumMap<?, ?> copyJsonEnumMap(final java.util.EnumMap<?, ?> source, final com.landawn.abacus.type.Type<?> declaredMapType) {
+    private static java.util.EnumMap<?, ?> copyJsonEnumMap(final java.util.EnumMap<?, ?> source, final com.landawn.abacus.type.Type<?> declaredMapType,
+            final Map<Object, Boolean> sortedContainers, final JsonBoundTypes boundTypes) {
         // The clone keeps the key type, which an empty map has no other way to tell.
         final java.util.EnumMap copy = source.clone();
 
         if (!source.isEmpty()) {
-            final Map<Object, Boolean> sortedContainers = new java.util.IdentityHashMap<>();
-            requiresJsonContainerTreeCopy(source, sortedContainers);
+            final Map<Object, Boolean> classified = sortedContainers != null ? sortedContainers : new java.util.IdentityHashMap<>();
+
+            if (sortedContainers == null) {
+                requiresJsonContainerTreeCopy(source, classified);
+            }
+
             final com.landawn.abacus.type.Type<?> valueType = resolvedOrRuntimeType(
                     declaredMapType != null && declaredMapType.isMap() && N.size(declaredMapType.parameterTypes()) == 2
                             ? declaredMapType.parameterTypes().get(1)
                             : null,
-                    source.values());
+                    source.values(), boundTypes);
 
-            copy.replaceAll((key, value) -> copyJsonContainerTree(value, valueType, sortedContainers, null));
+            // The values are typed by the class they share, as those of a root map: beans of different classes likewise.
+            copy.replaceAll((key, value) -> copyJsonContainerTree(value, runtimeBeanTypeOr(valueType, value, true, boundTypes), classified, null, boundTypes));
         }
 
         return copy;
@@ -11880,14 +14134,16 @@ final class DaoImpl {
      *
      * <p>This method searches the internal DAO pool for a registered DAO whose target entity class matches the
      * specified {@code referencedEntityClass} and whose data source matches the provided {@code ds}. If a matching
-     * DAO is found, it is returned and, unless it overrides {@code dataSource()}, cached in the join entity DAO pool
-     * for subsequent lookups. If no matching DAO is found, a warning is logged and the {@code defaultDao} is returned
-     * as a fallback.</p>
+     * DAO is found, it is returned and, unless it overrides {@code dataSource()} or {@code targetEntityClass()}, cached
+     * in the join entity DAO pool for subsequent lookups. If no matching DAO is found, a warning is logged and the
+     * {@code defaultDao} is returned as a fallback.</p>
      *
      * <p>The fallback {@code defaultDao} is never cached. A bounded miss cache avoids repeated registry scans and
      * warnings; every successful DAO registration invalidates it so a later registration can take over. A miss is not
-     * cached while a candidate for the entity and requested operation overrides {@code dataSource()}: its route may
-     * change without another registration, so both matching and nonmatching routed candidates must be checked again.
+     * cached while a candidate for the entity and requested operation overrides {@code dataSource()}, or while a
+     * registered DAO supporting the requested operation and {@code ds} overrides {@code targetEntityClass()} (a DAO not
+     * overriding {@code dataSource()} supports only the data source it was created with): its route or target may change
+     * without another registration, so such DAOs must be checked again on every lookup.
      * The warning is still logged once per entity, data source and operation until the next registration; repeated
      * misses are logged at debug level. Miss entries reference their data source weakly, so a retired data source
      * returned by an overriding {@code dataSource()} is not kept reachable.</p>
@@ -11938,15 +14194,33 @@ final class DaoImpl {
         for (final PooledDao pooledDao : daoPool.values()) {
             final DaoBase dao = pooledDao.dao;
 
-            if (dao.targetEntityClass() == referencedEntityClass && (!forDelete || dao instanceof Dao)) {
-                final boolean routed = pooledDao.dataSourceOverridden;
+            if (forDelete && !Dao.class.isAssignableFrom(pooledDao.daoInterface)) {
+                continue;
+            }
+
+            final boolean routed = pooledDao.dataSourceOverridden;
+
+            if (!routed && pooledDao.key.dataSource != ds) {
+                // Bound to another data source for good: it can never serve ds, whatever its target.
+                continue;
+            }
+
+            final boolean retargetable = pooledDao.targetEntityClassOverridden;
+
+            // WHY: an overriding targetEntityClass() can return another class on a later call without a registration
+            // change, so such a DAO may start matching an entity it did not match during this scan. Treat it like a
+            // routed candidate: no miss is remembered while it is registered.
+            hasRoutedCandidate |= retargetable;
+
+            if ((retargetable ? dao.targetEntityClass() : pooledDao.entityClass) == referencedEntityClass) {
                 hasRoutedCandidate |= routed;
-                if (dao.dataSource() != ds) {
+                if (routed && dao.dataSource() != ds) {
                     continue;
                 }
-                // An overriding target can stop matching (or start matching after a miss) without a registration
-                // change. Cache only fixed-source targets, and do not remember misses while a routed candidate exists.
-                if (routed) {
+                // An overriding data source or target can stop matching (or start matching after a miss) without a
+                // registration change. Cache only fixed-source, fixed-target DAOs, and do not remember misses while a
+                // routed or retargetable candidate exists.
+                if (routed || retargetable) {
                     return dao;
                 }
                 final DaoBase existingDao = joinEntityDaoPool.putIfAbsent(key, dao);
@@ -11965,7 +14239,7 @@ final class DaoImpl {
 
         synchronized (joinEntityDaoMisses) {
             if (registrationVersion == daoRegistrationVersion) {
-                // While a routed candidate exists, the entry only records the warning: every lookup still rescans, and
+                // While a routed or retargetable candidate exists, the entry only records the warning: every lookup still rescans, and
                 // warning on each of them flooded the log of a DAO joining through a route no registered DAO serves.
                 warned = joinEntityDaoMisses.put(key.weakCopy(), !hasRoutedCandidate) != null;
             }
@@ -11996,12 +14270,19 @@ final class DaoImpl {
      */
     static final class QueryInfo {
         /**
-         * The SQL text with any single trailing semicolon stripped; never blank. For SQL resolved by id from a
-         * {@link SqlMapper} it is the parameterized form ({@code ?} markers), while {@link #parsedSql} keeps the
-         * original named-parameter text.
+         * The SQL text with surrounding whitespace trimmed and at most one trailing semicolon stripped (trimming
+         * again afterwards), except the semicolon ending a procedural block ({@code BEGIN ... END;},
+         * {@code DECLARE ... END label;}, also after leading block labels: {@code <<outer>> BEGIN ... END outer;}); never
+         * blank. For SQL resolved by id from a
+         * {@link SqlMapper} it is the parameterized form ({@code ?} markers, no trailing semicolon), while
+         * {@link #parsedSql} keeps the original named-parameter text; for a procedural block it is the original text,
+         * with its semicolon.
          */
         final String sql;
-        /** The parsed form of {@link #sql}. */
+        /**
+         * The parsed form of {@link #sql} (or of the supplied named-parameter text), whose original SQL is normalized
+         * the same way as {@link #sql}.
+         */
         final ParsedSql parsedSql;
         /** The INSERT destination, resolved once for SQL without runtime fragments. */
         final String insertTable;
@@ -12013,7 +14294,7 @@ final class DaoImpl {
         final boolean isBatch;
         /** The number of statements per batch execution. */
         final int batchSize;
-        /** The operation type controlling execution behavior. */
+        /** The operation type controlling execution behavior; never {@code null} ({@link QueryOperation#DEFAULT} when not specified). */
         final QueryOperation queryOperation;
         /** Whether a single method parameter is bound as-is rather than decomposed. */
         final boolean isSingleParameter;
@@ -12033,17 +14314,27 @@ final class DaoImpl {
         /**
          * Constructs a new {@code QueryInfo} from annotation attributes and derived SQL properties.
          *
-         * <p>A single trailing semicolon in the SQL string is automatically stripped. If {@code parsedSql} is {@code null},
-         * the SQL string is parsed automatically. The {@code isNamedQuery} flag is derived from the presence of
-         * named parameters in the parsed SQL or from the {@code fragmentsContainNamedParameters} hint.</p>
+         * <p>The SQL string is normalized: surrounding whitespace is trimmed and at most one trailing semicolon is
+         * stripped, trimming again afterwards. The semicolon is kept when it ends a procedural block: SQL whose first
+         * keyword (after whitespace, comments and any leading block labels such as {@code <<outer>>}) is {@code BEGIN} or
+         * {@code DECLARE} and which ends with {@code END},
+         * optionally followed by a block label, before that semicolon (a PostgreSQL {@code BEGIN;} or
+         * {@code BEGIN TRANSACTION;} still loses it). If {@code parsedSql} is {@code null}, the normalized SQL string
+         * is parsed; otherwise its original SQL is normalized the same way and, when that changes it, re-parsed. A {@code null}
+         * {@code queryOperation} is stored as {@link QueryOperation#DEFAULT}. The {@code isNamedQuery} flag is derived
+         * from the presence of named parameters in the parsed SQL or from the {@code fragmentsContainNamedParameters}
+         * hint.</p>
          *
-         * @param sql the raw SQL string (must not be blank); a single trailing semicolon is removed
-         * @param parsedSql the pre-parsed SQL, or {@code null} to parse from {@code sql}
+         * @param sql the raw SQL string (must not be blank once normalized); surrounding whitespace and at most one
+         *        trailing semicolon (not one ending a procedural block) are removed
+         * @param parsedSql the pre-parsed SQL, or {@code null} to parse from {@code sql}; its original SQL is normalized
+         *        as {@code sql} is, and re-parsed when normalization changes it
          * @param queryTimeout the query timeout in seconds; a negative value means not set (0 is passed through to JDBC as "no limit")
          * @param fetchSize the JDBC fetch size hint; only applied when positive (otherwise SELECT queries get a default derived from the QueryOperation/return type)
          * @param isBatch {@code true} if this query should be executed as a batch operation
          * @param batchSize the number of statements per batch execution
-         * @param queryOperation the {@link QueryOperation} operation type controlling execution behavior
+         * @param queryOperation the {@link QueryOperation} operation type controlling execution behavior, or {@code null}
+         *        for {@link QueryOperation#DEFAULT}
          * @param isSingleParameter {@code true} if a single method parameter should be bound as-is rather than decomposed
          * @param autoSetSysTimeParam {@code true} to automatically bind the current time to the reserved named parameters
          *        ({@code :now}, {@code :sysTime}, {@code :sysDate}) when they appear in the SQL
@@ -12051,21 +14342,27 @@ final class DaoImpl {
          * @param isInsert {@code true} if this is an INSERT statement
          * @param isProcedure {@code true} if this SQL represents a stored procedure call
          * @param fragmentsContainNamedParameters {@code true} if the SQL text injected via {@code @SqlFragment}/{@code @SqlFragmentList} parameters contains named parameters
-         * @throws IllegalArgumentException if {@code sql} is blank, if {@code parsedSql} is {@code null} and parsing
-         *         {@code sql} rejects mixed or malformed parameter syntax, or if
+         * @throws IllegalArgumentException if {@code sql} is blank once normalized, if parsing the normalized {@code sql}
+         *         ({@code parsedSql} is {@code null}) or the normalized original SQL of {@code parsedSql} (normalization
+         *         changed it) rejects mixed or malformed parameter syntax, or if
          *         {@code fragmentsContainNamedParameters} is {@code true} but the resolved SQL has positional
          *         parameters and no named parameters
          */
         QueryInfo(final String sql, final ParsedSql parsedSql, final int queryTimeout, final int fetchSize, final boolean isBatch, final int batchSize,
                 final QueryOperation queryOperation, final boolean isSingleParameter, final boolean autoSetSysTimeParam, final boolean isSelect,
                 final boolean isInsert, final boolean isProcedure, final boolean fragmentsContainNamedParameters) throws IllegalArgumentException {
-            this.sql = N.checkArgNotBlank(sql != null && sql.endsWith(";") ? sql.substring(0, sql.length() - 1) : sql, cs.sql);
-            this.parsedSql = parsedSql == null ? ParsedSql.parse(this.sql) : parsedSql;
+            this.sql = N.checkArgNotBlank(normalizeQuerySql(sql), cs.sql);
+            if (parsedSql == null) {
+                this.parsedSql = ParsedSql.parse(this.sql);
+            } else {
+                final String normalizedOrig = normalizeQuerySql(parsedSql.originalSql());
+                this.parsedSql = normalizedOrig.equals(parsedSql.originalSql()) ? parsedSql : ParsedSql.parse(normalizedOrig);
+            }
             this.queryTimeout = queryTimeout;
             this.fetchSize = fetchSize;
             this.isBatch = isBatch;
             this.batchSize = batchSize;
-            this.queryOperation = queryOperation;
+            this.queryOperation = queryOperation == null ? QueryOperation.DEFAULT : queryOperation;
             this.isSingleParameter = isSingleParameter;
             this.autoSetSysTimeParam = autoSetSysTimeParam;
             this.isSelect = isSelect;

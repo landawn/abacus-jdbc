@@ -171,6 +171,102 @@ class SpringTransactionOwnersTest extends TestBase {
         assertNull(SpringTransactionOwners.ofTransaction(participating));
     }
 
+    @Test
+    void ownersAreKeyedByReferenceIdentityRatherThanEqualsAndHashCode() {
+        record EqualByValueKey(String logicalId) {
+        }
+
+        final Object holder1 = new EqualByValueKey("same-holder");
+        final Object holder2 = new EqualByValueKey("same-holder");
+        final Object tx1 = new EqualByValueKey("same-tx");
+        final Object tx2 = new EqualByValueKey("same-tx");
+
+        final SpringTransactionOwners.Owner owner1 = began(tx1, holder1);
+        final SpringTransactionOwners.Owner owner2 = began(tx2, holder2);
+
+        assertSame(owner1, SpringTransactionOwners.of(holder1));
+        assertSame(owner2, SpringTransactionOwners.of(holder2));
+        assertSame(owner1, SpringTransactionOwners.ofTransaction(tx1));
+        assertSame(owner2, SpringTransactionOwners.ofTransaction(tx2));
+        Reference.reachabilityFence(holder1);
+        Reference.reachabilityFence(holder2);
+        Reference.reachabilityFence(tx1);
+        Reference.reachabilityFence(tx2);
+    }
+
+    // The records are found by the identity of the holder and of the execution object (a custom holder or transaction status
+    // may define equals/hashCode by value): a transaction beginning with a holder replaces the owner of that very holder
+    // only, and the transaction that began with it before still reports to its own record, also when the newer
+    // transaction's execution object equals it. A map keyed by equals() handed one transaction the record of another.
+    @Test
+    void beganWithTheSameHolder_replacesItsOwnerAndKeepsTheOlderTransactionsRecord() {
+        record EqualByValueKey(String logicalId) {
+        }
+
+        final Object holder = new EqualByValueKey("same-holder");
+        final Object equalHolder = new EqualByValueKey("same-holder");
+        final Object olderTx = new EqualByValueKey("same-tx");
+        final Object newerTx = new EqualByValueKey("same-tx");
+        final Object otherTx = new EqualByValueKey("same-tx");
+        assertEquals(holder, equalHolder);
+        assertEquals(holder.hashCode(), equalHolder.hashCode());
+        assertEquals(olderTx, newerTx);
+
+        final SpringTransactionOwners.Owner olderOwner = began(olderTx, holder);
+        final SpringTransactionOwners.Owner otherOwner = began(otherTx, equalHolder);
+        assertSame(olderOwner, SpringTransactionOwners.of(holder), "an equal holder beginning a transaction replaces nothing");
+
+        final SpringTransactionOwners.Owner newerOwner = began(newerTx, holder);
+
+        assertNotSame(olderOwner, newerOwner);
+        assertSame(newerOwner, SpringTransactionOwners.of(holder), "replaced by the transaction that began with this holder");
+        assertSame(otherOwner, SpringTransactionOwners.of(equalHolder), "the equal holder keeps its own owner");
+        assertSame(olderOwner, SpringTransactionOwners.ofTransaction(olderTx), "the older transaction still reports to its own record");
+        assertSame(newerOwner, SpringTransactionOwners.ofTransaction(newerTx));
+        assertSame(otherOwner, SpringTransactionOwners.ofTransaction(otherTx));
+
+        // The reports of each reach only its own record.
+        olderOwner.completed();
+        assertTrue(olderOwner.isCompleted());
+        assertFalse(newerOwner.isCompleted());
+        assertFalse(otherOwner.isCompleted());
+
+        Reference.reachabilityFence(holder);
+        Reference.reachabilityFence(equalHolder);
+        Reference.reachabilityFence(olderTx);
+        Reference.reachabilityFence(newerTx);
+        Reference.reachabilityFence(otherTx);
+    }
+
+    // Many live keys that are all equal with one hashCode (one bucket of an equals-based map): each lookup still finds the
+    // record of the very instance, and an unknown equal instance finds none.
+    @Test
+    void equalHoldersAndTransactionsInBulk_eachResolveToTheirOwnRecord() {
+        record EqualByValueKey(String logicalId) {
+        }
+
+        final int count = 200;
+        final Object[] holders = new Object[count];
+        final Object[] transactions = new Object[count];
+        final SpringTransactionOwners.Owner[] recorded = new SpringTransactionOwners.Owner[count];
+
+        for (int i = 0; i < count; i++) {
+            holders[i] = new EqualByValueKey("bulk-holder");
+            transactions[i] = new EqualByValueKey("bulk-tx");
+            recorded[i] = began(transactions[i], holders[i]);
+        }
+
+        for (int i = 0; i < count; i++) {
+            assertSame(recorded[i], SpringTransactionOwners.of(holders[i]));
+            assertSame(recorded[i], SpringTransactionOwners.ofTransaction(transactions[i]));
+        }
+
+        assertNull(SpringTransactionOwners.of(new EqualByValueKey("bulk-holder")));
+        assertNull(SpringTransactionOwners.ofTransaction(new EqualByValueKey("bulk-tx")));
+        Reference.reachabilityFence(holders);
+        Reference.reachabilityFence(transactions);
+    }
+
     // The strong cache registry must survive collection of both weak map keys and all application references to the owner.
     @Test
     void aCacheBlock_survivesCollectionUntilItsOwnSettlementIsConfirmed() throws Exception {
@@ -540,6 +636,54 @@ class SpringTransactionOwnersTest extends TestBase {
             holder.join(10_000);
             executor.shutdownNow();
         }
+    }
+
+    // The weak identity maps drop an owner's entries once its holder and its transaction (the status) are garbage-collected,
+    // at the next lookup or registration: the registry must not retain an owner per completed transaction.
+    @Test
+    void theEntriesOfAnOwner_areDroppedOnceItsHolderAndTransactionAreCollected() throws Exception {
+        Object holder = new Object();
+        Object transaction = new Object();
+        final SpringTransactionOwners.Owner owner = began(transaction, holder);
+
+        assertTrue(registryHolds("owners", owner));
+        assertTrue(registryHolds("ownersByTransaction", owner));
+        assertSame(owner, SpringTransactionOwners.of(holder));
+        assertSame(owner, SpringTransactionOwners.ofTransaction(transaction));
+        Reference.reachabilityFence(holder);
+        Reference.reachabilityFence(transaction);
+
+        final WeakReference<Object> collectedHolder = new WeakReference<>(holder);
+        final WeakReference<Object> collectedTransaction = new WeakReference<>(transaction);
+        holder = null;
+        transaction = null;
+        awaitCollected(collectedHolder);
+        awaitCollected(collectedTransaction);
+
+        // The cleared keys reach the reference queue asynchronously (the reference handler thread): poll with a bounded wait,
+        // each lookup expunging the keys enqueued so far.
+        final long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+
+        while ((registryHolds("owners", owner) || registryHolds("ownersByTransaction", owner)) && System.nanoTime() < deadline) {
+            System.gc();
+            Thread.sleep(10);
+            assertNull(SpringTransactionOwners.of(new Object()));
+            assertNull(SpringTransactionOwners.ofTransaction(new Object()));
+        }
+
+        assertFalse(registryHolds("owners", owner), "the holder's entry is dropped");
+        assertFalse(registryHolds("ownersByTransaction", owner), "the transaction's entry is dropped");
+    }
+
+    /** Returns whether the weak identity map in the static field {@code fieldName} has an entry whose value is {@code owner}. */
+    private static boolean registryHolds(final String fieldName, final SpringTransactionOwners.Owner owner) throws ReflectiveOperationException {
+        final java.lang.reflect.Field registryField = SpringTransactionOwners.class.getDeclaredField(fieldName);
+        registryField.setAccessible(true);
+        final Object registry = registryField.get(null);
+        final java.lang.reflect.Field mapField = registry.getClass().getDeclaredField("map");
+        mapField.setAccessible(true);
+
+        return ((java.util.Map<?, ?>) mapField.get(registry)).values().stream().anyMatch(value -> value == owner);
     }
 
     /** Records a tracked transaction that is never reported ended by its status, with no name. */

@@ -314,7 +314,58 @@ public class UncheckedDaoTest extends TestBase {
 
         assertThrows(IllegalArgumentException.class, () -> dao.update(null, "active", cond));
         assertThrows(IllegalArgumentException.class, () -> dao.update("", "active", cond));
+        assertThrows(IllegalArgumentException.class, () -> dao.update("   ", "active", cond));
         assertThrows(IllegalArgumentException.class, () -> dao.update("status", "active", (Condition) null));
+    }
+
+    public static final class ReadOnlyPropIdentifiedEntity {
+        @com.landawn.abacus.annotation.Id
+        private Long id;
+        private String name;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public String getDisplayLabel() {
+            return id + ":" + name;
+        }
+    }
+
+    private interface ReadOnlyPropUncheckedDao extends UncheckedDao<ReadOnlyPropIdentifiedEntity, ReadOnlyPropUncheckedDao> {
+    }
+
+    @Test
+    public void testUpsert_Condition_IgnoresReadOnlyGetterProperty() {
+        final ReadOnlyPropUncheckedDao dao = Mockito.mock(ReadOnlyPropUncheckedDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(transactionDataSource()).when(dao).dataSource();
+        final Condition condition = Mockito.mock(Condition.class);
+        final ReadOnlyPropIdentifiedEntity input = new ReadOnlyPropIdentifiedEntity();
+        input.setId(99L);
+        input.setName("updated");
+        final ReadOnlyPropIdentifiedEntity stored = new ReadOnlyPropIdentifiedEntity();
+        stored.setId(1L);
+        stored.setName("original");
+
+        when(dao.findOnlyOne(condition)).thenReturn(Optional.of(stored));
+        when(dao.targetEntityClass()).thenReturn(ReadOnlyPropIdentifiedEntity.class);
+        when(dao.update(same(stored), ArgumentMatchers.anyCollection(), any(Condition.class))).thenReturn(1);
+
+        assertSame(stored, dao.upsert(input, condition));
+        assertEquals(1L, stored.getId());
+        assertEquals("updated", stored.getName());
     }
 
     @Test
@@ -440,6 +491,63 @@ public class UncheckedDaoTest extends TestBase {
             return dataSource;
         } catch (final java.sql.SQLException e) {
             throw new IllegalStateException(e);
+        }
+    }
+
+    // Regression (unchecked twin of DaoTest): the Condition overloads of prepare(Named)QueryForLargeResult restore the fetch
+    // direction/size on close, preserve a negative streaming fetch size, and close the query when configuring fails.
+    @Test
+    public void testPrepareQueryForLargeResult_ConditionOverloadsRestoreFetchPropertiesOnClose() throws SQLException {
+        final TestUncheckedDao dao = Mockito.mock(TestUncheckedDao.class, Mockito.CALLS_REAL_METHODS);
+        final Condition cond = Mockito.mock(Condition.class);
+        final List<String> props = List.of("name");
+        final int[] fetchDirection = new int[1];
+        final int[] fetchSize = new int[1];
+        final java.sql.PreparedStatement stmt = DaoTest.fetchTrackingStatement(fetchDirection, fetchSize);
+        final java.sql.Connection conn = Mockito.mock(java.sql.Connection.class);
+        when(conn.prepareStatement(ArgumentMatchers.anyString())).thenReturn(stmt);
+
+        doReturn(JdbcUtil.prepareQuery(conn, "SELECT 1")).when(dao).prepareQuery(props, cond);
+        try (PreparedQuery pq = dao.prepareQueryForLargeResult(props, cond)) {
+            assertEquals(java.sql.ResultSet.FETCH_FORWARD, fetchDirection[0]);
+            assertEquals(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, fetchSize[0]);
+        }
+        assertEquals(java.sql.ResultSet.FETCH_REVERSE, fetchDirection[0]);
+        assertEquals(17, fetchSize[0]);
+
+        doReturn(JdbcUtil.prepareNamedQuery(conn, "SELECT :id")).when(dao).prepareNamedQuery(props, cond);
+        try (com.landawn.abacus.jdbc.NamedQuery nq = dao.prepareNamedQueryForLargeResult(props, cond)) {
+            assertEquals(java.sql.ResultSet.FETCH_FORWARD, fetchDirection[0]);
+            assertEquals(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, fetchSize[0]);
+        }
+        assertEquals(java.sql.ResultSet.FETCH_REVERSE, fetchDirection[0]);
+        assertEquals(17, fetchSize[0]);
+
+        doReturn(JdbcUtil.prepareQuery(conn, "SELECT 1")).when(dao).prepareQuery(props, cond);
+        fetchSize[0] = Integer.MIN_VALUE;
+        try (PreparedQuery pq = dao.prepareQueryForLargeResult(props, cond)) {
+            assertEquals(Integer.MIN_VALUE, fetchSize[0]);
+        }
+
+        final SQLException failure = new SQLException("fetch size rejected");
+        fetchSize[0] = 17;
+        Mockito.doThrow(failure).when(stmt).setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+        Mockito.clearInvocations(stmt);
+        doReturn(JdbcUtil.prepareNamedQuery(conn, "SELECT :id")).when(dao).prepareNamedQuery(props, cond);
+        assertSame(failure, assertThrows(UncheckedSQLException.class, () -> dao.prepareNamedQueryForLargeResult(props, cond)).getCause());
+        verify(stmt).close();
+        assertEquals(java.sql.ResultSet.FETCH_REVERSE, fetchDirection[0]);
+    }
+
+    // list of a single property rejects a blank name (it used to reject only a null or empty one), as the checked twin does.
+    @Test
+    public void testListOfSingleProperty_RejectsBlankName() {
+        final TestUncheckedDao dao = Mockito.mock(TestUncheckedDao.class, Mockito.CALLS_REAL_METHODS);
+        final com.landawn.abacus.query.condition.Condition cond = Mockito.mock(com.landawn.abacus.query.condition.Condition.class);
+
+        for (final String blank : java.util.List.of(" ", "\t")) {
+            final IllegalArgumentException e = org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> dao.list(blank, cond));
+            org.junit.jupiter.api.Assertions.assertTrue(e.getMessage().contains("singleSelectPropName"), e.getMessage());
         }
     }
 }

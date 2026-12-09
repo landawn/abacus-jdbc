@@ -27,9 +27,9 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  * attempt is a compile error rather than a runtime {@link UnsupportedOperationException}.
  *
  * <p><b>Unchecked Exception Handling:</b></p>
- * <p>This is an "unchecked" DAO variant. Query methods redeclared by this interface or its unchecked
- * parents throw {@link UncheckedSQLException} instead of checked {@link SQLException}. Inherited
- * methods that are not redeclared keep their checked-exception contract.</p>
+ * <p>This is an "unchecked" DAO variant: all inherited query and query-preparation methods are
+ * redeclared by its unchecked parent interfaces to throw {@link UncheckedSQLException} instead of checked
+ * {@link SQLException}.</p>
  *
  * <p>All write operations (insert, update, delete, upsert, and their batch variants) are <b>absent from the
  * type</b> — calling them is a compile error rather than a runtime {@link UnsupportedOperationException}. (The

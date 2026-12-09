@@ -158,7 +158,9 @@ public @interface Handler {
      *       handler's {@code beforeInvoke()} fails.</li>
      * </ol>
      * <p>When the invocation or a {@code beforeInvoke()} call fails, that failure remains primary
-     * while distinct {@code afterInvoke()} failures are attached as suppressed exceptions. Rethrowing
+     * while distinct {@code afterInvoke()} failures are attached as suppressed exceptions, unless an
+     * {@code afterInvoke()} throws a {@code VirtualMachineError}, which propagates with the primary failure
+     * suppressed. Rethrowing
      * that same primary failure from a handler does not add it to a suppression chain.</p>
      *
      * <p>Example handler implementation:</p>

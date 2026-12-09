@@ -16,7 +16,6 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.Set;
 
 import javax.sql.DataSource;
 
@@ -76,10 +75,8 @@ abstract class JdbcUtilTestSupport extends TestBase {
         JdbcUtil.isSQLLogEnabled_TL.set(new SqlLogConfig(false, JdbcUtil.DEFAULT_MAX_SQL_LOG_LENGTH));
         JdbcUtil.sqlPerfLogThresholdMillis_TL.set(new SqlLogConfig(JdbcUtil.DEFAULT_SQL_PERF_LOG_THRESHOLD_MILLIS, JdbcUtil.DEFAULT_MAX_SQL_LOG_LENGTH));
 
-        // Reset the static resultSetClassNotSupportAbsolute set so tests don't pollute each other
-        final Field rsNoAbsoluteField = JdbcUtil.class.getDeclaredField("resultSetClassNotSupportAbsolute");
-        rsNoAbsoluteField.setAccessible(true);
-        ((Set<?>) rsNoAbsoluteField.get(null)).clear();
+        // Reset the static absolute()-not-supported record so tests don't pollute each other
+        JdbcUtil.clearAbsoluteNotSupportedRecords();
         resetSqlLogHandler();
         JdbcUtil.setSqlExtractor(JdbcUtil.DEFAULT_SQL_EXTRACTOR);
 

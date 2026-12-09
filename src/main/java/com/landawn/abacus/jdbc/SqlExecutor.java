@@ -85,31 +85,36 @@ package com.landawn.abacus.jdbc;
  * <p>For current JDBC operations, prefer:</p>
  * <ul>
  *   <li>{@link JdbcUtil#prepareQuery(javax.sql.DataSource, String)} and its overloads — for fluent
- *       SELECT/INSERT/UPDATE/DELETE execution against a {@link javax.sql.DataSource} or
+ *       positional-parameter SELECT/INSERT/UPDATE/DELETE execution against a {@link javax.sql.DataSource} or
  *       {@link java.sql.Connection}</li>
- *   <li>{@link JdbcUtil#createDao(Class, javax.sql.DataSource)} — for annotation-driven DAO-based
- *       data access</li>
+ *   <li>{@link JdbcUtil#prepareNamedQuery(javax.sql.DataSource, String)} and its overloads — for fluent
+ *       named-parameter ({@code :paramName}) query and update execution</li>
+ *   <li>{@link JdbcUtil#prepareCallableQuery(javax.sql.DataSource, String)} and its overloads — for stored
+ *       procedure and function execution</li>
+ *   <li>{@link JdbcUtil#createDao(Class, javax.sql.DataSource)} and its overloads — for annotation-driven
+ *       DAO-based data access</li>
  *   <li>{@link JdbcUtil#beginTransaction(javax.sql.DataSource)} and its overloads — for explicit
  *       transaction management</li>
  * </ul>
  *
  * @deprecated This class is archived and no longer functional. Use {@link JdbcUtil} together with
- *     {@link PreparedQuery}, {@link NamedQuery}, or the DAO interfaces instead.
+ *     {@link PreparedQuery}, {@link NamedQuery}, {@link CallableQuery}, or the DAO interfaces instead.
  *
  * @see JdbcUtil
  * @see PreparedQuery
  * @see NamedQuery
+ * @see CallableQuery
  * @see com.landawn.abacus.jdbc.dao.Dao
  * @see com.landawn.abacus.jdbc.dao.CrudDao
  */
 @Deprecated
-// Archive for history. Replaced by PreparedQuery and Dao.
+// Archive for history. Replaced by PreparedQuery, NamedQuery, CallableQuery, and Dao.
 final class SqlExecutor {
     /**
      * Private no-arg constructor that prevents instantiation of this archived class.
      */
     private SqlExecutor() {
-        // archived class - prevent instantiation.
+        throw new AssertionError("No SqlExecutor instances for you!");
     }
     //
     //    /** The Constant logger. */

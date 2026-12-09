@@ -17,7 +17,6 @@ package com.landawn.abacus.jdbc.dao;
 
 import java.sql.SQLException;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.Map;
 
 import com.landawn.abacus.exception.UncheckedSQLException;
@@ -75,7 +74,11 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      * @param entity the entity containing the values to update
      * @param propNamesToUpdate the property names to update (must not be {@code null} or empty); an element that is a raw
      *                          SET expression, such as {@code "score = score + 5"}, is used as the assignment itself, without
-     *                          a generated placeholder (property names in it are mapped to column names)
+     *                          a generated placeholder (property names in it are mapped to column names).
+     *                          Each property name is resolved to a property of the DAO's entity class as leniently as a column
+     *                          label (ignoring case and underscores, or by the property's column name), and the statement is built
+     *                          and bound with that property: {@code "FIRST_NAME"} and {@code "firstname"} both name the property
+     *                          {@code firstName} and write its column.
      * @return the number of rows updated
      * @throws IllegalArgumentException if {@code entity} is {@code null}, if {@code propNamesToUpdate} is {@code null} or empty, or if
      *         an element of it is {@code null} or names no property of the entity class (and is not a raw SET expression)
@@ -99,16 +102,18 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      * @param propValue the new value for the property
      * @param id the ID of the entity to update
      * @return the number of rows updated
-     * @throws IllegalArgumentException if {@code propName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code propName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an UPDATE statement fails
      */
     default int update(final String propName, final Object propValue, final ID id) throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        N.checkArgNotEmpty(propName, cs.propName);
+        N.checkArgNotBlank(propName, cs.propName);
         N.checkArgNotNull(id, cs.id);
 
-        final Map<String, Object> updateProps = new HashMap<>();
+        // Must stay mutable: a Jdbc.Handler (beforeInvoke) or an override of update(Map, ...) may add a column to the map (e.g. an
+        // audit timestamp), which an immutable map (such as Map.of) would reject with UnsupportedOperationException.
+        final Map<String, Object> updateProps = N.newHashMap(1);
         updateProps.put(propName, propValue);
 
         return update(updateProps, id);
@@ -120,6 +125,10 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      * with the property's declared type (e.g. a custom {@code @Type} such as an enum stored as its ordinal), as an entity
      * update binds it, and so are the id values; other values are left to the query builder (bound by their runtime class, or
      * rendered inline for a {@code Condition} such as an expression value).
+     * An {@code InputStream} or {@code Reader} given for a property without a type handler of its own (declared
+     * {@code Object}, {@code Closeable}, {@code AutoCloseable}, {@code Readable}, or a type variable bounded by one) is the
+     * exception: it is bound as a stream ({@code setBinaryStream}/{@code setCharacterStream}), as an entity update binds it; a
+     * custom {@code @Type} keeps its conversion.
      *
      * <p>For a composite ID, every ID property is matched, as by {@code getOrNull(id)} and {@code deleteById(id)}: an
      * {@code EntityId} that lacks one of the ID properties, or holds {@code null} for one, matches no row.</p>
@@ -136,7 +145,8 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      * @param updateProps a map of property names to their new values
      * @param id the ID of the entity to update
      * @return the number of rows updated
-     * @throws IllegalArgumentException if {@code updateProps} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code updateProps} is {@code null} or empty or contains a {@code null} or blank key,
+     *                                  or if {@code id} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an UPDATE statement fails
@@ -168,8 +178,8 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      *         transaction fails; on the Spring path, acquisition failures propagate as {@code CannotGetJdbcConnectionException}
      * @throws SQLException if preparing, binding, or executing an UPDATE statement fails
      * @throws ArithmeticException if the total affected-row count overflows an {@code int}
-     * @throws IllegalArgumentException if a batch row is {@code null} and the SQL has other than one parameter,
-     *         or a batch entity lacks a property required by the named SQL parameters
+     * @throws IllegalArgumentException if an element of {@code entities} is {@code null} (checked for every element before any row is
+     *         written), or a batch entity lacks a property required by the named SQL parameters
      */
     default int batchUpdate(final Collection<? extends T> entities)
             throws IllegalStateException, UncheckedSQLException, SQLException, ArithmeticException, IllegalArgumentException {
@@ -196,7 +206,7 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null}
      *         or empty or the entity class has no updatable non-ID property
      * @throws IllegalArgumentException if {@code batchSize} is not positive,
-     *         if a batch row is {@code null} and the SQL has other than one parameter,
+     *         if an element of {@code entities} is {@code null} (checked for every element before any row is written),
      *         or a batch entity lacks a property required by the named SQL parameters
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
@@ -226,12 +236,17 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      * }</pre>
      *
      * @param entities the collection of entities to update
-     * @param propNamesToUpdate the property names to update for all entities (must not be {@code null} or empty)
+     * @param propNamesToUpdate the property names to update for all entities (must not be {@code null} or empty);
+     *                          an element may also be a raw SET expression such as {@code "score = score + 5"}.
+     *                          Each property name is resolved to a property of the DAO's entity class as leniently as a column
+     *                          label (ignoring case and underscores, or by the property's column name), and the statement is built
+     *                          and bound with that property: {@code "FIRST_NAME"} and {@code "firstname"} both name the property
+     *                          {@code firstName} and write its column.
      * @return the total number of rows updated (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null} or empty
      * @throws IllegalArgumentException if {@code propNamesToUpdate} is {@code null} or empty, if an element of it is {@code null}
      *         or names no property of the entity class (and is not a raw SET expression),
-     *         if a batch row is {@code null} and the SQL has other than one parameter,
+     *         if an element of {@code entities} is {@code null} (checked for every element before any row is written),
      *         or a batch entity lacks a property required by the named SQL parameters
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
@@ -264,7 +279,12 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      * }</pre>
      *
      * @param entities the collection of entities to update
-     * @param propNamesToUpdate the property names to update for all entities (must not be {@code null} or empty)
+     * @param propNamesToUpdate the property names to update for all entities (must not be {@code null} or empty);
+     *                          an element may also be a raw SET expression such as {@code "score = score + 5"}.
+     *                          Each property name is resolved to a property of the DAO's entity class as leniently as a column
+     *                          label (ignoring case and underscores, or by the property's column name), and the statement is built
+     *                          and bound with that property: {@code "FIRST_NAME"} and {@code "firstname"} both name the property
+     *                          {@code firstName} and write its column.
      * @param batchSize the number of entities to process in each batch. The operation will split
      *                     large collections into chunks of this size for optimal performance.
      *                     With more than one element, all of them run in one transaction, even if they fit in one batch.
@@ -272,7 +292,7 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null} or empty
      * @throws IllegalArgumentException if {@code propNamesToUpdate} is {@code null} or empty, if an element of it is {@code null}
      *         or names no property of the entity class (and is not a raw SET expression), if {@code batchSize} is not positive,
-     *         if a batch row is {@code null} and the SQL has other than one parameter,
+     *         if an element of {@code entities} is {@code null} (checked for every element before any row is written),
      *         or a batch entity lacks a property required by the named SQL parameters
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began

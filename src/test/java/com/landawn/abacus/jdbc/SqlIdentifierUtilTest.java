@@ -99,9 +99,18 @@ public class SqlIdentifierUtilTest extends TestBase {
         assertTrue(SqlIdentifierUtil.isDelimitedIdentifier("`a`"));
         assertTrue(SqlIdentifierUtil.isDelimitedIdentifier("[a]"));
         assertTrue(SqlIdentifierUtil.isDelimitedIdentifier("\"\""));
+        assertTrue(SqlIdentifierUtil.isDelimitedIdentifier("\"a\"\"b\""));
+        assertTrue(SqlIdentifierUtil.isDelimitedIdentifier("\"a\"\"\""));
+        assertTrue(SqlIdentifierUtil.isDelimitedIdentifier("[a]]b]"));
+        assertTrue(SqlIdentifierUtil.isDelimitedIdentifier("[a[b]"));
         assertFalse(SqlIdentifierUtil.isDelimitedIdentifier("\""));
         assertFalse(SqlIdentifierUtil.isDelimitedIdentifier("\"a"));
         assertFalse(SqlIdentifierUtil.isDelimitedIdentifier("[a\""));
+        assertFalse(SqlIdentifierUtil.isDelimitedIdentifier("\"\"\""));
+        assertFalse(SqlIdentifierUtil.isDelimitedIdentifier("\"a\".\"b\""));
+        assertFalse(SqlIdentifierUtil.isDelimitedIdentifier("`a`.`b`"));
+        assertFalse(SqlIdentifierUtil.isDelimitedIdentifier("[a].[b]"));
+        assertFalse(SqlIdentifierUtil.isDelimitedIdentifier("[a]b]"));
         assertFalse(SqlIdentifierUtil.isDelimitedIdentifier("a"));
         assertFalse(SqlIdentifierUtil.isDelimitedIdentifier(null));
     }
@@ -112,12 +121,19 @@ public class SqlIdentifierUtilTest extends TestBase {
         assertEquals("a", SqlIdentifierUtil.stripIdentifierDelimiters("`a`"));
         assertEquals("a", SqlIdentifierUtil.stripIdentifierDelimiters("[a]"));
         assertEquals("a\"", SqlIdentifierUtil.stripIdentifierDelimiters("\"a\"\"\""));
+        assertEquals("a\"b", SqlIdentifierUtil.stripIdentifierDelimiters("\"a\"\"b\""));
+        assertEquals("a`b", SqlIdentifierUtil.stripIdentifierDelimiters("`a``b`"));
         assertEquals("a]b", SqlIdentifierUtil.stripIdentifierDelimiters("[a]]b]"));
+        assertEquals("a[b", SqlIdentifierUtil.stripIdentifierDelimiters("[a[b]"));
         assertEquals("plain", SqlIdentifierUtil.stripIdentifierDelimiters("  plain "));
         assertEquals("", SqlIdentifierUtil.stripIdentifierDelimiters("\"\""));
         assertEquals("", SqlIdentifierUtil.stripIdentifierDelimiters(null));
-        // Mismatched delimiters are left untouched (validation happens in splitQualifiedSqlIdentifier).
+        // Mismatched or multi-part/malformed delimiters are left untouched.
         assertEquals("\"a]", SqlIdentifierUtil.stripIdentifierDelimiters("\"a]"));
+        assertEquals("\"\"\"", SqlIdentifierUtil.stripIdentifierDelimiters("\"\"\""));
+        assertEquals("\"a\".\"b\"", SqlIdentifierUtil.stripIdentifierDelimiters("\"a\".\"b\""));
+        assertEquals("[a].[b]", SqlIdentifierUtil.stripIdentifierDelimiters("[a].[b]"));
+        assertEquals("[a]b]", SqlIdentifierUtil.stripIdentifierDelimiters("[a]b]"));
     }
 
     @Test
@@ -230,6 +246,11 @@ public class SqlIdentifierUtilTest extends TestBase {
 
         assertTrue(SqlIdentifierUtil.isUnquotedIdentifier("rownum_value"));
         assertTrue(SqlIdentifierUtil.isUnquotedIdentifier("current_path_value"));
+        assertTrue(SqlIdentifierUtil.isUnquotedIdentifier("a"));
+        assertTrue(SqlIdentifierUtil.isUnquotedIdentifier("very_long_column_name_exceeding_max_keyword_length"));
+        assertFalse(SqlIdentifierUtil.isUnquotedIdentifier("as"));
+        assertFalse(SqlIdentifierUtil.isUnquotedIdentifier("AS"));
+        assertFalse(SqlIdentifierUtil.isUnquotedIdentifier("Current_Timestamp"));
     }
 
     @Test
@@ -248,6 +269,29 @@ public class SqlIdentifierUtilTest extends TestBase {
     void quoteIdentifier_invalidArgument_reportsParameter(final String identifier, final String quote, final String parameter) {
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.quoteIdentifier(identifier, quote));
         assertTrue(failure.getMessage().contains(parameter), failure.getMessage());
+    }
+
+    // The keyword-length pre-check bounds were hard-coded (2 and 17): a keyword added later outside them would have been
+    // silently accepted as an unquoted identifier. They are now derived from the keyword set.
+    @Test
+    public void testUnquotedKeywordLengthBoundsMatchTheKeywordSet() throws Exception {
+        final java.lang.reflect.Field keywordsField = SqlIdentifierUtil.class.getDeclaredField("UNQUOTED_KEYWORDS");
+        final java.lang.reflect.Field minField = SqlIdentifierUtil.class.getDeclaredField("MIN_UNQUOTED_KEYWORD_LENGTH");
+        final java.lang.reflect.Field maxField = SqlIdentifierUtil.class.getDeclaredField("MAX_UNQUOTED_KEYWORD_LENGTH");
+        keywordsField.setAccessible(true);
+        minField.setAccessible(true);
+        maxField.setAccessible(true);
+
+        @SuppressWarnings("unchecked")
+        final java.util.Set<String> keywords = (java.util.Set<String>) keywordsField.get(null);
+
+        assertEquals(keywords.stream().mapToInt(String::length).min().orElseThrow(), minField.getInt(null));
+        assertEquals(keywords.stream().mapToInt(String::length).max().orElseThrow(), maxField.getInt(null));
+
+        for (final String keyword : keywords) {
+            assertFalse(SqlIdentifierUtil.isUnquotedIdentifier(keyword), keyword);
+            assertFalse(SqlIdentifierUtil.isUnquotedIdentifier(keyword.toLowerCase(java.util.Locale.ROOT)), keyword);
+        }
     }
 
     private static java.util.stream.Stream<Arguments> invalidQuoteArguments() {

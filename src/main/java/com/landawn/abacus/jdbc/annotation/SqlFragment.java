@@ -40,10 +40,11 @@ import java.lang.annotation.Target;
  * initialization with {@code UnsupportedOperationException}.</p>
  *
  * <p>The DAO proxy ({@code DaoImpl}) resolves these substitutions when building the SQL for a
- * call. If the replacement text itself contains named parameter placeholders (e.g.,
- * {@code "discount >= :minDiscount"}), set
+ * call. If the replacement text itself introduces named parameter placeholders (e.g.,
+ * {@code "discount >= :minDiscount"}) that are not declared in the static SQL, set
  * {@link Query#fragmentsContainNamedParameters() @Query(fragmentsContainNamedParameters = true)}
- * so the proxy re-scans the assembled SQL for them.</p>
+ * so DAO initialization accepts their {@link Bind @Bind} bindings and the proxy parses and binds
+ * them in the assembled SQL.</p>
  *
  * <p><b>Usage Examples:</b></p>
  *

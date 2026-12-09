@@ -329,7 +329,10 @@ public @interface CacheResult {
      * copied exactly (nanos, zone and offset included) as the result, as an optional/nullable's value and anywhere
      * in such a container tree. A top-level collection or map whose non-public class the parser cannot construct
      * (for example that of {@code List.of(...)}) is rebuilt as the default container of its kind when the method's
-     * return type accepts it, and an {@code EnumSet} is copied as an {@code EnumSet}. JSON does not preserve shared object identity
+     * return type accepts it, and an {@code EnumSet} or {@code EnumMap}, as the result, as an optional/nullable's
+     * value or anywhere in a container, is copied as an {@code EnumSet} or {@code EnumMap} (see
+     * {@link CacheSerialization#JSON}).
+     * JSON does not preserve shared object identity
      * or cycles. Shared comparator state and bean-property copying retain the limitations described in
      * {@link CacheSerialization#JSON}.</p>
      *

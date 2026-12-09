@@ -19,6 +19,7 @@ import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
@@ -173,13 +174,19 @@ final class RollbackActionLog {
      * programmatic savepoint stays usable after a rollback to it, and a later rollback to it must again undo only the work
      * since it (marks of savepoints created after it go with the actions). Without a mark for {@code savepoint}, every action
      * runs: the log was then started after the savepoint was created (a synchronization registered inside the nested
-     * transaction), so all of its actions belong to work since the savepoint. A failing action does not stop the remaining
-     * ones: its failure is passed to {@code failureHandler}.
+     * transaction), so all of its actions belong to work since the savepoint. A {@code null} savepoint runs nothing and keeps
+     * the log as it is. A failing action does not stop the remaining ones: its failure is passed to {@code failureHandler}.
      *
-     * @param savepoint the savepoint the transaction rolls back to, compared by identity
+     * @param savepoint the savepoint the transaction rolls back to, compared by identity; {@code null} runs nothing
      * @param failureHandler receives the failure of each action that throws
      */
     void runNewestFirstSince(final Object savepoint, final Consumer<? super Throwable> failureHandler) {
+        // WHY: no savepoint identifies the work to undo, and running every action (as for a missing mark) would also put back
+        // the IDs of work before the savepoint, whose rows survive. Spring never reports a rollback to a null savepoint.
+        if (savepoint == null) {
+            return;
+        }
+
         for (int i = entries.size() - 1; i >= 0; i--) {
             if (entries.get(i).action() instanceof final SavepointMark mark && mark.isFor(savepoint)) {
                 // WHY: the mark was removed with the actions, so a second rollback to the same (programmatic) savepoint found no
@@ -512,7 +519,8 @@ final class RollbackActionLog {
 
                 for (int j = 0; j < values.length; j++) {
                     try {
-                        if (!N.equals(idPropInfos[j].getPropValue(entity), values[j])) {
+                        // Compare arrays (e.g. byte[] IDs) by content rather than reference identity.
+                        if (!Objects.deepEquals(idPropInfos[j].getPropValue(entity), values[j])) {
                             idPropInfos[j].setPropValue(entity, values[j]);
                         }
                     } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
@@ -547,7 +555,7 @@ final class RollbackActionLog {
 
         private boolean holdsValues(final Object entity, final Object[] values) {
             for (int j = 0; j < values.length; j++) {
-                if (!N.equals(idPropInfos[j].getPropValue(entity), values[j])) {
+                if (!Objects.deepEquals(idPropInfos[j].getPropValue(entity), values[j])) {
                     return false;
                 }
             }

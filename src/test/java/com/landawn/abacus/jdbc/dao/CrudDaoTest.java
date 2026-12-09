@@ -358,7 +358,85 @@ public class CrudDaoTest extends TestBase {
 
         assertThrows(IllegalArgumentException.class, () -> dao.update(null, "Alice", 1L));
         assertThrows(IllegalArgumentException.class, () -> dao.update("", "Alice", 1L));
+        assertThrows(IllegalArgumentException.class, () -> dao.update("   ", "Alice", 1L));
         assertThrows(IllegalArgumentException.class, () -> dao.update("name", "Alice", (Long) null));
+    }
+
+    @com.landawn.abacus.annotation.Entity
+    static final class ReadOnlyPropCrudEntity {
+        @Id
+        private Long id;
+        private String name;
+        private String email;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public String getEmail() {
+            return email;
+        }
+
+        public void setEmail(final String email) {
+            this.email = email;
+        }
+
+        public String getDisplayLabel() {
+            return id + ":" + name;
+        }
+    }
+
+    interface ReadOnlyPropCrudDao extends CrudDao<ReadOnlyPropCrudEntity, Long, ReadOnlyPropCrudDao> {
+    }
+
+    @Test
+    public void testUpsertAndBatchUpsert_IgnoreReadOnlyGetterProperty() throws SQLException {
+        final ReadOnlyPropCrudDao dao = Mockito.mock(ReadOnlyPropCrudDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(transactionDataSource()).when(dao).dataSource();
+        Mockito.doReturn(ReadOnlyPropCrudEntity.class).when(dao).targetEntityClass();
+
+        final ReadOnlyPropCrudEntity input = new ReadOnlyPropCrudEntity();
+        input.setId(99L);
+        input.setName("alice");
+        input.setEmail("new@example.com");
+        final ReadOnlyPropCrudEntity stored = new ReadOnlyPropCrudEntity();
+        stored.setId(1L);
+        stored.setName("original");
+        stored.setEmail("old@example.com");
+
+        when(dao.findOnlyOne(ArgumentMatchers.any(Condition.class))).thenReturn(Optional.of(stored));
+        when(dao.update(stored)).thenReturn(1);
+
+        assertSame(stored, dao.upsert(input, Mockito.mock(Condition.class)));
+        assertEquals(1L, stored.getId());
+        assertEquals("alice", stored.getName());
+        assertEquals("new@example.com", stored.getEmail());
+
+        final ReadOnlyPropCrudEntity batchStored = new ReadOnlyPropCrudEntity();
+        batchStored.setId(1L);
+        batchStored.setName("alice");
+        batchStored.setEmail("old@example.com");
+        Mockito.doReturn(List.of(batchStored)).when(dao).list(ArgumentMatchers.any(Condition.class));
+        when(dao.batchUpdate(ArgumentMatchers.anyCollection(), ArgumentMatchers.eq(10))).thenReturn(1);
+
+        final List<ReadOnlyPropCrudEntity> upserted = dao.batchUpsert(List.of(input), List.of("name"), 10);
+        assertEquals(1, upserted.size());
+        assertSame(batchStored, upserted.get(0));
+        assertEquals(1L, batchStored.getId());
+        assertEquals("alice", batchStored.getName());
+        assertEquals("new@example.com", batchStored.getEmail());
     }
 
     @Test
@@ -868,6 +946,140 @@ public class CrudDaoTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> dao.batchUpsert(withNullLater, List.of("name"), 2));
         assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(withNullLater, 2));
         assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(withNullLater, List.of("name"), 2));
+    }
+
+    static class BaseCrudEntity {
+        @Id
+        private Long id;
+        private String name;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    // A subclass the DAO does not persist: its extra id property and column exist only here.
+    static final class SubCrudEntity extends BaseCrudEntity {
+        @Id
+        private Long subKey;
+        private String extra;
+
+        public Long getSubKey() {
+            return subKey;
+        }
+
+        public void setSubKey(final Long subKey) {
+            this.subKey = subKey;
+        }
+
+        public String getExtra() {
+            return extra;
+        }
+
+        public void setExtra(final String extra) {
+            this.extra = extra;
+        }
+    }
+
+    interface BaseCrudEntityDao extends CrudDao<BaseCrudEntity, Long, BaseCrudEntityDao> {
+    }
+
+    private static BaseCrudEntityDao baseCrudEntityDao() {
+        final BaseCrudEntityDao dao = Mockito.mock(BaseCrudEntityDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(transactionDataSource()).when(dao).dataSource();
+        Mockito.doReturn(BaseCrudEntity.class).when(dao).targetEntityClass();
+        return dao;
+    }
+
+    // upsert/batchUpsert of an entity subclass resolve the match property names against the DAO's entity class: a property
+    // only the subclass declares has no column, so it is rejected before any lookup (it used to be resolved on the entity's
+    // runtime class and queried).
+    @Test
+    public void testUpsertAndBatchUpsert_EntitySubclass_RejectsSubclassOnlyMatchProperty() throws SQLException {
+        final BaseCrudEntityDao dao = baseCrudEntityDao();
+        final SubCrudEntity entity = new SubCrudEntity();
+        entity.setId(1L);
+        entity.setExtra("x");
+
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> dao.upsert(entity, List.of("extra"))).getMessage().contains("extra"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> dao.batchUpsert(List.of(entity), List.of("extra"), 10)).getMessage().contains("extra"));
+        assertThrows(IllegalArgumentException.class, () -> dao.batchUpsert(List.of(entity), List.of("extra")));
+
+        verify(dao, Mockito.never()).findOnlyOne(ArgumentMatchers.any(Condition.class));
+        verify(dao, Mockito.never()).list(ArgumentMatchers.any(Condition.class));
+    }
+
+    // upsert(entity) and batchUpsert(entities[, batchSize]) of an entity subclass match by the id properties of the DAO's entity
+    // class, not by those of the subclass (whose extra id property has no column).
+    @Test
+    public void testUpsertAndBatchUpsert_EntitySubclass_MatchByTheDaoEntityClassIds() throws SQLException {
+        final BaseCrudEntityDao dao = baseCrudEntityDao();
+        final SubCrudEntity entity = new SubCrudEntity();
+        entity.setId(1L);
+        entity.setSubKey(7L);
+        final List<SubCrudEntity> entities = List.of(entity);
+
+        Mockito.doReturn(entity).when(dao).upsert(ArgumentMatchers.same(entity), ArgumentMatchers.<Collection<String>> any());
+        Mockito.doReturn(List.of(entity))
+                .when(dao)
+                .batchUpsert(ArgumentMatchers.same(entities), ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.anyInt());
+
+        assertSame(entity, dao.upsert(entity));
+        verify(dao).upsert(ArgumentMatchers.same(entity), ArgumentMatchers.eq(List.of("id")));
+
+        assertEquals(List.of(entity), dao.batchUpsert(entities, 10));
+        verify(dao).batchUpsert(ArgumentMatchers.same(entities), ArgumentMatchers.eq(List.of("id")), ArgumentMatchers.eq(10));
+    }
+
+    // upsert(entity, cond) of an entity subclass updates the loaded row with the id and update properties of the DAO's entity
+    // class: by its id when complete, else by cond with the DAO entity's updatable properties only (the subclass's id and
+    // columns used to decide both).
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testUpsertWithCondition_EntitySubclass_UpdatesByTheDaoEntityClass() throws SQLException {
+        final BaseCrudEntityDao dao = baseCrudEntityDao();
+        final Condition cond = Mockito.mock(Condition.class);
+        final SubCrudEntity entity = new SubCrudEntity();
+        entity.setId(1L);
+        entity.setName("new");
+
+        // The loaded row is a subclass instance too, so the merge accepts the subclass's properties; only the class that decides
+        // the id and update properties differs (its subKey is null: as an id property it would select the by-cond path).
+        final SubCrudEntity stored = new SubCrudEntity();
+        stored.setId(1L);
+        stored.setName("old");
+        Mockito.doReturn(Optional.of(stored)).when(dao).findOnlyOne(cond);
+        Mockito.doReturn(1).when(dao).update(stored);
+
+        assertSame(stored, dao.upsert(entity, cond));
+        assertEquals("new", stored.getName());
+        verify(dao).update(stored);
+
+        // A null id component: the row is addressed by cond, and only the DAO entity's updatable properties are assigned (not extra).
+        final SubCrudEntity storedWithNullId = new SubCrudEntity();
+        storedWithNullId.setName("old");
+        final SubCrudEntity entity2 = new SubCrudEntity();
+        entity2.setName("newer");
+        Mockito.doReturn(Optional.of(storedWithNullId)).when(dao).findOnlyOne(cond);
+        Mockito.doReturn(1).when(dao).update(ArgumentMatchers.same(storedWithNullId), ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.same(cond));
+
+        assertSame(storedWithNullId, dao.upsert(entity2, cond));
+        assertEquals("newer", storedWithNullId.getName());
+        final org.mockito.ArgumentCaptor<Collection<String>> propNames = org.mockito.ArgumentCaptor.forClass(Collection.class);
+        verify(dao).update(ArgumentMatchers.same(storedWithNullId), propNames.capture(), ArgumentMatchers.same(cond));
+        assertEquals(List.of("name"), List.copyOf(propNames.getValue()));
     }
 
     /**

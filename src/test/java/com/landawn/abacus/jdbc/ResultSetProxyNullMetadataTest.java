@@ -1,0 +1,162 @@
+package com.landawn.abacus.jdbc;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import java.sql.Blob;
+import java.sql.Clob;
+import java.sql.Date;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
+
+import org.junit.jupiter.api.Test;
+
+import com.landawn.abacus.TestBase;
+
+/**
+ * {@code ResultSetProxy.getObject(int)} tolerates a driver whose {@code getMetaData()} returns {@code null} (a JDBC
+ * violation), as {@code getObject(String)} and the date/timestamp checks do: the value is read from the wrapped result
+ * set. It failed every read with a {@code NullPointerException}.
+ */
+class ResultSetProxyNullMetadataTest extends TestBase {
+
+    // BUG FIX: the first getObject(int) dereferenced the null metadata for the column count.
+    @Test
+    void getObjectByIndexReadsFromTheDelegateWhenMetadataIsNull() throws SQLException {
+        final ResultSet delegate = mock(ResultSet.class);
+        final Date date = Date.valueOf("2026-01-02");
+        when(delegate.getMetaData()).thenReturn(null);
+        when(delegate.getObject(1)).thenReturn("text", (Object) null);
+        when(delegate.getObject(2)).thenReturn(date);
+
+        final ResultSet proxy = ResultSetProxy.wrap(delegate);
+
+        assertEquals("text", proxy.getObject(1));
+        assertNull(proxy.getObject(1));
+        assertSame(date, proxy.getObject(2));
+        // No getter strategy is cached without a column count: every read goes to the delegate.
+        assertSame(date, proxy.getObject(2));
+        verify(delegate, times(2)).getObject(1);
+        verify(delegate, times(2)).getObject(2);
+    }
+
+    // An invalid index is still the driver's failure.
+    @Test
+    void getObjectByIndexKeepsTheDriverFailureWhenMetadataIsNull() throws SQLException {
+        final ResultSet delegate = mock(ResultSet.class);
+        final SQLException invalidIndex = new SQLException("invalid column index");
+        when(delegate.getMetaData()).thenReturn(null);
+        when(delegate.getObject(9)).thenThrow(invalidIndex);
+
+        assertSame(invalidIndex, assertThrows(SQLException.class, () -> ResultSetProxy.wrap(delegate).getObject(9)));
+    }
+
+    // The label form already tolerated null metadata; both forms keep working on the same proxy.
+    @Test
+    void getObjectByLabelAndIndexBothWorkWhenMetadataIsNull() throws SQLException {
+        final ResultSet delegate = mock(ResultSet.class);
+        final Date date = Date.valueOf("2026-01-02");
+        when(delegate.getMetaData()).thenReturn(null);
+        when(delegate.findColumn("d")).thenReturn(1);
+        when(delegate.getObject(1)).thenReturn(date);
+        when(delegate.getDate(1)).thenReturn(date);
+
+        final ResultSet proxy = ResultSetProxy.wrap(delegate);
+
+        assertEquals(date, proxy.getObject("d"));
+        assertEquals(date, proxy.getObject(1));
+        assertEquals(date, proxy.getObject("d"));
+    }
+
+    // BUG FIX: the null-metadata fallback of getObject(int) returned the driver's Blob/Clob (never freed), while
+    // getObject(String) of the same column returned byte[]/String.
+    @Test
+    void getObjectByIndexMaterializesLobsLikeTheLabelFormWhenMetadataIsNull() throws SQLException {
+        final byte[] bytes = { 1, 2, 3 };
+        final ResultSet delegate = mock(ResultSet.class);
+        when(delegate.getMetaData()).thenReturn(null);
+        when(delegate.findColumn("b")).thenReturn(1);
+        when(delegate.findColumn("c")).thenReturn(2);
+
+        final java.util.List<Blob> blobs = new java.util.ArrayList<>();
+        final java.util.List<Clob> clobs = new java.util.ArrayList<>();
+        when(delegate.getObject(1)).thenAnswer(inv -> {
+            final Blob blob = mock(Blob.class);
+            when(blob.length()).thenReturn(3L);
+            when(blob.getBytes(1, 3)).thenReturn(bytes);
+            blobs.add(blob);
+            return blob;
+        });
+        when(delegate.getObject(2)).thenAnswer(inv -> {
+            final Clob clob = mock(Clob.class);
+            when(clob.length()).thenReturn(4L);
+            when(clob.getSubString(1, 4)).thenReturn("text");
+            clobs.add(clob);
+            return clob;
+        });
+
+        // Index first, on a fresh proxy: nothing is cached yet.
+        final ResultSet proxy = ResultSetProxy.wrap(delegate);
+
+        assertArrayEquals(bytes, (byte[]) proxy.getObject(1));
+        assertEquals("text", proxy.getObject(2));
+        // Later rows too (no getter strategy is cached without a column count).
+        assertArrayEquals(bytes, (byte[]) proxy.getObject(1));
+        assertEquals("text", proxy.getObject(2));
+        // The same as the label form returns.
+        assertArrayEquals(bytes, (byte[]) proxy.getObject("b"));
+        assertEquals("text", proxy.getObject("c"));
+        assertArrayEquals(bytes, (byte[]) proxy.getObject(1));
+        assertEquals("text", proxy.getObject(2));
+
+        assertEquals(4, blobs.size());
+        assertEquals(4, clobs.size());
+
+        for (final Blob blob : blobs) {
+            verify(blob).free();
+        }
+
+        for (final Clob clob : clobs) {
+            verify(clob).free();
+        }
+    }
+
+    // A LOB that fails to materialize is still freed, and the failure is the caller's.
+    @Test
+    void getObjectByIndexFreesALobThatFailsToMaterializeWhenMetadataIsNull() throws SQLException {
+        final ResultSet delegate = mock(ResultSet.class);
+        final Blob blob = mock(Blob.class);
+        final SQLException readFailure = new SQLException("lob read");
+        when(delegate.getMetaData()).thenReturn(null);
+        when(delegate.getObject(1)).thenReturn(blob);
+        when(blob.length()).thenThrow(readFailure);
+
+        assertSame(readFailure, assertThrows(SQLException.class, () -> ResultSetProxy.wrap(delegate).getObject(1)));
+        verify(blob).free();
+    }
+
+    // A driver that reports metadata from a later call on is served normally from then on.
+    @Test
+    void getObjectByIndexUsesMetadataOnceTheDriverReportsIt() throws SQLException {
+        final ResultSet delegate = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(delegate.getMetaData()).thenReturn(null, metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(delegate.getObject(1)).thenReturn("a", "b", "c");
+
+        final ResultSet proxy = ResultSetProxy.wrap(delegate);
+
+        assertEquals("a", proxy.getObject(1));
+        assertEquals("b", proxy.getObject(1));
+        assertEquals("c", proxy.getObject(1));
+        verify(metadata).getColumnCount();
+    }
+}

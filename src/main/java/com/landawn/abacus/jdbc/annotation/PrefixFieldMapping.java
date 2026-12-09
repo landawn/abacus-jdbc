@@ -32,15 +32,40 @@ import java.lang.annotation.Target;
  * property on the target object.</p>
  *
  * <p>The method's {@code QueryOperation} must be one of {@code QueryOperation.DEFAULT}, {@code QueryOperation.findFirst},
- * {@code QueryOperation.findOnlyOne}, {@code QueryOperation.list}, {@code QueryOperation.query}, or {@code QueryOperation.stream}, and the return
- * type must be an {@code Optional}, {@code List}/{@code Collection} or Abacus {@code Stream} whose
- * (concrete, non-wildcard) element type is the entity type or a supertype, {@code Dataset},
- * the entity type itself, or the {@code Map} of a method that also carries
- * {@link MappedByKey @MappedByKey}; violating either constraint fails DAO initialization with
- * {@code IllegalArgumentException}. A {@code Dataset}-returning method additionally requires
- * {@code fetchColumnByEntityClass = true} (via {@link FetchColumnByEntityClass} or
- * {@code DaoConfig}) — without it the mapping would be silently ignored, so DAO initialization
- * fails as well.</p>
+ * {@code QueryOperation.findOnlyOne}, {@code QueryOperation.list}, {@code QueryOperation.query}, or {@code QueryOperation.stream}.
+ * The supported return types are {@link com.landawn.abacus.util.u.Optional} (see below; {@code java.util.Optional} is
+ * rejected on DAO methods with {@code UnsupportedOperationException}), {@code List}/{@code Collection}/{@code Iterable}
+ * (including {@code ImmutableCollection}), or Abacus {@code Stream} whose (concrete, non-wildcard) element type
+ * is the entity type, {@code Dataset}, the entity type (or a subtype) itself, and the return shapes
+ * of a method that also carries {@link MappedByKey @MappedByKey} or {@link MergedById @MergedById}.</p>
+ *
+ * <p>Each row of such an {@code Optional}/{@code List}/{@code Collection}/{@code Stream} method is mapped into the
+ * <i>declared</i> element type, which must therefore be a bean class that can be instantiated. A supertype of the entity
+ * type passes the return-type check below, but is not mapped as the entity: a bean supertype is instantiated as that
+ * supertype (with its own properties only), and a supertype that is not a bean class (such as {@code Object}) fails
+ * every call with {@code IllegalArgumentException}. Only a {@code @MappedByKey}/{@code @MergedById} method, which merges
+ * the rows into the DAO's entity class, returns entities for a declared supertype.</p>
+ *
+ * <p>A {@code u.Optional} return is mapped as an entity row (and the mapping applied) only with
+ * {@code QueryOperation.findFirst} or {@code QueryOperation.findOnlyOne}, or with {@code QueryOperation.DEFAULT} when the
+ * method name starts with neither {@code queryForSingle} nor {@code queryForUnique}. A {@code QueryOperation.DEFAULT}
+ * method named {@code queryForSingle...}/{@code queryForUnique...} passes the check below but reads the first column as
+ * a single value, as {@code queryForSingleNonNull}/{@code queryForUniqueNonNull} do, and the mapping is ignored. With
+ * {@code QueryOperation.list}, {@code QueryOperation.query} or {@code QueryOperation.stream}, a {@code u.Optional}
+ * return type is rejected at DAO initialization with {@code UnsupportedOperationException}, as on any
+ * {@link Query @Query} method.</p>
+ *
+ * <p>DAO initialization fails with {@code IllegalArgumentException} if the {@code QueryOperation} is another one, or if
+ * the return type is none of: a {@code Dataset}, the entity type or a subtype, the return type of a
+ * {@code @MappedByKey}/{@code @MergedById} method, or a parameterized type whose first type argument is a concrete
+ * (non-wildcard) entity type or supertype. Only that first type argument is checked, so other parameterized shapes with
+ * such an argument (for example {@code u.Nullable<User>}, read as a single value, or {@code Map<User, ?>} without
+ * {@code @MappedByKey}) pass the check, but are not supported: the mapping may be ignored for them. A
+ * {@code Dataset}-returning method additionally requires {@code fetchColumnByEntityClass = true} (via
+ * {@link FetchColumnByEntityClass} or {@code DaoConfig}) — without it the mapping would be silently ignored, so DAO
+ * initialization fails as well. It also fails with {@code IllegalArgumentException} if the field name of an entry names
+ * no property of the class the rows are mapped into (see {@link #value()}). An empty {@link #value()} maps nothing and
+ * is not checked.</p>
  *
  * <p><b>Usage Examples:</b></p>
  *
@@ -92,23 +117,46 @@ public @interface PrefixFieldMapping {
      *
      * <p>Two distinct syntaxes are involved &mdash; do not confuse them:</p>
      * <ul>
-     *   <li><b>Mapping syntax (this element's value):</b> a comma-separated list of {@code prefix=fieldPath}
-     *       pairs. The left side ({@code prefix}) is the alias prefix; the right side ({@code fieldPath}) is the
-     *       target property path, which may be a simple field name or a dot-separated nested path
-     *       (e.g., {@code "addr=address"} or {@code "bill=billing.address"}). The {@code =} separates the two.</li>
+     *   <li><b>Mapping syntax (this element's value):</b> a comma-separated list of {@code prefix=fieldName}
+     *       pairs. The left side ({@code prefix}) is the alias prefix; the right side ({@code fieldName}) must name a
+     *       direct property on the target entity (e.g., {@code "addr=address"} or {@code "bill=billing"}). Deeper
+     *       nesting is expressed in the SQL column alias after the prefix (e.g., {@code "bill.address.street"}).
+     *       The {@code =} separates the two. A {@code fieldName} that names no such property &mdash; a misspelled name,
+     *       or a nested path such as {@code "bill=billing.address"} &mdash; fails DAO initialization with
+     *       {@code IllegalArgumentException} (see the field-name check below).</li>
      *   <li><b>Column-alias syntax (in the SQL query):</b> each matching column alias must be of the form
-     *       {@code prefix.columnName}, i.e. the prefix is joined to the column name by a dot (e.g., {@code addr.street});
+     *       {@code prefix.columnName}, i.e. the prefix is joined to the remaining property path by a dot
+     *       (e.g., {@code addr.street} or {@code bill.address.street});
      *       an underscore separator such as {@code addr_street} is not recognized.</li>
      * </ul>
      *
      * <p>Resolution rules:</p>
      * <ul>
-     *   <li>Each {@code prefix} must match the leading segment (before the dot) of the column aliases used in the query
+     *   <li>Each {@code prefix} must match the leading segment (before the first dot) of the column aliases used in the query
      *       (e.g., the prefix {@code addr} matches the alias {@code addr.street})</li>
-     *   <li>The {@code prefix.} portion is stripped from the alias, and the remaining column name is mapped onto the
-     *       configured {@code fieldPath} target</li>
+     *   <li>The {@code prefix.} portion is replaced with {@code fieldName.}, and the resulting property path is mapped onto the
+     *       target entity. When the prefix itself resolves to a property of the target entity (looked up as leniently as a
+     *       column label, ignoring case and underscores, e.g. the prefix {@code addr} resolves to a property {@code addr} or
+     *       {@code ADDR}), the outcome depends on the method: a method mapping each row to an entity (an entity,
+     *       {@code u.Optional}, {@code List}/{@code Collection}/{@code Stream} or {@code Dataset} return) maps the alias onto
+     *       that property as it is and ignores the entry, while a {@link MergedById @MergedById} or
+     *       {@link MappedByKey @MappedByKey} method, which merges the rows into entities, applies the entry: the alias is
+     *       mapped onto {@code fieldName}. Avoid a prefix that names a property of the entity.</li>
      *   <li>Columns whose aliases have no matching prefix are mapped normally</li>
      * </ul>
+     *
+     * <p>Field-name check: at DAO initialization, the {@code fieldName} of every entry must resolve to a property of the
+     * class the rows are mapped into (the name is looked up as leniently as a column label, ignoring case and
+     * underscores). For a method mapping each row to an object (an entity, {@code u.Optional},
+     * {@code List}/{@code Collection} or {@code Stream} return), that class is the declared return or element type, and
+     * the entries apply to its own properties only. A {@code Dataset}-returning method reads the columns through the DAO's
+     * entity class and applies the entries to the entity class's own properties only (to the leading segment of an
+     * alias), so there the {@code fieldName} must name a property of the entity class. A {@link MergedById @MergedById}
+     * or {@link MappedByKey @MappedByKey} method merges the rows into the DAO's entity class and applies the entries at
+     * every nesting level (with the entry {@code c=city}, the alias {@code address.c.name} is merged into
+     * {@code address.city.name}), so there the {@code fieldName} may name a property of the entity class or of a bean
+     * nested in it (through bean-typed properties and collections of beans). Nothing is checked when the class the rows
+     * are mapped into is not a bean class.</p>
      *
      * <p>Example mappings:</p>
      * <pre>{@code
@@ -123,13 +171,13 @@ public @interface PrefixFieldMapping {
      * // o.id -> order.id
      * // p.amount -> payment.amount
      *
-     * // Nested field mapping
-     * @PrefixFieldMapping("bill=billing.address, ship=shipping.address")
-     * // bill.street -> billing.address.street
-     * // ship.street -> shipping.address.street
+     * // Deeper nested properties (nested segments appear in the SQL column alias after the prefix)
+     * @PrefixFieldMapping("bill=billing, ship=shipping")
+     * // bill.address.street -> billing.address.street
+     * // ship.address.street -> shipping.address.street
      * }</pre>
      *
-     * @return the comma-separated {@code prefix=fieldPath} mapping string; empty (default) means no prefix mapping is applied
+     * @return the comma-separated {@code prefix=fieldName} mapping string; empty (default) means no prefix mapping is applied
      */
     String value() default "";
 }

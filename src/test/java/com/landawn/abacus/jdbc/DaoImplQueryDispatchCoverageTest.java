@@ -67,8 +67,9 @@ class DaoImplQueryDispatchCoverageTest extends TestBase {
 
     private static Throwable invokeFactory(final Method method, final Dispatch dispatch) throws Throwable {
         try {
-            final Object function = FACTORY.invoke(null, Entity.class, method, dispatch.mappedByKey(), dispatch.mergedByIds(), dispatch.prefix(), false,
-                    dispatch.hasMapper(), dispatch.hasFilter(), dispatch.operation(), dispatch.procedure(), Probe.class.getName() + "." + method.getName());
+            final Object function = FACTORY.invoke(null, Entity.class, method, Map.of(), dispatch.mappedByKey(), dispatch.mergedByIds(), dispatch.prefix(),
+                    false, dispatch.hasMapper(), dispatch.hasFilter(), dispatch.operation(), dispatch.procedure(),
+                    Probe.class.getName() + "." + method.getName());
             if (dispatch.errorType() != null) {
                 return null;
             }
@@ -140,8 +141,8 @@ class DaoImplQueryDispatchCoverageTest extends TestBase {
 
     private static Method factory() {
         try {
-            final Method method = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, String.class, List.class, Map.class,
-                    boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
+            final Method method = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, Map.class, String.class, List.class,
+                    Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
             method.setAccessible(true);
             return method;
         } catch (final NoSuchMethodException e) {

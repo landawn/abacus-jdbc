@@ -50,10 +50,11 @@ import java.lang.annotation.Target;
  * parameter on a method must also target a distinct {@code {name}} token, or DAO initialization fails
  * with {@code IllegalArgumentException}.</p>
  *
- * <p>If the joined fragment itself contains named parameter placeholders (for example, joining
- * elements such as {@code "discount >= :minDiscount"}), set
+ * <p>If the joined fragment itself introduces named parameter placeholders (for example, joining
+ * elements such as {@code "discount >= :minDiscount"}) that are not declared in the static SQL, set
  * {@link Query#fragmentsContainNamedParameters() @Query(fragmentsContainNamedParameters = true)}
- * so the proxy re-scans the assembled SQL for them.</p>
+ * so DAO initialization accepts their {@link Bind @Bind} bindings and the proxy parses and binds
+ * them in the assembled SQL.</p>
  *
  * <p><b>Usage Examples:</b></p>
  *

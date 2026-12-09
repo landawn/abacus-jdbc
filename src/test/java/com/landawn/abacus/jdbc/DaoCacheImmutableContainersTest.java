@@ -1,11 +1,14 @@
 package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.DynamicTest.dynamicTest;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -39,6 +42,7 @@ import com.landawn.abacus.util.ImmutableNavigableSet;
 import com.landawn.abacus.util.ImmutableSet;
 import com.landawn.abacus.util.ImmutableSortedMap;
 import com.landawn.abacus.util.ImmutableSortedSet;
+import com.landawn.abacus.util.N;
 
 @Tag("integration")
 @Tag("2025")
@@ -249,6 +253,21 @@ class DaoCacheImmutableContainersTest {
         default ImmutableBiMap<String, Integer> getJsonStringBiMap(final String key) {
             return (ImmutableBiMap<String, Integer>) values.get(key);
         }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default Collection<Value> getJsonValueCollection(final String key) {
+            return (Collection<Value>) values.get(key);
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default List<Object> getJsonObjects(final String key) {
+            return (List<Object>) values.get(key);
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default <T> java.util.Optional<T> getJsonHeld(final String key) {
+            return java.util.Optional.ofNullable((T) values.get(key));
+        }
     }
 
     @TestFactory
@@ -359,6 +378,44 @@ class DaoCacheImmutableContainersTest {
         assertNotSame(values.get("orderedSet"), dao.getJsonStringSet("orderedSet"));
         assertNotSame(values.get("orderedMap"), dao.getJsonStringMap("orderedMap"));
         assertNotSame(values.get("orderedBiMap"), dao.getJsonStringBiMap("orderedBiMap"));
+    }
+
+    // N.slice over a collection that is not a List returns a package-private subclass of ImmutableCollection that the JSON
+    // parser cannot construct. Every subclass of ImmutableCollection counted as rebuilt by name, so it was named as the
+    // class of the copy, and every call failed, the first, uncached one included ("No default constructor found").
+    @Test
+    void jsonCopiesImmutableCollectionSubclassTheParserCannotConstruct() {
+        final Collection<Value> slice = N.slice(new ArrayDeque<>(newValues()), 0, 2);
+        assertFalse(slice instanceof List);
+        assertFalse(java.lang.reflect.Modifier.isPublic(slice.getClass().getModifiers()));
+
+        // Declared as ImmutableCollection or Collection: rebuilt as an ImmutableList, immutable and iterating like the source.
+        checkCollection("jsonSlice", slice, () -> dao.getJsonCollection("jsonSlice"));
+        assertTrue(dao.getJsonCollection("jsonSlice") instanceof ImmutableList);
+        checkCollection("jsonSliceAsCollection", N.slice(new ArrayDeque<>(newValues()), 0, 2), () -> dao.getJsonValueCollection("jsonSliceAsCollection"));
+        assertTrue(dao.getJsonValueCollection("jsonSliceAsCollection") instanceof ImmutableList);
+
+        // Elements of an untyped position: read as the parser's default list.
+        final List<Object> slices = new ArrayList<>(
+                List.of(N.slice(new ArrayDeque<>(List.of("a", "b", "c")), 0, 2), N.slice(new ArrayDeque<>(List.of("x", "y")), 1, 2)));
+        values.put("jsonSlices", slices);
+        assertSame(slices, dao.getJsonObjects("jsonSlices"));
+
+        // Held by an Optional of an unresolved type: rebuilt as an ImmutableList too.
+        final Collection<String> heldSlice = N.slice(new ArrayDeque<>(List.of("p", "q", "r")), 1, 3);
+        values.put("jsonHeldSlice", heldSlice);
+        assertSame(heldSlice, dao.getJsonHeld("jsonHeldSlice").orElseThrow());
+
+        for (int read = 0; read < 2; read++) {
+            final List<Object> cachedSlices = dao.getJsonObjects("jsonSlices");
+            assertNotSame(slices, cachedSlices);
+            assertEquals(List.of(List.of("a", "b"), List.of("y")), cachedSlices);
+
+            final Collection<String> cachedHeld = dao.<Collection<String>> getJsonHeld("jsonHeldSlice").orElseThrow();
+            assertNotSame(heldSlice, cachedHeld);
+            assertTrue(cachedHeld instanceof ImmutableList);
+            assertEquals(List.of("q", "r"), new ArrayList<>(cachedHeld));
+        }
     }
 
     public static final class CustomCollection extends ImmutableCollection<Value> {

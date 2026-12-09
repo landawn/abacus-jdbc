@@ -16,16 +16,17 @@
 
 package com.landawn.abacus.jdbc;
 
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
@@ -116,15 +117,15 @@ final class SpringTransactionOwners {
      * tracked one, is so taken for that completed transaction (registering the tracker with only some transaction managers is
      * unsupported). Each {@link Owner} is referenced strongly by its entry.
      */
-    private static final Map<Object, Owner> owners = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final WeakIdentityConcurrentMap<Owner> owners = new WeakIdentityConcurrentMap<>();
 
     /**
      * The owners by transaction: by the execution object (the transaction status) Spring passes to every callback of one
-     * transaction, weakly referenced, so that each report reaches the record of the transaction it is about. WHY: looked up
-     * by holder when a report came, it reached whichever owner the holder's entry then held, which could be that of a later
+     * transaction, weakly referenced by identity, so that each report reaches the record of the transaction it is about. WHY: looked up
+     * by holder when a report came, it reached whichever owner the holder's entry held, which could be that of a later
      * transaction on the same holder.
      */
-    private static final Map<Object, Owner> ownersByTransaction = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final WeakIdentityConcurrentMap<Owner> ownersByTransaction = new WeakIdentityConcurrentMap<>();
 
     /**
      * Whether a tracker has reported a transaction: the lookups are skipped until then.
@@ -401,6 +402,28 @@ final class SpringTransactionOwners {
         }
 
         /**
+         * Returns whether this owner currently blocks a cache with an unresolved outcome, recording {@code unresolvedSince}
+         * and logging the one-time warning as {@link #unresolvedTransactions()} does, without allocating a snapshot.
+         */
+        boolean isBlockingUnresolved() {
+            final boolean unresolved;
+
+            synchronized (this) {
+                unresolved = tables != null && isUnresolved();
+
+                if (unresolved) {
+                    noteIfUnresolved();
+                }
+            }
+
+            if (unresolved) {
+                warnIfUnresolved();
+            }
+
+            return unresolved;
+        }
+
+        /**
          * Returns whether the outcome is unresolved, or the transaction has completed, so that its settlement may be confirmed.
          *
          * <p>Synchronized with {@link #completed()} and {@link #confirmSettled()}, which set the completion flag under this
@@ -502,6 +525,24 @@ final class SpringTransactionOwners {
     }
 
     /**
+     * Returns the number of owners whose outcome is unresolved and that block a cache, logging the warning of any not warned
+     * of yet without allocating snapshot records or copies.
+     *
+     * @return the count of unresolved cache-blocking owners
+     */
+    static int unresolvedTransactionCount() {
+        int count = 0;
+
+        for (final Owner owner : pending.values()) {
+            if (owner.isBlockingUnresolved()) {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    /**
      * Confirms the settlement of the owner with ID {@code id} (see {@link Owner#confirmSettled()}).
      *
      * @param id the ID
@@ -585,5 +626,79 @@ final class SpringTransactionOwners {
      */
     static Owner of(final Object holder) {
         return holder == null || !tracking ? null : owners.get(holder);
+    }
+
+    /**
+     * Concurrent weak-keyed map using reference identity ({@code ==} / {@link System#identityHashCode(Object)}) instead of
+     * {@code equals}/{@code hashCode}, avoiding both global mutex contention on transaction lookups and value-equality
+     * collisions on custom holder or transaction status implementations.
+     */
+    private static final class WeakIdentityConcurrentMap<V> {
+        private final ConcurrentHashMap<Object, V> map = new ConcurrentHashMap<>();
+        private final ReferenceQueue<Object> queue = new ReferenceQueue<>();
+
+        V get(final Object key) {
+            if (key == null) {
+                return null;
+            }
+
+            expungeStaleEntries();
+            return map.get(new LookupKey(key, System.identityHashCode(key)));
+        }
+
+        void put(final Object key, final V value) {
+            if (key == null) {
+                return;
+            }
+
+            expungeStaleEntries();
+            map.put(new WeakKey(key, queue), value);
+        }
+
+        private void expungeStaleEntries() {
+            for (Reference<?> ref; (ref = queue.poll()) != null;) {
+                map.remove(ref);
+            }
+        }
+
+        private static final class WeakKey extends WeakReference<Object> {
+            private final int hash;
+
+            WeakKey(final Object referent, final ReferenceQueue<Object> queue) {
+                super(referent, queue);
+                this.hash = System.identityHashCode(referent);
+            }
+
+            @Override
+            public int hashCode() {
+                return hash;
+            }
+
+            @Override
+            public boolean equals(final Object obj) {
+                if (this == obj) {
+                    return true;
+                }
+
+                if (obj instanceof WeakKey other) {
+                    final Object referent = get();
+                    return referent != null && referent == other.get();
+                }
+
+                return false;
+            }
+        }
+
+        private record LookupKey(Object target, int hash) {
+            @Override
+            public int hashCode() {
+                return hash;
+            }
+
+            @Override
+            public boolean equals(final Object obj) {
+                return obj instanceof WeakKey weakKey && weakKey.get() == target;
+            }
+        }
     }
 }

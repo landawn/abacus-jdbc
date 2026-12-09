@@ -1179,4 +1179,83 @@ public class UncheckedCrudDaoTest extends TestBase {
             throw new IllegalStateException(e);
         }
     }
+
+    @com.landawn.abacus.annotation.Entity
+    static final class ReadOnlyPropCrudEntity {
+        @Id
+        private Long id;
+        private String name;
+        private String email;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public String getEmail() {
+            return email;
+        }
+
+        public void setEmail(final String email) {
+            this.email = email;
+        }
+
+        public String getDisplayLabel() {
+            return id + ":" + name;
+        }
+    }
+
+    interface ReadOnlyPropUncheckedCrudDao extends UncheckedCrudDao<ReadOnlyPropCrudEntity, Long, ReadOnlyPropUncheckedCrudDao> {
+    }
+
+    @Test
+    public void testUpdateByIdAndUpsert_BlankPropRejectedAndReadOnlyPropIgnored() {
+        final ReadOnlyPropUncheckedCrudDao dao = Mockito.mock(ReadOnlyPropUncheckedCrudDao.class, Mockito.CALLS_REAL_METHODS);
+        assertThrows(IllegalArgumentException.class, () -> dao.update("   ", "Alice", 1L));
+
+        Mockito.doReturn(transactionDataSource()).when(dao).dataSource();
+        Mockito.doReturn(ReadOnlyPropCrudEntity.class).when(dao).targetEntityClass();
+
+        final ReadOnlyPropCrudEntity input = new ReadOnlyPropCrudEntity();
+        input.setId(99L);
+        input.setName("alice");
+        input.setEmail("new@example.com");
+        final ReadOnlyPropCrudEntity stored = new ReadOnlyPropCrudEntity();
+        stored.setId(1L);
+        stored.setName("original");
+        stored.setEmail("old@example.com");
+
+        when(dao.findOnlyOne(ArgumentMatchers.any(Condition.class))).thenReturn(Optional.of(stored));
+        when(dao.update(stored)).thenReturn(1);
+
+        assertSame(stored, dao.upsert(input, Mockito.mock(Condition.class)));
+        assertEquals(1L, stored.getId());
+        assertEquals("alice", stored.getName());
+        assertEquals("new@example.com", stored.getEmail());
+
+        final ReadOnlyPropCrudEntity batchStored = new ReadOnlyPropCrudEntity();
+        batchStored.setId(1L);
+        batchStored.setName("alice");
+        batchStored.setEmail("old@example.com");
+        Mockito.doReturn(List.of(batchStored)).when(dao).list(ArgumentMatchers.any(Condition.class));
+        when(dao.batchUpdate(ArgumentMatchers.anyCollection(), ArgumentMatchers.eq(10))).thenReturn(1);
+
+        final List<ReadOnlyPropCrudEntity> upserted = dao.batchUpsert(List.of(input), List.of("name"), 10);
+        assertEquals(1, upserted.size());
+        assertSame(batchStored, upserted.get(0));
+        assertEquals(1L, batchStored.getId());
+        assertEquals("alice", batchStored.getName());
+        assertEquals("new@example.com", batchStored.getEmail());
+    }
 }

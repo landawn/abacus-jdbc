@@ -217,11 +217,13 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * );
      * }</pre>
      *
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @return an Optional containing the first matching record, or empty if no match found
      * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or selected result columns cannot be mapped to the entity type
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      */
@@ -241,11 +243,13 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * }</pre>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @param rowMapper the function to map the result set row
      * @return an Optional containing the mapped result, or empty if no match found
-     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      * @throws NullPointerException if {@code rowMapper} returns {@code null} for the first matched record
@@ -268,11 +272,13 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * }</pre>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @param rowMapper the function to map the result set row with column labels
      * @return an Optional containing the mapped result, or empty if no match found
-     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      * @throws NullPointerException if {@code rowMapper} returns {@code null} for the first matched record
@@ -367,11 +373,13 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * );
      * }</pre>
      *
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @return an Optional containing the single matching record, or empty if no match found
      * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or selected result columns cannot be mapped to the entity type
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @throws DuplicateResultException if more than one record matches the condition
@@ -394,11 +402,13 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * }</pre>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @param rowMapper the function to map the result set row
      * @return an Optional containing the mapped result, or empty if no match found
-     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      * @throws DuplicateResultException if more than one record matches the condition
@@ -423,11 +433,13 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * }</pre>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @param rowMapper the function to map the result set row with column labels
      * @return an Optional containing the mapped result, or empty if no match found
-     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      * @throws DuplicateResultException if more than one record matches the condition
@@ -457,7 +469,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      *         or an empty {@code OptionalBoolean} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code false}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code false}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForBoolean()
@@ -479,9 +491,10 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @param cond the condition to match
      * @return an {@code OptionalChar} holding the selected value when at least one record matches,
      *         or an empty {@code OptionalChar} if no record matches the condition. A SQL {@code NULL}
-     *         value is returned as <i>present</i> holding the primitive default {@code (char) 0}; use
-     *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code (char) 0}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     *         or empty-string value is returned as <i>present</i> holding the primitive default {@code (char) 0}; use
+     *         {@link #queryForSingleValue(String, Condition, Class)} with {@code Character.class} to distinguish SQL {@code NULL}
+     *         or an empty string from a real {@code (char) 0}.
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForChar()
@@ -505,7 +518,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      *         or an empty {@code OptionalByte} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForByte()
@@ -529,7 +542,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      *         or an empty {@code OptionalShort} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForShort()
@@ -553,7 +566,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      *         or an empty {@code OptionalInt} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForInt()
@@ -575,9 +588,9 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @param cond the condition to match
      * @return an {@code OptionalLong} holding the selected value when at least one record matches,
      *         or an empty {@code OptionalLong} if no record matches the condition. A SQL {@code NULL}
-     *         value is returned as <i>present</i> holding the primitive default {@code 0}; use
-     *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     *         value is returned as <i>present</i> holding the primitive default {@code 0L}; use
+     *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0L}.
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForLong()
@@ -601,7 +614,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      *         or an empty {@code OptionalFloat} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0f}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0f}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForFloat()
@@ -625,7 +638,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      *         or an empty {@code OptionalDouble} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0d}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0d}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForDouble()
@@ -641,7 +654,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Nullable<String> email = userDao.queryForString("email", Filters.eq("username", "john_doe"));
-     * if (email.isPresent()) {
+     * if (email.isNotNull()) {
      *     sendEmail(email.get());
      * }
      * }</pre>
@@ -651,7 +664,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @return a <i>present</i> {@code Nullable} holding the selected value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForString()
@@ -674,7 +687,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @return a <i>present</i> {@code Nullable} holding the selected value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForDate()
@@ -697,7 +710,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @return a <i>present</i> {@code Nullable} holding the selected value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForTime()
@@ -720,7 +733,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @return a <i>present</i> {@code Nullable} holding the selected value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForTimestamp()
@@ -744,7 +757,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @return a <i>present</i> {@code Nullable} holding the selected value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForBytes()
@@ -772,7 +785,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @return a <i>present</i> {@code Nullable} holding the converted value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForSingleValue(Class)
@@ -799,7 +812,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @param targetValueType the class of the target value type
      * @return an {@code Optional} containing the converted non-null value when a record matches, or an empty
      *         {@code Optional} if no record matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @throws NullPointerException if a record is found but the value converted to {@code targetValueType}
@@ -830,7 +843,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @param rowMapper the function to map the result set row
      * @return an {@code Optional} containing the mapped value, or an empty {@code Optional} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code rowMapper} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      * @throws NullPointerException if {@code rowMapper} returns {@code null} for the matched record
@@ -862,7 +875,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @return a <i>present</i> {@code Nullable} holding the converted value (possibly {@code null} for a
      *         SQL {@code NULL}) when exactly one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @throws DuplicateResultException if more than one record matches the condition
@@ -894,7 +907,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @param targetValueType the class of the target value type
      * @return an {@code Optional} containing the converted non-null value when a record matches, or an empty
      *         {@code Optional} if no record matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @throws DuplicateResultException if more than one record matches the condition
@@ -926,7 +939,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @param rowMapper the function to map the result set row
      * @return an {@code Optional} containing the unique mapped value, or an empty {@code Optional} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code rowMapper} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      * @throws DuplicateResultException if more than one record matches the condition
@@ -970,11 +983,13 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * );
      * }</pre>
      *
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @return a {@code Dataset} containing the selected properties of matching records; never {@code null}
      *         (an empty {@code Dataset} is returned when no record matches)
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      */
@@ -1031,12 +1046,14 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * }</pre>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @param resultExtractor the function to extract results from the ResultSet; it is responsible for iterating the
      *                        {@code ResultSet} and must not save or hold a reference to it after returning
      * @return the result produced by {@code resultExtractor} (may be {@code null} if the extractor returns {@code null})
-     * @throws IllegalArgumentException if {@code cond} or {@code resultExtractor} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code resultExtractor} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      * @throws UnsupportedOperationException if {@code resultExtractor} returns a {@link java.sql.ResultSet}
@@ -1102,13 +1119,15 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * }</pre>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @param resultExtractor the function to extract results with column labels; it receives the {@code ResultSet}
      *                        and the list of column labels, and must not save or hold a reference to the
      *                        {@code ResultSet} after returning
      * @return the result produced by {@code resultExtractor} (may be {@code null} if the extractor returns {@code null})
-     * @throws IllegalArgumentException if {@code cond} or {@code resultExtractor} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code resultExtractor} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      * @throws UnsupportedOperationException if {@code resultExtractor} returns a {@link java.sql.ResultSet}
@@ -1241,11 +1260,13 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * );
      * }</pre>
      *
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @return a list of entities with selected properties, or an empty list if no record matches the condition
      * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or selected result columns cannot be mapped to the entity type
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      */
@@ -1265,11 +1286,13 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * }</pre>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @param rowMapper the function to map each result set row
      * @return a list of mapped results, or an empty list if no record matches the condition
-     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      */
@@ -1290,11 +1313,13 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * }</pre>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @param rowMapper the function to map each row with column labels
      * @return a list of mapped results, or an empty list if no record matches the condition
-     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      */
@@ -1316,12 +1341,14 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * }</pre>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @param rowFilter the predicate to filter rows before mapping
      * @param rowMapper the function to map filtered rows
      * @return a list of filtered and mapped results, or an empty list if no record matches or passes the filter
-     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      */
@@ -1343,12 +1370,14 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * }</pre>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @param rowFilter the bi-predicate to filter rows with column labels
      * @param rowMapper the function to map filtered rows with column labels
      * @return a list of filtered and mapped results, or an empty list if no record matches or passes the filter
-     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      */
@@ -1373,19 +1402,21 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @param singleSelectPropName the single property name to select
      * @param cond the condition to match
      * @return a list of values for the specified property, or an empty list if no record matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      */
     @Override
     default <R> List<R> list(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException, UncheckedSQLException {
-        N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+        N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
         N.checkArgNotNull(cond, cs.cond);
 
         @SuppressWarnings("deprecation")
         final PropInfo propInfo = ParserUtil.getBeanInfo(targetEntityClass()).getPropInfo(singleSelectPropName);
         final Jdbc.RowMapper<? extends R> rowMapper = propInfo == null ? ColumnOne.getObject() : ColumnOne.get((Type<R>) propInfo.dbType);
 
+        // Dispatches through the three-argument single-property overload, as 4.10.0 did, so that an override of that
+        // overload (a default method of the DAO interface) or a handler bound to it also applies to this call.
         return list(singleSelectPropName, cond, rowMapper);
     }
 
@@ -1406,14 +1437,14 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @param cond the condition to match
      * @param rowMapper the function to map the single column value
      * @return a list of mapped values, or an empty list if no record matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code rowMapper} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      */
     @Override
     default <R> List<R> list(final String singleSelectPropName, final Condition cond, final Jdbc.RowMapper<? extends R> rowMapper)
             throws IllegalArgumentException, UncheckedSQLException {
-        N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+        N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
         N.checkArgNotNull(cond, cs.cond);
         N.checkArgNotNull(rowMapper, cs.rowMapper);
 
@@ -1439,7 +1470,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @param rowFilter the predicate to filter rows before mapping
      * @param rowMapper the function to map filtered values
      * @return a list of filtered and mapped values, or an empty list if no record matches or passes the filter
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond}, {@code rowFilter}, or {@code rowMapper} is
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond}, {@code rowFilter}, or {@code rowMapper} is
      *                                  {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
@@ -1447,7 +1478,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
     @Override
     default <R> List<R> list(final String singleSelectPropName, final Condition cond, final Jdbc.RowFilter rowFilter,
             final Jdbc.RowMapper<? extends R> rowMapper) throws IllegalArgumentException, UncheckedSQLException {
-        N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+        N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
         N.checkArgNotNull(cond, cs.cond);
         N.checkArgNotNull(rowFilter, cs.rowFilter);
         N.checkArgNotNull(rowMapper, cs.rowMapper);
@@ -1558,10 +1589,12 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * );
      * }</pre>
      *
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @param rowConsumer the consumer to process each row
-     * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      */
@@ -1581,10 +1614,12 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * );
      * }</pre>
      *
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @param rowConsumer the bi-consumer to process each row with column labels
-     * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      */
@@ -1605,11 +1640,13 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * );
      * }</pre>
      *
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @param rowFilter the predicate to filter rows
      * @param rowConsumer the consumer to process filtered rows
-     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowConsumer} is {@code null}
+     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowConsumer} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      */
@@ -1630,11 +1667,13 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * );
      * }</pre>
      *
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @param rowFilter the bi-predicate to filter rows with column labels
      * @param rowConsumer the bi-consumer to process filtered rows with column labels
-     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowConsumer} is {@code null}
+     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowConsumer} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      */
@@ -1663,10 +1702,12 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * );
      * }</pre>
      *
-     * @param selectPropNames the properties (columns) to be selected, or {@code null} to select all
+     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition to match
      * @param rowConsumer the consumer that receives the reusable row data as a {@link DisposableObjArray}
-     * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      */

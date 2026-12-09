@@ -483,16 +483,21 @@ class JdbcRowCallbacksTest extends JdbcTestSupport {
         assertThrows(IllegalArgumentException.class, () -> extractor.accept(mockResultSet, null));
     }
 
-    // A failed first-row initialization must not leave a partially resolved type mapping behind that later
-    // calls silently use: the 'id' column resolved before the null label failed, so the retry used to
-    // "succeed" with that partial mapping instead of failing again.
+    // A column without a label is read like an unmatched column (by JdbcUtil.getColumnValue), on the first row and on
+    // later rows alike: it used to fail the first-row initialization with a NullPointerException (which then had to
+    // leave no partially resolved type mapping behind for the retry).
     @Test
-    public void testRowExtractorForTypeFailedInitializationIsNotCommitted() throws SQLException {
+    public void testRowExtractorForTypeReadsNullLabelColumnAsUnmatchedOnEveryRow() throws SQLException {
         final Jdbc.RowExtractor extractor = Jdbc.RowExtractor.forType(TestEntity.class, Arrays.asList("id", null));
         final Object[] output = new Object[2];
+        when(mockResultSet.getObject(2)).thenReturn("raw");
 
-        assertThrows(RuntimeException.class, () -> extractor.accept(mockResultSet, output));
-        assertThrows(RuntimeException.class, () -> extractor.accept(mockResultSet, output));
+        extractor.accept(mockResultSet, output);
+        assertEquals("raw", output[1]);
+
+        output[1] = null;
+        extractor.accept(mockResultSet, output);
+        assertEquals("raw", output[1]);
     }
 
     @Test

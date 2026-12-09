@@ -39,6 +39,10 @@ import com.landawn.abacus.util.u.OptionalShort;
 /**
  * Unchecked-exception read capability of {@link UncheckedCrudDao} (throws {@link UncheckedSQLException}).
  *
+ * <p>For non-unique single-property queries ({@code queryForBoolean} through {@code queryForSingleNonNull}), if more than
+ * one record matches {@code id} (for example, on a table or view without a unique key), only the first record is read;
+ * use {@link #queryForUniqueValue} or {@link #queryForUniqueNonNull} when uniqueness must be enforced.</p>
+ *
  * @param <T> entity type
  * @param <ID> id type
  * @param <TD> self DAO type
@@ -66,7 +70,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
      * @return an {@code OptionalBoolean} holding the selected value when a record matches the id (present, holding the primitive default {@code false} when the value is SQL {@code null}), or an empty {@code OptionalBoolean} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForBoolean()
@@ -76,13 +80,14 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
 
     /**
      * Returns an {@code OptionalChar} describing the value of a single property for the entity with the specified ID.
-     * Returns an empty {@code OptionalChar} only when no record matches the given id. If a matching record's value is SQL {@code null},
-     * the returned optional is <i>present</i> and holds the primitive default ({@code (char) 0}); use
-     * {@link #queryForSingleValue(String, Object, Class)} to distinguish SQL {@code null} from a real {@code (char) 0}.
+     * Returns an empty {@code OptionalChar} only when no record matches the given id. If a matching record's value is SQL {@code null}
+     * or an empty string, the returned optional is <i>present</i> and holds the primitive default ({@code (char) 0}); use
+     * {@link #queryForSingleValue(String, Object, Class)} with {@code Character.class} to distinguish SQL {@code null} or an empty
+     * string from a real {@code (char) 0}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * OptionalChar grade = userDao.queryForChar("grade", studentId);
+     * OptionalChar grade = studentDao.queryForChar("grade", studentId);
      * if (grade.isPresent()) {
      *     System.out.println("Student grade: " + grade.getAsChar());
      * }
@@ -90,8 +95,8 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
-     * @return an {@code OptionalChar} holding the selected value when a record matches the id (present, holding the primitive default {@code (char) 0} when the value is SQL {@code null}), or an empty {@code OptionalChar} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @return an {@code OptionalChar} holding the selected value when a record matches the id (present, holding the primitive default {@code (char) 0} when the value is SQL {@code null} or an empty string), or an empty {@code OptionalChar} when no record matches the id
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForChar()
@@ -116,7 +121,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
      * @return an {@code OptionalByte} holding the selected value when a record matches the id (present, holding the primitive default {@code 0} when the value is SQL {@code null}), or an empty {@code OptionalByte} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForByte()
@@ -141,7 +146,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
      * @return an {@code OptionalShort} holding the selected value when a record matches the id (present, holding the primitive default {@code 0} when the value is SQL {@code null}), or an empty {@code OptionalShort} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForShort()
@@ -166,7 +171,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
      * @return an {@code OptionalInt} holding the selected value when a record matches the id (present, holding the primitive default {@code 0} when the value is SQL {@code null}), or an empty {@code OptionalInt} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForInt()
@@ -191,7 +196,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
      * @return an {@code OptionalLong} holding the selected value when a record matches the id (present, holding the primitive default {@code 0L} when the value is SQL {@code null}), or an empty {@code OptionalLong} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForLong()
@@ -207,7 +212,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * OptionalFloat rating = userDao.queryForFloat("averageRating", productId);
+     * OptionalFloat rating = productDao.queryForFloat("averageRating", productId);
      * if (rating.isPresent() && rating.getAsFloat() >= 4.5f) {
      *     // Highly rated product
      * }
@@ -216,7 +221,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
      * @return an {@code OptionalFloat} holding the selected value when a record matches the id (present, holding the primitive default {@code 0f} when the value is SQL {@code null}), or an empty {@code OptionalFloat} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForFloat()
@@ -232,7 +237,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * OptionalDouble balance = userDao.queryForDouble("accountBalance", accountId);
+     * OptionalDouble balance = accountDao.queryForDouble("accountBalance", accountId);
      * if (balance.isPresent()) {
      *     processPayment(balance.getAsDouble());
      * }
@@ -241,7 +246,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
      * @return an {@code OptionalDouble} holding the selected value when a record matches the id (present, holding the primitive default {@code 0d} when the value is SQL {@code null}), or an empty {@code OptionalDouble} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForDouble()
@@ -256,15 +261,15 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Nullable<String> email = userDao.queryForString("email", userId);
-     * if (email.isPresent()) {
+     * if (email.isNotNull()) {
      *     sendNotification(email.get());
      * }
      * }</pre>
      *
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
-     * @return a {@code Nullable} containing the String value, or {@code Nullable.empty()} if no record exists
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @return a present {@code Nullable} holding the {@code String} value (possibly {@code null} for a SQL {@code NULL}) when a record matches {@code id}, or {@code Nullable.empty()} if no record matches
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForString()
@@ -279,15 +284,15 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Nullable<java.sql.Date> birthDate = userDao.queryForDate("birthDate", userId);
-     * if (birthDate.isPresent()) {
+     * if (birthDate.isNotNull()) {
      *     calculateAge(birthDate.get());
      * }
      * }</pre>
      *
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
-     * @return a {@code Nullable} containing the Date value, or {@code Nullable.empty()} if no record exists
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @return a present {@code Nullable} holding the {@code Date} value (possibly {@code null} for a SQL {@code NULL}) when a record matches {@code id}, or {@code Nullable.empty()} if no record matches
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForDate()
@@ -301,16 +306,16 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Nullable<java.sql.Time> startTime = userDao.queryForTime("workStartTime", employeeId);
-     * if (startTime.isPresent()) {
+     * Nullable<java.sql.Time> startTime = employeeDao.queryForTime("workStartTime", employeeId);
+     * if (startTime.isNotNull()) {
      *     scheduleShift(startTime.get());
      * }
      * }</pre>
      *
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
-     * @return a {@code Nullable} containing the Time value, or {@code Nullable.empty()} if no record exists
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @return a present {@code Nullable} holding the {@code Time} value (possibly {@code null} for a SQL {@code NULL}) when a record matches {@code id}, or {@code Nullable.empty()} if no record matches
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForTime()
@@ -325,15 +330,15 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Nullable<java.sql.Timestamp> lastLogin = userDao.queryForTimestamp("lastLoginTime", userId);
-     * if (lastLogin.isPresent()) {
+     * if (lastLogin.isNotNull()) {
      *     updateActivity(lastLogin.get());
      * }
      * }</pre>
      *
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
-     * @return a {@code Nullable} containing the Timestamp value, or {@code Nullable.empty()} if no record exists
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @return a present {@code Nullable} holding the {@code Timestamp} value (possibly {@code null} for a SQL {@code NULL}) when a record matches {@code id}, or {@code Nullable.empty()} if no record matches
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForTimestamp()
@@ -349,15 +354,15 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Nullable<byte[]> avatar = userDao.queryForBytes("profileImage", userId);
-     * if (avatar.isPresent()) {
+     * if (avatar.isNotNull()) {
      *     displayImage(avatar.get());
      * }
      * }</pre>
      *
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
-     * @return a {@code Nullable} containing the byte array value, or {@code Nullable.empty()} if no record exists
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @return a present {@code Nullable} holding the byte array value (possibly {@code null} for a SQL {@code NULL}) when a record matches {@code id}, or {@code Nullable.empty()} if no record matches
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForBytes()
@@ -373,8 +378,8 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Nullable<BigDecimal> price = userDao.queryForSingleValue("price", productId, BigDecimal.class);
-     * if (price.isPresent()) {
+     * Nullable<BigDecimal> price = productDao.queryForSingleValue("price", productId, BigDecimal.class);
+     * if (price.isNotNull()) {
      *     applyDiscount(price.get());
      * }
      * }</pre>
@@ -385,7 +390,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @param targetValueType the class of the target value type
      * @return a {@code Nullable} containing the converted value (possibly {@code null} for a SQL {@code null}),
      *         or {@code Nullable.empty()} if no record matches the {@code id}
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @see AbstractQuery#queryForSingleValue(Class)
@@ -412,7 +417,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @param targetValueType the class of the target value type
      * @return an {@code Optional} containing the converted non-null value when a record matches the {@code id}, or an
      *         empty {@code Optional} if no record matches
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @throws NullPointerException if a record is found but the value converted to {@code targetValueType}
@@ -440,7 +445,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @param id the entity ID
      * @param rowMapper the function to map the result set row
      * @return an {@code Optional} containing the mapped value if a record matches the {@code id}, otherwise empty
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} or {@code rowMapper} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      * @throws NullPointerException if {@code rowMapper} returns {@code null} for the matched record
@@ -470,7 +475,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @param targetValueType the class of the target value type
      * @return a {@code Nullable} containing the unique result value (possibly {@code null} for a SQL {@code null}),
      *         or {@code Nullable.empty()} if no record matches the {@code id}
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @throws DuplicateResultException if more than one record matches the given {@code id}
@@ -499,7 +504,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @param targetValueType the class of the target value type
      * @return an {@code Optional} containing the converted non-null value when exactly one record matches the {@code id},
      *         or an empty {@code Optional} if no record matches
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
      * @throws DuplicateResultException if more than one record matches the given {@code id}
@@ -517,7 +522,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Optional<Permission> permission = userDao.queryForUniqueNonNull(
+     * Optional<Permission> permission = roleDao.queryForUniqueNonNull(
      *     "permissionData",
      *     roleId,
      *     rs -> Permission.parse(rs.getString(1))
@@ -529,7 +534,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @param id the entity ID
      * @param rowMapper the function to map the result set row
      * @return an {@code Optional} containing the unique mapped value if a record matches the {@code id}, otherwise empty
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} or {@code rowMapper} is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails, or a supplied JDBC callback throws {@link SQLException}
      * @throws DuplicateResultException if more than one record matches the given {@code id}
@@ -575,9 +580,10 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * @param id the entity ID
      * @param selectPropNames the properties to select, excluding properties of joining entities.
-     *                        All properties will be selected if {@code null}
+     *                        All non-join properties will be selected if {@code null} or empty
      * @return an {@code Optional} containing the entity with selected properties if found, otherwise empty
      * @throws IllegalArgumentException if {@code id} is {@code null},
+     *                                  if {@code selectPropNames} contains a {@code null}, empty, or blank property name,
      *                                  or selected result columns cannot be mapped to the entity type
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
@@ -626,9 +632,10 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * @param id the entity ID
      * @param selectPropNames the properties to select, excluding properties of joining entities.
-     *                        All properties will be selected if {@code null}
+     *                        All non-join properties will be selected if {@code null} or empty
      * @return the entity with selected properties if found, otherwise {@code null}
      * @throws IllegalArgumentException if {@code id} is {@code null},
+     *                                  if {@code selectPropNames} contains a {@code null}, empty, or blank property name,
      *                                  or selected result columns cannot be mapped to the entity type
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
@@ -647,8 +654,11 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * }</pre>
      *
      * @param ids the collection of entity IDs
-     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
-     * @throws IllegalArgumentException if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids,
+     *         and ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation,
+     *         are treated as one)
+     * @throws IllegalArgumentException if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
@@ -676,8 +686,11 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * @param ids the collection of entity IDs
      * @param batchSize the size of each batch
-     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
-     * @throws IllegalArgumentException if {@code batchSize} is not positive, or if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids,
+     *         and ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation,
+     *         are treated as one)
+     * @throws IllegalArgumentException if {@code batchSize} is not positive, or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
@@ -707,14 +720,18 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * @param ids the collection of entity IDs
      * @param selectPropNames the properties to select, excluding properties of joining entities.
-     *                        All properties will be selected if {@code null}
-     * @return a list of found entities with selected properties (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
-     * @throws IllegalArgumentException if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     *                        All non-join properties will be selected if {@code null} or empty
+     * @return a list of found entities with selected properties (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
+     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
+     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
+     * @throws IllegalArgumentException if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
      *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
      *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  if {@code selectPropNames} contains a {@code null}, empty, or blank property name,
      *                                  or selected result columns cannot be mapped to the entity type
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
@@ -745,15 +762,19 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * @param ids the collection of entity IDs
      * @param selectPropNames the properties to select, excluding properties of joining entities.
-     *                        All properties will be selected if {@code null}
+     *                        All non-join properties will be selected if {@code null} or empty
      * @param batchSize the size of each batch
-     * @return a list of found entities with selected properties (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
-     * @throws IllegalArgumentException if {@code batchSize} is not positive, or if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     * @return a list of found entities with selected properties (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
+     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
+     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
+     * @throws IllegalArgumentException if {@code batchSize} is not positive, or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
      *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
      *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  if {@code selectPropNames} contains a {@code null}, empty, or blank property name,
      *                                  or selected result columns cannot be mapped to the entity type
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
      *         its result fails
@@ -838,7 +859,11 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * @param ids the collection of IDs to count
      * @return the number of records in the database whose IDs are contained in {@code ids}
-     * @throws IllegalArgumentException if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     *         (duplicate ids are counted once; a row that several ids match in the database, such as {@code "abc"} and
+     *         {@code "ABC"} under a case-insensitive collation, is counted once per query batch of
+     *         {@link JdbcUtil#DEFAULT_BATCH_SIZE} ids matching it)
+     * @throws IllegalArgumentException if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
@@ -859,7 +884,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
     }
 
     /**
-     * Refreshes the specified entity by reloading all of its (non-join) properties from the database.
+     * Refreshes the specified entity by reloading the (non-join) properties of the DAO's entity class from the database.
      * The entity must have its ID set. After refresh, the entity will contain the
      * current values from the database.
      *
@@ -913,7 +938,8 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @param propNamesToRefresh the properties to refresh from the database
      * @return {@code true} if the matching database row was found and {@code entity} was updated;
      *         {@code false} if no matching row exists
-     * @throws IllegalArgumentException if {@code entity} is {@code null} or {@code propNamesToRefresh} is {@code null} or empty,
+     * @throws IllegalArgumentException if {@code entity} is {@code null}, {@code propNamesToRefresh} is {@code null} or empty,
+     *                                  {@code propNamesToRefresh} contains a {@code null}, empty or blank property name, or one unknown to the DAO's entity class,
      *                                  or the entity's single ID value is {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or selecting the current database values or reading the result fails
      * @throws DuplicateResultException if more than one record matches the entity's id
@@ -934,7 +960,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
 
     /**
      * Batch refreshes multiple entities from the database using the default batch size ({@link JdbcUtil#DEFAULT_BATCH_SIZE}).
-     * Each entity must have its ID set.
+     * Each entity must have its ID set. The (non-join) properties of the DAO's entity class are reloaded.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -948,7 +974,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element
      * @throws UncheckedSQLException if acquiring a connection fails, or selecting the current database values or reading the result fails
-     * @throws DuplicateResultException if a query batch returns more rows than its number of distinct IDs
+     * @throws DuplicateResultException if more than one record matches an entity's id, or if a query batch returns more rows than its number of distinct IDs
      * @throws UnsupportedOperationException if a matching database row is found but the entity cannot be written to in
      *                                       place because its class is treated as an immutable bean (a record, a builder-based
      *                                       class, one with no writable property, or one with no accessible no-arg constructor)
@@ -962,7 +988,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
 
     /**
      * Batch refreshes multiple entities from the database using the specified batch size.
-     * Each entity must have its ID set.
+     * Each entity must have its ID set. The (non-join) properties of the DAO's entity class are reloaded.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -977,7 +1003,7 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element, or {@code batchSize} is not positive
      * @throws UncheckedSQLException if acquiring a connection fails, or selecting the current database values or reading the result fails
-     * @throws DuplicateResultException if a query batch returns more rows than its number of distinct IDs
+     * @throws DuplicateResultException if more than one record matches an entity's id, or if a query batch returns more rows than its number of distinct IDs
      * @throws UnsupportedOperationException if a matching database row is found but the entity cannot be written to in
      *                                       place because its class is treated as an immutable bean (a record, a builder-based
      *                                       class, one with no writable property, or one with no accessible no-arg constructor)
@@ -1009,9 +1035,10 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @return the number of entities (input elements) that were updated from a matching database row.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element,
-     *                                  or {@code propNamesToRefresh} is {@code null} or empty
+     *                                  {@code propNamesToRefresh} is {@code null} or empty,
+     *                                  or {@code propNamesToRefresh} contains a {@code null}, empty or blank property name, or one unknown to the DAO's entity class
      * @throws UncheckedSQLException if acquiring a connection fails, or selecting the current database values or reading the result fails
-     * @throws DuplicateResultException if a query batch returns more rows than its number of distinct IDs
+     * @throws DuplicateResultException if more than one record matches an entity's id, or if a query batch returns more rows than its number of distinct IDs
      * @throws UnsupportedOperationException if a matching database row is found but the entity cannot be written to in
      *                                       place because its class is treated as an immutable bean (a record, a builder-based
      *                                       class, one with no writable property, or one with no accessible no-arg constructor)
@@ -1034,7 +1061,10 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * <p>Loaded rows are matched to the entities by ID; array-typed ID values (e.g. a {@code byte[]} binary
      * UUID) are matched by content. An entity whose single ID is {@code null}, or whose composite ID holds
-     * {@code null} for a declared id property, is not queried: it is left unrefreshed and not counted.</p>
+     * {@code null} for a declared id property, is not queried: it is left unrefreshed and not counted.
+     * Duplicate rows are detected per query batch: a row that the queries of two batches both return (a case-insensitive
+     * collation matches the IDs {@code "abc"} and {@code "ABC"} to the same row) is not a duplicate; it refreshes the
+     * entities whose ID equals the row's ID, once.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1053,9 +1083,12 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * @return the number of entities (input elements) that were updated from a matching database row.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element,
-     *                                  or {@code propNamesToRefresh} is {@code null} or empty, or {@code batchSize} is not positive
+     *                                  {@code propNamesToRefresh} is {@code null} or empty,
+     *                                  or {@code propNamesToRefresh} contains a {@code null}, empty or blank property name, or one unknown to the DAO's entity class, or {@code batchSize} is not positive
+     *                                  (the property names are validated against the DAO's entity class also when {@code entities} is empty)
      * @throws UncheckedSQLException if acquiring a connection fails, or selecting the current database values or reading the result fails
-     * @throws DuplicateResultException if a query batch returns more rows than its number of distinct IDs
+     * @throws DuplicateResultException if a query batch returns more than one row for an entity's id, or more rows than its number of distinct IDs;
+     *         it is thrown before any entity is refreshed
      * @throws UnsupportedOperationException if a matching database row is found but the entity cannot be written to in
      *                                       place because its class is treated as an immutable bean (a record, a builder-based
      *                                       class, one with no writable property, or one with no accessible no-arg constructor)

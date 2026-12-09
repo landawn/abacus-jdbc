@@ -2233,6 +2233,164 @@ public class JoinInfoTest extends TestBase {
         assertNull(res);
     }
 
+    @DaoConfig(allowNullOrDefaultJoinKeys = true)
+    interface SpacedDotUserRoleDao extends Dao<SpacedDotUserRoleEntity, SpacedDotUserRoleDao> {
+    }
+
+    @Test
+    public void testConstructor_ManyToManyJoin_TrimsAroundDots() {
+        final JoinInfo joinInfo = JoinInfo.getPropJoinInfo(SpacedDotUserRoleDao.class, SpacedDotUserRoleEntity.class, "spaced_dot_user", "roles");
+        assertTrue(joinInfo.isManyToManyJoin());
+        final String sql = joinInfo.batchSelectSqlPlan(PSC)._1.apply(null, 2);
+        assertTrue(sql.contains("INNER JOIN user_role_link ON"), sql);
+    }
+
+    @Test
+    public void testConstructor_MalformedDotTokensRejected() {
+        assertThrows(IllegalArgumentException.class, () -> new JoinInfo(DirectLeadingDotEntity.class, "direct_leading_dot", "orders", false));
+        assertThrows(IllegalArgumentException.class, () -> new JoinInfo(DirectTrailingDotEntity.class, "direct_trailing_dot", "orders", false));
+        assertThrows(IllegalArgumentException.class, () -> new JoinInfo(M2MDoubleDotEntity.class, "m2m_double_dot", "roles", false));
+        assertThrows(IllegalArgumentException.class, () -> new JoinInfo(M2MTrailingDotEntity.class, "m2m_trailing_dot", "roles", false));
+    }
+
+    @Test
+    public void testSelectSqlPlan_VariantCaseOrSnakeCaseRefJoinKeyNotDuplicated() {
+        final JoinInfo directJoin = JoinInfo.getPropJoinInfo(UserDao.class, UserEntity.class, "user_entity_dedup", "orders");
+        for (final String keySpelling : List.of("user_id", "USERID", "USER_ID")) {
+            final String singleSql = directJoin.selectSqlPlan(PSC)._1.apply(List.of(keySpelling, "id"));
+            final String selectClause = singleSql.substring(0, singleSql.indexOf(" FROM "));
+            assertEquals(2, selectClause.split(",").length, "Referenced join key column duplicated for '" + keySpelling + "': " + singleSql);
+
+            final String batchSql = directJoin.batchSelectSqlPlan(PSC)._1.apply(List.of(keySpelling, "id"), 2);
+            final String batchSelectClause = batchSql.substring(0, batchSql.indexOf(" FROM "));
+            assertEquals(2, batchSelectClause.split(",").length, "Referenced join key column duplicated in batch SQL for '" + keySpelling + "': " + batchSql);
+        }
+
+        final JoinInfo m2mJoin = JoinInfo.getPropJoinInfo(UserRoleUserDao.class, UserRoleUserEntity.class, "user_role_dedup", "roles");
+        for (final String keySpelling : List.of("role_id", "ROLEID", "ROLE_ID")) {
+            final String batchM2mSql = m2mJoin.batchSelectSqlPlan(PSC)._1.apply(List.of(keySpelling, "name"), 2);
+            final String m2mSelectClause = batchM2mSql.substring(0, batchM2mSql.indexOf(" FROM "));
+            assertEquals(3, m2mSelectClause.split(",").length, "M2M referenced join key column duplicated for '" + keySpelling + "': " + batchM2mSql);
+        }
+    }
+
+    @Test
+    public void testCompositeJoin_BatchSelectAndDeleteSqlPlans_MultipleEntities() {
+        final JoinInfo joinInfo = JoinInfo.getPropJoinInfo(ThreeColDao.class, ThreeColEntity.class, "three_col_batch", "refs");
+        final String batchSelect = joinInfo.batchSelectSqlPlan(PSC)._1.apply(List.of("A_ID", "b_id", "cId"), 3);
+        final String selectClause = batchSelect.substring(0, batchSelect.indexOf(" FROM "));
+        assertEquals(3, selectClause.split(",").length, batchSelect);
+        assertTrue(batchSelect.contains(" OR "), batchSelect);
+
+        final String batchDelete = joinInfo.batchDeleteSqlPlan(PSC)._1.apply(3);
+        assertTrue(batchDelete.contains("DELETE FROM"), batchDelete);
+        assertTrue(batchDelete.contains(" OR "), batchDelete);
+
+        // Exact shape: one parenthesized single-entity condition per entity, OR-ed inside one outer pair of parentheses.
+        for (final int batchSize : new int[] { 2, 3, 5 }) {
+            final String select = joinInfo.batchSelectSqlPlan(PSC)._1.apply(null, batchSize);
+            final String delete = joinInfo.batchDeleteSqlPlan(PSC)._1.apply(batchSize);
+            final String expectedWhere = " WHERE ("
+                    + String.join(" OR ", java.util.Collections.nCopies(batchSize, "((a_id = ?) AND (b_id = ?) AND (c_id = ?))")) + ")";
+
+            assertTrue(select.endsWith(expectedWhere), select);
+            assertTrue(delete.endsWith(expectedWhere), delete);
+            assertTrue(delete.startsWith("DELETE FROM three_col_ref_entity WHERE "), delete);
+            assertEquals(3 * batchSize, countPlaceholders(select), select);
+            assertEquals(3 * batchSize, countPlaceholders(delete), delete);
+        }
+    }
+
+    private static int countPlaceholders(final String sql) {
+        return sql.length() - sql.replace("?", "").length();
+    }
+
+    @DaoConfig(allowNullOrDefaultJoinKeys = true)
+    interface AliasedTwoColDao extends Dao<AliasedTwoColEntity, AliasedTwoColDao> {
+    }
+
+    // A composite direct join to an entity with @Table(alias = ...): the batch SELECT qualifies the columns with the alias,
+    // the batch DELETE (whose statement binds no alias) must not.
+    @Test
+    public void testCompositeJoin_AliasedReferencedEntity_BatchSelectQualifiedBatchDeleteNot() {
+        final JoinInfo joinInfo = JoinInfo.getPropJoinInfo(AliasedTwoColDao.class, AliasedTwoColEntity.class, "aliased_two_col", "refs");
+
+        final String singleSelect = joinInfo.selectSqlPlan(PSC)._1.apply(null);
+        final String singleDelete = joinInfo.deleteSqlPlan(PSC)._1;
+
+        for (final int batchSize : new int[] { 2, 3 }) {
+            final String select = joinInfo.batchSelectSqlPlan(PSC)._1.apply(null, batchSize);
+            final String delete = joinInfo.batchDeleteSqlPlan(PSC)._1.apply(batchSize);
+
+            assertTrue(select.endsWith(" WHERE (" + String.join(" OR ", java.util.Collections.nCopies(batchSize, "((atc.a_id = ?) AND (atc.b_id = ?))")) + ")"),
+                    select);
+            assertTrue(select.startsWith(singleSelect.substring(0, singleSelect.lastIndexOf(" WHERE "))), select + " / " + singleSelect);
+            assertEquals("DELETE FROM aliased_two_col_ref WHERE ("
+                    + String.join(" OR ", java.util.Collections.nCopies(batchSize, "((a_id = ?) AND (b_id = ?))")) + ")", delete);
+            assertFalse(delete.contains("atc."), delete);
+            assertEquals(2 * batchSize, countPlaceholders(select), select);
+            assertEquals(2 * batchSize, countPlaceholders(delete), delete);
+        }
+
+        assertTrue(singleSelect.endsWith(" WHERE (atc.a_id = ?) AND (atc.b_id = ?)"), singleSelect);
+        assertEquals("DELETE FROM aliased_two_col_ref WHERE (a_id = ?) AND (b_id = ?)", singleDelete);
+        assertEquals(singleDelete, joinInfo.batchDeleteSqlPlan(PSC)._1.apply(1));
+    }
+
+    public static final class AliasedTwoColEntity {
+        private long aId;
+        private long bId;
+
+        @JoinedBy("aId=aId, bId=bId")
+        private List<AliasedTwoColRef> refs;
+
+        public long getAId() {
+            return aId;
+        }
+
+        public void setAId(final long aId) {
+            this.aId = aId;
+        }
+
+        public long getBId() {
+            return bId;
+        }
+
+        public void setBId(final long bId) {
+            this.bId = bId;
+        }
+
+        public List<AliasedTwoColRef> getRefs() {
+            return refs;
+        }
+
+        public void setRefs(final List<AliasedTwoColRef> refs) {
+            this.refs = refs;
+        }
+    }
+
+    @Table(name = "aliased_two_col_ref", alias = "atc")
+    public static final class AliasedTwoColRef {
+        private long aId;
+        private long bId;
+
+        public long getAId() {
+            return aId;
+        }
+
+        public void setAId(final long aId) {
+            this.aId = aId;
+        }
+
+        public long getBId() {
+            return bId;
+        }
+
+        public void setBId(final long bId) {
+            this.bId = bId;
+        }
+    }
+
     // TODO: JoinInfo L315-317 ("intermediate entity class is required but not found" when forName returns
     // null) is defensive dead code: ClassUtil.forName throws on a missing class, so the preceding catch at
     // L310-313 fires first (already covered by testConstructor_ManyToManyJoin_MiddleClassNotFound) and the
@@ -2831,6 +2989,121 @@ final class M2MTypeMismatchEntity {
     private long userId;
 
     @JoinedBy("userId = M2MTypeMismatchLink.userId, M2MTypeMismatchLink.roleId = roleId")
+    private List<RoleLookupEntity> roles;
+
+    public long getUserId() {
+        return userId;
+    }
+
+    public void setUserId(long userId) {
+        this.userId = userId;
+    }
+
+    public List<RoleLookupEntity> getRoles() {
+        return roles;
+    }
+
+    public void setRoles(List<RoleLookupEntity> roles) {
+        this.roles = roles;
+    }
+}
+
+final class SpacedDotUserRoleEntity {
+    private long userId;
+
+    @JoinedBy("userId = UserRoleLink . userId, UserRoleLink . roleId = roleId")
+    private List<RoleLookupEntity> roles;
+
+    public long getUserId() {
+        return userId;
+    }
+
+    public void setUserId(long userId) {
+        this.userId = userId;
+    }
+
+    public List<RoleLookupEntity> getRoles() {
+        return roles;
+    }
+
+    public void setRoles(List<RoleLookupEntity> roles) {
+        this.roles = roles;
+    }
+}
+
+final class DirectLeadingDotEntity {
+    private long userId;
+
+    @JoinedBy(".userId")
+    private List<JoinInfoTest.NullableFkOrderEntity> orders;
+
+    public long getUserId() {
+        return userId;
+    }
+
+    public void setUserId(long userId) {
+        this.userId = userId;
+    }
+
+    public List<JoinInfoTest.NullableFkOrderEntity> getOrders() {
+        return orders;
+    }
+
+    public void setOrders(List<JoinInfoTest.NullableFkOrderEntity> orders) {
+        this.orders = orders;
+    }
+}
+
+final class DirectTrailingDotEntity {
+    private long userId;
+
+    @JoinedBy("userId.")
+    private List<JoinInfoTest.NullableFkOrderEntity> orders;
+
+    public long getUserId() {
+        return userId;
+    }
+
+    public void setUserId(long userId) {
+        this.userId = userId;
+    }
+
+    public List<JoinInfoTest.NullableFkOrderEntity> getOrders() {
+        return orders;
+    }
+
+    public void setOrders(List<JoinInfoTest.NullableFkOrderEntity> orders) {
+        this.orders = orders;
+    }
+}
+
+final class M2MDoubleDotEntity {
+    private long userId;
+
+    @JoinedBy("userId = UserRoleLink..userId, UserRoleLink.roleId = roleId")
+    private List<RoleLookupEntity> roles;
+
+    public long getUserId() {
+        return userId;
+    }
+
+    public void setUserId(long userId) {
+        this.userId = userId;
+    }
+
+    public List<RoleLookupEntity> getRoles() {
+        return roles;
+    }
+
+    public void setRoles(List<RoleLookupEntity> roles) {
+        this.roles = roles;
+    }
+}
+
+final class M2MTrailingDotEntity {
+    private long userId;
+
+    @JoinedBy("userId = UserRoleLink., UserRoleLink.roleId = roleId")
     private List<RoleLookupEntity> roles;
 
     public long getUserId() {

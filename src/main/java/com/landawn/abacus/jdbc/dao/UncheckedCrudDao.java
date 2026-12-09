@@ -16,7 +16,6 @@
 package com.landawn.abacus.jdbc.dao;
 
 import java.sql.SQLException;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 
@@ -25,12 +24,9 @@ import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.IsolationLevel;
 import com.landawn.abacus.jdbc.JdbcUtil;
-import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.query.Filters;
-import com.landawn.abacus.query.QueryUtil;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.EntityId;
-import com.landawn.abacus.util.N;
 
 /**
  * Provides comprehensive CRUD (Create, Read, Update, Delete) operations with unchecked exception
@@ -150,12 +146,11 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
     @Override
     default T upsert(final T entity)
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, DuplicateResultException, UnsupportedOperationException {
-        N.checkArgNotNull(entity, cs.entity);
-
-        final Class<?> cls = entity.getClass();
-        final List<String> idPropNameList = QueryUtil.idPropNames(cls); // guaranteed non-empty for a CRUD entity class.
-
-        return upsert(entity, idPropNameList);
+        try {
+            return CrudDao.super.upsert(entity);
+        } catch (final SQLException e) {
+            throw new UncheckedSQLException(e);
+        }
     }
 
     /**
@@ -187,8 +182,9 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
      *            (a spelling the entity's property lookup accepts, such as the column name, is resolved to the property name)
      * @return the saved entity (the input entity if it was newly inserted; otherwise the merged existing entity that was updated)
      * @throws IllegalArgumentException if {@code entity} is {@code null} or {@code matchPropNames} is {@code null} or empty,
-     *                                  or if any name in {@code matchPropNames} is not a readable property of the entity class
-     *                                  (a nested property path such as {@code "address.street"} is not accepted),
+     *                                  or if any name in {@code matchPropNames} is not a readable property of the DAO's entity class
+     *                                  ({@code targetEntityClass()}; a property declared only by a subclass, or a nested property path
+     *                                  such as {@code "address.street"}, is rejected),
      *                                  or an existing row is updated and {@code entity} has a non-ID property the loaded
      *                                  entity does not
      * @throws UncheckedSQLException if acquiring a connection fails, starting or completing the transaction scope (inside a transaction),
@@ -206,19 +202,11 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
     @Override
     default T upsert(final T entity, final Collection<String> matchPropNames)
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, DuplicateResultException, UnsupportedOperationException {
-        N.checkArgNotNull(entity, cs.entity);
-        N.checkArgNotEmpty(matchPropNames, cs.matchPropNames);
-
-        // The bean-info lookup that reads the values is lenient but the name is rendered into SQL as given, so a spelling
-        // such as "FIRSTNAME" would read the right value yet reference a non-existent column.
-        // WHY: a null match value renders IS NULL on purpose, the rule batchUpsert documents as well. An upsert matches by
-        // values and must be repeatable; the by-id rule (DaoUtil.entityIdToCondition: a null component matches no row) would
-        // insert a duplicate on every upsert of an entity holding null for a nullable key column, as most databases allow
-        // several NULLs in a unique column. For NOT NULL key columns both rules match no row. The other values are bound with
-        // their property types (see DaoUtil.typedAllEqual).
-        final Condition cond = DaoUtil.typedAllEqual(entity, DaoUtil.toCanonicalPropNames(entity, matchPropNames));
-
-        return upsert(entity, cond);
+        try {
+            return CrudDao.super.upsert(entity, matchPropNames);
+        } catch (final SQLException e) {
+            throw new UncheckedSQLException(e);
+        }
     }
 
     /**
@@ -295,7 +283,8 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
      * Each entity will be inserted if new or updated if it already exists, matching by ID fields.
      *
      * <p>Inside a transaction, or for more than one entity, the lookups and the writes run in one transaction scope as
-     * {@link #batchUpsert(Collection, Collection, int)} describes.</p>
+     * {@link #batchUpsert(Collection, Collection, int)} describes. As described there, the entities must not share a match
+     * key (also one the database considers equal), and how the loaded rows are paired with them.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -341,7 +330,8 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
      * Large collections will be processed in batches of the specified size.
      *
      * <p>Inside a transaction, or for more than one entity, the lookups and the writes run in one transaction scope as
-     * {@link #batchUpsert(Collection, Collection, int)} describes.</p>
+     * {@link #batchUpsert(Collection, Collection, int)} describes. As described there, the entities must not share a match
+     * key (also one the database considers equal), and how the loaded rows are paired with them.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -376,25 +366,11 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
     @Override
     default List<T> batchUpsert(final Collection<? extends T> entities, final int batchSize)
             throws IllegalArgumentException, UncheckedSQLException, IllegalStateException, UnsupportedOperationException {
-        if (N.notEmpty(entities)) {
-            N.checkArgNotNull(N.firstOrNullIfEmpty(entities), "The first element in the specified collection 'entities' cannot be null");
-            for (final T entity : entities) {
-                N.checkArgNotNull(entity, "An element of 'entities' cannot be null");
-            }
+        try {
+            return CrudDao.super.batchUpsert(entities, batchSize);
+        } catch (final SQLException e) {
+            throw new UncheckedSQLException(e);
         }
-
-        N.checkArgPositive(batchSize, cs.batchSize);
-
-        if (N.isEmpty(entities)) {
-            return new ArrayList<>();
-        }
-
-        final T entity = N.firstOrNullIfEmpty(entities);
-
-        final Class<?> cls = entity.getClass();
-        final List<String> idPropNameList = QueryUtil.idPropNames(cls); // guaranteed non-empty for a CRUD entity class.
-
-        return batchUpsert(entities, idPropNameList, batchSize);
     }
 
     /**
@@ -403,7 +379,8 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
      * Uses the default batch size ({@link JdbcUtil#DEFAULT_BATCH_SIZE}).
      *
      * <p>Inside a transaction, or for more than one entity, the lookups and the writes run in one transaction scope as
-     * {@link #batchUpsert(Collection, Collection, int)} describes.</p>
+     * {@link #batchUpsert(Collection, Collection, int)} describes. As described there, the entities must not share a match
+     * key (also one the database considers equal), and how the loaded rows are paired with them.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -413,12 +390,14 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
      * }</pre>
      *
      * @param entities the collection of entities to upsert
-     * @param matchPropNames the property names that uniquely identify each entity (must not be empty)
+     * @param matchPropNames the property names that uniquely identify each entity (must not be empty; a spelling the entity's
+     *            property lookup accepts, such as the column name, is resolved to the property name, whose loaded value an update keeps)
      * @return a list of saved entities (both inserted and updated), in the same iteration order as
      *         {@code entities}; an empty list if {@code entities} is {@code null} or empty
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element,
-     *                                  if {@code matchPropNames} is {@code null} or empty, or if the entities are nonempty
-     *                                  and a name in {@code matchPropNames} is not a property of the entity class,
+     *                                  if {@code matchPropNames} is {@code null} or empty, or if a name in {@code matchPropNames}
+     *                                  is {@code null}, blank or not a property of the entity class (checked against the DAO's
+     *                                  entity class also when {@code entities} is {@code null} or empty),
      *                                  or an existing row is updated and an entity has a non-ID property the loaded entity does not
      * @throws UncheckedSQLException if acquiring a connection fails, starting or completing an internally required transaction fails, (for a single
      *         entity) telling whether a transaction is active (from the auto-commit mode of a Spring-bound connection) fails, or looking up an
@@ -472,6 +451,22 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
      * column (e.g. a component of the primary key, when matching by id) matches no row and is inserted.
      * Array-typed key values (e.g. a {@code byte[]} binary UUID) are matched by content.</p>
      *
+     * <p>The loaded rows are paired with the entities by Java equality of the key values (arrays by content). A key the
+     * database considers equal may not be equal in Java (a {@code BigDecimal} of another scale, a {@code CHAR(n)} value the
+     * database pads, a case-insensitive collation): an entity left unpaired is then looked up on its own, as by
+     * {@link #upsert(Object, Collection)}, first one whose key differs from a loaded row's key only in case, trailing spaces
+     * or, for a {@code BigDecimal}, scale, then the others while a loaded row is still unpaired. Each distinct key is looked
+     * up once, and an entity whose single key is {@code null} is not looked up (a {@code NULL} row is loaded and paired by
+     * Java equality). An entity paired this way updates its row instead of being inserted, but, as for keys paired by Java
+     * equality, the stored match value is kept: the match properties are not merged into the loaded row ({@code upsert}
+     * writes the entity's spelling). When several rows match such an entity in the database, that lookup throws a
+     * {@link DuplicateResultException}, as {@code upsert} does.</p>
+     *
+     * <p>The entities of one call must not share a match key: two entities with the same key that matches no row are both
+     * inserted, and two that match an existing row are both merged into the one loaded instance (the later one winning),
+     * which the returned list then holds twice. Keys the database considers equal that differ only in case, trailing spaces
+     * or scale (such as {@code "ABC"} and {@code "Abc"} under a case-insensitive collation) count as the same key.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * List<User> importedUsers = parseCSVFile();
@@ -484,14 +479,16 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
      * }</pre>
      *
      * @param entities the collection of entities to upsert
-     * @param matchPropNames the property names that uniquely identify each entity (must not be empty)
+     * @param matchPropNames the property names that uniquely identify each entity (must not be empty; a spelling the entity's
+     *            property lookup accepts, such as the column name, is resolved to the property name, whose loaded value an update keeps)
      * @param batchSize the number of entities to process in each batch. The operation will split
      *                     large collections into chunks of this size for optimal performance.
      * @return a list of saved entities (both inserted and updated), in the same iteration order as
      *         {@code entities}; an empty list if {@code entities} is {@code null} or empty
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element,
      *                                  if {@code matchPropNames} is {@code null}/empty, if {@code batchSize} is not positive,
-     *                                  or if the entities are nonempty and a name in {@code matchPropNames} is not a property of the entity class,
+     *                                  or if a name in {@code matchPropNames} is {@code null}, blank or not a property of the entity class
+     *                                  (checked against the DAO's entity class also when {@code entities} is {@code null} or empty),
      *                                  or an existing row is updated and an entity has a non-ID property the loaded entity does not
      * @throws UncheckedSQLException if acquiring a connection fails, starting or completing an internally required transaction fails, (for a single
      *         entity) telling whether a transaction is active (from the auto-commit mode of a Spring-bound connection) fails, or looking up an

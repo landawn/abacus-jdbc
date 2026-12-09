@@ -174,8 +174,8 @@ public @interface Query {
      * entries from {@code value} and {@link #id()} are collected, dereferenced through the SQL mapper if
      * applicable, and passed to that {@code String[]} parameter at runtime. The caller must leave that
      * parameter empty; passing any SQL in it fails the call with {@code IllegalArgumentException}. Inline
-     * SQL is passed as written (only trimmed, without a trailing {@code ;}), but SQL resolved from an id is
-     * passed in its parameterized form, with named parameters already replaced by {@code ?} markers, so the
+     * SQL is passed as written (only trimmed and without a trailing {@code ;}, as described below), but SQL resolved
+     * from an id is passed in its parameterized form, with named parameters already replaced by {@code ?} markers, so the
      * body must bind it positionally (for example through {@code prepareQuery}, not {@code prepareNamedQuery}).</p>
      *
      * <p>The SQL can include:</p>
@@ -185,6 +185,18 @@ public @interface Query {
      *   <li>Standard SQL features like JOINs, subqueries, CTEs (Common Table Expressions), window functions, etc.</li>
      *   <li>Database-specific SQL extensions and functions</li>
      * </ul>
+     *
+     * <p>Surrounding whitespace and at most one trailing {@code ;} are removed from inline SQL (SQL resolved from an id,
+     * and named-parameter SQL, run in their parameterized form, which has no trailing {@code ;}), except the {@code ;}
+     * ending a procedural block: SQL whose first keyword (after whitespace, comments and Oracle block labels such as
+     * {@code <<outer>>}) is {@code BEGIN} or {@code DECLARE} and that ends with {@code END;}, optionally with a block
+     * label ({@code END my_block;}), keeps it, inline or resolved from an id, as Oracle requires for an anonymous PL/SQL
+     * block. The {@code ;} of such a block is kept on every database and none is added: for a driver that rejects the
+     * final {@code ;}, write the block without it. A PostgreSQL {@code BEGIN;} or {@code BEGIN TRANSACTION;} still loses its semicolon, and so does a
+     * stored-program definition such as {@code CREATE OR REPLACE PROCEDURE p AS BEGIN ... END;}, which is no anonymous
+     * block (Oracle then compiles the unit with errors); for such inline SQL without named parameters, end it with
+     * {@code ;;} to keep one semicolon. Parameters in a procedural block are bound positionally ({@code ?}): its named
+     * parameters are not recognized.</p>
      *
      * <p>Named parameter examples:</p>
      * <pre>{@code
@@ -585,8 +597,17 @@ public @interface Query {
      *
      * <p>When {@code collectionAsSingleParameter = true}:</p>
      * <ul>
-     *   <li>The argument is bound once, to parameter 1 (or to its {@code @Bind} name), the same way as
-     *       {@code AbstractQuery.setObject(int, Object)}: through the Abacus {@code Type} of its runtime class</li>
+     *   <li>The argument is bound once, the same way as {@code AbstractQuery.setObject(int, Object)}: through the
+     *       Abacus {@code Type} of its runtime class. It is bound to its {@code @Bind} name if it has one (named SQL
+     *       or a stored-procedure call). Otherwise, with positional ({@code ?}) SQL or on a stored-procedure call,
+     *       it is bound to parameter 1, and with named SQL by the name of the SQL's only named parameter, at
+     *       every occurrence of that parameter;
+     *       the reserved system-time parameters do not count when {@link #injectCurrentTimeParameters()} is
+     *       enabled, and any other number of named parameters fails DAO initialization with
+     *       {@code UnsupportedOperationException} (with {@link #fragmentsContainNamedParameters()} and fragment
+     *       parameters, the call fails with {@code IllegalArgumentException} once the expanded SQL is known, before
+     *       a connection is obtained or any statement is prepared; a batch call also before a transaction scope
+     *       begins, also for an empty batch)</li>
      *   <li>For a Java array or collection that type binds the value's text form with
      *       {@code PreparedStatement.setString}, for example {@code ["a", "b"]} for
      *       {@code new String[] { "a", "b" }}; it is not converted to a database-native {@code ARRAY}.
@@ -626,8 +647,10 @@ public @interface Query {
      *       framework-recognized auxiliary parameters are not statement parameters. Setting this
      *       element on a method with any other number of statement parameters fails DAO initialization
      *       with {@code UnsupportedOperationException}</li>
-     *   <li>For batch methods, each element of the batch collection is bound as one value at parameter 1,
-     *       even when the element is itself a collection or array</li>
+     *   <li>For batch methods, each element of the batch collection is bound as one value, even when the
+     *       element is itself a collection or array: at parameter 1 with positional SQL or on a stored-procedure
+     *       call, and by the name of the only named parameter (as above; an {@code @Bind} on the batch collection
+     *       is not used) with named SQL, so the injected system-time parameters are still set for every row</li>
      *   <li>This option does not call {@code Connection.createArrayOf}; to bind a database-native array,
      *       create the {@link java.sql.Array} yourself and bind it with {@code prepareQuery(...).setArray(...)}</li>
      * </ul>
@@ -641,10 +664,12 @@ public @interface Query {
      * Indicates whether the query fragments substituted for {@link SqlFragment}/{@link SqlFragmentList}
      * template variables themselves contain named parameters that must also be parsed and bound.
      *
-     * <p>By default ({@code false}) the substituted fragment is treated as plain text and is not
-     * re-scanned for named parameters, so any {@code :param} placeholders introduced by the fragment
-     * would not be bound. Set this to {@code true} when a replaced fragment itself contains named
-     * parameters, so the framework parses the merged SQL and binds them as well.</p>
+     * <p>By default ({@code false}), a query whose static SQL declares no named parameters is treated as
+     * positional/parameterless and is not parsed as a named query after fragment substitution, while {@code @Bind}
+     * names on a named query are validated strictly against the static SQL at DAO initialization time. Set
+     * this to {@code true} when a replaced fragment itself introduces named parameters, so the framework
+     * treats the method as a named query, re-parses the merged SQL, and binds fragment-supplied parameters
+     * as well.</p>
      *
      * <p>Enabling this flag makes the method a named query even when the static SQL declares no named
      * parameter of its own, so its statement parameters follow the named-binding rules of {@link Bind}

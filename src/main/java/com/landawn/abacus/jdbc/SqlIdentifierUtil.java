@@ -17,8 +17,10 @@ package com.landawn.abacus.jdbc;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.Collections;
 import java.util.Locale;
 import java.util.Set;
+import java.util.TreeSet;
 
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.query.SqlDialect.ProductInfo;
@@ -49,6 +51,10 @@ final class SqlIdentifierUtil {
     /** Fixed build policy: changing this requires recompilation; an operation cannot observe a mid-statement toggle. */
     private static final boolean IDENTIFIER_QUOTING_ENABLED = false;
 
+    /** Length bounds of {@link #UNQUOTED_KEYWORDS}, a fast pre-check; derived from the set so a new keyword is never skipped. */
+    private static final int MIN_UNQUOTED_KEYWORD_LENGTH;
+    private static final int MAX_UNQUOTED_KEYWORD_LENGTH;
+
     /**
      * Common SQL keywords and bare value expressions that must not be emitted as unquoted identifiers.
      * USER/CURRENT_USER, CURRENT_PATH and ROWNUM can execute successfully while reading an expression instead of
@@ -56,13 +62,30 @@ final class SqlIdentifierUtil {
      * does not establish that an unquoted name still identifies the intended column.
      * This is deliberately not an exhaustive list of every database's reserved words.
      */
-    private static final Set<String> UNQUOTED_KEYWORDS = Set.of("ALL", "ALTER", "AND", "ANY", "AS", "ASC", "BETWEEN", "BY", "CASE", "CHECK", "COLUMN",
-            "CONSTRAINT", "CREATE", "CROSS", "CURRENT_CATALOG", "CURRENT_DATE", "CURRENT_PATH", "CURRENT_ROLE", "CURRENT_SCHEMA", "CURRENT_TIME",
-            "CURRENT_TIMESTAMP", "CURRENT_USER", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "END", "EXCEPT", "EXISTS", "FALSE", "FETCH", "FOR",
-            "FOREIGN", "FROM", "FULL", "GRANT", "GROUP", "HAVING", "IN", "INNER", "INSERT", "INTERSECT", "INTO", "IS", "JOIN", "LEFT", "LIKE", "LIMIT",
-            "LOCALTIME", "LOCALTIMESTAMP", "NATURAL", "NOT", "NULL", "OFFSET", "ON", "OR", "ORDER", "OUTER", "PRIMARY", "REFERENCES", "RETURNING", "RIGHT",
-            "ROWNUM", "SELECT", "SESSION_USER", "SET", "SOME", "SYSTEM_USER", "TABLE", "THEN", "TRUE", "UNION", "UNIQUE", "UPDATE", "USER", "USING", "VALUE",
-            "VALUES", "WHEN", "WHERE", "WITH", "YEAR");
+    private static final Set<String> UNQUOTED_KEYWORDS;
+
+    static {
+        final TreeSet<String> keywords = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        Collections.addAll(keywords, "ALL", "ALTER", "AND", "ANY", "AS", "ASC", "BETWEEN", "BY", "CASE", "CHECK", "COLUMN", "CONSTRAINT", "CREATE", "CROSS",
+                "CURRENT_CATALOG", "CURRENT_DATE", "CURRENT_PATH", "CURRENT_ROLE", "CURRENT_SCHEMA", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER",
+                "DEFAULT", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "END", "EXCEPT", "EXISTS", "FALSE", "FETCH", "FOR", "FOREIGN", "FROM", "FULL", "GRANT",
+                "GROUP", "HAVING", "IN", "INNER", "INSERT", "INTERSECT", "INTO", "IS", "JOIN", "LEFT", "LIKE", "LIMIT", "LOCALTIME", "LOCALTIMESTAMP",
+                "NATURAL", "NOT", "NULL", "OFFSET", "ON", "OR", "ORDER", "OUTER", "PRIMARY", "REFERENCES", "RETURNING", "RIGHT", "ROWNUM", "SELECT",
+                "SESSION_USER", "SET", "SOME", "SYSTEM_USER", "TABLE", "THEN", "TRUE", "UNION", "UNIQUE", "UPDATE", "USER", "USING", "VALUE", "VALUES", "WHEN",
+                "WHERE", "WITH", "YEAR");
+        UNQUOTED_KEYWORDS = Collections.unmodifiableSet(keywords);
+
+        int minLength = Integer.MAX_VALUE;
+        int maxLength = 0;
+
+        for (final String keyword : keywords) {
+            minLength = Math.min(minLength, keyword.length());
+            maxLength = Math.max(maxLength, keyword.length());
+        }
+
+        MIN_UNQUOTED_KEYWORD_LENGTH = minLength;
+        MAX_UNQUOTED_KEYWORD_LENGTH = maxLength;
+    }
 
     /**
      * Private constructor to prevent instantiation of this utility class.
@@ -89,7 +112,12 @@ final class SqlIdentifierUtil {
      *         database-specific restrictions and stored letter case are not checked
      */
     static boolean isUnquotedIdentifier(final String identifier) {
-        return isSimpleSqlIdentifier(identifier) && !UNQUOTED_KEYWORDS.contains(identifier.toUpperCase(Locale.ROOT));
+        if (!isSimpleSqlIdentifier(identifier)) {
+            return false;
+        }
+
+        final int len = identifier.length();
+        return len < MIN_UNQUOTED_KEYWORD_LENGTH || len > MAX_UNQUOTED_KEYWORD_LENGTH || !UNQUOTED_KEYWORDS.contains(identifier);
     }
 
     /**
@@ -197,7 +225,7 @@ final class SqlIdentifierUtil {
         if (quote != null) {
             return quoteIdentifier(identifier, quote);
         }
-        if (!isSimpleSqlIdentifier(identifier)) {
+        if (!isUnquotedIdentifier(identifier)) {
             throw new IllegalArgumentException("Database does not support quoting identifier: " + identifier);
         }
         return identifier;
@@ -222,7 +250,7 @@ final class SqlIdentifierUtil {
     }
 
     /**
-     * Tests whether an identifier can be emitted without delimiters: an ASCII letter or underscore
+     * Tests whether an identifier has simple undelimited SQL lexical form: an ASCII letter or underscore
      * followed by ASCII letters, digits or underscores.
      *
      * @param identifier the identifier to test; may be {@code null} or empty
@@ -277,51 +305,100 @@ final class SqlIdentifierUtil {
     }
 
     /**
-     * Tests whether an identifier is wrapped in a matching pair of delimiters.
+     * Tests whether an identifier is a single identifier wrapped in a matching pair of delimiters, with any
+     * embedded closing delimiters escaped by doubling.
      *
      * @param identifier the raw, caller-supplied identifier text
-     * @return {@code true} if the text both opens and closes with the same delimiter style
+     * @return {@code true} if the text opens and closes with the same delimiter style and has no unescaped interior closing delimiter
      */
     static boolean isDelimitedIdentifier(final String identifier) {
         final String trimmed = Strings.stripToEmpty(identifier);
+        final int len = trimmed.length();
 
-        if (trimmed.length() < 2) {
+        if (len < 2) {
             return false;
         }
 
         final char first = trimmed.charAt(0);
-        final char last = trimmed.charAt(trimmed.length() - 1);
+        final char closingQuote = closingDelimiter(first);
 
-        return (first == '"' && last == '"') || (first == '`' && last == '`') || (first == '[' && last == ']');
+        if (closingQuote == 0 || trimmed.charAt(len - 1) != closingQuote) {
+            return false;
+        }
+
+        // Verify every interior closing delimiter is doubled so multi-part or malformed text such as
+        // "\"a\".\"b\"" or "[a]b]" is not misclassified as one delimited identifier.
+        for (int i = 1, end = len - 1; i < end; i++) {
+            if (trimmed.charAt(i) == closingQuote) {
+                if (i + 1 < end && trimmed.charAt(i + 1) == closingQuote) {
+                    i++;
+                } else {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     /**
      * Removes a matching pair of identifier delimiters and unescapes doubled delimiters inside the
-     * body, so the returned text is the literal identifier.
+     * body, so the returned text is the literal identifier. Inputs that are not a single well-formed
+     * delimited identifier are returned with only surrounding whitespace stripped.
      *
      * <p>Unescaping matters because callers re-quote the result: without it, {@code "a""b"} would
      * decode to the body {@code a""b} and re-quote to {@code "a""""b"}.</p>
      *
      * @param identifier the raw, caller-supplied identifier text
-     * @return the decoded identifier, stripped of surrounding blanks
+     * @return the decoded identifier if {@code identifier}, stripped of surrounding blanks, is one well-formed delimited
+     *         identifier; otherwise {@code identifier} only stripped of surrounding blanks (for example {@code "a"."b"} or
+     *         {@code [a]b]}); an empty string for {@code null}
      */
     static String stripIdentifierDelimiters(final String identifier) {
         final String trimmed = Strings.stripToEmpty(identifier);
+        final int len = trimmed.length();
 
-        if (trimmed.length() >= 2) {
-            final char first = trimmed.charAt(0);
-            final char last = trimmed.charAt(trimmed.length() - 1);
+        if (len < 2) {
+            return trimmed;
+        }
 
-            if ((first == '"' && last == '"') || (first == '`' && last == '`')) {
-                return trimmed.substring(1, trimmed.length() - 1).replace("" + first + first, String.valueOf(first));
-            }
+        final char first = trimmed.charAt(0);
+        final char closingQuote = closingDelimiter(first);
+        final int end = len - 1;
 
-            if (first == '[' && last == ']') {
-                return trimmed.substring(1, trimmed.length() - 1).replace("]]", "]");
+        if (closingQuote == 0 || trimmed.charAt(end) != closingQuote) {
+            return trimmed;
+        }
+
+        boolean hasEscapedQuote = false;
+
+        for (int i = 1; i < end; i++) {
+            if (trimmed.charAt(i) == closingQuote) {
+                if (i + 1 < end && trimmed.charAt(i + 1) == closingQuote) {
+                    hasEscapedQuote = true;
+                    i++;
+                } else {
+                    return trimmed;
+                }
             }
         }
 
-        return trimmed;
+        if (!hasEscapedQuote) {
+            return trimmed.substring(1, end);
+        }
+
+        final StringBuilder sb = new StringBuilder(end - 2);
+
+        for (int i = 1; i < end; i++) {
+            final char ch = trimmed.charAt(i);
+            sb.append(ch);
+
+            if (ch == closingQuote) {
+                i++;
+            }
+        }
+
+        return sb.toString();
     }
 
     /**
@@ -410,8 +487,14 @@ final class SqlIdentifierUtil {
             return String.join(".", parts);
         }
 
+        // CAVEAT (quoting-enabled branch, dead while IDENTIFIER_QUOTING_ENABLED is false; also in renderColumnNameWithQuote and
+        // checkColumnName): an undelimited simple name that is a common keyword or bare expression (e.g. year) is delimited with
+        // the spelling given. On a database folding unquoted names to upper case (Oracle, H2, Db2) a column created as an
+        // unquoted year is stored as YEAR, so "year" would miss it. Before enabling quoting, delimit such a name in its stored
+        // case (as the metadata-aware renderStoredIdentifier(identifier, quote, unquotedIdentifierCase) callers require),
+        // which these methods cannot know: they get no identifier-case metadata.
         if (parts.length == 1) {
-            return explicitlyDelimitedParts[0] || !isSimpleSqlIdentifier(parts[0]) ? renderStoredIdentifier(parts[0], quote) : parts[0];
+            return explicitlyDelimitedParts[0] || !isUnquotedIdentifier(parts[0]) ? renderStoredIdentifier(parts[0], quote) : parts[0];
         }
 
         final StringBuilder sb = new StringBuilder(tableName.length() + parts.length * 2);
@@ -421,7 +504,7 @@ final class SqlIdentifierUtil {
                 sb.append('.');
             }
 
-            sb.append(explicitlyDelimitedParts[i] || !isSimpleSqlIdentifier(parts[i]) ? renderStoredIdentifier(parts[i], quote) : parts[i]);
+            sb.append(explicitlyDelimitedParts[i] || !isUnquotedIdentifier(parts[i]) ? renderStoredIdentifier(parts[i], quote) : parts[i]);
         }
 
         return sb.toString();
@@ -465,8 +548,8 @@ final class SqlIdentifierUtil {
 
         // Parse every input, not just explicitly delimited names: this strips insignificant outer
         // whitespace consistently and prevents an unquoted qualified name from being silently
-        // reinterpreted as one literal column containing a dot.
-        return !startsWithIdentifierDelimiter(columnName) && isSimpleSqlIdentifier(parts[0]) ? parts[0] : renderStoredIdentifier(parts[0], quote);
+        // reinterpreted as one literal column containing a dot. See the keyword letter-case caveat in renderTableNameWithQuote.
+        return !startsWithIdentifierDelimiter(columnName) && isUnquotedIdentifier(parts[0]) ? parts[0] : renderStoredIdentifier(parts[0], quote);
     }
 
     /**
@@ -487,7 +570,22 @@ final class SqlIdentifierUtil {
             return renderStoredIdentifier(columnName, null);
         }
 
-        return !explicitlyDelimited && isSimpleSqlIdentifier(columnName) ? columnName : quoteIdentifier(columnName, quoteString(dbProductInfo));
+        // See the keyword letter-case caveat in renderTableNameWithQuote.
+        return !explicitlyDelimited && isUnquotedIdentifier(columnName) ? columnName : quoteIdentifier(columnName, quoteString(dbProductInfo));
+    }
+
+    /**
+     * Returns the closing delimiter matching an opening delimiter character, or {@code 0} if not a delimiter.
+     *
+     * @param opening the character to test
+     * @return {@code "}, {@code `}, {@code ]}, or {@code 0}
+     */
+    private static char closingDelimiter(final char opening) {
+        return switch (opening) {
+            case '"', '`' -> opening;
+            case '[' -> ']';
+            default -> 0;
+        };
     }
 
     /**

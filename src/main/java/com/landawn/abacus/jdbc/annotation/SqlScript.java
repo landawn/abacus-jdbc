@@ -53,7 +53,7 @@ import java.lang.annotation.Target;
  *
  *     @SqlScript(id = "sql_softDeleteById")          // explicit id overrides field name
  *     String softDeleteByIdSql =
- *             "UPDATE user SET deleted = 1, deleted_at = NOW() WHERE id = :id";
+ *             "UPDATE users SET deleted = 1, deleted_at = NOW() WHERE id = :id";
  *
  *     @Query(id = "sql_listUserWithBiggerId")
  *     List<User> listUserWithBiggerId(@Bind("id") long minId) throws SQLException;

@@ -165,6 +165,73 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
 
         assertTrue(failure.getMessage().contains("delegate"));
         assertNull(ResultSetProxy.wrap(null));
+        assertNull(ResultSetProxy.wrap(null, true));
+    }
+
+    @Test
+    void wrapIsIdempotentWhenReadToEndOnCloseMatches() throws SQLException {
+        final ResultSet raw = mock(ResultSet.class);
+        final ResultSetProxy standardProxy = ResultSetProxy.wrap(raw);
+        assertSame(standardProxy, ResultSetProxy.wrap(standardProxy));
+        assertSame(standardProxy, ResultSetProxy.wrap(standardProxy, false));
+
+        final ResultSetProxy streamingProxy = ResultSetProxy.wrap(raw, true);
+        assertSame(streamingProxy, ResultSetProxy.wrap(streamingProxy, true));
+
+        final ResultSetProxy upgradedToStreaming = ResultSetProxy.wrap(standardProxy, true);
+        org.junit.jupiter.api.Assertions.assertNotSame(standardProxy, upgradedToStreaming);
+        when(raw.next()).thenReturn(true, false);
+        upgradedToStreaming.close();
+        verify(raw, Mockito.times(2)).next();
+        verify(raw, Mockito.never()).close();
+    }
+
+    @Test
+    void sharesCachedColumnGetterBetweenIndexAndLabelAccess() throws SQLException {
+        final ResultSet raw = mock(ResultSet.class);
+        final ResultSetMetaData meta = mock(ResultSetMetaData.class);
+        when(raw.getMetaData()).thenReturn(meta);
+        when(meta.getColumnCount()).thenReturn(1);
+        when(raw.findColumn("col")).thenReturn(1);
+        when(raw.getObject(1)).thenReturn("row1", "row2");
+
+        final ResultSetProxy wrapped = ResultSetProxy.wrap(raw);
+        assertEquals("row1", wrapped.getObject(1));
+        assertEquals("row2", wrapped.getObject("col"));
+
+        verify(raw, Mockito.times(1)).getMetaData();
+        verify(raw, Mockito.times(1)).findColumn("col");
+    }
+
+    // Reverse direction: an index read of SQL NULL sizes the index cache without caching a getter; the label read that
+    // resolves the getter (here a DATE value whose metadata says TIMESTAMP) fills the index cache, so the next index read
+    // uses that getter directly, without another metadata lookup or a getObject call.
+    @Test
+    void labelResolvedGetterIsReusedByLaterIndexAccess() throws SQLException {
+        final ResultSet raw = mock(ResultSet.class);
+        final ResultSetMetaData meta = mock(ResultSetMetaData.class);
+        final java.sql.Timestamp ts1 = new java.sql.Timestamp(1_000L);
+        final java.sql.Timestamp ts2 = new java.sql.Timestamp(2_000L);
+        when(raw.getMetaData()).thenReturn(meta);
+        when(meta.getColumnCount()).thenReturn(1);
+        when(meta.getColumnClassName(1)).thenReturn("java.sql.Timestamp");
+        when(raw.findColumn("col")).thenReturn(1);
+        when(raw.getObject(1)).thenReturn(null, new java.sql.Date(1_000L));
+        when(raw.getTimestamp(1)).thenReturn(ts1, ts2);
+
+        final ResultSetProxy wrapped = ResultSetProxy.wrap(raw);
+        assertNull(wrapped.getObject(1));
+        verify(raw, Mockito.times(1)).getMetaData();
+
+        assertSame(ts1, wrapped.getObject("col"));
+        verify(raw, Mockito.times(2)).getMetaData();
+
+        assertSame(ts2, wrapped.getObject(1));
+
+        verify(raw, Mockito.times(2)).getMetaData();
+        verify(raw, Mockito.times(2)).getObject(1);
+        verify(raw, Mockito.times(2)).getTimestamp(1);
+        verify(raw, Mockito.times(1)).findColumn("col");
     }
 
     private interface VendorResultSet extends ResultSet {

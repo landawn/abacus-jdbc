@@ -33,6 +33,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.mysql.cj.Query;
 import com.mysql.cj.conf.RuntimeProperty;
@@ -265,6 +266,320 @@ class CallableQueryMySqlStreamingTest {
 
         assertSame(failure, assertThrows(SQLException.class, () -> list(query, variant, rs -> 1)));
         verify(fixture.callable).close();
+    }
+
+    @ParameterizedTest(name = "variant={0}")
+    @ValueSource(ints = { 0, 1, 2, 3 })
+    void inheritedSingleResultMethods_streamingMultipleResults_drainRemainingResultsWithoutCJException(final int variant) throws Exception {
+        final Fixture fixture = new Fixture(true, 3, 2);
+        final CallableQuery query = new CallableQuery(fixture.callable);
+
+        switch (variant) {
+            case 0 -> assertEquals(List.of(1, 1, 1), query.list(rs -> 1));
+            case 1 -> assertEquals(Integer.valueOf(1), query.query(rs -> read(rs, false)));
+            case 2 -> assertEquals(Integer.valueOf(1), query.findFirst(rs -> 1).orElse(null));
+            default -> assertTrue(query.exists());
+        }
+
+        assertEquals(3, fixture.cursors.get(0).position);
+        assertEquals(2, fixture.cursors.get(1).position);
+        assertTrue(fixture.cursors.get(1).result.isClosed());
+        fixture.assertExhausted();
+        assertEquals(ResultSet.FETCH_REVERSE, fixture.fetchDirection);
+        verify(fixture.callable).close();
+    }
+
+    @ParameterizedTest(name = "variant={0}")
+    @ValueSource(ints = { 0, 1, 2, 3, 4, 5 })
+    void inheritedSingleResultMethods_streamingProcedureErrorAtLaterResult_propagates(final int variant) throws Exception {
+        final Fixture fixture = new Fixture(true, 3, 2);
+        final SQLException failure = new SQLException("procedure failed at EOF", "45000");
+        fixture.cursors.get(1).eofFailure = failure;
+        final CallableQuery query = new CallableQuery(fixture.callable);
+
+        if (variant <= 1) {
+            assertSame(failure, assertThrows(SQLException.class, () -> {
+                if (variant == 0) {
+                    query.list(rs -> 1);
+                } else {
+                    query.query(rs -> read(rs, false));
+                }
+            }));
+        } else {
+            // The inherited stream(...) overloads used to close the first result quietly: the error was only logged and
+            // the stream looked successful.
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> {
+                switch (variant) {
+                    case 2 -> query.stream(rs -> 1).toList();
+                    case 3 -> query.stream((rs, labels) -> 1).toList();
+                    case 4 -> query.stream(rs -> true, rs -> 1).toList();
+                    default -> query.stream((rs, labels) -> true, (rs, labels) -> 1).toList();
+                }
+            });
+            assertSame(failure, thrown.getCause());
+        }
+        // Every close handler still runs: the query (and a data-source query's connection) is released.
+        assertTrue(query.isClosed);
+        verify(fixture.callable).close();
+    }
+
+    @ParameterizedTest(name = "partial={0}")
+    @ValueSource(booleans = { false, true })
+    void stream_streamingProcedureErrorAtLaterResult_propagatesOnEarlyClose(final boolean partial) throws Exception {
+        final Fixture fixture = new Fixture(true, 3, 2);
+        final SQLException failure = new SQLException("procedure failed at EOF", "45000");
+        fixture.cursors.get(1).eofFailure = failure;
+        final CallableQuery query = new CallableQuery(fixture.callable);
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> {
+            try (com.landawn.abacus.util.stream.Stream<Integer> stream = query.stream(rs -> 1)) {
+                // Closing a partially read stream reads the rest of the streamed results, meeting the error.
+                assertEquals(1, partial ? stream.first().orElseThrow().intValue() : stream.limit(1).count());
+            }
+        });
+        assertSame(failure, thrown.getCause());
+        assertTrue(query.isClosed);
+        verify(fixture.callable).close();
+    }
+
+    @org.junit.jupiter.api.Test
+    void stream_streamingProcedureErrorAtLaterResult_staysSuppressedUnderTraversalFailure() throws Exception {
+        final Fixture fixture = new Fixture(true, 3, 2);
+        final SQLException failure = new SQLException("procedure failed at EOF", "45000");
+        fixture.cursors.get(1).eofFailure = failure;
+        final CallableQuery query = new CallableQuery(fixture.callable);
+        final IllegalStateException mapperFailure = new IllegalStateException("mapper failed");
+
+        final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> query.stream(rs -> {
+            throw mapperFailure;
+        }).toList());
+        assertSame(mapperFailure, thrown);
+        assertTrue(hasSuppressed(thrown, failure));
+        assertTrue(query.isClosed);
+        verify(fixture.callable).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void inheritedSingleResultMethods_reusableQuery_drainsTrailingResultsBeforeReuse(final boolean streaming) throws Exception {
+        final Fixture fixture = new Fixture(streaming, 2, 3);
+        final CallableQuery query = new CallableQuery(fixture.callable).closeAfterExecution(false);
+        try {
+            assertEquals(List.of(1, 1), query.list(rs -> 1));
+            fixture.assertExhausted();
+            assertTrue(fixture.cursors.get(1).result.isClosed());
+            verify(fixture.callable, never()).close();
+
+            fixture.reset(4);
+            assertEquals(List.of(2, 2, 2, 2), query.list(rs -> 2));
+            fixture.assertExhausted();
+            verify(fixture.callable, never()).close();
+        } finally {
+            query.close();
+        }
+
+        verify(fixture.callable, times(2)).execute();
+        verify(fixture.callable).close();
+        assertEquals(ResultSet.FETCH_REVERSE, fixture.fetchDirection);
+    }
+
+    // A reusable (closeAfterExecution(false)) query reads the statement's remaining results when its first result is closed.
+    // An error met there (a procedure raising after its first SELECT) failed list(...) but was only logged by stream(...).
+    @org.junit.jupiter.api.Test
+    void reusableQuery_streamThrowsErrorMetWhileDrainingRemainingResults() throws Exception {
+        // One fixture per call: execute() does not recreate the results a previous call consumed, so a second call on the same
+        // fixture would fail at execution instead of in the drain.
+        final Fixture listFixture = new Fixture(false, 3, 2);
+        final SQLException listFailure = new SQLException("procedure failed after its first result", "45000");
+        failDrainPastFirstResult(listFixture, listFailure);
+        final CallableQuery listQuery = new CallableQuery(listFixture.callable).closeAfterExecution(false);
+        final java.util.concurrent.atomic.AtomicInteger listedRows = new java.util.concurrent.atomic.AtomicInteger();
+
+        try {
+            final Exception thrown = assertThrows(Exception.class, () -> listQuery.list(rs -> listedRows.incrementAndGet()));
+            assertSame(listFailure, rootCause(thrown));
+            assertEquals(3, listedRows.get(), "every row of the first result is mapped before the drain fails");
+        } finally {
+            listQuery.close();
+        }
+
+        final Fixture streamFixture = new Fixture(false, 3, 2);
+        final SQLException streamFailure = new SQLException("procedure failed after its first result", "45000");
+        failDrainPastFirstResult(streamFixture, streamFailure);
+        final CallableQuery streamQuery = new CallableQuery(streamFixture.callable).closeAfterExecution(false);
+        final java.util.concurrent.atomic.AtomicInteger streamedRows = new java.util.concurrent.atomic.AtomicInteger();
+
+        try {
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
+                    () -> streamQuery.stream(rs -> streamedRows.incrementAndGet()).toList());
+            // The drain failure itself, not one met while executing or suppressed on another failure.
+            assertSame(streamFailure, thrown.getCause());
+            assertEquals(3, streamedRows.get(), "every row of the first result is mapped before the drain fails");
+            assertEquals(3, streamFixture.cursors.get(0).position);
+        } finally {
+            streamQuery.close();
+        }
+    }
+
+    // The OUT-parameter drain after the second/third extracted result uses the iterator's own streaming decision. It detected
+    // streaming again from the statement, and a second detection can disagree with the iterator's (a transient
+    // getConnection() failure reads as "not streaming"): the statement was then advanced again past its end, and in the
+    // opposite case the remaining results were never read. Every streamed result is read to its end, none is closed while a
+    // later one streams (the fixture throws a CJException then), and the iterator's close drains the trailing results once.
+    @ParameterizedTest(name = "extracted={0}")
+    @ValueSource(ints = { 2, 3 })
+    void queryNResultSetsAndGetOutParameters_streaming_drainsTrailingResultsOnceByTheIteratorsDecision(final int extracted) throws Exception {
+        final Fixture fixture = new Fixture(true, 2, 3, 2, 4);
+        // Only the iterator's detection may read the connection: a second detection fails, as a transient failure would.
+        when(fixture.callable.getConnection()).thenReturn(fixture.connection).thenThrow(new SQLException("transient getConnection() failure"));
+        final java.util.concurrent.atomic.AtomicInteger advancesPastTheEnd = new java.util.concurrent.atomic.AtomicInteger();
+        doAnswer(invocation -> {
+            if (fixture.driver.getResultSet() == null && fixture.driver.getUpdateCount() == -1) {
+                advancesPastTheEnd.incrementAndGet();
+            }
+
+            return fixture.driver.getMoreResults();
+        }).when(fixture.callable).getMoreResults();
+        final CallableQuery query = new CallableQuery(fixture.callable);
+
+        if (extracted == 2) {
+            final com.landawn.abacus.util.Tuple.Tuple3<Integer, Integer, Jdbc.OutParamResult> result = query
+                    .query2ResultSetsAndGetOutParameters((rs, labels) -> read(rs, false), (rs, labels) -> read(rs, true));
+            assertEquals(1, result._1.intValue());
+            assertEquals(3, result._2.intValue());
+            assertNotNull(result._3);
+        } else {
+            final com.landawn.abacus.util.Tuple.Tuple4<Integer, Integer, Integer, Jdbc.OutParamResult> result = query
+                    .query3ResultSetsAndGetOutParameters((rs, labels) -> read(rs, false), (rs, labels) -> read(rs, true), (rs, labels) -> read(rs, false));
+            assertEquals(1, result._1.intValue());
+            assertEquals(3, result._2.intValue());
+            assertEquals(1, result._3.intValue());
+            assertNotNull(result._4);
+        }
+
+        assertEquals(List.of(2, 3, 2, 4), fixture.cursors.stream().map(cursor -> cursor.position).toList());
+        for (final Cursor cursor : fixture.cursors) {
+            assertTrue(cursor.eof, "every streamed result is read to its end");
+        }
+        assertTrue(fixture.cursors.get(3).result.isClosed(), "the last streamed result is closed once nothing streams");
+        fixture.assertExhausted();
+        assertEquals(0, advancesPastTheEnd.get(), "the drained statement must not be advanced again (discardRemainingResults(cstmt, false))");
+        verify(fixture.callable).close();
+    }
+
+    private static Throwable rootCause(final Throwable thrown) {
+        Throwable t = thrown;
+
+        while (t.getCause() != null && t.getCause() != t) {
+            t = t.getCause();
+        }
+
+        return t;
+    }
+
+    // Closed before its rows are all read, the stream of a reusable query still drains the remaining results, and the
+    // failure met there is thrown from the close (a short-circuiting terminal operation, or an explicit close).
+    @org.junit.jupiter.api.Test
+    void reusableQuery_streamClosedEarlyThrowsErrorMetWhileDrainingRemainingResults() throws Exception {
+        for (final boolean explicitClose : new boolean[] { false, true }) {
+            final Fixture fixture = new Fixture(false, 3, 2);
+            final SQLException failure = new SQLException("procedure failed after its first result", "45000");
+            failDrainPastFirstResult(fixture, failure);
+            final CallableQuery query = new CallableQuery(fixture.callable).closeAfterExecution(false);
+
+            try {
+                if (explicitClose) {
+                    final com.landawn.abacus.util.stream.Stream<Integer> stream = query.stream(rs -> 1);
+                    assertEquals(Integer.valueOf(1), stream.iterator().next());
+                    assertTrue(hasCause(assertThrows(UncheckedSQLException.class, stream::close), failure));
+                } else {
+                    assertTrue(hasCause(assertThrows(UncheckedSQLException.class, () -> query.stream(rs -> 1).limit(1).toList()), failure));
+                }
+            } finally {
+                query.close();
+            }
+        }
+    }
+
+    // A failure of the traversal (the row mapper) stays primary; the drain failure met while closing is attached to it.
+    @org.junit.jupiter.api.Test
+    void reusableQuery_streamTraversalFailureStaysPrimaryOverDrainFailure() throws Exception {
+        final Fixture fixture = new Fixture(false, 3, 2);
+        final SQLException failure = new SQLException("procedure failed after its first result", "45000");
+        failDrainPastFirstResult(fixture, failure);
+        final IllegalStateException mapperFailure = new IllegalStateException("mapper failed");
+        final CallableQuery query = new CallableQuery(fixture.callable).closeAfterExecution(false);
+
+        try {
+            final java.util.concurrent.atomic.AtomicInteger rows = new java.util.concurrent.atomic.AtomicInteger();
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> query.stream(rs -> {
+                if (rows.incrementAndGet() == 2) {
+                    throw mapperFailure;
+                }
+
+                return 1;
+            }).toList());
+
+            assertSame(mapperFailure, thrown);
+            assertTrue(hasSuppressed(thrown, failure), "the drain failure must be suppressed on the traversal failure");
+        } finally {
+            query.close();
+        }
+    }
+
+    // The driver-default fetch direction is recorded only once FETCH_FORWARD is accepted: recorded before, close replayed a
+    // setter the driver had rejected (and logged its failure).
+    @org.junit.jupiter.api.Test
+    void rejectedForwardFetchDirectionIsNotReplayedOnClose() throws Exception {
+        final Fixture fixture = new Fixture(false, 1);
+        final SQLException rejected = new SQLException("fetch direction not supported");
+        doAnswer(invocation -> {
+            final int direction = invocation.getArgument(0);
+
+            if (direction == ResultSet.FETCH_FORWARD) {
+                throw rejected;
+            }
+
+            fixture.fetchDirection = direction;
+            return null;
+        }).when(fixture.callable).setFetchDirection(anyInt());
+        final CallableQuery query = new CallableQuery(fixture.callable);
+
+        assertTrue(hasCause(assertThrows(Exception.class, () -> query.list(rs -> 1)), rejected));
+        query.close();
+
+        verify(fixture.callable, never()).setFetchDirection(ResultSet.FETCH_REVERSE);
+    }
+
+    // Execution advances past the leading update count with one getMoreResults() call, as usual; every later call (the drain of
+    // the remaining results, once the first result was handed out and closed) fails, as a procedure raising there does.
+    private static void failDrainPastFirstResult(final Fixture fixture, final SQLException failure) throws SQLException {
+        final java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+
+        doAnswer(invocation -> {
+            if (calls.incrementAndGet() > 1) {
+                throw failure;
+            }
+
+            return fixture.driver.getMoreResults();
+        }).when(fixture.callable).getMoreResults();
+        doAnswer(invocation -> {
+            if (calls.incrementAndGet() > 1) {
+                throw failure;
+            }
+
+            return fixture.driver.getMoreResults(invocation.getArgument(0));
+        }).when(fixture.callable).getMoreResults(anyInt());
+    }
+
+    private static boolean hasCause(final Throwable thrown, final Throwable expected) {
+        for (Throwable t = thrown; t != null; t = t.getCause()) {
+            if (t == expected || hasSuppressed(t, expected)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static Tuple2<List<Integer>, Jdbc.OutParamResult> list(final CallableQuery query, final int variant, final Jdbc.RowMapper<Integer> mapper)

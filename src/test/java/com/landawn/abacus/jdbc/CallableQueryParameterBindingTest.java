@@ -1,6 +1,7 @@
 package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -941,7 +942,8 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
     // setParameters(Object) name-based binding dispatch — L1736-1747
     // ============================================================================
 
-    // bean → setParameters(parameters, Beans.getPropNameList(cls)) — L1740, L1741
+    // bean → every property of Beans.getPropNameList(cls) is bound by its property name, in its own loop over the bean's
+    // properties (the result equals setParameters(parameters, Beans.getPropNameList(cls)))
     @Test
     public void testSetParameters_ByObject_Bean() throws SQLException {
         SimpleTestBean bean = new SimpleTestBean();
@@ -1003,7 +1005,8 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
     }
 
     // Regression: setParameters(entity, names) resolved the bean metadata before its cleanup block, so an entity class with
-    // invalid property metadata threw without closing the query (setParameters(Object) delegates to it for a bean).
+    // invalid property metadata threw without closing the query. setParameters(Object) resolves the metadata of a bean in
+    // its own binding loop, inside the cleanup block as well.
     @Test
     public void testSetParameters_EntityInvalidBeanMetadata_ClosesQuery() throws SQLException {
         final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
@@ -1296,6 +1299,48 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         verify(callableStatement).close();
     }
 
+    @Test
+    public void testSetParameters_EntityWithNullParameterName_ThrowsIAEAndClosesQuery() throws SQLException {
+        final SimpleTestBean bean = new SimpleTestBean();
+        bean.setName("Alice");
+
+        assertThrows(IllegalArgumentException.class, () -> callableQuery.setParameters(bean, java.util.Collections.singletonList(null)));
+        assertTrue(callableQuery.isClosed);
+        verify(callableStatement).close();
+        verify(callableStatement, never()).setString(Mockito.anyString(), Mockito.any());
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = { "" })
+    public void testRegisterOutParameter_EmptyOrNullParameterName_ThrowsIAEAndClosesQuery(final String badName) throws SQLException {
+        for (int overload = 0; overload < 6; overload++) {
+            final CallableStatement cs = Mockito.mock(CallableStatement.class);
+            final CallableQuery cq = new CallableQuery(cs);
+            final int currentOverload = overload;
+
+            assertThrows(IllegalArgumentException.class, () -> {
+                switch (currentOverload) {
+                    case 0 -> cq.registerOutParameter(badName, Types.INTEGER);
+                    case 1 -> cq.registerOutParameter(badName, Types.DECIMAL, 2);
+                    case 2 -> cq.registerOutParameter(badName, Types.STRUCT, "MY_TYPE");
+                    case 3 -> cq.registerOutParameter(badName, JDBCType.INTEGER);
+                    case 4 -> cq.registerOutParameter(badName, JDBCType.DECIMAL, 2);
+                    default -> cq.registerOutParameter(badName, JDBCType.STRUCT, "MY_TYPE");
+                }
+            });
+
+            assertTrue(cq.isClosed);
+            verify(cs).close();
+            verify(cs, never()).registerOutParameter(Mockito.anyString(), Mockito.anyInt());
+            verify(cs, never()).registerOutParameter(Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt());
+            verify(cs, never()).registerOutParameter(Mockito.anyString(), Mockito.anyInt(), Mockito.anyString());
+            verify(cs, never()).registerOutParameter(Mockito.anyString(), Mockito.any(SQLType.class));
+            verify(cs, never()).registerOutParameter(Mockito.anyString(), Mockito.any(SQLType.class), Mockito.anyInt());
+            verify(cs, never()).registerOutParameter(Mockito.anyString(), Mockito.any(SQLType.class), Mockito.anyString());
+        }
+    }
+
     private static class SimpleTestBean {
         private String name;
 
@@ -1306,5 +1351,318 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         public void setName(final String name) {
             this.name = name;
         }
+    }
+
+    // An erased Object-typed bean property: only an InputStream/Reader value switches to stream binding (as NamedQuery
+    // does); any other value keeps ObjectType, i.e. setObject, so the driver's own mapping applies.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void setParameters_beanObjectProperty_bindsStreamAsStreamAndOtherValuesWithSetObject(final boolean selectedNames) throws SQLException {
+        final InputStream input = new ByteArrayInputStream(new byte[] { 1, 2 });
+        final Reader reader = new StringReader("abc");
+        final Map<String, Object> map = new HashMap<>(Map.of("k", "v"));
+        final List<String> list = List.of("a", "b");
+
+        for (final Object value : new Object[] { input, reader, map, list }) {
+            final ObjectPayloadBean bean = new ObjectPayloadBean();
+            bean.setPayload(value);
+
+            if (selectedNames) {
+                callableQuery.setParameters(bean, List.of("payload"));
+            } else {
+                callableQuery.setParameters(bean);
+            }
+        }
+
+        verify(callableStatement).setBinaryStream("payload", input);
+        verify(callableStatement).setCharacterStream("payload", reader);
+        verify(callableStatement).setObject("payload", map);
+        verify(callableStatement).setObject("payload", list);
+        verify(callableStatement, never()).setObject("payload", input);
+        verify(callableStatement, never()).setObject("payload", reader);
+    }
+
+    // drainRemainingResultsForOutParams unwraps a failing iterator close in the non-streaming branch too, keeping its
+    // SQLException contract.
+    @Test
+    void drainRemainingResultsForOutParams_nonStreamingIteratorCloseFailure_isUnwrapped() throws Exception {
+        final SQLException failure = new SQLException("close failed");
+        final com.landawn.abacus.util.stream.ObjIteratorEx<java.sql.ResultSet> iter = new com.landawn.abacus.util.stream.ObjIteratorEx<>() {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public java.sql.ResultSet next() {
+                throw new java.util.NoSuchElementException();
+            }
+
+            @Override
+            public void closeResource() {
+                throw new com.landawn.abacus.exception.UncheckedSQLException(failure);
+            }
+        };
+        final java.lang.reflect.Method drain = CallableQuery.class.getDeclaredMethod("drainRemainingResultsForOutParams",
+                com.landawn.abacus.util.stream.ObjIteratorEx.class);
+        drain.setAccessible(true);
+
+        final java.lang.reflect.InvocationTargetException thrown = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> drain.invoke(callableQuery, iter));
+        assertSame(failure, thrown.getCause());
+        verify(callableStatement, never()).getMoreResults();
+    }
+
+    public static class ObjectPayloadBean {
+        private Object payload;
+
+        public Object getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final Object payload) {
+            this.payload = payload;
+        }
+    }
+
+    public static class CloseablePayloadBean {
+        private java.io.Closeable payload;
+
+        public java.io.Closeable getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final java.io.Closeable payload) {
+            this.payload = payload;
+        }
+    }
+
+    public static class GenericPayloadBean<T> {
+        private T payload;
+
+        public T getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final T payload) {
+            this.payload = payload;
+        }
+    }
+
+    // A property declared as another supertype of a stream (Closeable) or as a type variable has a built-in ObjectType of its
+    // own, not the instance registered for Object.class: its stream used to go to setObject, while the same value held by an
+    // Object-typed property was bound as a stream. Other values of such a property are still passed to setObject.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void setParameters_beanStreamSupertypeProperty_bindsStreamAsStreamAndOtherValuesWithSetObject(final boolean selectedNames) throws SQLException {
+        final InputStream input = new ByteArrayInputStream(new byte[] { 1, 2 });
+        final Reader reader = new StringReader("abc");
+        final java.io.Closeable other = () -> {
+        };
+
+        for (final boolean generic : new boolean[] { false, true }) {
+            final CallableStatement cs = Mockito.mock(CallableStatement.class);
+            final CallableQuery cq = new CallableQuery(cs);
+
+            for (final Object value : new Object[] { input, reader, other }) {
+                final Object bean;
+
+                if (generic) {
+                    final GenericPayloadBean<Object> genericBean = new GenericPayloadBean<>();
+                    genericBean.setPayload(value);
+                    bean = genericBean;
+                } else {
+                    final CloseablePayloadBean closeableBean = new CloseablePayloadBean();
+                    closeableBean.setPayload((java.io.Closeable) value);
+                    bean = closeableBean;
+                }
+
+                if (selectedNames) {
+                    cq.setParameters(bean, List.of("payload"));
+                } else {
+                    cq.setParameters(bean);
+                }
+            }
+
+            verify(cs).setBinaryStream("payload", input);
+            verify(cs).setCharacterStream("payload", reader);
+            verify(cs).setObject("payload", other);
+            verify(cs, never()).setObject("payload", input);
+            verify(cs, never()).setObject("payload", reader);
+        }
+    }
+
+    // A name listed twice whose value is a stream held by a stream-supertype property is read and bound once, as for a
+    // stream-typed property: bound with setObject (through the property's ObjectType), it was bound twice.
+    @Test
+    void setParameters_beanStreamSupertypeProperty_bindsARepeatedNameOnce() throws SQLException {
+        final InputStream input = new ByteArrayInputStream(new byte[] { 1, 2 });
+        final CloseablePayloadBean bean = new CloseablePayloadBean();
+        bean.setPayload(input);
+
+        callableQuery.setParameters(bean, List.of("payload", "payload"));
+
+        verify(callableStatement, Mockito.times(1)).setBinaryStream("payload", input);
+        verify(callableStatement, never()).setObject(Mockito.anyString(), Mockito.any());
+    }
+
+    public static final class CustomTypedPayloadBean {
+        static {
+            com.landawn.abacus.type.TypeFactory.registerType(new RecordingPayloadType());
+        }
+
+        private Object payload;
+
+        @com.landawn.abacus.annotation.Type(name = "CallableQueryParameterBindingRecordingPayload")
+        public Object getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final Object payload) {
+            this.payload = payload;
+        }
+    }
+
+    /** A custom handler declared for an Object-typed property: it binds every value itself, streams included. */
+    private static final class RecordingPayloadType extends com.landawn.abacus.type.AbstractType<Object> {
+        RecordingPayloadType() {
+            super("CallableQueryParameterBindingRecordingPayload");
+        }
+
+        @Override
+        public Class<Object> javaType() {
+            return Object.class;
+        }
+
+        @Override
+        public String stringOf(final Object x) {
+            return x == null ? null : "custom:" + x.getClass().getSimpleName();
+        }
+
+        @Override
+        public Object valueOf(final String str) {
+            return str;
+        }
+
+        @Override
+        public void set(final CallableStatement stmt, final String parameterName, final Object x) throws SQLException {
+            stmt.setString(parameterName, stringOf(x));
+        }
+    }
+
+    // A custom @Type handler of an Object-typed property keeps binding a stream itself: the stream rule applies to the
+    // built-in ObjectType only.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void setParameters_beanCustomTypedObjectProperty_keepsItsHandlerForStreams(final boolean selectedNames) throws SQLException {
+        final InputStream input = new ByteArrayInputStream(new byte[] { 1 });
+        final CustomTypedPayloadBean bean = new CustomTypedPayloadBean();
+        bean.setPayload(input);
+
+        if (selectedNames) {
+            callableQuery.setParameters(bean, List.of("payload"));
+        } else {
+            callableQuery.setParameters(bean);
+        }
+
+        verify(callableStatement).setString("payload", "custom:ByteArrayInputStream");
+        verify(callableStatement, never()).setBinaryStream(Mockito.anyString(), Mockito.any(InputStream.class));
+        verify(callableStatement, never()).setObject(Mockito.anyString(), Mockito.any());
+    }
+
+    public static class NameAndAgeBean {
+        private String name = "n";
+        private int age = 3;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public int getAge() {
+            return age;
+        }
+
+        public void setAge(final int age) {
+            this.age = age;
+        }
+    }
+
+    public static class FailingGetterBean {
+        static final IllegalStateException GETTER_FAILURE = new IllegalStateException("getter failed");
+
+        public String getName() {
+            throw GETTER_FAILURE;
+        }
+
+        public void setName(final String name) {
+            // write-only for the test
+        }
+    }
+
+    // setParameters(Object) binds a bean in its own loop: a driver rejecting a property name (the name is no parameter of the
+    // procedure) closes the query and keeps that SQLException primary, also when the close fails (attached as suppressed).
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void setParameters_byObjectBean_driverRejectingAPropertyNameClosesTheQuery(final boolean closeFails) throws SQLException {
+        final CallableStatement cs = Mockito.mock(CallableStatement.class);
+        final SQLException rejected = new SQLException("no such parameter");
+        final LinkageError closeFailure = new LinkageError("close failed");
+        Mockito.doThrow(rejected).when(cs).setString(Mockito.anyString(), Mockito.anyString());
+        Mockito.doThrow(rejected).when(cs).setInt(Mockito.anyString(), Mockito.anyInt());
+
+        if (closeFails) {
+            Mockito.doThrow(closeFailure).when(cs).close();
+        }
+
+        final java.util.concurrent.atomic.AtomicInteger handlerRuns = new java.util.concurrent.atomic.AtomicInteger();
+        final CallableQuery cq = new CallableQuery(cs).closeAfterExecution(false).onClose(handlerRuns::incrementAndGet);
+
+        final SQLException thrown = assertThrows(SQLException.class, () -> cq.setParameters(new NameAndAgeBean()));
+
+        assertSame(rejected, thrown);
+        assertTrue(cq.isClosed);
+        assertEquals(1, handlerRuns.get());
+        verify(cs).close();
+        // The first rejected property ends the binding: exactly one named setter was called.
+        assertEquals(1, Mockito.mockingDetails(cs).getInvocations().stream().filter(invocation -> invocation.getMethod().getName().startsWith("set")).count());
+
+        if (closeFails) {
+            assertTrue(java.util.Arrays.asList(thrown.getSuppressed()).contains(closeFailure));
+        } else {
+            assertEquals(0, thrown.getSuppressed().length);
+        }
+    }
+
+    // A failing getter of the bean closes the query the same way and stays primary; nothing was bound.
+    @Test
+    void setParameters_byObjectBean_failingGetterClosesTheQuery() throws SQLException {
+        final CallableStatement cs = Mockito.mock(CallableStatement.class);
+        final CallableQuery cq = new CallableQuery(cs);
+
+        final Throwable thrown = assertThrows(Throwable.class, () -> cq.setParameters(new FailingGetterBean()));
+
+        Throwable root = thrown;
+        while (root != FailingGetterBean.GETTER_FAILURE && root.getCause() != null) {
+            root = root.getCause();
+        }
+        assertSame(FailingGetterBean.GETTER_FAILURE, root);
+        assertTrue(cq.isClosed);
+        verify(cs).close();
+        verify(cs, never()).setString(Mockito.anyString(), Mockito.any());
+    }
+
+    // A successful bean binding leaves the query open and binds each property once, by its property name.
+    @Test
+    void setParameters_byObjectBean_bindsEveryPropertyByNameAndStaysOpen() throws SQLException {
+        assertSame(callableQuery, callableQuery.setParameters(new NameAndAgeBean()));
+
+        verify(callableStatement).setString("name", "n");
+        verify(callableStatement).setInt("age", 3);
+        assertFalse(callableQuery.isClosed);
+        verify(callableStatement, never()).close();
     }
 }

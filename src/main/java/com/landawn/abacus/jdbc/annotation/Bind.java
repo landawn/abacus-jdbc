@@ -66,8 +66,8 @@ import java.lang.annotation.Target;
  * }
  * }</pre>
  *
- * <p>When the method has a single bean/record/Map parameter, named placeholders are bound directly
- * to its properties without {@code @Bind}. When there are multiple statement parameters in a named query,
+ * <p>When the method has a single bean/record/{@code Map}/{@code EntityId} parameter, named placeholders are bound directly
+ * to its properties or keys without {@code @Bind}. When there are multiple statement parameters in a named query,
  * each must carry an {@code @Bind} (a {@link SqlFragment @SqlFragment} or {@link SqlFragmentList @SqlFragmentList}
  * parameter supplies SQL text, not a statement parameter, and needs none; {@link BindList @BindList} is not
  * supported on a named query):</p>
@@ -106,7 +106,7 @@ public @interface Bind {
      * <p>An explicit value is normally required: when a named-query method has more than one
      * statement parameter, every such parameter must carry an {@code @Bind} with a non-empty
      * {@code value} that matches a named parameter in the SQL verbatim.
-     * (A single bean/record/Map parameter is auto-bound by property names without any {@code @Bind}.)</p>
+     * (A single bean/record/{@code Map}/{@code EntityId} parameter is auto-bound by property or key names without any {@code @Bind}.)</p>
      *
      * <p>The parameter is referenced in SQL using colon notation: {@code :paramName}</p>
      *
@@ -141,9 +141,10 @@ public @interface Bind {
      * initialization with {@code IllegalArgumentException}, while two parameters bound to the same name, or
      * a named parameter of the SQL left unbound (the reserved system-time parameters excepted when
      * {@link Query#injectCurrentTimeParameters()} is enabled), fail with
-     * {@code UnsupportedOperationException}. A stored-procedure call skips those last two checks: its
-     * unbound named parameters may be {@code OUT} parameters registered by name through
-     * {@link OutParameter @OutParameter}.</p>
+     * {@code UnsupportedOperationException}. A stored-procedure call with {@code ?} placeholders skips all three
+     * static-SQL checks and forwards {@code @Bind} names directly to the JDBC driver; when the procedure SQL
+     * itself uses {@code :name} markers, only the first check runs while the last two are skipped (since unbound
+     * markers may be {@code OUT} parameters registered by name through {@link OutParameter @OutParameter}).</p>
      *
      * <p><b>Batch methods:</b> the elements of the {@code Collection} parameter of a
      * {@link Query#batch() batch} method supply the statement parameters, so an {@code @Bind} on it is not

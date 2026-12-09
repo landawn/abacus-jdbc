@@ -408,7 +408,8 @@ class AbstractQueryResultTest extends AbstractQueryTestSupport {
 
         assertTrue(failure.getMessage().contains("not a valid entity class"));
         verify(preparedStatement, never()).executeQuery();
-        verify(preparedStatement, never()).close();
+        // A non-bean class closes the query like every other invalid argument does (the statement used to stay open).
+        verify(preparedStatement).close();
     }
 
     @Test
@@ -436,7 +437,8 @@ class AbstractQueryResultTest extends AbstractQueryTestSupport {
 
         assertTrue(failure.getMessage().contains("not a valid entity class"));
         verify(preparedStatement, never()).executeQuery();
-        verify(preparedStatement, never()).close();
+        // A non-bean class closes the query like every other invalid argument does (the statement used to stay open).
+        verify(preparedStatement).close();
     }
 
     @Test
@@ -818,20 +820,37 @@ class AbstractQueryResultTest extends AbstractQueryTestSupport {
             assertTrue(query.isClosed);
         }
 
-        // When the statement is kept open, the trailing results are drained after the last consumed result
-        // set; a drain failure is the only remaining failure and is propagated as the SQLException.
+        // When the statement is kept open, the trailing results a read did not reach are drained after the last consumed
+        // result set; a drain failure is the only remaining failure and is propagated as the SQLException.
         @Test
-        public void testQueryAllResultSetsPropagatesDrainFailureWhenStatementIsReusable() throws SQLException {
+        public void testQuery2ResultSetsPropagatesDrainFailureWhenStatementIsReusable() throws SQLException {
             final ResultSet rs = mockSingleEmptyResultSet();
+            // A second and third result set follow: query2ResultSets stops before the end of the results.
+            when(preparedStatement.getMoreResults(Statement.KEEP_CURRENT_RESULT)).thenReturn(true);
             final SQLException drainFailure = new SQLException("drain failed");
             when(preparedStatement.getMoreResults()).thenThrow(drainFailure);
             query.closeAfterExecution(false);
 
-            final SQLException thrown = assertThrows(SQLException.class, () -> query.queryAllResultSets());
+            final SQLException thrown = assertThrows(SQLException.class, () -> query.query2ResultSets((resultSet, labels) -> 1, (resultSet, labels) -> 2));
 
             assertSame(drainFailure, thrown);
-            verify(rs).close();
+            verify(rs, Mockito.times(2)).close();
             verify(preparedStatement).getMoreResults();
+            verify(preparedStatement, never()).close();
+            assertFalse(query.isClosed);
+        }
+
+        // queryAllResultSets() reads every result: the statement kept open has nothing left to drain (4.10.0 drained it again).
+        @Test
+        public void testQueryAllResultSetsDoesNotDrainExhaustedReusableStatement() throws SQLException {
+            final ResultSet rs = mockSingleEmptyResultSet();
+            when(preparedStatement.getMoreResults()).thenThrow(new SQLException("not expected"));
+            query.closeAfterExecution(false);
+
+            assertEquals(1, query.queryAllResultSets().size());
+
+            verify(rs).close();
+            verify(preparedStatement, never()).getMoreResults();
             verify(preparedStatement, never()).close();
             assertFalse(query.isClosed);
         }

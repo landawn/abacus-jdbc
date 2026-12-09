@@ -398,11 +398,15 @@ public final class DataTransferUtil {
         N.checkArgNotBlank(insertSql, cs.insertSql);
 
         final Connection conn = JdbcUtil.getConnection(targetDataSource);
+        Throwable primaryFailure = null;
 
         try {
             return importData(dataset, conn, insertSql);
+        } catch (final Throwable e) {
+            primaryFailure = e;
+            throw e;
         } finally {
-            JdbcUtil.releaseConnection(conn, targetDataSource);
+            releaseConnectionAfter(conn, targetDataSource, primaryFailure);
         }
     }
 
@@ -435,7 +439,7 @@ public final class DataTransferUtil {
         N.checkArgNotNull(dataset, cs.dataset);
         N.checkArgNotNull(conn, cs.conn);
 
-        return importData(dataset, dataset.columnNames(), conn, insertSql);
+        return importData(dataset, N.emptyList(), conn, insertSql);
     }
 
     /**
@@ -695,7 +699,7 @@ public final class DataTransferUtil {
         checkImportColumnTypes(dataset, columnTypeMap);
 
         try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
-            return importData(dataset, filter, stmt, batchSize, batchIntervalInMillis, columnTypeMap);
+            return importDataWithValidatedColumnTypes(dataset, filter, stmt, batchSize, batchIntervalInMillis, columnTypeMap);
         }
     }
 
@@ -837,7 +841,7 @@ public final class DataTransferUtil {
         N.checkArgNotNull(dataset, cs.dataset);
         N.checkArgNotNull(stmt, cs.stmt);
 
-        return importData(dataset, dataset.columnNames(), stmt);
+        return importData(dataset, N.emptyList(), stmt);
     }
 
     /**
@@ -1187,6 +1191,12 @@ public final class DataTransferUtil {
 
         checkImportColumnTypes(dataset, columnTypeMap);
 
+        return importDataWithValidatedColumnTypes(dataset, filter, stmt, batchSize, batchIntervalInMillis, columnTypeMap);
+    }
+
+    @SuppressWarnings({ "rawtypes", "null" })
+    private static int importDataWithValidatedColumnTypes(final Dataset dataset, final Predicate<? super Object[]> filter, final PreparedStatement stmt,
+            final int batchSize, final long batchIntervalInMillis, final Map<String, ? extends Type> columnTypeMap) throws SQLException {
         final boolean hasColumnTypeMap = N.notEmpty(columnTypeMap);
         final Throwables.BiConsumer<PreparedQuery, Object[], SQLException> parameterSetter = new Throwables.BiConsumer<>() {
             private int columnCount = 0;
@@ -1458,11 +1468,15 @@ public final class DataTransferUtil {
         N.checkArgNotNull(parameterSetter, cs.parameterSetter);
 
         final Connection conn = JdbcUtil.getConnection(targetDataSource);
+        Throwable primaryFailure = null;
 
         try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
             return importData(iter, stmt, JdbcUtil.DEFAULT_BATCH_SIZE, 0, parameterSetter);
+        } catch (final Throwable e) {
+            primaryFailure = e;
+            throw e;
         } finally {
-            JdbcUtil.releaseConnection(conn, targetDataSource);
+            releaseConnectionAfter(conn, targetDataSource, primaryFailure);
         }
     }
 
@@ -1724,13 +1738,7 @@ public final class DataTransferUtil {
         N.checkArgNotBlank(insertSql, cs.insertSql);
         N.checkArgNotNull(parameterSetter, cs.parameterSetter);
 
-        final Connection conn = JdbcUtil.getConnection(targetDataSource);
-
-        try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
-            return importCsv(file, stmt, parameterSetter);
-        } finally {
-            JdbcUtil.releaseConnection(conn, targetDataSource);
-        }
+        return importCsvFile(file, reader -> importCsv(reader, targetDataSource, insertSql, parameterSetter));
     }
 
     /**
@@ -1796,9 +1804,11 @@ public final class DataTransferUtil {
                 batchSize, batchIntervalInMillis);
         N.checkArgNotNull(parameterSetter, cs.parameterSetter);
 
-        try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
-            return importCsv(file, stmt, batchSize, batchIntervalInMillis, parameterSetter);
-        }
+        return importCsvFile(file, reader -> {
+            try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
+                return importCsv(reader, stmt, batchSize, batchIntervalInMillis, parameterSetter);
+            }
+        });
     }
 
     /**
@@ -1952,17 +1962,14 @@ public final class DataTransferUtil {
             final long batchIntervalInMillis, final Throwables.BiConsumer<? super PreparedQuery, ? super String[], SQLException> parameterSetter)
             throws IllegalArgumentException, UncheckedIOException, ParsingException, SQLException {
         N.checkArgNotNull(file, cs.file);
+        N.checkArgument(!file.isDirectory(), "'file' must not be a directory: %s", file);
         N.checkArgNotNull(filter, cs.filter);
         N.checkArgNotNull(stmt, cs.stmt);
         N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0, "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative",
                 batchSize, batchIntervalInMillis);
         N.checkArgNotNull(parameterSetter, cs.parameterSetter);
 
-        try (Reader reader = newCsvFileReader(file)) {
-            return importCsv(reader, filter, stmt, batchSize, batchIntervalInMillis, parameterSetter);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        return importCsvFile(file, reader -> importCsv(reader, filter, stmt, batchSize, batchIntervalInMillis, parameterSetter));
     }
 
     /**
@@ -2014,11 +2021,15 @@ public final class DataTransferUtil {
         N.checkArgNotNull(parameterSetter, cs.parameterSetter);
 
         final Connection conn = JdbcUtil.getConnection(targetDataSource);
+        Throwable primaryFailure = null;
 
         try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
             return importCsv(reader, stmt, parameterSetter);
+        } catch (final Throwable e) {
+            primaryFailure = e;
+            throw e;
         } finally {
-            JdbcUtil.releaseConnection(conn, targetDataSource);
+            releaseConnectionAfter(conn, targetDataSource, primaryFailure);
         }
     }
 
@@ -2210,6 +2221,10 @@ public final class DataTransferUtil {
 
             final String[] titles = headerParser.apply(stripByteOrderMark(line));
 
+            if (titles == null) {
+                throw new ParsingException("CSV header parser returned null for header: " + line);
+            }
+
             final int columnCount = titles.length;
             final String[] output = new String[columnCount];
 
@@ -2244,11 +2259,8 @@ public final class DataTransferUtil {
             }
 
             logger.info("Imported CSV data rows(imported={}, columns={})", result, columnCount);
-        } catch (final IOException e) {
-            final UncheckedIOException failure = new UncheckedIOException(e);
-            clearFailedBatch(stmt, hasPendingBatch, failure);
-            throw failure;
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw) of a caller's callback
+            // A read failure arrives here already wrapped by CsvRecordReader; a callback's undeclared IOException stays as is.
             clearFailedBatch(stmt, hasPendingBatch, e);
             throw e;
         } finally {
@@ -2262,21 +2274,120 @@ public final class DataTransferUtil {
 
     /**
      * Opens a CSV file for import, reporting an open failure with the {@link UncheckedIOException} type declared by the
-     * {@code importCsv} methods.
+     * {@code importCsv} methods. It does not validate {@code file}: the callers reject a {@code null} file and a directory
+     * with {@link IllegalArgumentException} before calling it.
      *
-     * @param file the CSV file to open
+     * @param file the CSV file to open, not {@code null}
      * @return a reader over the file, to be closed by the caller
-     * @throws IllegalArgumentException if {@code file} is a directory
      * @throws UncheckedIOException if {@code file} cannot be opened for reading, for example because it does not exist
      */
-    private static Reader newCsvFileReader(final File file) throws IllegalArgumentException, UncheckedIOException {
+    private static Reader newCsvFileReader(final File file) throws UncheckedIOException {
         try {
             return IOUtil.newFileReader(file);
         } catch (final com.landawn.abacus.exception.UncheckedIOException e) {
             // IOUtil throws abacus-common's UncheckedIOException, which does not extend java.io.UncheckedIOException,
             // so translate it to the type documented (and used for read failures) by the importCsv methods.
-            throw new UncheckedIOException(e.getCause());
+            throw toJavaIoUncheckedIOException(e);
         }
+    }
+
+    /**
+     * Opens {@code file}, imports it with {@code importer} and closes it. Only opening or closing the file reports an
+     * {@link IOException} as {@link UncheckedIOException} (reading it already does, in {@code importCsv}); an
+     * {@code IOException} thrown without being declared by {@code importer} (a Kotlin or sneaky-throwing parameter setter, or
+     * a JDBC call) propagates as itself, as it does for the {@code Reader} overloads. A close failure after a failed import
+     * is suppressed on that failure.
+     *
+     * @param file the CSV file to import, not {@code null} and not a directory
+     * @param importer imports the CSV data read from the opened file; it must not close the reader
+     * @return the result of {@code importer}
+     * @throws SQLException if {@code importer} fails with it
+     * @throws UncheckedIOException if {@code file} cannot be opened or closed, or {@code importer} fails reading it
+     */
+    private static long importCsvFile(final File file, final Throwables.ToLongFunction<? super Reader, SQLException> importer)
+            throws SQLException, UncheckedIOException {
+        final Reader reader = newCsvFileReader(file);
+        Throwable primaryFailure = null;
+
+        try {
+            return importer.applyAsLong(reader);
+        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception of a caller's callback, kept as is
+            primaryFailure = e;
+            throw e;
+        } finally {
+            closeCsvFileReader(reader, primaryFailure);
+        }
+    }
+
+    /**
+     * Closes the reader of a CSV file opened by {@link #importCsvFile(File, Throwables.ToLongFunction)}, as a
+     * try-with-resources statement would: a close failure (of any kind, also an undeclared checked exception) is suppressed on
+     * {@code primaryFailure} if there is one, unless it is {@code primaryFailure} itself; a suppressed {@link InterruptedException}
+     * re-sets the thread's interrupt flag. Without a {@code primaryFailure}, an {@code IOException} is wrapped and any other
+     * close failure propagates as itself.
+     *
+     * @param reader the reader to close
+     * @param primaryFailure the failure of the import, or {@code null} if it completed normally
+     * @throws UncheckedIOException if closing fails with an {@code IOException} and there is no {@code primaryFailure}
+     */
+    private static void closeCsvFileReader(final Reader reader, final Throwable primaryFailure) throws UncheckedIOException {
+        try {
+            reader.close();
+        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception, which must not replace primaryFailure
+            if (primaryFailure == null) {
+                if (e instanceof final IOException ioe) {
+                    throw new UncheckedIOException(ioe);
+                }
+
+                throwUnchecked(e);
+            } else {
+                // WHY Throwable: catching only IOException, RuntimeException and Error let an undeclared checked exception of
+                // close() replace the import's failure, which the try-with-resources statement this replaces did not; adding
+                // primaryFailure to itself (a reader rethrowing the failure it reported) threw IllegalArgumentException instead.
+                restoreInterruptIfInterrupted(e);
+
+                if (e != primaryFailure) {
+                    primaryFailure.addSuppressed(e);
+                }
+            }
+        }
+    }
+
+    /**
+     * Translates abacus-common's {@code UncheckedIOException}, which does not extend {@link UncheckedIOException}, to the type
+     * declared by the CSV methods, keeping its cause and the failures suppressed on it.
+     *
+     * @param e the exception to translate
+     * @return a {@code java.io.UncheckedIOException} with the same {@code IOException} cause
+     */
+    private static UncheckedIOException toJavaIoUncheckedIOException(final com.landawn.abacus.exception.UncheckedIOException e) {
+        final IOException cause = e.getCause();
+
+        if (cause == null) {
+            // e stays in the cause chain, together with what is suppressed on it.
+            return new UncheckedIOException(new IOException(e));
+        }
+
+        final UncheckedIOException result = new UncheckedIOException(cause);
+
+        // WHY: e is dropped from the chain, and the failures suppressed on it were lost with it: abacus-common attaches cleanup
+        // failures (for example of releasing the buffer a collection value was written to) to its exception before throwing it.
+        // Those it copied from the cause when it was created are still found on the cause and are not repeated.
+        final Throwable[] suppressedOnCause = cause.getSuppressed();
+
+        for (final Throwable suppressed : e.getSuppressed()) {
+            boolean keptByCause = suppressed == cause;
+
+            for (int i = 0; !keptByCause && i < suppressedOnCause.length; i++) {
+                keptByCause = suppressedOnCause[i] == suppressed;
+            }
+
+            if (!keptByCause) {
+                result.addSuppressed(suppressed);
+            }
+        }
+
+        return result;
     }
 
     /**
@@ -2349,20 +2460,27 @@ public final class DataTransferUtil {
          * Reads the next character, skipping the LF of a CRLF line break that ended the previous record.
          *
          * @return the next character, or {@code -1} at end of input
-         * @throws IOException if reading from the underlying reader fails
+         * @throws UncheckedIOException if reading from the underlying reader fails
          */
-        private int read() throws IOException {
-            int value = reader.read();
+        private int read() throws UncheckedIOException {
+            // Wrapped here, at the read itself, so that importCsv reports only read failures as UncheckedIOException:
+            // an IOException thrown without being declared by a caller's callback (a Kotlin or sneaky-throwing parameter
+            // setter) propagates as itself, as it does for importData and copy.
+            try {
+                int value = reader.read();
 
-            if (skipLF) {
-                skipLF = false;
+                if (skipLF) {
+                    skipLF = false;
 
-                if (value == '\n') {
-                    value = reader.read();
+                    if (value == '\n') {
+                        value = reader.read();
+                    }
                 }
-            }
 
-            return value;
+                return value;
+            } catch (final IOException e) {
+                throw new UncheckedIOException(e);
+            }
         }
 
         /**
@@ -2371,10 +2489,10 @@ public final class DataTransferUtil {
          * @param logicalCsv {@code true} to keep a line break inside a quoted field as part of the record
          * @param header {@code true} if this is the header record, whose leading byte-order mark does not start a field
          * @return the next record without its terminating line break, or {@code null} at end of input
-         * @throws IOException if reading from the underlying reader fails
+         * @throws UncheckedIOException if reading from the underlying reader fails
          * @throws ParsingException if {@code logicalCsv} is {@code true} and the input ends inside a quoted field
          */
-        String readRecord(final boolean logicalCsv, final boolean header) throws IOException, ParsingException {
+        String readRecord(final boolean logicalCsv, final boolean header) throws UncheckedIOException, ParsingException {
             if (recordBuilder.capacity() > MAX_RETAINED_RECORD_CAPACITY) {
                 recordBuilder = new StringBuilder();
             }
@@ -2460,32 +2578,42 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the DataSource to obtain database connections from
-     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (named or positional), because no parameters are bound
+     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (named or positional), because no parameters are bound.
+     *        Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal at its first apostrophe:
+     *        a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular
+     *        literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
-     * @throws IllegalArgumentException if {@code sourceDataSource} is {@code null}, or if {@code selectSql} is {@code null} or empty, or is blank or
-     *         cannot be parsed (for example it mixes parameter styles), or if {@code output} is {@code null}, or if database metadata reports a null
-     *         or blank product name
+     * @throws IllegalArgumentException if {@code sourceDataSource} is {@code null}, or if {@code selectSql} is {@code null} or empty, or is blank,
+     *         contains bind parameters, or cannot be parsed (for example it mixes parameter styles), or if {@code output} is {@code null}, or if
+     *         database metadata reports a null or blank product name
      * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata fails; connection acquisition follows
      *         {@link JdbcUtil#getConnection(javax.sql.DataSource)}.
      * @throws SQLException if preparing or executing the SELECT, reading result-set metadata or rows, configuring fetch settings, or closing owned
      *         JDBC resources fails
-     * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails
+     * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails;
+     *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
+     *         (for example in a custom {@code Type} or row source), rethrown as this exception
      */
     public static long exportCsv(final javax.sql.DataSource sourceDataSource, final String selectSql, final File output)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UncheckedIOException {
         N.checkArgNotNull(sourceDataSource, cs.sourceDataSource);
         N.checkArgNotEmpty(selectSql, cs.selectSql);
         N.checkArgNotNull(output, cs.output);
-        // Reject blank or unparsable SQL before acquiring a connection; the delegate reuses the cached parse.
-        ParsedSql.parse(selectSql);
+        // Reject blank, parameterized, or unparsable SQL before acquiring a connection; the delegate reuses the cached parse.
+        final ParsedSql sql = ParsedSql.parse(selectSql);
+        N.checkArgument(sql.parameterCount() == 0, "'selectSql' must not contain parameter placeholders: %s", selectSql);
 
         final Connection conn = JdbcUtil.getConnection(sourceDataSource);
+        Throwable primaryFailure = null;
 
         try {
             return exportCsv(conn, selectSql, output);
+        } catch (final Throwable e) {
+            primaryFailure = e;
+            throw e;
         } finally {
-            JdbcUtil.releaseConnection(conn, sourceDataSource);
+            releaseConnectionAfter(conn, sourceDataSource, primaryFailure);
         }
     }
 
@@ -2514,16 +2642,21 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param conn the Connection to the database (will not be closed by this method)
-     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (named or positional), because no parameters are bound
+     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (named or positional), because no parameters are bound.
+     *        Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal at its first apostrophe:
+     *        a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular
+     *        literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
-     * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or empty, or is blank or cannot be
-     *         parsed (for example it mixes parameter styles), or if {@code output} is {@code null}, or if database metadata reports a {@code null} or blank
-     *         product name
+     * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or empty, or is blank, contains bind
+     *         parameters, or cannot be parsed (for example it mixes parameter styles), or if {@code output} is {@code null}, or if database metadata
+     *         reports a {@code null} or blank product name
      * @throws SQLException if preparing or executing the SELECT, reading result-set metadata or rows, configuring fetch settings, or closing owned
      *         JDBC resources fails
      * @throws UncheckedSQLException if the database product metadata lookup fails.
-     * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails
+     * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails;
+     *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
+     *         (for example in a custom {@code Type} or row source), rethrown as this exception
      */
     public static long exportCsv(final Connection conn, final String selectSql, final File output)
             throws IllegalArgumentException, SQLException, UncheckedSQLException, UncheckedIOException {
@@ -2556,17 +2689,22 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param conn the Connection to the database (will not be closed by this method)
-     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (named or positional), because no parameters are bound
+     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (named or positional), because no parameters are bound.
+     *        Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal at its first apostrophe:
+     *        a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular
+     *        literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param columnNames collection of column names to include in export ({@code null} or empty for all columns)
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
-     * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or empty, or is blank or cannot be
-     *         parsed (for example it mixes parameter styles), or if {@code output} is {@code null}, or if any specified column name is not found in
-     *         the query result, or if database metadata reports a {@code null} or blank product name
+     * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or empty, or is blank, contains bind
+     *         parameters, or cannot be parsed (for example it mixes parameter styles), or if {@code output} is {@code null}, or if any specified
+     *         column name is {@code null} or not found in the query result, or if database metadata reports a {@code null} or blank product name
      * @throws SQLException if preparing or executing the SELECT, reading result-set metadata or rows, configuring fetch settings, or closing owned
      *         JDBC resources fails
      * @throws UncheckedSQLException if the database product metadata lookup fails.
-     * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails
+     * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails;
+     *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
+     *         (for example in a custom {@code Type} or row source), rethrown as this exception
      * @deprecated use {@link #exportCsvFrom(Connection, String)} instead: {@code exportCsvFrom(conn, selectSql).columns(columnNames).to(output)}.
      */
     @Deprecated
@@ -2577,6 +2715,9 @@ public final class DataTransferUtil {
         N.checkArgNotNull(output, cs.output);
 
         final ParsedSql sql = ParsedSql.parse(selectSql);
+        N.checkArgument(sql.parameterCount() == 0, "'selectSql' must not contain parameter placeholders: %s", selectSql);
+        // WHY: a null column name was rejected only by resolveExportColumnNames, after the SELECT had been prepared and run.
+        checkNoNullColumnNames(columnNames);
 
         try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, sql.parameterizedSql(), ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
 
@@ -2615,7 +2756,9 @@ public final class DataTransferUtil {
      * @throws IllegalArgumentException if {@code stmt} is {@code null}, or {@code output} is {@code null}
      * @throws SQLException if executing the supplied statement, reading result-set metadata, advancing the cursor, extracting a column value, or
      *         closing the result set it opens fails
-     * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails
+     * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails;
+     *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
+     *         (for example in a custom {@code Type} or row source), rethrown as this exception
      */
     public static long exportCsv(final PreparedStatement stmt, final File output) throws IllegalArgumentException, SQLException, UncheckedIOException {
         return exportCsv(stmt, null, output);
@@ -2650,11 +2793,13 @@ public final class DataTransferUtil {
      * @param columnNames collection of column names to include in export ({@code null} or empty for all columns)
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
-     * @throws IllegalArgumentException if {@code stmt} is {@code null}, or {@code output} is {@code null}, or if any specified column name is not
-     *         found in the query result
+     * @throws IllegalArgumentException if {@code stmt} is {@code null}, or {@code output} is {@code null}, or if any specified column name is
+     *         {@code null} (checked before the statement is executed) or not found in the query result
      * @throws SQLException if executing the supplied statement, reading result-set metadata, advancing the cursor, extracting a column value, or
      *         closing the result set it opens fails
-     * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails
+     * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails;
+     *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
+     *         (for example in a custom {@code Type} or row source), rethrown as this exception
      * @deprecated use {@link #exportCsvFrom(PreparedStatement)} instead: {@code exportCsvFrom(stmt).columns(columnNames).to(output)}.
      */
     @Deprecated
@@ -2662,6 +2807,8 @@ public final class DataTransferUtil {
             throws IllegalArgumentException, SQLException, UncheckedIOException {
         N.checkArgNotNull(stmt, cs.stmt);
         N.checkArgNotNull(output, cs.output);
+        // WHY: reject a null column name before executing the caller's statement, not after.
+        checkNoNullColumnNames(columnNames);
 
         try (ResultSet rs = JdbcUtil.executeQuery(stmt)) {
             return exportCsv(rs, columnNames, output);
@@ -2696,7 +2843,9 @@ public final class DataTransferUtil {
      * @return the total number of rows exported to the CSV file
      * @throws IllegalArgumentException if {@code rs} or {@code output} is {@code null}
      * @throws SQLException if reading result-set metadata, advancing the cursor, or extracting a column value fails
-     * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails
+     * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails;
+     *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
+     *         (for example in a custom {@code Type} or row source), rethrown as this exception
      */
     public static long exportCsv(final ResultSet rs, final File output) throws IllegalArgumentException, SQLException, UncheckedIOException {
         return exportCsv(rs, null, output);
@@ -2731,9 +2880,12 @@ public final class DataTransferUtil {
      * @param columnNames collection of column names to include in export ({@code null} or empty for all columns)
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
-     * @throws IllegalArgumentException if {@code rs} or {@code output} is {@code null}, or if any specified column name is not found in the ResultSet
+     * @throws IllegalArgumentException if {@code rs} or {@code output} is {@code null}, or if any specified column name is {@code null} or not found
+     *         in the ResultSet
      * @throws SQLException if reading result-set metadata, advancing the cursor, or extracting a column value fails
-     * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails
+     * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails;
+     *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
+     *         (for example in a custom {@code Type} or row source), rethrown as this exception
      * @deprecated use {@link #exportCsvFrom(ResultSet)} instead: {@code exportCsvFrom(rs).columns(columnNames).to(output)}.
      */
     @Deprecated
@@ -2743,13 +2895,13 @@ public final class DataTransferUtil {
         // before opening the writer, which truncates an existing file.
         N.checkArgNotNull(rs, cs.rs);
         N.checkArgNotNull(output, cs.output);
-        resolveExportColumnNames(rs, columnNames);
+        final String[] resultColumnNames = resolveExportColumnNames(rs, columnNames);
 
         // Opening the writer creates a missing file atomically. A separate exists/createNewFile
         // check introduces a TOCTOU race: another process can create the file between those calls,
         // causing createNewFile() to return false even though the output is perfectly writable.
         try (Writer writer = new FileWriter(output, StandardCharsets.UTF_8)) {
-            return exportCsv(rs, columnNames, writer);
+            return exportCsvResolved(rs, resultColumnNames, columnNames, writer);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -2780,32 +2932,42 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the DataSource to obtain database connections from
-     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (named or positional), because no parameters are bound
+     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (named or positional), because no parameters are bound.
+     *        Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal at its first apostrophe:
+     *        a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular
+     *        literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param output the Writer to write the CSV data to (will be flushed but not closed by this method)
      * @return the total number of rows exported
-     * @throws IllegalArgumentException if {@code sourceDataSource} is {@code null}, or if {@code selectSql} is {@code null} or empty, or is blank or
-     *         cannot be parsed (for example it mixes parameter styles), or if {@code output} is {@code null}, or if database metadata reports a null
-     *         or blank product name
+     * @throws IllegalArgumentException if {@code sourceDataSource} is {@code null}, or if {@code selectSql} is {@code null} or empty, or is blank,
+     *         contains bind parameters, or cannot be parsed (for example it mixes parameter styles), or if {@code output} is {@code null}, or if
+     *         database metadata reports a null or blank product name
      * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata fails; connection acquisition follows
      *         {@link JdbcUtil#getConnection(javax.sql.DataSource)}.
      * @throws SQLException if preparing or executing the SELECT, reading result-set metadata or rows, configuring fetch settings, or closing owned
      *         JDBC resources fails
-     * @throws UncheckedIOException if writing or flushing CSV data to {@code output} fails
+     * @throws UncheckedIOException if writing or flushing CSV data to {@code output} fails;
+     *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
+     *         (for example in a custom {@code Type} or row source), rethrown as this exception
      */
     public static long exportCsv(final javax.sql.DataSource sourceDataSource, final String selectSql, final Writer output)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UncheckedIOException {
         N.checkArgNotNull(sourceDataSource, cs.sourceDataSource);
         N.checkArgNotEmpty(selectSql, cs.selectSql);
         N.checkArgNotNull(output, cs.output);
-        // Reject blank or unparsable SQL before acquiring a connection; the delegate reuses the cached parse.
-        ParsedSql.parse(selectSql);
+        // Reject blank, parameterized, or unparsable SQL before acquiring a connection; the delegate reuses the cached parse.
+        final ParsedSql sql = ParsedSql.parse(selectSql);
+        N.checkArgument(sql.parameterCount() == 0, "'selectSql' must not contain parameter placeholders: %s", selectSql);
 
         final Connection conn = JdbcUtil.getConnection(sourceDataSource);
+        Throwable primaryFailure = null;
 
         try {
             return exportCsv(conn, selectSql, output);
+        } catch (final Throwable e) {
+            primaryFailure = e;
+            throw e;
         } finally {
-            JdbcUtil.releaseConnection(conn, sourceDataSource);
+            releaseConnectionAfter(conn, sourceDataSource, primaryFailure);
         }
     }
 
@@ -2836,16 +2998,21 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param conn the Connection to the database (will not be closed by this method)
-     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (named or positional), because no parameters are bound
+     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (named or positional), because no parameters are bound.
+     *        Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal at its first apostrophe:
+     *        a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular
+     *        literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param output the Writer to write the CSV data to (will be flushed but not closed by this method)
      * @return the total number of rows exported
-     * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or empty, or is blank or cannot be
-     *         parsed (for example it mixes parameter styles), or if {@code output} is {@code null}, or if database metadata reports a {@code null} or blank
-     *         product name
+     * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or empty, or is blank, contains bind
+     *         parameters, or cannot be parsed (for example it mixes parameter styles), or if {@code output} is {@code null}, or if database metadata
+     *         reports a {@code null} or blank product name
      * @throws SQLException if preparing or executing the SELECT, reading result-set metadata or rows, configuring fetch settings, or closing owned
      *         JDBC resources fails
      * @throws UncheckedSQLException if the database product metadata lookup fails.
-     * @throws UncheckedIOException if writing or flushing CSV data to {@code output} fails
+     * @throws UncheckedIOException if writing or flushing CSV data to {@code output} fails;
+     *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
+     *         (for example in a custom {@code Type} or row source), rethrown as this exception
      */
     public static long exportCsv(final Connection conn, final String selectSql, final Writer output)
             throws IllegalArgumentException, SQLException, UncheckedSQLException, UncheckedIOException {
@@ -2854,6 +3021,7 @@ public final class DataTransferUtil {
         N.checkArgNotNull(output, cs.output);
 
         final ParsedSql sql = ParsedSql.parse(selectSql);
+        N.checkArgument(sql.parameterCount() == 0, "'selectSql' must not contain parameter placeholders: %s", selectSql);
 
         try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, sql.parameterizedSql(), ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
             setFetchForLargeResult(conn, stmt);
@@ -2889,7 +3057,9 @@ public final class DataTransferUtil {
      * @return the number of rows exported
      * @throws IllegalArgumentException if {@code rs} or {@code output} is {@code null}
      * @throws SQLException if reading result-set metadata, advancing the cursor, or extracting a column value fails
-     * @throws UncheckedIOException if writing or flushing CSV data to {@code output} fails
+     * @throws UncheckedIOException if writing or flushing CSV data to {@code output} fails;
+     *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
+     *         (for example in a custom {@code Type} or row source), rethrown as this exception
      */
     public static long exportCsv(final ResultSet rs, final Writer output) throws IllegalArgumentException, SQLException, UncheckedIOException {
         return exportCsv(rs, null, output);
@@ -2924,9 +3094,12 @@ public final class DataTransferUtil {
      * @param columnNames the collection of column names to be selected for export; if {@code null} or empty, all columns are exported
      * @param output the Writer to write the CSV data to (will be flushed but not closed by this method)
      * @return the number of rows exported
-     * @throws IllegalArgumentException if {@code rs} or {@code output} is {@code null}, or if any specified column name is not found in the ResultSet
+     * @throws IllegalArgumentException if {@code rs} or {@code output} is {@code null}, or if any specified column name is {@code null} or not found
+     *         in the ResultSet
      * @throws SQLException if reading result-set metadata, advancing the cursor, or extracting a column value fails
-     * @throws UncheckedIOException if writing or flushing CSV data to {@code output} fails
+     * @throws UncheckedIOException if writing or flushing CSV data to {@code output} fails;
+     *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
+     *         (for example in a custom {@code Type} or row source), rethrown as this exception
      * @deprecated use {@link #exportCsvFrom(ResultSet)} instead: {@code exportCsvFrom(rs).columns(columnNames).to(output)}.
      */
     @Deprecated
@@ -2936,6 +3109,12 @@ public final class DataTransferUtil {
         N.checkArgNotNull(output, cs.output);
         final String[] resultColumnNames = resolveExportColumnNames(rs, columnNames);
 
+        return exportCsvResolved(rs, resultColumnNames, columnNames, output);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static long exportCsvResolved(final ResultSet rs, final String[] resultColumnNames, final Collection<String> columnNames, final Writer output)
+            throws SQLException, UncheckedIOException {
         final int columnCount = resultColumnNames.length;
         final Type<Object> strType = Type.of(String.class);
         final boolean isBufferedWriter = output instanceof BufferedCsvWriter;
@@ -2974,6 +3153,8 @@ public final class DataTransferUtil {
 
             bw.write(IOUtil.LINE_SEPARATOR_UNIX);
 
+            final Class<?>[] lastValueClasses = new Class<?>[columnCount];
+            final Type<Object>[] lastValueTypes = new Type[columnCount];
             Object value = null;
 
             while (rs.next()) {
@@ -2990,17 +3171,24 @@ public final class DataTransferUtil {
                         bw.write(separator);
                     }
 
-                    // Do not cache a column's Type from its first non-null value. JDBC drivers are
-                    // allowed to return heterogeneous runtime types for dynamic/union expressions
-                    // (and schemaless databases can do so for ordinary columns). Reusing the first
-                    // Type would invoke its typed ResultSet getter for later rows, silently coercing
-                    // or truncating values that have a different runtime type.
+                    // Extract via getColumnValue on every row so heterogeneous runtime types in dynamic/union
+                    // expressions are never coerced through a prior row's typed ResultSet getter; only cache the
+                    // formatter Type keyed by the extracted value's exact runtime Class.
                     value = JdbcUtil.getColumnValue(rs, i + 1, checkDateType);
 
                     if (value == null) {
                         bw.write(NULL_CHAR_ARRAY);
                     } else {
-                        CsvUtil.writeField(bw, N.typeOf(value.getClass()), value);
+                        final Class<?> valueClass = value.getClass();
+                        Type<Object> valueType = lastValueClasses[i] == valueClass ? lastValueTypes[i] : null;
+
+                        if (valueType == null) {
+                            valueType = Type.of((Class<Object>) valueClass);
+                            lastValueClasses[i] = valueClass;
+                            lastValueTypes[i] = valueType;
+                        }
+
+                        CsvUtil.writeField(bw, valueType, value);
                     }
                 }
             }
@@ -3011,23 +3199,41 @@ public final class DataTransferUtil {
         } catch (final IOException e) {
             primaryFailure = new UncheckedIOException(e);
             throw (UncheckedIOException) primaryFailure;
-        } catch (final SQLException | RuntimeException | Error e) {
+        } catch (final com.landawn.abacus.exception.UncheckedIOException e) {
+            // CsvUtil.writeField wraps an underlying Writer's IOException in abacus-common's UncheckedIOException,
+            // which does not extend java.io.UncheckedIOException declared by exportCsv.
+            primaryFailure = toJavaIoUncheckedIOException(e);
+            throw (UncheckedIOException) primaryFailure;
+        } catch (final Throwable e) { //NOSONAR - also undeclared checked exceptions from custom Writer/ResultSet implementations
             primaryFailure = e;
             throw e;
         } finally {
             if (!isBufferedWriter) {
                 try {
                     Objectory.recycle(bw);
-                } catch (final RuntimeException recycleFailure) {
-                    // Recycling flushes any output still buffered. After a failed export (typically the destination's
-                    // own write error) that flush fails again and throws abacus-common's UncheckedIOException, which
-                    // is not a java.io.UncheckedIOException; it must not replace the primary failure.
+                } catch (final Throwable recycleFailure) { //NOSONAR
+                    // Recycling flushes any output still buffered. Normalize abacus-common's UncheckedIOException to
+                    // java.io.UncheckedIOException so a flush failure on an otherwise successful export matches the
+                    // declared exception type, and never let a recycle failure mask primaryFailure.
+                    final Throwable normalized = recycleFailure instanceof com.landawn.abacus.exception.UncheckedIOException uioe
+                            ? toJavaIoUncheckedIOException(uioe)
+                            : recycleFailure;
+
                     if (primaryFailure == null) {
-                        throw recycleFailure;
+                        if (normalized instanceof IOException ioe) {
+                            throw new UncheckedIOException(ioe);
+                        }
+
+                        // Any other failure propagates as itself, as in the connection-release helpers: also an undeclared
+                        // checked exception (e.g. from a custom Writer), which is not wrapped.
+                        throwUnchecked(normalized);
                     }
 
-                    if (recycleFailure != primaryFailure) {
-                        primaryFailure.addSuppressed(recycleFailure);
+                    // Attached as suppressed: an undeclared InterruptedException must not take the interrupt request with it.
+                    restoreInterruptIfInterrupted(recycleFailure);
+
+                    if (normalized != primaryFailure && recycleFailure != primaryFailure) {
+                        primaryFailure.addSuppressed(normalized);
                     }
                 }
             }
@@ -3037,23 +3243,41 @@ public final class DataTransferUtil {
     }
 
     /**
+     * Rejects a {@code null} element of the requested export columns.
+     *
+     * @param columnNames optional column names; {@code null} or empty selects all columns
+     * @throws IllegalArgumentException if {@code columnNames} contains {@code null}
+     */
+    private static void checkNoNullColumnNames(final Collection<String> columnNames) throws IllegalArgumentException {
+        if (N.notEmpty(columnNames)) {
+            // WHY a loop: contains(null) of an immutable collection such as List.of/Set.of throws NullPointerException.
+            for (final String columnName : columnNames) {
+                N.checkArgument(columnName != null, "'columnNames' must not contain null elements");
+            }
+        }
+    }
+
+    /**
      * Resolves requested export columns before opening or writing the CSV destination.
      *
      * @param rs the source result set, already checked for null
      * @param columnNames optional column names; {@code null} or empty selects all columns
      * @return labels at their result-set indexes, with {@code null} for unselected columns
      * @throws SQLException if reading column metadata fails
-     * @throws IllegalArgumentException if a requested column is absent from the result set
+     * @throws IllegalArgumentException if {@code columnNames} contains {@code null} or a requested column is absent from the result set
      */
     private static String[] resolveExportColumnNames(final ResultSet rs, final Collection<String> columnNames) throws SQLException, IllegalArgumentException {
+        // Kept for the PreparedStatement/ResultSet overloads; the SQL-running overloads and the builder check it before any database work.
+        checkNoNullColumnNames(columnNames);
+
         final ResultSetMetaData rsmd = rs.getMetaData();
         final int columnCount = rsmd.getColumnCount();
         final String[] resultColumnNames = new String[columnCount];
         final Set<String> columnNameSet = N.isEmpty(columnNames) ? null : N.newHashSet(columnNames);
-        String label = null;
 
         for (int i = 0; i < columnCount; i++) {
-            label = JdbcUtil.getColumnLabel(rsmd, i + 1);
+            // Normalize null metadata labels to "" so null in resultColumnNames exclusively marks unselected columns.
+            final String label = Strings.nullToEmpty(JdbcUtil.getColumnLabel(rsmd, i + 1));
 
             if (columnNameSet == null || columnNameSet.remove(label)) {
                 resultColumnNames[i] = label;
@@ -3072,6 +3296,11 @@ public final class DataTransferUtil {
      * every column of the current {@link ResultSet} row to the {@link PreparedQuery} by index. Each supplied
      * setter caches the column count on first use, so it is not thread-safe and must only be reused for result
      * sets with the same number of columns.
+     *
+     * <p>The setter needs no database-specific date/time handling of its own: every copy reads its rows from the result set
+     * of {@code JdbcUtil.executeQuery(PreparedStatement)}, which normalizes date/time values itself on every database (a
+     * {@code java.sql.Date} of a column whose metadata class is {@code java.sql.Timestamp} is read, and bound, as a
+     * {@code Timestamp}).</p>
      */
     private static final Supplier<Throwables.BiConsumer<PreparedQuery, ResultSet, SQLException>> supplierOfStmtSetterByRS = () -> new Throwables.BiConsumer<>() {
         private int columnCount = -1;
@@ -3111,7 +3340,7 @@ public final class DataTransferUtil {
      * @param tableName the name of the table to copy
      * @return the number of rows copied
      * @throws IllegalArgumentException if {@code sourceDataSource} or {@code targetDataSource} is {@code null}, or a table name is {@code null},
-     *         blank, or malformed, or if database metadata reports a {@code null} or blank product name.
+     *         blank, or malformed, or if database metadata reports a {@code null} or blank product name, or if the source table has no columns.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
      * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata or the source table's columns fails (for example
@@ -3153,7 +3382,7 @@ public final class DataTransferUtil {
      * @param targetTableName the name of the table in the target data source
      * @return the number of rows copied
      * @throws IllegalArgumentException if {@code sourceDataSource} or {@code targetDataSource} is {@code null}, or a table name is {@code null},
-     *         blank, or malformed, or if database metadata reports a {@code null} or blank product name.
+     *         blank, or malformed, or if database metadata reports a {@code null} or blank product name, or if the source table has no columns.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
      * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata or the source table's columns fails (for example
@@ -3187,7 +3416,8 @@ public final class DataTransferUtil {
      * @param batchSize the number of rows to copy in each batch (must be greater than 0)
      * @return the number of rows copied
      * @throws IllegalArgumentException if {@code sourceDataSource} or {@code targetDataSource} is {@code null}, or {@code batchSize <= 0}, or a table
-     *         name is {@code null}, blank, or malformed, or if database metadata reports a {@code null} or blank product name.
+     *         name is {@code null}, blank, or malformed, or if database metadata reports a {@code null} or blank product name,
+     *         or if the source table has no columns.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
      * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata or the source table's columns fails (for example
@@ -3207,26 +3437,20 @@ public final class DataTransferUtil {
 
         Connection sourceConn = null;
         Connection targetConn = null;
+        Throwable primaryFailure = null;
 
         try {
             sourceConn = JdbcUtil.getConnection(sourceDataSource);
             targetConn = JdbcUtil.getConnection(targetDataSource);
 
-            // Generate the SELECT from source first, then derive the column ordering from the
-            // source's result-set metadata and use it to drive the INSERT against the target.
-            // Otherwise, when source and target have the same column set but different metadata
-            // orders, positional setObject(i, ...) silently swaps values between columns.
-            final String selectSql = JdbcCodeGenerationUtil.generateSelectSql(sourceConn, sourceTableName);
-            final String insertSql = generateInsertSqlFromSelectColumns(sourceConn, selectSql, targetConn, targetTableName);
+            final String[] copySql = generateTableCopySql(sourceConn, sourceTableName, targetConn, targetTableName);
 
-            return copy(sourceConn, selectSql, N.max(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, batchSize), targetConn, insertSql, batchSize);
+            return copy(sourceConn, copySql[0], N.max(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, batchSize), targetConn, copySql[1], batchSize);
+        } catch (final Throwable e) {
+            primaryFailure = e;
+            throw e;
         } finally {
-            // Release both connections even if one release throws (avoid leaking the second).
-            try {
-                JdbcUtil.releaseConnection(sourceConn, sourceDataSource);
-            } finally {
-                JdbcUtil.releaseConnection(targetConn, targetDataSource);
-            }
+            releaseConnectionsAfter(sourceConn, sourceDataSource, targetConn, targetDataSource, primaryFailure);
         }
     }
 
@@ -3253,7 +3477,7 @@ public final class DataTransferUtil {
      * @return the number of rows copied
      * @throws IllegalArgumentException if {@code sourceDataSource} or {@code targetDataSource} is {@code null}, or a table name is {@code null},
      *         blank, or malformed, or a selected column name is {@code null}, blank, or malformed, or if database metadata reports a {@code null} or blank
-     *         product name.
+     *         product name, or, when {@code columnNames} is {@code null} or empty, if the source table has no columns.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
      * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata fails, or, when {@code columnNames} is
@@ -3294,7 +3518,8 @@ public final class DataTransferUtil {
      * @return the number of rows copied
      * @throws IllegalArgumentException if {@code sourceDataSource} or {@code targetDataSource} is {@code null}, or {@code batchSize <= 0}, or a table
      *         name is {@code null}, blank, or malformed, or a selected column name is {@code null}, blank, or malformed, or if database metadata
-     *         reports a {@code null} or blank product name.
+     *         reports a {@code null} or blank product name, or, when {@code columnNames} is {@code null} or empty, if the source table has no
+     *         columns.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
      * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata fails, or, when {@code columnNames} is
@@ -3322,6 +3547,7 @@ public final class DataTransferUtil {
 
         Connection sourceConn = null;
         Connection targetConn = null;
+        Throwable primaryFailure = null;
 
         try {
             sourceConn = JdbcUtil.getConnection(sourceDataSource);
@@ -3331,13 +3557,11 @@ public final class DataTransferUtil {
             final String insertSql = generateInsertSql(targetConn, targetTableName, copiedColumnNames);
 
             return copy(sourceConn, selectSql, N.max(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, batchSize), targetConn, insertSql, batchSize);
+        } catch (final Throwable e) {
+            primaryFailure = e;
+            throw e;
         } finally {
-            // Release both connections even if one release throws (avoid leaking the second).
-            try {
-                JdbcUtil.releaseConnection(sourceConn, sourceDataSource);
-            } finally {
-                JdbcUtil.releaseConnection(targetConn, targetDataSource);
-            }
+            releaseConnectionsAfter(sourceConn, sourceDataSource, targetConn, targetDataSource, primaryFailure);
         }
     }
 
@@ -3532,23 +3756,18 @@ public final class DataTransferUtil {
 
         Connection sourceConn = null;
         Connection targetConn = null;
+        Throwable primaryFailure = null;
 
         try {
             sourceConn = JdbcUtil.getConnection(sourceDataSource);
             targetConn = JdbcUtil.getConnection(targetDataSource);
 
             return copy(sourceConn, selectSql, fetchSize, targetConn, insertSql, batchSize, batchIntervalInMillis, parameterSetter);
+        } catch (final Throwable e) {
+            primaryFailure = e;
+            throw e;
         } finally {
-            // Release both connections even if one release throws (avoid leaking the second).
-            try {
-                if (sourceConn != null) {
-                    JdbcUtil.releaseConnection(sourceConn, sourceDataSource);
-                }
-            } finally {
-                if (targetConn != null) {
-                    JdbcUtil.releaseConnection(targetConn, targetDataSource);
-                }
-            }
+            releaseConnectionsAfter(sourceConn, sourceDataSource, targetConn, targetDataSource, primaryFailure);
         }
     }
 
@@ -3578,10 +3797,12 @@ public final class DataTransferUtil {
      * @param tableName the name of the table to copy data from and to
      * @return the number of rows copied
      * @throws IllegalArgumentException if a table name is {@code null}, blank, or malformed, or a connection is {@code null}, or if database metadata
-     *         reports a {@code null} or blank product name.
+     *         reports a {@code null} or blank product name, or if the source table has no columns.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
-     * @throws UncheckedSQLException if database product or table metadata lookup fails.
+     * @throws UncheckedSQLException if reading database metadata or the source table's columns fails while the SELECT and INSERT SQL
+     *         are generated (for example because the source table does not exist), or if the database product metadata lookup fails
+     *         when the copy runs
      * @throws SQLException if preparing or executing the SELECT or INSERT, reading or binding a row, or closing owned JDBC resources fails
      */
     public static long copy(final Connection sourceConn, final Connection targetConn, final String tableName)
@@ -3616,10 +3837,12 @@ public final class DataTransferUtil {
      * @param targetTableName the name of the target table to copy data to
      * @return the number of rows copied
      * @throws IllegalArgumentException if a table name is {@code null}, blank, or malformed, or a connection is {@code null}, or if database metadata
-     *         reports a {@code null} or blank product name.
+     *         reports a {@code null} or blank product name, or if the source table has no columns.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
-     * @throws UncheckedSQLException if database product or table metadata lookup fails.
+     * @throws UncheckedSQLException if reading database metadata or the source table's columns fails while the SELECT and INSERT SQL
+     *         are generated (for example because the source table does not exist), or if the database product metadata lookup fails
+     *         when the copy runs
      * @throws SQLException if preparing or executing the SELECT or INSERT, reading or binding a row, or closing owned JDBC resources fails
      */
     public static long copy(final Connection sourceConn, final Connection targetConn, final String sourceTableName, final String targetTableName)
@@ -3653,10 +3876,12 @@ public final class DataTransferUtil {
      * @param batchSize the number of rows to copy in each batch (must be greater than 0)
      * @return the number of rows copied
      * @throws IllegalArgumentException if {@code batchSize <= 0}, or a table name is {@code null}, blank, or malformed, or a connection is
-     *         {@code null}, or if database metadata reports a {@code null} or blank product name.
+     *         {@code null}, or if database metadata reports a {@code null} or blank product name, or if the source table has no columns.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
-     * @throws UncheckedSQLException if database product or table metadata lookup fails.
+     * @throws UncheckedSQLException if reading database metadata or the source table's columns fails while the SELECT and INSERT SQL
+     *         are generated (for example because the source table does not exist), or if the database product metadata lookup fails
+     *         when the copy runs
      * @throws SQLException if preparing or executing the SELECT or INSERT, reading or binding a row, or closing owned JDBC resources fails
      * @deprecated use {@link #copyTable(Connection, String)} instead: {@code copyTable(sourceConn, sourceTableName).batchSize(batchSize).to(targetConn, targetTableName)}.
      */
@@ -3669,54 +3894,60 @@ public final class DataTransferUtil {
         checkCopyTableName(targetTableName, cs.targetTableName);
         N.checkArgPositive(batchSize, cs.batchSize);
 
-        // Generate the SELECT from source first, then derive the column ordering from the
-        // source's result-set metadata and use it to drive the INSERT against the target.
-        // Otherwise, when source and target have the same column set but different metadata
-        // orders, positional setObject(i, ...) silently swaps values between columns.
-        final String selectSql = JdbcCodeGenerationUtil.generateSelectSql(sourceConn, sourceTableName);
-        final String insertSql = generateInsertSqlFromSelectColumns(sourceConn, selectSql, targetConn, targetTableName);
+        final String[] copySql = generateTableCopySql(sourceConn, sourceTableName, targetConn, targetTableName);
 
-        return copy(sourceConn, selectSql, N.max(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, batchSize), targetConn, insertSql, batchSize);
+        return copy(sourceConn, copySql[0], N.max(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, batchSize), targetConn, copySql[1], batchSize);
     }
 
     /**
-     * Generates an INSERT SQL for {@code targetTableName} on {@code targetConn} using the column
-     * ordering taken from executing {@code selectSql} on {@code sourceConn}. This guarantees the
-     * INSERT column order matches the SELECT, so positional parameter binding stays aligned even
-     * when the two databases store columns in different orders. Ordinary source names are folded to the target
-     * database's unquoted identifier case. With identifier quoting disabled, names requiring delimiters, common
-     * reserved names, and exact metadata labels whose spelling would change without quoting are rejected.
-     * @throws IllegalArgumentException if a connection is {@code null}, or a table/column name is {@code null}, blank, malformed,
-     *         or cannot be rendered under the disabled identifier-quoting policy.
-     * @throws SQLException if preparing or executing the source metadata query, reading its labels or identifier-folding metadata,
-     *         or closing its resources fails.
-     * @throws UncheckedSQLException if database product or table metadata lookup fails.
+     * Probes {@code sourceTableName} on {@code sourceConn} once ({@code WHERE 1 > 2}) and derives both the
+     * {@code SELECT} and {@code INSERT} SQL from that single metadata snapshot so positional binding stays aligned
+     * even when source and target schemas declare columns in different orders.
      */
-    private static String generateInsertSqlFromSelectColumns(final Connection sourceConn, final String selectSql, final Connection targetConn,
-            final String targetTableName) throws IllegalArgumentException, SQLException, UncheckedSQLException {
-        // Zero-row probe: only column labels are needed. Executing the raw (unbounded) SELECT here
-        // would buffer the whole source table client-side on drivers like MySQL/PostgreSQL before
-        // the actual streaming copy even starts. Both callers pass the codegen-generated
-        // "SELECT c1, c2, ... FROM table" form (no WHERE clause), so appending a false predicate is safe.
-        try (PreparedStatement stmt = JdbcUtil.prepareStatement(sourceConn, selectSql + " WHERE 1 > 2");
+    private static String[] generateTableCopySql(final Connection sourceConn, final String sourceTableName, final Connection targetConn,
+            final String targetTableName) throws IllegalArgumentException, UncheckedSQLException {
+        final boolean identifierQuotingEnabled = SqlIdentifierUtil.isIdentifierQuotingEnabled();
+        final String sourceQuote = identifierQuotingEnabled ? SqlIdentifierUtil.quoteString(sourceConn, JdbcUtil.getDBProductInfo(sourceConn)) : null;
+        final String renderedSourceTable = SqlIdentifierUtil.renderTableNameWithQuote(sourceTableName, sourceQuote);
+        final String probeSql = "SELECT * FROM " + renderedSourceTable + " WHERE 1 > 2";
+
+        try (PreparedStatement stmt = JdbcUtil.prepareStatement(sourceConn, probeSql);
              ResultSet rs = stmt.executeQuery()) {
-            final List<String> sourceColumns = new ArrayList<>();
-            final boolean identifierQuotingEnabled = SqlIdentifierUtil.isIdentifierQuotingEnabled();
-            final int unquotedIdentifierCase = JdbcCodeGenerationUtil.getUnquotedIdentifierCase(sourceConn);
+            final List<String> columnLabels = JdbcUtil.getColumnLabels(rs);
+
+            if (columnLabels.isEmpty()) {
+                throw new IllegalArgumentException("No column found in table: " + sourceTableName);
+            }
+
+            final int sourceIdentifierCase = JdbcCodeGenerationUtil.getUnquotedIdentifierCase(sourceConn);
             final int targetIdentifierCase = JdbcCodeGenerationUtil.getUnquotedIdentifierCase(targetConn);
-            for (final String columnLabel : JdbcUtil.getColumnLabels(rs)) {
-                final String sourceColumn = JdbcCodeGenerationUtil.renderColumnLabel(columnLabel, null, unquotedIdentifierCase);
+            final List<String> selectColumns = new ArrayList<>(columnLabels.size());
+            final List<String> insertColumns = new ArrayList<>(columnLabels.size());
+
+            for (final String columnLabel : columnLabels) {
+                selectColumns.add(SqlIdentifierUtil.renderStoredIdentifier(columnLabel, sourceQuote, identifierQuotingEnabled ? 0 : sourceIdentifierCase));
+
                 // Fold ordinary names to the target spelling before rendering. Quoting the source spelling directly
                 // would break upper-case-to-lower-case copies; quote-dependent names are rejected when quoting is disabled.
-                final String targetColumn = identifierQuotingEnabled && SqlIdentifierUtil.isDelimitedIdentifier(sourceColumn) ? columnLabel
-                        : targetIdentifierCase > 0 ? columnLabel.toUpperCase(Locale.ROOT)
-                                : targetIdentifierCase < 0 ? columnLabel.toLowerCase(Locale.ROOT) : columnLabel;
+                // WHY renderColumnLabel only with quoting enabled: its result is read only there; with quoting disabled it
+                // re-validates exactly what renderStoredIdentifier above already checked (blank, case-folded, non-simple).
+                final String targetColumn = identifierQuotingEnabled
+                        && SqlIdentifierUtil.isDelimitedIdentifier(JdbcCodeGenerationUtil.renderColumnLabel(columnLabel, null, sourceIdentifierCase))
+                                ? columnLabel
+                                : targetIdentifierCase > 0 ? columnLabel.toUpperCase(Locale.ROOT)
+                                        : targetIdentifierCase < 0 ? columnLabel.toLowerCase(Locale.ROOT) : columnLabel;
                 // When quoting is enabled, delimiters mark literal names for the internal renderer. With quoting
                 // disabled, pass validated ordinary names: public rendering deliberately rejects explicit delimiters.
-                sourceColumns.add(identifierQuotingEnabled ? SqlIdentifierUtil.quoteIdentifier(targetColumn, "\"")
+                insertColumns.add(identifierQuotingEnabled ? SqlIdentifierUtil.quoteIdentifier(targetColumn, "\"")
                         : SqlIdentifierUtil.renderStoredIdentifier(targetColumn, null, targetIdentifierCase));
             }
-            return generateInsertSql(targetConn, targetTableName, sourceColumns);
+
+            final String selectSql = Strings.join(selectColumns, ", ", "SELECT ", " FROM " + renderedSourceTable);
+            final String insertSql = generateInsertSql(targetConn, targetTableName, insertColumns);
+
+            return new String[] { selectSql, insertSql };
+        } catch (final SQLException e) {
+            throw new UncheckedSQLException(e);
         }
     }
 
@@ -3746,10 +3977,13 @@ public final class DataTransferUtil {
      * @param columnNames the collection of column names to be copied; {@code null} or empty copies all columns
      * @return the number of rows copied
      * @throws IllegalArgumentException if a table name is {@code null}, blank, or malformed, or a selected column name is {@code null}, blank, or
-     *         malformed, or a connection is {@code null}, or if database metadata reports a {@code null} or blank product name.
+     *         malformed, or a connection is {@code null}, or if database metadata reports a {@code null} or blank product name, or, when
+     *         {@code columnNames} is {@code null} or empty, if the source table has no columns.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
-     * @throws UncheckedSQLException if database product or table metadata lookup fails.
+     * @throws UncheckedSQLException if reading database metadata fails while the SELECT and INSERT SQL are generated, or, when
+     *         {@code columnNames} is {@code null} or empty, if reading the source table's columns fails (for example because
+     *         {@code sourceTableName} does not exist), or if the database product metadata lookup fails when the copy runs
      * @throws SQLException if preparing or executing the SELECT or INSERT, reading or binding a row, or closing owned JDBC resources fails or any
      *         specified column doesn't exist
      * @deprecated use {@link #copyTable(Connection, String)} instead: {@code copyTable(sourceConn, sourceTableName).columns(columnNames).to(targetConn, targetTableName)}.
@@ -3788,10 +4022,13 @@ public final class DataTransferUtil {
      * @param batchSize the number of rows to be copied in each batch (must be greater than 0)
      * @return the number of rows copied
      * @throws IllegalArgumentException if {@code batchSize <= 0}, or a table name is {@code null}, blank, or malformed, or a selected column name is
-     *         {@code null}, blank, or malformed, or a connection is {@code null}, or if database metadata reports a {@code null} or blank product name.
+     *         {@code null}, blank, or malformed, or a connection is {@code null}, or if database metadata reports a {@code null} or blank product name,
+     *         or, when {@code columnNames} is {@code null} or empty, if the source table has no columns.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
-     * @throws UncheckedSQLException if database product or table metadata lookup fails.
+     * @throws UncheckedSQLException if reading database metadata fails while the SELECT and INSERT SQL are generated, or, when
+     *         {@code columnNames} is {@code null} or empty, if reading the source table's columns fails (for example because
+     *         {@code sourceTableName} does not exist), or if the database product metadata lookup fails when the copy runs
      * @throws SQLException if preparing or executing the SELECT or INSERT, reading or binding a row, or closing owned JDBC resources fails
      * @deprecated use {@link #copyTable(Connection, String)} instead: {@code copyTable(sourceConn, sourceTableName).columns(columnNames).batchSize(batchSize).to(targetConn, targetTableName)}.
      */
@@ -3871,7 +4108,9 @@ public final class DataTransferUtil {
 
         final String identifierQuote = SqlIdentifierUtil.isIdentifierQuotingEnabled() ? SqlIdentifierUtil.quoteString(conn, JdbcUtil.getDBProductInfo(conn))
                 : null;
-        final StringBuilder sb = new StringBuilder();
+        // Rendered first: it validates tableName (IllegalArgumentException for null) before its length sizes the buffer.
+        final String renderedTableName = SqlIdentifierUtil.renderTableNameWithQuote(tableName, identifierQuote);
+        final StringBuilder sb = new StringBuilder(16 + renderedTableName.length() + columnNames.size() * 16);
 
         sb.append(SK.SELECT).append(SK._SPACE);
 
@@ -3887,7 +4126,7 @@ public final class DataTransferUtil {
                 .append(SK._SPACE)
                 .append(SK.FROM)
                 .append(SK._SPACE)
-                .append(SqlIdentifierUtil.renderTableNameWithQuote(tableName, identifierQuote));
+                .append(renderedTableName);
 
         return sb.toString();
     }
@@ -3913,14 +4152,11 @@ public final class DataTransferUtil {
 
         final String identifierQuote = SqlIdentifierUtil.isIdentifierQuotingEnabled() ? SqlIdentifierUtil.quoteString(conn, JdbcUtil.getDBProductInfo(conn))
                 : null;
-        final StringBuilder sb = new StringBuilder();
+        // Rendered first: it validates tableName (IllegalArgumentException for null) before its length sizes the buffer.
+        final String renderedTableName = SqlIdentifierUtil.renderTableNameWithQuote(tableName, identifierQuote);
+        final StringBuilder sb = new StringBuilder(24 + renderedTableName.length() + columnNames.size() * 19);
 
-        sb.append(SK.INSERT)
-                .append(SK._SPACE)
-                .append(SK.INTO)
-                .append(SK._SPACE)
-                .append(SqlIdentifierUtil.renderTableNameWithQuote(tableName, identifierQuote))
-                .append(SK._PARENTHESIS_L);
+        sb.append(SK.INSERT).append(SK._SPACE).append(SK.INTO).append(SK._SPACE).append(renderedTableName).append(SK._PARENTHESIS_L);
 
         final Iterator<String> iter = columnNames.iterator();
         final int lastIdx = columnNames.size() - 1;
@@ -3935,7 +4171,17 @@ public final class DataTransferUtil {
                 .append(SK._SPACE)
                 .append(SK.VALUES)
                 .append(SK._SPACE)
-                .append(Strings.repeat("?", columnNames.size(), ", ", "(", ")"));
+                .append(SK._PARENTHESIS_L);
+
+        for (int i = 0, len = columnNames.size(); i < len; i++) {
+            if (i > 0) {
+                sb.append(SK.COMMA_SPACE);
+            }
+
+            sb.append(SK._QUESTION_MARK);
+        }
+
+        sb.append(SK._PARENTHESIS_R);
 
         return sb.toString();
     }
@@ -4264,6 +4510,94 @@ public final class DataTransferUtil {
                 }
             }
         }
+    }
+
+    private static void releaseConnectionAfter(final Connection conn, final javax.sql.DataSource ds, final Throwable primaryFailure) {
+        // One shared implementation of the release-after-operation failure ordering (see JdbcUtil.releaseConnectionAfter).
+        JdbcUtil.releaseConnectionAfter(conn, ds, primaryFailure);
+    }
+
+    /**
+     * Releases the source connection, then the target connection, of a two-{@code DataSource} transfer; the target is released
+     * also when releasing the source fails. As in {@link JdbcUtil#releaseConnectionAfter(Connection, javax.sql.DataSource, Throwable)},
+     * a release failure is attached to {@code primaryFailure} as suppressed; without a primary failure, the first release failure
+     * propagates as itself (an undeclared checked exception is not wrapped), with a later one attached to it.
+     * An {@link InterruptedException} that is attached as suppressed re-sets the thread's interrupt flag.
+     */
+    private static void releaseConnectionsAfter(final Connection sourceConn, final javax.sql.DataSource sourceDs, final Connection targetConn,
+            final javax.sql.DataSource targetDs, final Throwable primaryFailure) {
+        Throwable firstReleaseFailure = null;
+
+        if (sourceConn != null) {
+            try {
+                JdbcUtil.releaseConnection(sourceConn, sourceDs);
+            } catch (final Throwable e) { //NOSONAR - the target connection must still be released
+                if (primaryFailure != null) {
+                    restoreInterruptIfInterrupted(e);
+
+                    if (e != primaryFailure) {
+                        primaryFailure.addSuppressed(e);
+                    }
+                } else {
+                    firstReleaseFailure = e;
+                }
+            }
+        }
+
+        if (targetConn != null) {
+            try {
+                JdbcUtil.releaseConnection(targetConn, targetDs);
+            } catch (final Throwable e) { //NOSONAR
+                if (primaryFailure != null) {
+                    restoreInterruptIfInterrupted(e);
+
+                    if (e != primaryFailure) {
+                        primaryFailure.addSuppressed(e);
+                    }
+                } else if (firstReleaseFailure == null) {
+                    firstReleaseFailure = e;
+                } else {
+                    restoreInterruptIfInterrupted(e);
+
+                    if (e != firstReleaseFailure) {
+                        firstReleaseFailure.addSuppressed(e);
+                    }
+                }
+            }
+        }
+
+        if (firstReleaseFailure != null) {
+            // Rethrown as itself (an undeclared checked exception is not wrapped), as JdbcUtil.releaseConnectionAfter does for a
+            // single connection.
+            throwUnchecked(firstReleaseFailure);
+        }
+    }
+
+    /**
+     * Restores the current thread's interrupt flag if {@code failure} is an {@link InterruptedException} that is attached as
+     * suppressed (or wrapped) rather than propagated.
+     *
+     * @param failure the failure being attached or wrapped; may be {@code null}
+     */
+    private static void restoreInterruptIfInterrupted(final Throwable failure) {
+        if (failure instanceof InterruptedException) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Throws {@code failure} as it is: a runtime exception or an error, or a checked exception that a driver or callback threw
+     * without declaring it (Kotlin, a sneaky throw), rethrown undeclared rather than wrapped.
+     *
+     * @param failure the failure to throw, never {@code null}
+     */
+    private static void throwUnchecked(final Throwable failure) {
+        DataTransferUtil.<RuntimeException> throwUndeclared(failure);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> void throwUndeclared(final Throwable failure) throws E {
+        throw (E) failure;
     }
 
     /**
@@ -4639,11 +4973,15 @@ public final class DataTransferUtil {
             N.checkArgNotBlank(insertSql, cs.insertSql);
 
             final Connection conn = JdbcUtil.getConnection(targetDataSource);
+            Throwable primaryFailure = null;
 
             try {
                 return importToConnection(conn, insertSql, selectedColumnIndices);
+            } catch (final Throwable e) {
+                primaryFailure = e;
+                throw e;
             } finally {
-                JdbcUtil.releaseConnection(conn, targetDataSource);
+                releaseConnectionAfter(conn, targetDataSource, primaryFailure);
             }
         }
 
@@ -4714,7 +5052,7 @@ public final class DataTransferUtil {
             if (parameterSetter != null) {
                 return importData(dataset, filter, stmt, batchSize, batchIntervalInMillis, parameterSetter);
             } else if (N.notEmpty(columnTypeMap)) {
-                return importData(dataset, filter, stmt, batchSize, batchIntervalInMillis, columnTypeMap);
+                return importDataWithValidatedColumnTypes(dataset, filter, stmt, batchSize, batchIntervalInMillis, columnTypeMap);
             } else {
                 return importSelectedColumns(dataset, selectedColumnIndices, filter, stmt, batchSize, batchIntervalInMillis);
             }
@@ -4756,7 +5094,7 @@ public final class DataTransferUtil {
             checkImportColumnTypes(dataset, columnTypeMap);
 
             return parameterSetter == null && N.isEmpty(columnTypeMap)
-                    ? resolveImportColumnIndices(dataset, N.isEmpty(columnNames) ? dataset.columnNames() : columnNames)
+                    ? resolveImportColumnIndices(dataset, N.isEmpty(columnNames) ? N.emptyList() : columnNames)
                     : null;
         }
     }
@@ -4978,12 +5316,34 @@ public final class DataTransferUtil {
             N.checkArgNotNull(targetDataSource, cs.targetDataSource);
             N.checkArgNotBlank(insertSql, cs.insertSql);
 
+            if (file != null) {
+                final Throwables.BiConsumer<? super PreparedQuery, ? super T, SQLException> setter = resolveSetter();
+
+                return importCsvFile(file, r -> {
+                    final Connection conn = JdbcUtil.getConnection(targetDataSource);
+                    Throwable primaryFailure = null;
+
+                    try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
+                        return importFromCsv(r, stmt, setter);
+                    } catch (final Throwable e) {
+                        primaryFailure = e;
+                        throw e;
+                    } finally {
+                        releaseConnectionAfter(conn, targetDataSource, primaryFailure);
+                    }
+                });
+            }
+
             final Connection conn = JdbcUtil.getConnection(targetDataSource);
+            Throwable primaryFailure = null;
 
             try {
                 return to(conn, insertSql);
+            } catch (final Throwable e) {
+                primaryFailure = e;
+                throw e;
             } finally {
-                JdbcUtil.releaseConnection(conn, targetDataSource);
+                releaseConnectionAfter(conn, targetDataSource, primaryFailure);
             }
         }
 
@@ -5008,6 +5368,16 @@ public final class DataTransferUtil {
             validateConfiguration();
             N.checkArgNotNull(conn, cs.conn);
             N.checkArgNotBlank(insertSql, cs.insertSql);
+
+            if (file != null) {
+                final Throwables.BiConsumer<? super PreparedQuery, ? super T, SQLException> setter = resolveSetter();
+
+                return importCsvFile(file, r -> {
+                    try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
+                        return importFromCsv(r, stmt, setter);
+                    }
+                });
+            }
 
             try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
                 return to(stmt);
@@ -5042,11 +5412,7 @@ public final class DataTransferUtil {
             if (iter != null) {
                 return importData(iter, filter, stmt, batchSize, batchIntervalInMillis, setter);
             } else if (file != null) {
-                try (Reader r = newCsvFileReader(file)) {
-                    return importFromCsv(r, stmt, setter);
-                } catch (final IOException e) {
-                    throw new UncheckedIOException(e);
-                }
+                return importCsvFile(file, r -> importFromCsv(r, stmt, setter));
             } else {
                 return importFromCsv(reader, stmt, setter);
             }
@@ -5139,7 +5505,9 @@ public final class DataTransferUtil {
      *
      * @param sourceDataSource the DataSource to obtain a connection from (must not be {@code null})
      * @param selectSql the SQL query to execute (must not be {@code null}); it must not contain bind parameters (named or positional), because no
-     *        parameters are bound
+     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted
+     *        literal at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for
+     *        a bind parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
      * @return a {@link CsvExportBuilder}
      * @throws IllegalArgumentException if {@code sourceDataSource} or {@code selectSql} is {@code null}
      * @see #exportCsvFrom(Connection, String)
@@ -5158,7 +5526,9 @@ public final class DataTransferUtil {
      *
      * @param conn the Connection to run the query against (must not be {@code null}; not closed by the builder)
      * @param selectSql the SQL query to execute (must not be {@code null}); it must not contain bind parameters (named or positional), because no
-     *        parameters are bound
+     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted
+     *        literal at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for
+     *        a bind parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
      * @return a {@link CsvExportBuilder}
      * @throws IllegalArgumentException if {@code conn} or {@code selectSql} is {@code null}
      * @see #exportCsvFrom(javax.sql.DataSource, String)
@@ -5271,8 +5641,12 @@ public final class DataTransferUtil {
          *
          * @param columns the column names to export; {@code null} for all columns. The supplied collection is copied.
          * @return this builder
+         * @throws IllegalArgumentException if {@code columns} contains a {@code null} element
          */
-        public CsvExportBuilder columns(final Collection<String> columns) {
+        public CsvExportBuilder columns(final Collection<String> columns) throws IllegalArgumentException {
+            // WHY: checked here, before the terminal obtains a connection and runs the SELECT (only then did it fail).
+            checkNoNullColumnNames(columns);
+
             columnNames = N.isEmpty(columns) ? null : new ArrayList<>(columns);
 
             return this;
@@ -5285,14 +5659,16 @@ public final class DataTransferUtil {
          * @return the number of rows exported
          * @throws IllegalStateException if the builder does not have exactly one query source (a DataSource, Connection, PreparedStatement or
          *         ResultSet) configured; normally guaranteed by the factory methods
-         * @throws IllegalArgumentException if {@code output} is {@code null}, the configured SQL is empty, blank, or cannot be parsed (for example it
-         *         mixes parameter styles), or a configured column name is not present in the query result, or if database metadata reports a {@code null} or
-         *         blank product name
+         * @throws IllegalArgumentException if {@code output} is {@code null}, the configured SQL is empty, blank, contains parameter placeholders,
+         *         or cannot be parsed (for example it mixes parameter styles), or a configured column name is not present in the query
+         *         result, or if database metadata reports a {@code null} or blank product name
          * @throws UncheckedSQLException if acquiring the source connection or reading database metadata fails when using a DataSource or Connection;
          *         connection acquisition follows {@link JdbcUtil#getConnection(javax.sql.DataSource)}.
          * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
          * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer
-         *         fails
+         *         fails;
+         *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
+         *         (for example in a custom {@code Type} or row source), rethrown as this exception
          */
         public long to(final File output) throws IllegalStateException, IllegalArgumentException, UncheckedSQLException, SQLException, UncheckedIOException {
             assertSingleSource();
@@ -5308,13 +5684,15 @@ public final class DataTransferUtil {
          * @return the number of rows exported
          * @throws IllegalStateException if the builder does not have exactly one query source (a DataSource, Connection, PreparedStatement or
          *         ResultSet) configured; normally guaranteed by the factory methods
-         * @throws IllegalArgumentException if {@code output} is {@code null}, the configured SQL is empty, blank, or cannot be parsed (for example it
-         *         mixes parameter styles), or a configured column name is not present in the query result, or if database metadata reports a {@code null} or
-         *         blank product name
+         * @throws IllegalArgumentException if {@code output} is {@code null}, the configured SQL is empty, blank, contains parameter placeholders,
+         *         or cannot be parsed (for example it mixes parameter styles), or a configured column name is not present in the query
+         *         result, or if database metadata reports a {@code null} or blank product name
          * @throws UncheckedSQLException if acquiring the source connection or reading database metadata fails when using a DataSource or Connection;
          *         connection acquisition follows {@link JdbcUtil#getConnection(javax.sql.DataSource)}.
          * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
-         * @throws UncheckedIOException if writing or flushing CSV data to {@code output} fails
+         * @throws UncheckedIOException if writing or flushing CSV data to {@code output} fails;
+         *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
+         *         (for example in a custom {@code Type} or row source), rethrown as this exception
          */
         public long to(final Writer output) throws IllegalStateException, IllegalArgumentException, UncheckedSQLException, SQLException, UncheckedIOException {
             assertSingleSource();
@@ -5330,8 +5708,8 @@ public final class DataTransferUtil {
          * @param exporter writes the result set rows to the CSV target
          * @return the number of rows exported
          * @throws IllegalStateException if not exactly one query source ({@code dataSource}, {@code conn}, {@code stmt} or {@code rs}) is configured
-         * @throws IllegalArgumentException if the configured SQL is empty, blank, or cannot be parsed, or the exporter requests a missing column, or
-         *         if database metadata reports a {@code null} or blank product name
+         * @throws IllegalArgumentException if the configured SQL is empty, blank, contains parameter placeholders, or cannot be parsed, or the exporter
+         *         requests a {@code null} or missing column, or if database metadata reports a {@code null} or blank product name
          * @throws UncheckedSQLException if acquiring the source connection or reading database metadata fails when using a DataSource or Connection;
          *         connection acquisition follows {@link JdbcUtil#getConnection(javax.sql.DataSource)}.
          * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
@@ -5345,8 +5723,9 @@ public final class DataTransferUtil {
 
             if (dataSource != null || conn != null) {
                 N.checkArgNotEmpty(selectSql, cs.selectSql);
-                // Reject blank or unparsable SQL before a connection is acquired.
+                // Reject blank, unparsable, or parameterized SQL before a connection is acquired.
                 sql = ParsedSql.parse(selectSql);
+                N.checkArgument(sql.parameterCount() == 0, "'selectSql' must not contain parameter placeholders: %s", selectSql);
             }
 
             if (rs != null) {
@@ -5359,11 +5738,15 @@ public final class DataTransferUtil {
                 return exportFromConnection(conn, sql, exporter);
             } else {
                 final Connection c = JdbcUtil.getConnection(dataSource);
+                Throwable primaryFailure = null;
 
                 try {
                     return exportFromConnection(c, sql, exporter);
+                } catch (final Throwable e) {
+                    primaryFailure = e;
+                    throw e;
                 } finally {
-                    JdbcUtil.releaseConnection(c, dataSource);
+                    releaseConnectionAfter(c, dataSource, primaryFailure);
                 }
             }
         }
@@ -5718,7 +6101,7 @@ public final class DataTransferUtil {
         public long to(final javax.sql.DataSource targetDataSource, final String insertSql)
                 throws IllegalArgumentException, UncheckedSQLException, SQLException {
             return copy(sourceDataSource, selectSql, fetchSize, targetDataSource, insertSql, batchSize, batchIntervalInMillis,
-                    N.defaultIfNull(parameterSetter, supplierOfStmtSetterByRS.get()));
+                    parameterSetter != null ? parameterSetter : supplierOfStmtSetterByRS.get());
         }
     }
 
@@ -5840,7 +6223,7 @@ public final class DataTransferUtil {
          */
         public long to(final Connection targetConn, final String insertSql) throws IllegalArgumentException, SQLException, UncheckedSQLException {
             return copy(sourceConn, selectSql, fetchSize, targetConn, insertSql, batchSize, batchIntervalInMillis,
-                    N.defaultIfNull(parameterSetter, supplierOfStmtSetterByRS.get()));
+                    parameterSetter != null ? parameterSetter : supplierOfStmtSetterByRS.get());
         }
     }
 
@@ -5941,7 +6324,7 @@ public final class DataTransferUtil {
          * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
          */
         public long to(final PreparedStatement insertStmt) throws IllegalArgumentException, SQLException {
-            return copy(selectStmt, insertStmt, batchSize, batchIntervalInMillis, N.defaultIfNull(parameterSetter, supplierOfStmtSetterByRS.get()));
+            return copy(selectStmt, insertStmt, batchSize, batchIntervalInMillis, parameterSetter != null ? parameterSetter : supplierOfStmtSetterByRS.get());
         }
     }
 
@@ -6020,7 +6403,8 @@ public final class DataTransferUtil {
          * @param targetTableName the name of the target table
          * @return the number of rows copied
          * @throws IllegalArgumentException if {@code targetDataSource} is {@code null}, {@code batchSize <= 0}, or a table/selected column name is
-         *         {@code null}, blank, or malformed, or if database metadata reports a {@code null} or blank product name.
+         *         {@code null}, blank, or malformed, or if database metadata reports a {@code null} or blank product name,
+         *         or, when no columns are configured, if the source table has no columns.
          *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
          *         metadata labels whose exact case would be folded are rejected.
          * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata fails, or, when no columns are configured,
@@ -6107,10 +6491,12 @@ public final class DataTransferUtil {
          * @param targetTableName the name of the target table
          * @return the number of rows copied
          * @throws IllegalArgumentException if {@code targetConn} is {@code null}, {@code batchSize <= 0}, or a table/selected column name is
-         *         {@code null}, blank, or malformed, or if database metadata reports a {@code null} or blank product name.
+         *         {@code null}, blank, or malformed, or if database metadata reports a {@code null} or blank product name,
+         *         or, when no columns are configured, if the source table has no columns.
          *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
          *         metadata labels whose exact case would be folded are rejected.
-         * @throws UncheckedSQLException if database product or table metadata lookup fails.
+         * @throws UncheckedSQLException if reading database metadata fails, or, when no columns are configured, if reading the source table's
+         *         columns fails (for example because the source table does not exist)
          * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
          */
         public long to(final Connection targetConn, final String targetTableName) throws IllegalArgumentException, UncheckedSQLException, SQLException {

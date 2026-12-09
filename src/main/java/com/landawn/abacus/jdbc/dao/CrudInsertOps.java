@@ -177,10 +177,15 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      * }</pre>
      *
      * @param entity the entity to insert (must not be {@code null})
-     * @param propNamesToInsert the property names to include in the INSERT statement (must not be {@code null} or empty)
+     * @param propNamesToInsert the property names to include in the INSERT statement (must not be {@code null} or empty).
+     *                          Each name is resolved to a property of the DAO's entity class as leniently as a column
+     *                          label (ignoring case and underscores, or by the property's column name), and the statement is built
+     *                          and bound with that property: {@code "FIRST_NAME"} and {@code "firstname"} both name the property
+     *                          {@code firstName} and write its column.
      * @return the ID of the inserted entity (either database-generated or entity-provided)
-     * @throws IllegalArgumentException if {@code entity} is {@code null}, or if {@code propNamesToInsert} is {@code null} or empty or has a
-     *         {@code null} or blank element
+     * @throws IllegalArgumentException if {@code entity} is {@code null}, or if {@code propNamesToInsert} is {@code null} or empty, has a
+     *         {@code null} or blank element, or contains a name that is not a property of the DAO's entity class (a property declared
+     *         only by a subclass is rejected)
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled,
      *         {@code propNamesToInsert} includes an ID property and the entity's ID is not set, but {@link #generateId()} has not been overridden
      * @throws IllegalStateException if the ownership of a Spring connection holder bound to the data source cannot be determined (the
@@ -207,7 +212,7 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      * @param namedInsertSql the named parameter SQL insert statement
      * @param entity the entity whose properties will be bound to the named parameters
      * @return the ID of the inserted entity (either database-generated or entity-provided)
-     * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null} or empty, or if {@code entity} is {@code null},
+     * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null}, empty or blank, or if {@code entity} is {@code null},
      *                                  or if {@code namedInsertSql} contains positional (unnamed) parameters,
      *                                  or if {@code entity} has no property for a named parameter in {@code namedInsertSql}
      *                                  other than the reserved {@code now}, {@code sysTime} and {@code sysDate}
@@ -316,7 +321,11 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      * }</pre>
      *
      * @param entities the collection of entities to insert
-     * @param propNamesToInsert the property names to include in the INSERT statement (must not be {@code null} or empty)
+     * @param propNamesToInsert the property names to include in the INSERT statement (must not be {@code null} or empty).
+     *                          Each name is resolved to a property of the DAO's entity class as leniently as a column
+     *                          label (ignoring case and underscores, or by the property's column name), and the statement is built
+     *                          and bound with that property: {@code "FIRST_NAME"} and {@code "firstname"} both name the property
+     *                          {@code firstName} and write its column.
      * @return the IDs of the inserted entities, in the same order as the input entities (database-generated keys, which are
      *         also written back to the entities, or the IDs the entities already hold); an empty list if {@code entities} is
      *         {@code null} or empty. If the driver returns generated keys (not all {@code null}/default) whose count differs
@@ -324,8 +333,9 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *         in input order. For a composite ID, the entities' full IDs are returned after the generated keys are written back
      *         (a driver may return only the database-generated column)
      * @throws IllegalArgumentException if {@code propNamesToInsert} is {@code null} or empty or has a
-     *         {@code null} or blank element (also when {@code entities} is {@code null} or empty),
-     *         if an element of {@code entities} is {@code null}
+     *         {@code null} or blank element or a name that is not a property of the DAO's entity class (a property declared only by
+     *         a subclass is rejected; also when {@code entities} is {@code null}
+     *         or empty), or if an element of {@code entities} is {@code null}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled,
      *         {@code propNamesToInsert} includes an ID property and an entity's ID is not set, but {@link #generateId()} has not been overridden
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
@@ -355,7 +365,11 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      * }</pre>
      *
      * @param entities the collection of entities to insert
-     * @param propNamesToInsert the property names to include in the INSERT statement (must not be {@code null} or empty)
+     * @param propNamesToInsert the property names to include in the INSERT statement (must not be {@code null} or empty).
+     *                          Each name is resolved to a property of the DAO's entity class as leniently as a column
+     *                          label (ignoring case and underscores, or by the property's column name), and the statement is built
+     *                          and bound with that property: {@code "FIRST_NAME"} and {@code "firstname"} both name the property
+     *                          {@code firstName} and write its column.
      * @param batchSize the number of entities to process in each batch. The operation will split
      *                     large collections into chunks of this size for optimal performance.
      *                     With more than one element, all of them run in one transaction, even if they fit in one batch.
@@ -366,8 +380,9 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *         in input order. For a composite ID, the entities' full IDs are returned after the generated keys are written back
      *         (a driver may return only the database-generated column)
      * @throws IllegalArgumentException if {@code propNamesToInsert} is {@code null} or empty or has a
-     *         {@code null} or blank element (also when {@code entities} is {@code null} or empty), or if {@code batchSize} is not positive,
-     *         if an element of {@code entities} is {@code null}
+     *         {@code null} or blank element or a name that is not a property of the DAO's entity class (a property declared only by
+     *         a subclass is rejected; also when {@code entities} is {@code null}
+     *         or empty), if {@code batchSize} is not positive, or if an element of {@code entities} is {@code null}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled,
      *         {@code propNamesToInsert} includes an ID property and an entity's ID is not set, but {@link #generateId()} has not been overridden
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
@@ -387,6 +402,8 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      * Performs batch insert using a custom named SQL statement with the default batch size
      * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}).
      * This is useful for complex insert scenarios that require custom SQL.
+     * Inserts nothing if {@code entities} is {@code null} or empty; only {@code namedInsertSql} and, on a non-update DAO,
+     * the statement kind are still validated then (the parameters of {@code namedInsertSql} are not parsed).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -403,8 +420,8 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *         from the number of entities, a warning is logged, no key is written back and the entities' current IDs are returned,
      *         in input order. For a composite ID, the entities' full IDs are returned after the generated keys are written back
      *         (a driver may return only the database-generated column)
-     * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null} or empty,
-     *                                  or if {@code namedInsertSql} contains positional (unnamed) parameters,
+     * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null}, empty or blank,
+     *                                  or, for a non-empty {@code entities}, if {@code namedInsertSql} contains positional (unnamed) parameters,
      *                                  or if an element of {@code entities} has no property for a named parameter in
      *                                  {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
      *         if an element of {@code entities} is {@code null}
@@ -431,6 +448,8 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
     /**
      * Performs batch insert using a custom named SQL statement with specified batch size.
      * Combines custom SQL flexibility with batch processing efficiency.
+     * Inserts nothing if {@code entities} is {@code null} or empty; only {@code namedInsertSql}, {@code batchSize} and, on a
+     * non-update DAO, the statement kind are still validated then (the parameters of {@code namedInsertSql} are not parsed).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -451,8 +470,8 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *         from the number of entities, a warning is logged, no key is written back and the entities' current IDs are returned,
      *         in input order. For a composite ID, the entities' full IDs are returned after the generated keys are written back
      *         (a driver may return only the database-generated column)
-     * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null} or empty, or if {@code batchSize} is not positive,
-     *                                  or if {@code namedInsertSql} contains positional (unnamed) parameters,
+     * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null}, empty or blank, or if {@code batchSize} is not positive,
+     *                                  or, for a non-empty {@code entities}, if {@code namedInsertSql} contains positional (unnamed) parameters,
      *                                  or if an element of {@code entities} has no property for a named parameter in
      *                                  {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
      *         if an element of {@code entities} is {@code null}

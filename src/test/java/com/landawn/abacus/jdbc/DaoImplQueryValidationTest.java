@@ -29,6 +29,7 @@ import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.jdbc.annotation.Bind;
 import com.landawn.abacus.jdbc.annotation.BindList;
 import com.landawn.abacus.jdbc.annotation.CacheResult;
+import com.landawn.abacus.jdbc.annotation.FetchColumnByEntityClass;
 import com.landawn.abacus.jdbc.annotation.MappedByKey;
 import com.landawn.abacus.jdbc.annotation.MergedById;
 import com.landawn.abacus.jdbc.annotation.OutParameter;
@@ -118,6 +119,42 @@ class DaoImplQueryValidationTest extends TestBase {
                         "annotated by @MappedByKey must be: Map<K, V> with concrete (non-wildcard) type arguments, K being Long or a supertype and V being Record or a supertype"),
                 Arguments.of(ConflictingMergeKeyDao.class, IllegalArgumentException.class, "must be same"),
                 Arguments.of(MergedUnknownKeyDao.class, IllegalArgumentException.class, "No property found by merged id"),
+                // The field name of a @PrefixFieldMapping entry must name a property of the class the rows are mapped into:
+                // a nested path or a typo was dropped silently by a @MergedById/@MappedByKey method and failed only at the
+                // first call of a method mapping each row.
+                Arguments.of(PrefixNestedPathRowDao.class, IllegalArgumentException.class,
+                        "The field name of the entry: \"c=address.city\" configured by @PrefixFieldMapping on method: "
+                                + daoMethod(PrefixNestedPathRowDao.class) + " is not a property of class: " + PREFIX_OWNER
+                                + ". It must name a direct property"),
+                Arguments.of(PrefixTypoRowDao.class, IllegalArgumentException.class,
+                        "The field name of the entry: \"a=adress\" configured by @PrefixFieldMapping on method: " + daoMethod(PrefixTypoRowDao.class)
+                                + " is not a property of class: " + PREFIX_OWNER + ". It must name a direct property"),
+                // A method mapping each row applies the entries to the properties of the row class only.
+                Arguments.of(PrefixNestedLevelRowDao.class, IllegalArgumentException.class,
+                        "The field name of the entry: \"c=city\" configured by @PrefixFieldMapping on method: " + daoMethod(PrefixNestedLevelRowDao.class)
+                                + " is not a property of class: " + PREFIX_OWNER + ". It must name a direct property"),
+                Arguments.of(PrefixTypoOptionalDao.class, IllegalArgumentException.class, "The field name of the entry: \"a=adress\""),
+                Arguments.of(PrefixTypoEntityDao.class, IllegalArgumentException.class, "The field name of the entry: \"a=adress\""),
+                Arguments.of(PrefixTypoStreamDao.class, IllegalArgumentException.class, "The field name of the entry: \"a=adress\""),
+                // The second entry is the invalid one.
+                Arguments.of(PrefixSecondEntryTypoDao.class, IllegalArgumentException.class, "The field name of the entry: \"x=adress\""),
+                Arguments.of(PrefixNestedPathMergedDao.class, IllegalArgumentException.class,
+                        "The field name of the entry: \"c=address.city\" configured by @PrefixFieldMapping on method: "
+                                + daoMethod(PrefixNestedPathMergedDao.class) + " is not a property of class: " + PREFIX_OWNER
+                                + " (or of a bean nested in it). It must name a direct property"),
+                Arguments.of(PrefixTypoMergedDao.class, IllegalArgumentException.class,
+                        "The field name of the entry: \"a=adress\" configured by @PrefixFieldMapping on method: " + daoMethod(PrefixTypoMergedDao.class)
+                                + " is not a property of class: " + PREFIX_OWNER + " (or of a bean nested in it)"),
+                Arguments.of(PrefixNestedPathMappedDao.class, IllegalArgumentException.class,
+                        "The field name of the entry: \"c=address.city\" configured by @PrefixFieldMapping on method: "
+                                + daoMethod(PrefixNestedPathMappedDao.class) + " is not a property of class: " + PREFIX_OWNER + " (or of a bean nested in it)"),
+                Arguments.of(PrefixTypoMappedDao.class, IllegalArgumentException.class, "The field name of the entry: \"a=adress\""),
+                Arguments.of(PrefixTypoDatasetDao.class, IllegalArgumentException.class, "The field name of the entry: \"a=adress\""),
+                // A Dataset method maps only the leading segment of a label onto a property of the entity class: a nested-level
+                // entry was accepted and then ignored (the column read untyped).
+                Arguments.of(PrefixNestedLevelDatasetDao.class, IllegalArgumentException.class,
+                        "The field name of the entry: \"c=city\" configured by @PrefixFieldMapping on method: " + daoMethod(PrefixNestedLevelDatasetDao.class)
+                                + " is not a property of class: " + PREFIX_OWNER + ". It must name a direct property"),
                 Arguments.of(MergedWrongOperationDao.class, IllegalArgumentException.class, "QueryOperation for method annotated by @MergedById"),
                 Arguments.of(MergedWrongReturnDao.class, IllegalArgumentException.class, "annotated by @MergedById must be"),
                 Arguments.of(MergedWildcardReturnDao.class, IllegalArgumentException.class,
@@ -129,6 +166,11 @@ class DaoImplQueryValidationTest extends TestBase {
                 Arguments.of(DatasetWrongOperationDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
                 Arguments.of(OptionalWrongOperationDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
                 Arguments.of(NullableWrongOperationDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
+                // A u.Optional return with op = list/query/stream is rejected also on a @PrefixFieldMapping method, whose own
+                // check accepts these operations and the Optional<Record> shape.
+                Arguments.of(PrefixOptionalListDao.class, UnsupportedOperationException.class, "must be sub type of Collection"),
+                Arguments.of(PrefixOptionalQueryDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
+                Arguments.of(PrefixOptionalStreamDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
                 Arguments.of(ScalarQueryOperationDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
                 Arguments.of(ProcedureListAllRawNestedDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
                 Arguments.of(ProcedureListAllRawListDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
@@ -147,6 +189,284 @@ class DaoImplQueryValidationTest extends TestBase {
                 Arguments.of(MultipleSqlAbstractDao.class, UnsupportedOperationException.class,
                         "only supported by interface methods with default implementation"),
                 Arguments.of(MultipleSqlWithoutVarargsDao.class, UnsupportedOperationException.class, "the type of last parameter must be: String... sqls"));
+    }
+
+    private static final String PREFIX_OWNER = PrefixOwner.class.getName().replace('$', '.');
+
+    private static String daoMethod(final Class<?> daoType) {
+        return daoType.getName().replace('$', '.') + ".read";
+    }
+
+    // The mappings whose field names resolve are accepted: by the property's own name or another spelling the lookup
+    // accepts, at a nested level for a method merging the rows, and unchecked when the rows are not mapped into a bean class.
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("validPrefixFieldMappings")
+    void createDao_prefixFieldMappingWithResolvableFieldNames_isAccepted(final Class<? extends DaoBase> daoType) throws SQLException {
+        final DataSource dataSource = mock(DataSource.class);
+        final Connection connection = mock(Connection.class);
+        final DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        when(dataSource.getConnection()).thenReturn(connection);
+        when(connection.getMetaData()).thenReturn(metadata);
+        when(metadata.getDatabaseProductName()).thenReturn("H2");
+        when(metadata.getDatabaseProductVersion()).thenReturn("2");
+
+        assertDoesNotThrow(() -> JdbcUtil.createDao(daoType, dataSource));
+    }
+
+    private static Stream<Arguments> validPrefixFieldMappings() {
+        return Stream.of(Arguments.of(PrefixValidRowDao.class), Arguments.of(PrefixValidSpellingRowDao.class), Arguments.of(PrefixValidEntityDao.class),
+                Arguments.of(PrefixValidOptionalDao.class), Arguments.of(PrefixValidMergedDao.class), Arguments.of(PrefixNestedLevelMergedDao.class),
+                Arguments.of(PrefixNestedLevelMappedDao.class), Arguments.of(PrefixCollectionElementMergedDao.class), Arguments.of(PrefixValidDatasetDao.class),
+                Arguments.of(PrefixObjectListDao.class));
+    }
+
+    interface PrefixNestedPathRowDao extends CrudDao<PrefixOwner, Long, PrefixNestedPathRowDao> {
+        @Query("SELECT id, name, 'x' AS \"c.name\" FROM prefix_owner")
+        @PrefixFieldMapping("c=address.city")
+        List<PrefixOwner> read() throws SQLException;
+    }
+
+    interface PrefixTypoRowDao extends CrudDao<PrefixOwner, Long, PrefixTypoRowDao> {
+        @Query("SELECT id, name, 'x' AS \"a.street\" FROM prefix_owner")
+        @PrefixFieldMapping("a=adress")
+        List<PrefixOwner> read() throws SQLException;
+    }
+
+    interface PrefixNestedLevelRowDao extends CrudDao<PrefixOwner, Long, PrefixNestedLevelRowDao> {
+        @Query("SELECT id, name, 'x' AS \"address.c.name\" FROM prefix_owner")
+        @PrefixFieldMapping("c=city")
+        List<PrefixOwner> read() throws SQLException;
+    }
+
+    interface PrefixTypoOptionalDao extends CrudDao<PrefixOwner, Long, PrefixTypoOptionalDao> {
+        @Query("SELECT id, name, 'x' AS \"a.street\" FROM prefix_owner")
+        @PrefixFieldMapping("a=adress")
+        Optional<PrefixOwner> read() throws SQLException;
+    }
+
+    interface PrefixTypoEntityDao extends CrudDao<PrefixOwner, Long, PrefixTypoEntityDao> {
+        @Query("SELECT id, name, 'x' AS \"a.street\" FROM prefix_owner")
+        @PrefixFieldMapping("a=adress")
+        PrefixOwner read() throws SQLException;
+    }
+
+    interface PrefixTypoStreamDao extends CrudDao<PrefixOwner, Long, PrefixTypoStreamDao> {
+        @Query("SELECT id, name, 'x' AS \"a.street\" FROM prefix_owner")
+        @PrefixFieldMapping("a=adress")
+        com.landawn.abacus.util.stream.Stream<PrefixOwner> read();
+    }
+
+    interface PrefixSecondEntryTypoDao extends CrudDao<PrefixOwner, Long, PrefixSecondEntryTypoDao> {
+        @Query("SELECT id, name, 'x' AS \"a.street\" FROM prefix_owner")
+        @PrefixFieldMapping("a=address, x=adress")
+        List<PrefixOwner> read() throws SQLException;
+    }
+
+    interface PrefixNestedPathMergedDao extends CrudDao<PrefixOwner, Long, PrefixNestedPathMergedDao> {
+        @Query("SELECT id, name, 'x' AS \"c.name\" FROM prefix_owner")
+        @PrefixFieldMapping("c=address.city")
+        @MergedById("id")
+        List<PrefixOwner> read() throws SQLException;
+    }
+
+    interface PrefixTypoMergedDao extends CrudDao<PrefixOwner, Long, PrefixTypoMergedDao> {
+        @Query("SELECT id, name, 'x' AS \"a.street\" FROM prefix_owner")
+        @PrefixFieldMapping("a=adress")
+        @MergedById("id")
+        Optional<PrefixOwner> read() throws SQLException;
+    }
+
+    interface PrefixNestedPathMappedDao extends CrudDao<PrefixOwner, Long, PrefixNestedPathMappedDao> {
+        @Query("SELECT id, name, 'x' AS \"c.name\" FROM prefix_owner")
+        @PrefixFieldMapping("c=address.city")
+        @MappedByKey("id")
+        Map<Long, PrefixOwner> read() throws SQLException;
+    }
+
+    interface PrefixTypoMappedDao extends CrudDao<PrefixOwner, Long, PrefixTypoMappedDao> {
+        @Query("SELECT id, name, 'x' AS \"a.street\" FROM prefix_owner")
+        @PrefixFieldMapping("a=adress")
+        @MappedByKey("id")
+        Map<Long, PrefixOwner> read() throws SQLException;
+    }
+
+    interface PrefixTypoDatasetDao extends CrudDao<PrefixOwner, Long, PrefixTypoDatasetDao> {
+        @Query("SELECT id, name, 'x' AS \"a.street\" FROM prefix_owner")
+        @PrefixFieldMapping("a=adress")
+        @FetchColumnByEntityClass
+        Dataset read() throws SQLException;
+    }
+
+    interface PrefixValidRowDao extends CrudDao<PrefixOwner, Long, PrefixValidRowDao> {
+        @Query("SELECT id, name, 'x' AS \"a.street\", 'y' AS \"p.label\" FROM prefix_owner")
+        @PrefixFieldMapping("a=address, p=pets")
+        List<PrefixOwner> read() throws SQLException;
+    }
+
+    // The field name is looked up as leniently as a column label.
+    interface PrefixValidSpellingRowDao extends CrudDao<PrefixOwner, Long, PrefixValidSpellingRowDao> {
+        @Query("SELECT id, name, 'x' AS \"a.street\" FROM prefix_owner")
+        @PrefixFieldMapping("a=ADDRESS")
+        List<PrefixOwner> read() throws SQLException;
+    }
+
+    interface PrefixValidEntityDao extends CrudDao<PrefixOwner, Long, PrefixValidEntityDao> {
+        @Query("SELECT id, name, 'x' AS \"a.street\" FROM prefix_owner")
+        @PrefixFieldMapping("a=address")
+        PrefixOwner read() throws SQLException;
+    }
+
+    interface PrefixValidOptionalDao extends CrudDao<PrefixOwner, Long, PrefixValidOptionalDao> {
+        @Query("SELECT id, name, 'x' AS \"a.street\" FROM prefix_owner")
+        @PrefixFieldMapping("a=address")
+        Optional<PrefixOwner> read() throws SQLException;
+    }
+
+    interface PrefixValidMergedDao extends CrudDao<PrefixOwner, Long, PrefixValidMergedDao> {
+        @Query("SELECT id, name, 'x' AS \"a.street\" FROM prefix_owner")
+        @PrefixFieldMapping("a=address")
+        @MergedById("id")
+        List<PrefixOwner> read() throws SQLException;
+    }
+
+    // The merge applies the entries at every nesting level: "a.c.name" is merged into address.city.name.
+    interface PrefixNestedLevelMergedDao extends CrudDao<PrefixOwner, Long, PrefixNestedLevelMergedDao> {
+        @Query("SELECT id, name, 'x' AS \"a.c.name\" FROM prefix_owner")
+        @PrefixFieldMapping("a=address, c=city")
+        @MergedById("id")
+        List<PrefixOwner> read() throws SQLException;
+    }
+
+    interface PrefixNestedLevelMappedDao extends CrudDao<PrefixOwner, Long, PrefixNestedLevelMappedDao> {
+        @Query("SELECT id, name, 'x' AS \"address.c.name\" FROM prefix_owner")
+        @PrefixFieldMapping("c=city")
+        @MappedByKey("id")
+        Map<Long, PrefixOwner> read() throws SQLException;
+    }
+
+    // A property of the bean elements of a collection property.
+    interface PrefixCollectionElementMergedDao extends CrudDao<PrefixOwner, Long, PrefixCollectionElementMergedDao> {
+        @Query("SELECT id, name, 'x' AS \"pets.t.name\" FROM prefix_owner")
+        @PrefixFieldMapping("t=toy")
+        @MergedById("id")
+        List<PrefixOwner> read() throws SQLException;
+    }
+
+    interface PrefixNestedLevelDatasetDao extends CrudDao<PrefixOwner, Long, PrefixNestedLevelDatasetDao> {
+        @Query("SELECT id, name, 'x' AS \"a.c.name\" FROM prefix_owner")
+        @PrefixFieldMapping("a=address, c=city")
+        @FetchColumnByEntityClass
+        Dataset read() throws SQLException;
+    }
+
+    // A Dataset method applies an entry naming a property of the entity class (see DaoImplPrefixFieldMappingDatasetTest).
+    interface PrefixValidDatasetDao extends CrudDao<PrefixOwner, Long, PrefixValidDatasetDao> {
+        @Query("SELECT id, name, 'x' AS \"a.street\", 'y' AS \"p.label\" FROM prefix_owner")
+        @PrefixFieldMapping("a=address, p=pets")
+        @FetchColumnByEntityClass
+        Dataset read() throws SQLException;
+    }
+
+    // Not mapped into a bean class: nothing to check the field name against (every call fails building the row mapper).
+    interface PrefixObjectListDao extends CrudDao<PrefixOwner, Long, PrefixObjectListDao> {
+        @Query("SELECT id, name FROM prefix_owner")
+        @PrefixFieldMapping("u=user")
+        List<Object> read() throws SQLException;
+    }
+
+    @Table("prefix_owner")
+    public static class PrefixOwner {
+        @Id
+        private Long id;
+        private String name;
+        private PrefixAddress address;
+        private List<PrefixPet> pets;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public PrefixAddress getAddress() {
+            return address;
+        }
+
+        public void setAddress(final PrefixAddress address) {
+            this.address = address;
+        }
+
+        public List<PrefixPet> getPets() {
+            return pets;
+        }
+
+        public void setPets(final List<PrefixPet> pets) {
+            this.pets = pets;
+        }
+    }
+
+    public static class PrefixAddress {
+        private String street;
+        private PrefixCity city;
+
+        public String getStreet() {
+            return street;
+        }
+
+        public void setStreet(final String street) {
+            this.street = street;
+        }
+
+        public PrefixCity getCity() {
+            return city;
+        }
+
+        public void setCity(final PrefixCity city) {
+            this.city = city;
+        }
+    }
+
+    public static class PrefixCity {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public static class PrefixPet {
+        private String label;
+        private PrefixCity toy;
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+
+        public PrefixCity getToy() {
+            return toy;
+        }
+
+        public void setToy(final PrefixCity toy) {
+            this.toy = toy;
+        }
     }
 
     private static Stream<Arguments> invalidCacheDeclarations() {
@@ -542,6 +862,24 @@ class DaoImplQueryValidationTest extends TestBase {
     interface OptionalWrongOperationDao extends CrudDao<Record, Long, OptionalWrongOperationDao> {
         @Query(value = "SELECT id FROM validation_record", op = QueryOperation.update)
         Optional<Long> read() throws SQLException;
+    }
+
+    interface PrefixOptionalListDao extends CrudDao<Record, Long, PrefixOptionalListDao> {
+        @Query(value = "SELECT * FROM validation_record", op = QueryOperation.list)
+        @PrefixFieldMapping("n=name")
+        Optional<Record> read() throws SQLException;
+    }
+
+    interface PrefixOptionalQueryDao extends CrudDao<Record, Long, PrefixOptionalQueryDao> {
+        @Query(value = "SELECT * FROM validation_record", op = QueryOperation.query)
+        @PrefixFieldMapping("n=name")
+        Optional<Record> read() throws SQLException;
+    }
+
+    interface PrefixOptionalStreamDao extends CrudDao<Record, Long, PrefixOptionalStreamDao> {
+        @Query(value = "SELECT * FROM validation_record", op = QueryOperation.stream)
+        @PrefixFieldMapping("n=name")
+        Optional<Record> read() throws SQLException;
     }
 
     interface NullableWrongOperationDao extends CrudDao<Record, Long, NullableWrongOperationDao> {

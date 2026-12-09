@@ -1,0 +1,222 @@
+package com.landawn.abacus.jdbc;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+import com.landawn.abacus.TestBase;
+import com.landawn.abacus.util.ContinuableFuture;
+
+/**
+ * An {@link InterruptedException} thrown without being declared (Kotlin, a sneaky throw) by a close handler or a JDBC close,
+ * and then only suppressed onto another failure or logged, re-sets the thread's interrupt flag: the composed close handlers
+ * of a query, {@code AbstractQuery.close()} after a failed statement cleanup, the close of a query whose asynchronous task
+ * was cancelled before it started, and the statement close after a failed preparation. In 4.10.0 the interrupt request was
+ * lost. An {@code InterruptedException} that propagates as itself leaves the flag alone.
+ */
+class SuppressedCloseInterruptRestoreTest extends TestBase {
+
+    @SuppressWarnings("unchecked")
+    private static <X extends Throwable> void throwUndeclared(final Throwable failure) throws X {
+        throw (X) failure;
+    }
+
+    private static Runnable throwing(final Throwable failure) {
+        return () -> SuppressedCloseInterruptRestoreTest.<RuntimeException> throwUndeclared(failure);
+    }
+
+    @AfterEach
+    void clearInterruptFlag() {
+        Thread.interrupted();
+    }
+
+    // ------------------------------------------------------------------ CloseHandlers.run
+
+    @Test
+    void interruptedOlderCloseHandlerKeptAsSuppressedRestoresTheInterruptStatus() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final InterruptedException interrupted = new InterruptedException("older handler");
+        final IllegalStateException primary = new IllegalStateException("newer handler");
+        final AtomicInteger oldest = new AtomicInteger();
+        // Handlers run newest first: the newest one's failure is primary.
+        final PreparedQuery query = new PreparedQuery(stmt).onClose(oldest::incrementAndGet).onClose(throwing(interrupted)).onClose(throwing(primary));
+
+        assertSame(primary, assertThrows(IllegalStateException.class, query::close));
+        assertArrayEquals(new Throwable[] { interrupted }, primary.getSuppressed());
+        assertTrue(Thread.currentThread().isInterrupted());
+        assertEquals(1, oldest.get());
+        verify(stmt).close();
+    }
+
+    @Test
+    void interruptedCloseHandlerPropagatingAsPrimaryDoesNotInterrupt() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final InterruptedException interrupted = new InterruptedException("newer handler");
+        final IllegalStateException older = new IllegalStateException("older handler");
+        final PreparedQuery query = new PreparedQuery(stmt).onClose(throwing(older)).onClose(throwing(interrupted));
+
+        assertSame(interrupted, assertThrows(InterruptedException.class, query::close));
+        assertArrayEquals(new Throwable[] { older }, interrupted.getSuppressed());
+        assertFalse(Thread.currentThread().isInterrupted());
+    }
+
+    @Test
+    void otherSuppressedCloseHandlerFailureDoesNotInterrupt() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final Exception older = new Exception("older handler");
+        final IllegalStateException primary = new IllegalStateException("newer handler");
+        final PreparedQuery query = new PreparedQuery(stmt).onClose(throwing(older)).onClose(throwing(primary));
+
+        assertSame(primary, assertThrows(IllegalStateException.class, query::close));
+        assertArrayEquals(new Throwable[] { older }, primary.getSuppressed());
+        assertFalse(Thread.currentThread().isInterrupted());
+    }
+
+    // ------------------------------------------------------------------ close() after a failed closeStatement()
+
+    /** A query whose {@code closeStatement()} fails with {@code resetFailure} (an {@code Error} of a property reset). */
+    private static PreparedQuery queryWithFailingStatementCleanup(final PreparedStatement stmt, final Error resetFailure) throws SQLException {
+        when(stmt.getFetchSize()).thenReturn(100);
+        final PreparedQuery query = new PreparedQuery(stmt).setFetchSize(500);
+        doThrow(resetFailure).when(stmt).setFetchSize(100);
+        return query;
+    }
+
+    @Test
+    void interruptedCloseHandlerSuppressedOnStatementCleanupFailureRestoresTheInterruptStatus() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final AssertionError resetFailure = new AssertionError("reset failed");
+        final InterruptedException interrupted = new InterruptedException("close handler");
+        final PreparedQuery query = queryWithFailingStatementCleanup(stmt, resetFailure).onClose(throwing(interrupted));
+
+        assertSame(resetFailure, assertThrows(AssertionError.class, query::close));
+        assertArrayEquals(new Throwable[] { interrupted }, resetFailure.getSuppressed());
+        assertTrue(Thread.currentThread().isInterrupted());
+        verify(stmt).close();
+    }
+
+    @Test
+    void otherCloseHandlerFailureSuppressedOnStatementCleanupFailureDoesNotInterrupt() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final AssertionError resetFailure = new AssertionError("reset failed");
+        final IllegalStateException handlerFailure = new IllegalStateException("close handler");
+        final PreparedQuery query = queryWithFailingStatementCleanup(stmt, resetFailure).onClose(throwing(handlerFailure));
+
+        assertSame(resetFailure, assertThrows(AssertionError.class, query::close));
+        assertArrayEquals(new Throwable[] { handlerFailure }, resetFailure.getSuppressed());
+        assertFalse(Thread.currentThread().isInterrupted());
+    }
+
+    // Without a statement cleanup failure the handler's InterruptedException propagates as itself.
+    @Test
+    void interruptedSingleCloseHandlerPropagatesWithoutInterrupting() throws SQLException {
+        final InterruptedException interrupted = new InterruptedException("close handler");
+        final PreparedQuery query = new PreparedQuery(mock(PreparedStatement.class)).onClose(throwing(interrupted));
+
+        assertSame(interrupted, assertThrows(InterruptedException.class, query::close));
+        assertFalse(Thread.currentThread().isInterrupted());
+    }
+
+    // ------------------------------------------------------------------ AsyncQueryFutureTask.done
+
+    @Test
+    void interruptedCloseHandlerLoggedByCancelRestoresTheInterruptStatus() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final AtomicReference<Runnable> scheduled = new AtomicReference<>();
+        final AtomicInteger calls = new AtomicInteger();
+        final PreparedQuery query = new PreparedQuery(stmt).onClose(throwing(new InterruptedException("close handler")));
+
+        final ContinuableFuture<Integer> future = query.callAsync(q -> calls.incrementAndGet(), scheduled::set);
+
+        assertTrue(future.cancel(false));
+        assertTrue(Thread.currentThread().isInterrupted());
+        assertTrue(query.isClosed);
+        verify(stmt).close();
+
+        Thread.interrupted();
+        scheduled.get().run();
+        assertEquals(0, calls.get());
+    }
+
+    @Test
+    void otherCloseHandlerFailureLoggedByCancelDoesNotInterrupt() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final AtomicReference<Runnable> scheduled = new AtomicReference<>();
+        final PreparedQuery query = new PreparedQuery(stmt).onClose(throwing(new java.io.IOException("close handler")));
+
+        final ContinuableFuture<Integer> future = query.callAsync(q -> 1, scheduled::set);
+
+        assertTrue(future.cancel(false));
+        assertFalse(Thread.currentThread().isInterrupted());
+        assertTrue(query.isClosed);
+    }
+
+    // ------------------------------------------------------------------ JdbcUtil.closeAfterPreparationFailure
+
+    private static PreparedStatement statementFailing(final Connection conn, final Throwable bindingFailure, final Throwable closeFailure) throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        when(conn.prepareStatement(anyString())).thenReturn(stmt);
+        doAnswer(inv -> {
+            throw bindingFailure;
+        }).when(stmt).setInt(1, 1);
+        doAnswer(inv -> {
+            throw closeFailure;
+        }).when(stmt).close();
+        return stmt;
+    }
+
+    @Test
+    void interruptedStatementCloseSuppressedOnBindingFailureRestoresTheInterruptStatus() throws SQLException {
+        final Connection conn = mock(Connection.class);
+        final SQLException bindingFailure = new SQLException("binding failure");
+        final InterruptedException interrupted = new InterruptedException("close");
+        final PreparedStatement stmt = statementFailing(conn, bindingFailure, interrupted);
+
+        assertSame(bindingFailure, assertThrows(SQLException.class, () -> JdbcUtil.prepareStmt(conn, "SELECT ?", 1)));
+        assertArrayEquals(new Throwable[] { interrupted }, bindingFailure.getSuppressed());
+        assertTrue(Thread.currentThread().isInterrupted());
+        verify(stmt).close();
+    }
+
+    @Test
+    void otherStatementCloseFailureSuppressedOnBindingFailureDoesNotInterrupt() throws SQLException {
+        final Connection conn = mock(Connection.class);
+        final SQLException bindingFailure = new SQLException("binding failure");
+        final SQLException closeFailure = new SQLException("close");
+        statementFailing(conn, bindingFailure, closeFailure);
+
+        assertSame(bindingFailure, assertThrows(SQLException.class, () -> JdbcUtil.prepareStmt(conn, "SELECT ?", 1)));
+        assertArrayEquals(new Throwable[] { closeFailure }, bindingFailure.getSuppressed());
+        assertFalse(Thread.currentThread().isInterrupted());
+    }
+
+    // The binding's own InterruptedException propagates as itself (also when the close rethrows that instance).
+    @Test
+    void interruptedBindingFailurePropagatesWithoutInterrupting() throws SQLException {
+        final Connection conn = mock(Connection.class);
+        final InterruptedException interrupted = new InterruptedException("binding");
+        statementFailing(conn, interrupted, interrupted);
+
+        assertSame(interrupted, assertThrows(InterruptedException.class, () -> JdbcUtil.prepareStmt(conn, "SELECT ?", 1)));
+        assertEquals(0, interrupted.getSuppressed().length);
+        assertFalse(Thread.currentThread().isInterrupted());
+    }
+}

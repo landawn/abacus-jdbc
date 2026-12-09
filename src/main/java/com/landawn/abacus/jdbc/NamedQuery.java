@@ -46,6 +46,7 @@ import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.query.ParsedSql;
+import com.landawn.abacus.type.ObjectType;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.ClassUtil;
@@ -143,6 +144,20 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     static final int MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP = 5;
 
     /**
+     * The built-in type that binds an {@link InputStream} of any class with {@code setBinaryStream}; see
+     * {@link #resolveBeanPropDbType(PropInfo, Object)}.
+     */
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private static final Type<Object> INPUT_STREAM_TYPE = (Type) N.typeOf(InputStream.class);
+
+    /**
+     * The built-in type that binds a {@link Reader} of any class with {@code setCharacterStream}; see
+     * {@link #resolveBeanPropDbType(PropInfo, Object)}.
+     */
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private static final Type<Object> READER_TYPE = (Type) N.typeOf(Reader.class);
+
+    /**
      * The parsed form of the named SQL: the positional SQL actually prepared on the statement,
      * the original named SQL, and the parameter metadata derived from it.
      */
@@ -178,13 +193,35 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     private boolean firstIndexesOfRepeatedNamesResolved;
 
     /**
+     * Scratch arrays of {@link #setParameters(Map)} and {@code setParameters(EntityId)} when a parameter name repeats (each
+     * distinct name's value, and whether it is present), lazily allocated and reused by later calls (such as every row of
+     * {@code addBatchParameters} with {@code Map} rows), or {@code null} while not allocated or borrowed by a running call.
+     * {@link #setParameters(Object)} with a bean borrows only the value array.
+     */
+    private Object[] repeatedNameValues;
+
+    /**
+     * See {@link #repeatedNameValues}.
+     */
+    private boolean[] repeatedNamePresent;
+
+    /**
+     * The bean parameter plan resolved for the last bean class bound by this query (see
+     * {@link #resolveOrGetCachedBeanParameters(Class)}), reused while the same class is bound again (a batch of beans, or a
+     * reusable query), or {@code null}. It references that class, and so its class loader, only while this query is open:
+     * {@link #closeStatement()} drops it, and a bean bound after the close is not cached, so a closed query a caller keeps
+     * does not pin a bean class loaded by a child class loader. An open query pins it no longer than the statement and connection it holds.
+     */
+    private BeanParameterPlan cachedBeanParameterPlan;
+
+    /**
      * Creates a named query from an already-prepared positional statement and its parsed SQL.
      *
      * @param stmt the prepared statement to own; must not be {@code null}
      * @param namedSql the parsed named SQL; must not be {@code null} and must expose one name per placeholder
      * @throws IllegalArgumentException if {@code stmt} is {@code null} (rejected by the superclass constructor,
      *         before this query takes ownership of it), if {@code namedSql} is {@code null}, or if
-     *         {@code namedSql} does not report exactly one parameter name per placeholder; in the latter two
+     *         {@code namedSql} does not report one non-null parameter name per placeholder; in the latter two
      *         cases {@code stmt} is closed before the exception is thrown
      */
     NamedQuery(final PreparedStatement stmt, final ParsedSql namedSql) throws IllegalArgumentException {
@@ -194,13 +231,33 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
         parameterNames = namedSql.namedParameters();
         parameterCount = namedSql.parameterCount();
 
-        if (N.size(parameterNames) != parameterCount) {
+        if (parameterNames == null || parameterNames.size() != parameterCount || hasNullElement(parameterNames)) {
             // Defense-in-depth: all production callers pre-validate the parsed SQL before preparing the
-            // statement, but if this ever fires, don't leak the freshly prepared statement.
-            JdbcUtil.closeQuietly(stmt);
-
-            throw new IllegalArgumentException("Invalid named SQL: " + namedSql.originalSql());
+            // statement, but if this ever fires, close this query (suppressing any close failure) so stmt does not leak.
+            final IllegalArgumentException iae = new IllegalArgumentException("Invalid named SQL: " + namedSql.originalSql());
+            closeSuppressingFailure(iae);
+            throw iae;
         }
+    }
+
+    /**
+     * Returns the name of each placeholder of this query's SQL, in placeholder order (a repeated name occurs once per
+     * placeholder).
+     *
+     * @return the placeholder names; not {@code null}, without {@code null} elements, and of {@code parameterCount} elements
+     */
+    List<String> parameterNames() {
+        return parameterNames;
+    }
+
+    private static boolean hasNullElement(final List<String> list) {
+        for (int i = 0, size = list.size(); i < size; i++) {
+            if (list.get(i) == null) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -319,12 +376,24 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
         return () -> value;
     }
 
+    /**
+     * The resolved bean properties that supply this query's placeholders for one bean class.
+     *
+     * @param beanClass the bean class the plan was resolved for
+     * @param propInfos per placeholder, the property whose value and type are bound (see
+     *        {@link #resolveBeanParameters(Class, PropInfo[])})
+     * @param propPaths per placeholder, the nested property path to read, or {@code null} if no name resolves to one
+     */
+    private record BeanParameterPlan(Class<?> beanClass, PropInfo[] propInfos, List<PropInfo>[] propPaths) {
+    }
+
     @SuppressWarnings("unchecked")
     private <T> Map<String, Supplier<?>> setParameter(final int parameterIndex, final String parameterName, final T value, final Type<T> type,
             Map<String, Supplier<?>> repeatedValues) throws SQLException {
         if (type == null) {
             stmt.setObject(parameterIndex, value);
-        } else if (JdbcUtil.usesBuiltInStreamBinding(value, type) && isRepeatedParameter(parameterName)) {
+        } else if (JdbcUtil.usesBuiltInStreamBinding(value, type)
+                && ((repeatedValues != null && repeatedValues.containsKey(parameterName)) || isRepeatedParameter(parameterName))) {
             if (repeatedValues == null) {
                 repeatedValues = N.newHashMap();
             }
@@ -354,6 +423,117 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
         }
 
         return firstIndexesOfRepeatedNames;
+    }
+
+    /**
+     * Takes {@link #repeatedNameValues} (allocating it if needed) for one {@code setParameters(Map|EntityId)} call; returned
+     * by {@link #returnRepeatedNameScratch(Object[], boolean[])} (or, by a bean {@code setParameters(Object)} call, put back
+     * after {@code setBeanParameters} cleared it).
+     */
+    private Object[] borrowRepeatedNameValues() {
+        final Object[] values = repeatedNameValues;
+        // WHY take it out of the field: a reentrant call (a custom Map, EntityId or Type binding through this same query)
+        // allocates its own arrays instead of overwriting the slots the outer call still reads.
+        repeatedNameValues = null;
+        return values == null ? new Object[parameterCount] : values;
+    }
+
+    /**
+     * Takes {@link #repeatedNamePresent} (allocating it if needed), as {@link #borrowRepeatedNameValues()} does.
+     */
+    private boolean[] borrowRepeatedNamePresent() {
+        final boolean[] present = repeatedNamePresent;
+        repeatedNamePresent = null;
+        return present == null ? new boolean[parameterCount] : present;
+    }
+
+    /**
+     * Clears {@code values} (so this query retains no bound value) and keeps both arrays for the next call. Stale
+     * {@code present} flags need no clearing: a call writes a name's flag at its first occurrence before any later
+     * occurrence reads it.
+     */
+    private void returnRepeatedNameScratch(final Object[] values, final boolean[] present) {
+        java.util.Arrays.fill(values, null);
+        repeatedNameValues = values;
+        repeatedNamePresent = present;
+    }
+
+    /**
+     * Returns the bean parameter plan of {@code cls}: the cached one if {@code cls} is the class last bound, otherwise a newly
+     * resolved one, which replaces it in the cache unless this query is closed. A class whose names fail to resolve leaves the
+     * cache unchanged.
+     *
+     * @param cls the bean class
+     * @return the plan of {@code cls}
+     * @throws IllegalArgumentException if a placeholder name resolves to no property of {@code cls} (see
+     *         {@link #resolveBeanParameters(Class, PropInfo[])})
+     */
+    private BeanParameterPlan resolveOrGetCachedBeanParameters(final Class<?> cls) throws IllegalArgumentException {
+        final BeanParameterPlan cached = cachedBeanParameterPlan;
+
+        // WHY one cached record: rebuilding a record from separate fields on every hit allocated it once per bound bean.
+        if (cached != null && cached.beanClass() == cls) {
+            return cached;
+        }
+
+        final PropInfo[] propInfos = new PropInfo[parameterCount];
+        final List<PropInfo>[] propPaths = resolveBeanParameters(cls, propInfos);
+        final BeanParameterPlan plan = new BeanParameterPlan(cls, propInfos, propPaths);
+
+        // WHY: binding does not check for a closed query (only execution methods do), and closeStatement() already dropped
+        // the cache of a closed one; caching here would pin the bean class (and its class loader) again.
+        // WHY synchronized (only on a cache miss): close() sets isClosed under this lock before closeStatement() drops the
+        // cache, so a store racing a concurrent close() (e.g. Future.cancel of an async query) either sees isClosed or is
+        // dropped by that closeStatement(); with the check outside the lock, the plan could be stored after the drop.
+        synchronized (this) {
+            if (!isClosed) {
+                cachedBeanParameterPlan = plan;
+            }
+        }
+
+        return plan;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>It also drops the bean parameter plan cached for the last bean class bound, so a closed query does not keep that
+     * class (and its class loader) reachable.</p>
+     */
+    @Override
+    protected void closeStatement() {
+        cachedBeanParameterPlan = null;
+        super.closeStatement();
+    }
+
+    /**
+     * Returns the {@link Type} that binds {@code value} of a bean property: the property's own type, except that an
+     * {@link InputStream} or {@link Reader} held by a property whose type is the built-in {@link ObjectType} is bound by the
+     * built-in stream type ({@code setBinaryStream}) or reader type ({@code setCharacterStream}). Such a property is declared
+     * as {@code Object}, as another supertype of the stream without a type handler of its own ({@code Closeable},
+     * {@code AutoCloseable}, {@code Readable}, {@code Serializable}), or as a type variable (a generic record/bean). A
+     * property with a custom {@code @Type} handler keeps that handler.
+     *
+     * @param propInfo the bean property supplying the value
+     * @param value the property value
+     * @return the type to bind {@code value} with
+     */
+    static Type<Object> resolveBeanPropDbType(final PropInfo propInfo, final Object value) {
+        // The built-in ObjectType passes every value to setObject, which bypasses stream binding and the replay of a stream
+        // bound to a repeated name (and which some drivers reject for a stream). Only streams leave it: other values (a Map,
+        // List, ...) keep ObjectType and setObject, so a driver mapping (pgjdbc: Map -> hstore) is not replaced by the
+        // runtime type's string form.
+        // WHY the ObjectType class, not the instance registered for Object.class: a property declared as Closeable,
+        // AutoCloseable, Readable, Serializable or a type variable has an ObjectType of its own (created for that class or
+        // name), so its stream still went to setObject. ObjectType is final: a custom @Type handler is never one.
+        // WHY the two constants, not Type.of(value.getClass()): every stream class binds alike, while the lookup registered
+        // one Type per runtime stream class in the static type registry, which kept an application's stream class (and its
+        // class loader) reachable and cost a registry lookup per bound value.
+        if ((value instanceof InputStream || value instanceof Reader) && propInfo.dbType.getClass() == ObjectType.class) {
+            return value instanceof InputStream ? INPUT_STREAM_TYPE : READER_TYPE;
+        }
+
+        return propInfo.dbType;
     }
 
     /**
@@ -412,28 +592,34 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
         // A buffered replay of a repeated stream belongs to this bean only; a later batch row may supply a new stream.
         Map<String, Supplier<?>> repeatedValues = null;
 
-        for (int i = 0; i < parameterCount; i++) {
-            final PropInfo propInfo = propInfos[i];
+        try {
+            for (int i = 0; i < parameterCount; i++) {
+                final PropInfo propInfo = propInfos[i];
 
-            if (propInfo == null) {
-                continue;
-            }
-
-            final Object value;
-
-            if (firstIndexes != null && firstIndexes[i] != i) {
-                // Every occurrence of a name binds the value read for its first occurrence: a getter need not be
-                // idempotent, and it may open a stream that would never be bound or closed.
-                value = values[firstIndexes[i]];
-            } else {
-                value = JdbcUtil.getBeanParameterValue(bean, propInfo, propPaths == null ? null : propPaths[i]);
-
-                if (firstIndexes != null) {
-                    values[i] = value;
+                if (propInfo == null) {
+                    continue;
                 }
-            }
 
-            repeatedValues = setParameter(i + 1, parameterNames.get(i), value, propInfo.dbType, repeatedValues);
+                final Object value;
+
+                if (firstIndexes != null && firstIndexes[i] != i) {
+                    // Every occurrence of a name binds the value read for its first occurrence: a getter need not be
+                    // idempotent, and it may open a stream that would never be bound or closed.
+                    value = values[firstIndexes[i]];
+                } else {
+                    value = JdbcUtil.getBeanParameterValue(bean, propInfo, propPaths == null ? null : propPaths[i]);
+
+                    if (firstIndexes != null) {
+                        values[i] = value;
+                    }
+                }
+
+                repeatedValues = setParameter(i + 1, parameterNames.get(i), value, resolveBeanPropDbType(propInfo, value), repeatedValues);
+            }
+        } finally {
+            if (values != null) {
+                java.util.Arrays.fill(values, null);
+            }
         }
     }
 
@@ -643,8 +829,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setBoolean(final String parameterName, final Boolean value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
-
         if (value == null) {
             setNull(parameterName, java.sql.Types.BOOLEAN);
         } else {
@@ -733,8 +917,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setByte(final String parameterName, final Byte value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
-
         if (value == null) {
             setNull(parameterName, java.sql.Types.TINYINT);
         } else {
@@ -823,8 +1005,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setShort(final String parameterName, final Short value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
-
         if (value == null) {
             setNull(parameterName, java.sql.Types.SMALLINT);
         } else {
@@ -913,8 +1093,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setInt(final String parameterName, final Integer value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
-
         if (value == null) {
             setNull(parameterName, java.sql.Types.INTEGER);
         } else {
@@ -948,8 +1126,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     @Deprecated
     @Beta
     public NamedQuery setInt(final String parameterName, final char value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
-
         return setInt(parameterName, (int) value);
     }
 
@@ -977,12 +1153,10 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     @Deprecated
     @Beta
     public NamedQuery setInt(final String parameterName, final Character value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
-
         if (value == null) {
             setNull(parameterName, java.sql.Types.INTEGER);
         } else {
-            setInt(parameterName, value.charValue());
+            setInt(parameterName, (int) value.charValue());
         }
 
         return this;
@@ -1067,8 +1241,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setLong(final String parameterName, final Long value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
-
         if (value == null) {
             setNull(parameterName, java.sql.Types.BIGINT);
         } else {
@@ -1203,8 +1375,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setFloat(final String parameterName, final Float value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
-
         if (value == null) {
             // Per JDBC spec Appendix B.4, Java float maps to SQL REAL; SQL FLOAT has a
             // different JDBC type mapping and should not be used here.
@@ -1295,8 +1465,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setDouble(final String parameterName, final Double value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
-
         if (value == null) {
             setNull(parameterName, java.sql.Types.DOUBLE);
         } else {
@@ -1423,8 +1591,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      */
     @Beta
     public NamedQuery setBigIntegerAsString(final String parameterName, final BigInteger value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
-
         return setString(parameterName, value);
     }
 
@@ -1532,9 +1698,9 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setString(final String parameterName, final char value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
-
-        return setString(parameterName, String.valueOf(value));
+        // No name check of its own: the conversion can't fail, and setString(String, String) rejects an unknown name (closing
+        // this query) before it binds anything. N.stringOf serves the cached string of the char, as setString(int, char) does.
+        return setString(parameterName, N.stringOf(value));
     }
 
     /**
@@ -1557,9 +1723,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setString(final String parameterName, final Character value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
-
-        return setString(parameterName, value == null ? (String) null : value.toString()); //NOSONAR
+        // As in setString(String, char): the delegate checks the name, and N.stringOf serves the cached string of the char.
+        return setString(parameterName, value == null ? (String) null : N.stringOf(value.charValue())); //NOSONAR
     }
 
     /**
@@ -1582,8 +1747,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setString(final String parameterName, final BigInteger value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
-
+        // No name check of its own: setNull(String, int) and setString(String, String) reject an unknown name (closing this
+        // query) before they bind anything.
         if (value == null) {
             return setNull(parameterName, Types.VARCHAR);
         } else {
@@ -3852,7 +4017,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      */
     public NamedQuery setObject(final String parameterName, final Object value) throws IllegalArgumentException, SQLException {
         if (value instanceof InputStream || value instanceof Reader) {
-            checkParameterName(parameterName);
             return setObject(parameterName, value, Type.of(value.getClass()));
         }
 
@@ -4077,7 +4241,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @param value the object containing the parameter value, or {@code null} to set SQL {@code NULL}
      * @param sqlType the SQLType to be used
      * @return this NamedQuery instance for method chaining
-     * @throws IllegalArgumentException if the parameter name is not found in the SQL query, or {@code sqlType} is {@code null}
+     * @throws IllegalArgumentException if the parameter name is not found in the SQL query, or {@code sqlType} is {@code null}; this
+     *         query is closed before the exception is thrown
      * @throws IllegalStateException if this query is closed and a repeated non-null stream or reader needs buffering
      * @throws SQLException if a repeated stream or reader cannot be buffered, or binding the {@code value} at a position mapped to
      *         {@code parameterName} fails, for example because the statement is closed, the {@code value} cannot be converted to {@code sqlType},
@@ -4158,7 +4323,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *        for {@link java.io.InputStream}/{@link java.io.Reader}, the stream length; otherwise ignored
      * @return this NamedQuery instance for method chaining
      * @throws IllegalArgumentException if the parameter name is not found in the SQL query, {@code sqlType} is {@code null}, or the value is a
-     *         stream or reader and {@code scaleOrLength} is negative
+     *         stream or reader and {@code scaleOrLength} is negative; this query is closed before the exception is thrown
      * @throws IllegalStateException if this query is closed and a repeated non-null stream or reader needs buffering
      * @throws SQLException if a repeated stream or reader cannot be buffered, or binding the {@code value} at a position mapped to
      *         {@code parameterName} fails, for example because the statement is closed, the {@code value} cannot be converted to {@code sqlType},
@@ -4240,7 +4405,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @param value the object passed to the type handler; the handler determines how {@code null} is bound
      * @param type the Type handler to use for setting the parameter. Must not be {@code null}.
      * @return this NamedQuery instance for method chaining
-     * @throws IllegalArgumentException if the parameter name is not found in the SQL query, or {@code type} is {@code null}
+     * @throws IllegalArgumentException if the parameter name is not found in the SQL query, or {@code type} is {@code null}; this
+     *         query is closed before the exception is thrown
      * @throws IllegalStateException if this query is closed and a repeated non-null stream or reader needs buffering
      * @throws SQLException if a repeated stream or reader handled by a built-in stream type cannot be buffered, or if {@code type} throws
      *         {@code SQLException} while binding the {@code value} at a position mapped to {@code parameterName}, for example because the
@@ -4298,11 +4464,14 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     /**
      * Sets multiple parameters from a Map containing parameter names and their values.
      *
-     * <p>For each named parameter declared in the SQL, this method looks the name up in the map;
-     * if the map contains a matching key, its value is bound to that parameter using the default
+     * <p>For each distinct named parameter declared in the SQL, this method looks the name up in the map
+     * once; if the map contains a matching key, its value is bound to that parameter using the default
      * SQL type mapping (as if by {@code setObject}). Keys are matched with {@code containsKey}, so they
      * must equal the parameter names exactly; unlike bean binding, no case or underscore normalization is
-     * applied. Map entries whose keys do not correspond to
+     * applied. A name that occurs several times in the SQL is read with one {@code containsKey} and, if
+     * present, one {@code get} call, and that same value is bound at every occurrence, so a defaulting or
+     * non-idempotent map (one computing or producing a new value, such as a stream, per {@code get}) binds
+     * one consistent value. Map entries whose keys do not correspond to
      * named parameters in the SQL are ignored. Named parameters that are absent from the map are
      * left untouched — they keep any previously bound value or remain unbound — so several calls
      * can bind disjoint subsets; every parameter must be bound before the query is executed.
@@ -4320,7 +4489,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *
      * @param parameters a map containing parameter names (without the ':' prefix) as keys and their values
      * @return this NamedQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code parameters} is {@code null}
+     * @throws IllegalArgumentException if {@code parameters} is {@code null}; this query is closed before the exception is thrown
      * @throws IllegalStateException if this query is closed and a repeated non-null stream or reader needs buffering
      * @throws SQLException if buffering a repeated stream or reader, or binding one of the mapped values to the underlying
      *         {@code PreparedStatement}, fails; this query is closed before the exception is rethrown
@@ -4329,16 +4498,48 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
         checkArgNotNull(parameters, cs.parameters);
 
         try {
+            final int[] firstIndexes = firstIndexesOfRepeatedNames();
+            // Reused across calls (e.g. every Map row of addBatchParameters) instead of allocated per call.
+            final Object[] values = firstIndexes == null ? null : borrowRepeatedNameValues();
+            final boolean[] present = firstIndexes == null ? null : borrowRepeatedNamePresent();
             Map<String, Supplier<?>> repeatedValues = null;
 
-            for (int i = 0; i < parameterCount; i++) {
-                final String paramName = parameterNames.get(i);
+            try {
+                for (int i = 0; i < parameterCount; i++) {
+                    final String paramName = parameterNames.get(i);
+                    final Object value;
 
-                if (parameters.containsKey(paramName)) {
-                    // Bind each physical placeholder once. Calling the name-based overload here
-                    // rebinds every occurrence on every encounter, making repeated names O(n^2).
-                    final Object value = parameters.get(paramName);
+                    if (firstIndexes != null && firstIndexes[i] != i) {
+                        // Read each distinct key once so non-idempotent or stream-producing Map implementations
+                        // bind a single consistent value across repeated placeholders without leaking extra streams.
+                        final int firstIdx = firstIndexes[i];
+
+                        if (!present[firstIdx]) {
+                            continue;
+                        }
+
+                        value = values[firstIdx];
+                    } else {
+                        // WHY: containsKey before get, as documented: a defaulting Map (get returns a default for a missing key)
+                        // must leave an absent name untouched instead of binding the default over an earlier binding.
+                        final boolean hasKey = parameters.containsKey(paramName);
+                        value = hasKey ? parameters.get(paramName) : null;
+
+                        if (firstIndexes != null) {
+                            present[i] = hasKey;
+                            values[i] = value;
+                        }
+
+                        if (!hasKey) {
+                            continue;
+                        }
+                    }
+
                     repeatedValues = setParameter(i + 1, paramName, value, value == null ? null : Type.of(value.getClass()), repeatedValues);
+                }
+            } finally {
+                if (values != null) {
+                    returnRepeatedNameScratch(values, present);
                 }
             }
         } catch (final Throwable e) { // NOSONAR
@@ -4356,6 +4557,10 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * Sets parameters for the named query using the provided EntityId.
      * This method is used internally and is not typically called directly by users.
      *
+     * <p>As in {@link #setParameters(Map)}, each distinct named parameter is looked up once ({@code containsKey}, then
+     * {@code get} if present) and that value is bound at every occurrence of the name; a name absent from
+     * {@code entityId} is left untouched.</p>
+     *
      * @param entityId the EntityId containing parameter values; may be {@code null} only when this query has no parameters
      * @throws IllegalArgumentException if {@code entityId} is {@code null} and this query contains at least one parameter;
      *         this query is closed before the exception is thrown
@@ -4369,14 +4574,45 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
         }
 
         try {
+            final int[] firstIndexes = firstIndexesOfRepeatedNames();
+            // Reused across calls (e.g. every EntityId of addBatchParameters) instead of allocated per call.
+            final Object[] values = firstIndexes == null ? null : borrowRepeatedNameValues();
+            final boolean[] present = firstIndexes == null ? null : borrowRepeatedNamePresent();
             Map<String, Supplier<?>> repeatedValues = null;
 
-            for (int i = 0; i < parameterCount; i++) {
-                final String paramName = parameterNames.get(i);
+            try {
+                for (int i = 0; i < parameterCount; i++) {
+                    final String paramName = parameterNames.get(i);
+                    final Object value;
 
-                if (entityId.containsKey(paramName)) {
-                    final Object value = entityId.get(paramName);
+                    if (firstIndexes != null && firstIndexes[i] != i) {
+                        final int firstIdx = firstIndexes[i];
+
+                        if (!present[firstIdx]) {
+                            continue;
+                        }
+
+                        value = values[firstIdx];
+                    } else {
+                        // WHY: containsKey before get, as in setParameters(Map): an absent key leaves the parameter untouched.
+                        final boolean hasKey = entityId.containsKey(paramName);
+                        value = hasKey ? entityId.get(paramName) : null;
+
+                        if (firstIndexes != null) {
+                            present[i] = hasKey;
+                            values[i] = value;
+                        }
+
+                        if (!hasKey) {
+                            continue;
+                        }
+                    }
+
                     repeatedValues = setParameter(i + 1, paramName, value, value == null ? null : Type.of(value.getClass()), repeatedValues);
+                }
+            } finally {
+                if (values != null) {
+                    returnRepeatedNameScratch(values, present);
                 }
             }
         } catch (final Throwable e) { // NOSONAR - as in setParameters(Map)
@@ -4405,6 +4641,12 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *
      * <p>If {@code parameters} is rejected or any binding fails, this query is closed because its parameters may
      * have been only partially set.
+     *
+     * <p>A bean property is bound through the type of the property, with one exception: an {@link InputStream} or
+     * {@link Reader} held by a property without a type handler of its own (one declared as {@code Object}, as another
+     * supertype of the stream such as {@code Closeable}, or as a type variable) is bound as a stream
+     * ({@code setBinaryStream} or {@code setCharacterStream}) instead of with {@code setObject}. A property with a custom
+     * {@code @Type} keeps its handler.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4453,13 +4695,21 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
         }
 
         if (isBean) {
-            final PropInfo[] propInfos = new PropInfo[parameterCount];
-
             try {
-                final List<PropInfo>[] propPaths = resolveBeanParameters(cls, propInfos);
+                final BeanParameterPlan plan = resolveOrGetCachedBeanParameters(cls);
                 final int[] firstIndexes = firstIndexesOfRepeatedNames();
 
-                setBeanParameters(parameters, propInfos, propPaths, firstIndexes, firstIndexes == null ? null : new Object[parameterCount]);
+                // Reused across calls (e.g. a bean bound per execution) instead of allocated per call, as in setParameters(Map).
+                final Object[] values = firstIndexes == null ? null : borrowRepeatedNameValues();
+
+                try {
+                    setBeanParameters(parameters, plan.propInfos(), plan.propPaths(), firstIndexes, values);
+                } finally {
+                    if (values != null) {
+                        // Cleared by setBeanParameters. Every property is present, so no presence flags are borrowed.
+                        repeatedNameValues = values;
+                    }
+                }
             } catch (final Throwable e) { // NOSONAR - as in setParameters(Map): also a custom Type of a property
                 closeSuppressingFailure(e);
                 throw e;
@@ -4514,6 +4764,11 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * If an argument is rejected or any binding fails, this query is closed because its parameters may have
      * been only partially set.
      *
+     * <p>As in {@link #setParameters(Object)}, an {@link InputStream} or {@link Reader} held by a property without a type
+     * handler of its own (one declared as {@code Object}, as another supertype of the stream such as {@code Closeable}, or
+     * as a type variable) is bound as a stream ({@code setBinaryStream} or {@code setCharacterStream}) instead of with
+     * {@code setObject}.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // SQL: UPDATE users SET name = :name, email = :email WHERE id = :id
@@ -4555,6 +4810,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
         try {
             // Inside the try: copying a custom Collection runs its code (toArray), which may fail, and must close the query too.
+            // WHY always a copy, also of an ImmutableList: ImmutableList.wrap(list) is a live view of a mutable list, and the
+            // names must not change between the check of every name and the binding loop.
             final List<String> names = new ArrayList<>(parameterNamesToSet);
             final PropInfo[] propInfos = new PropInfo[names.size()];
             final IntList[] parameterIndexes = new IntList[names.size()];
@@ -4565,6 +4822,11 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
             for (int i = 0; i < names.size(); i++) {
                 final String parameterName = names.get(i);
+
+                if (parameterName == null) {
+                    throw new IllegalArgumentException("'parameterNamesToSet' cannot contain null elements");
+                }
+
                 propInfos[i] = entityInfo.getPropInfo(parameterName);
 
                 if (propInfos[i] == null) {
@@ -4603,7 +4865,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
                 final PropInfo propInfo = propInfos[parameter];
                 final Object propValue = JdbcUtil.getBeanParameterValue(entity, propInfo, propPaths == null ? null : propPaths[parameter]);
-                final Type<Object> dbType = propInfo.dbType;
+                final Type<Object> dbType = resolveBeanPropDbType(propInfo, propValue);
                 final IntList indexes = parameterIndexes[parameter];
 
                 if (JdbcUtil.usesBuiltInStreamBinding(propValue, dbType)) {
@@ -4666,8 +4928,11 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @param parameters the parameters object to pass to the setter
      * @param parametersSetter a tri-consumer that receives the parsed SQL, this NamedQuery instance, and the parameters object
      * @return this NamedQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code parametersSetter} is {@code null}
-     * @throws SQLException if {@code parametersSetter} throws {@code SQLException}, for example because a value it binds is rejected by the driver
+     * @throws IllegalArgumentException if {@code parametersSetter} is {@code null}, or if {@code parametersSetter} throws
+     *         {@code IllegalArgumentException} (for example when binding an unknown parameter name); this query is closed before the
+     *         exception is thrown
+     * @throws SQLException if {@code parametersSetter} throws {@code SQLException}, for example because a value it binds is
+     *         rejected by the driver; any exception thrown by {@code parametersSetter} closes this query before propagating
      */
     public <T> NamedQuery setParameters(final T parameters, final Jdbc.TriParametersSetter<? super NamedQuery, ? super T> parametersSetter)
             throws IllegalArgumentException, SQLException {
@@ -4733,7 +4998,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @param batchParameters a collection of parameter objects for batch processing
      * @return this NamedQuery instance for method chaining
      * @throws IllegalStateException if this query has already been closed
-     * @throws IllegalArgumentException if {@code batchParameters} is {@code null}; if a row is {@code null}, or
+     * @throws IllegalArgumentException if {@code batchParameters} is {@code null}, or its {@code iterator()} returns {@code null}
+     *         (this query is closed before the exception is thrown); if a row is {@code null}, or
      *         the first row is none of a bean, {@code Map}, {@code Collection}, reference array or
      *         {@code EntityId}, while the SQL does not have exactly one parameter placeholder; if the class of the first row, or, when the first
      *         row is {@code null}, of any later non-null row (each bound through {@link #setParameters(Object)}), looks like a bean but has
@@ -4758,7 +5024,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
         checkArgNotNull(batchParameters, cs.batchParameters);
 
-        final Iterator<?> iter = batchIteratorOrClose(batchParameters, true);
+        final Iterator<?> iter = batchIteratorOrClose(batchParameters);
 
         if (iter == null) {
             return this;
@@ -4802,7 +5068,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * before each row, including the first. Consequently, missing values cannot inherit bindings from
      * a previous row or an earlier {@code setXxx} call; each such row must supply every required value.
      * When the first row is a bean, bean rows are not cleared and retain pre-bound values for the reserved system
-     * date/time parameters described above. When the first row is {@code null}, every later non-null row is
+     * date/time parameters described above (unless an intervening {@code null} row replaces the single parameter
+     * binding with SQL {@code NULL}). When the first row is {@code null}, every later non-null row is
      * bound after all current parameter bindings are cleared.</p>
      *
      * <p>After adding batch parameters, call {@link #batchUpdate()} or {@link #batchInsert()} to execute the batch.
@@ -4830,7 +5097,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @param batchParameters an iterator providing parameter objects for batch processing
      * @return this NamedQuery instance for method chaining
      * @throws IllegalStateException if this query has already been closed
-     * @throws IllegalArgumentException if {@code batchParameters} is {@code null}; if a row is {@code null}, or
+     * @throws IllegalArgumentException if {@code batchParameters} is {@code null} (this query is closed before the exception is
+     *         thrown); if a row is {@code null}, or
      *         the first row is none of a bean, {@code Map}, {@code Collection}, reference array or
      *         {@code EntityId}, while the SQL does not have exactly one parameter placeholder; if the class of the first row, or, when the first
      *         row is {@code null}, of any later non-null row (each bound through {@link #setParameters(Object)}), looks like a bean but has
@@ -4882,8 +5150,9 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                 final Class<?> cls = first.getClass();
 
                 if (isBeanParameters(first)) {
-                    final PropInfo[] propInfos = new PropInfo[parameterCount];
-                    final List<PropInfo>[] propPaths = resolveBeanParameters(cls, propInfos);
+                    final BeanParameterPlan plan = resolveOrGetCachedBeanParameters(cls);
+                    final PropInfo[] propInfos = plan.propInfos();
+                    final List<PropInfo>[] propPaths = plan.propPaths();
                     final int[] firstIndexes = firstIndexesOfRepeatedNames();
                     // Reused by every row: each row overwrites a name's slot before its later occurrences read it.
                     final Object[] values = firstIndexes == null ? null : new Object[parameterCount];

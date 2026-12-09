@@ -26,6 +26,7 @@ import org.springframework.beans.factory.NoSuchBeanDefinitionException;
 import org.springframework.beans.factory.BeanNotOfRequiredTypeException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationContext;
+import org.springframework.context.ApplicationContextAware;
 import org.springframework.context.ApplicationListener;
 import org.springframework.context.event.ContextClosedEvent;
 
@@ -85,7 +86,7 @@ import com.landawn.abacus.annotation.Internal;
  * @see org.springframework.context.ApplicationContext
  */
 @Internal
-public final class SpringApplicationContext implements ApplicationListener<ContextClosedEvent>, DisposableBean {
+public final class SpringApplicationContext implements ApplicationContextAware, ApplicationListener<ContextClosedEvent>, DisposableBean {
 
     /**
      * Contexts supplied to bridge beans and not yet released, oldest first, each at most once (by identity).
@@ -93,8 +94,8 @@ public final class SpringApplicationContext implements ApplicationListener<Conte
      */
     // Held statically so that registering ANY SpringApplicationContext bean makes the context visible
     // to the framework's internally constructed instance too: Jdbc.HandlerFactory builds its own
-    // instance in a static initializer, which Spring never injects. Spring ignores @Autowired on
-    // static fields, so injection is routed through the instance setter below into this registry.
+    // instance in a static initializer, which Spring never injects. Spring injects no static fields, so
+    // the context is routed through the instance setter below (ApplicationContextAware and @Autowired) into this registry.
     // A list rather than a single slot: with a parent and a child context that both register a bridge,
     // closing the child must fall back to the still-running parent instead of clearing the holder.
     private static final List<ApplicationContext> registeredContexts = new ArrayList<>(); // NOSONAR
@@ -115,12 +116,31 @@ public final class SpringApplicationContext implements ApplicationListener<Conte
      * instances (including the one the framework constructs internally) and becomes the context used for
      * lookups, unless it is already registered, in which case this call leaves the holder unchanged.
      *
+     * <p>Spring calls this setter both as an {@link ApplicationContextAware} callback, when it initializes the bean, and
+     * as an optional {@link Autowired} injection point, where annotation-driven injection is enabled; a bean that goes through
+     * both registers its context once. Outside an {@code ApplicationContext} (a plain bean factory with annotation
+     * processing), Spring has no context to inject and skips the setter: the bean is created and registers no context, so
+     * lookups return {@code null} unless a context has been supplied to another instance.</p>
+     *
      * <p>Passing {@code null} clears the process-wide holder, removing every registered context, after which
      * bean lookups return {@code null} until another context is supplied.</p>
      *
      * @param applicationContext the Spring application context, or {@code null} to clear the holder.
      */
-    @Autowired // NOSONAR
+    // WHY ApplicationContextAware in addition to @Autowired (the only one in 4.10.0 and earlier): an @Autowired setter is
+    // called only where annotation processing is enabled; in a plain GenericApplicationContext, or an XML context without
+    // <context:annotation-config/>, the context was never supplied and every lookup returned null. ApplicationContextAware
+    // supplies it in every application context.
+    // WHY still @Autowired: Spring runs the Aware callbacks only when it initializes a bean. An instance that is merely
+    // populated (AutowireCapableBeanFactory.autowireBean, @Configurable, SpringBeanAutowiringSupport) gets the context
+    // through the annotated setter only; without the annotation it registered none. A bean created by an annotation-driven
+    // context is called twice with the same context, and the second call changes nothing (registered by identity, once).
+    // WHY required = false: inside an ApplicationContext the context is always a resolvable dependency, so the setter is still
+    // called there; but in a bean factory that is no ApplicationContext (a DefaultListableBeanFactory with an
+    // AutowiredAnnotationBeanPostProcessor), a required injection point failed the creation of the bridge bean ("No qualifying
+    // bean of type ApplicationContext"), where it can do nothing but answer lookups with null.
+    @Autowired(required = false) // NOSONAR
+    @Override
     public void setApplicationContext(final ApplicationContext applicationContext) {
         synchronized (SpringApplicationContext.class) {
             injectedContext = applicationContext;
@@ -170,7 +190,16 @@ public final class SpringApplicationContext implements ApplicationListener<Conte
         synchronized (SpringApplicationContext.class) {
             // Spring also publishes a child context's close event to its parent's listeners; removing
             // exactly the closed context keeps every other registered context, whoever receives it.
-            unregister(event.getApplicationContext());
+            final ApplicationContext closedContext = event.getApplicationContext();
+            unregister(closedContext);
+
+            // WHY: the close removed this bean's registration, so it no longer owns one. Keeping the reference let a later
+            // destroy() (Spring destroys singletons after publishing the close event) remove the same context instance again
+            // after another bridge registered it anew (a refreshable context refreshed again, or a manual registration),
+            // and kept the closed context and its beans reachable from a bridge that outlives it.
+            if (injectedContext == closedContext) {
+                injectedContext = null;
+            }
         }
     }
 
@@ -213,13 +242,15 @@ public final class SpringApplicationContext implements ApplicationListener<Conte
     /**
      * Constructs a new {@code SpringApplicationContext}.
      *
-     * <p>The Spring {@link ApplicationContext} holder is populated by Spring after construction
-     * via the {@link Autowired} setter, so calling {@link #getBean(String)} or {@link #getBean(Class)}
-     * before Spring has finished injecting any registered instance will return {@code null}.</p>
+     * <p>The Spring {@link ApplicationContext} holder is populated by Spring after construction via
+     * {@link #setApplicationContext(ApplicationContext)} ({@link ApplicationContextAware}), so calling
+     * {@link #getBean(String)} or {@link #getBean(Class)} before Spring has supplied the context to any registered
+     * instance will return {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Typically registered as a Spring @Bean so the ApplicationContext is auto-wired in.
+     * // Typically registered as a Spring @Bean; Spring then supplies the ApplicationContext through
+     * // setApplicationContext(...), since the class implements ApplicationContextAware.
      * SpringApplicationContext ctx = new SpringApplicationContext();
      *
      * // Before Spring injects the ApplicationContext, lookups return null (no exception).

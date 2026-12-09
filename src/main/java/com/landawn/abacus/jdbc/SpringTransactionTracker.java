@@ -172,6 +172,7 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
          * @param beganAt when the transaction began
          * @param unresolvedSince when its outcome was first seen unresolved
          * @param failure what left it unresolved
+         * @throws NullPointerException if {@code tables} is {@code null} or contains a {@code null} element
          */
         public UnresolvedTransaction {
             tables = List.copyOf(tables);
@@ -198,7 +199,7 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
      * @return number of unresolved transactions with cache-affecting writes
      */
     public static int unresolvedTransactionCount() {
-        return SpringTransactionOwners.unresolvedTransactions().size();
+        return SpringTransactionOwners.unresolvedTransactionCount();
     }
 
     /**

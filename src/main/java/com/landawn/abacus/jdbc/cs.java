@@ -260,6 +260,10 @@ public final class cs { // NOSONAR
      */
     public static final String minIdle = "minIdle";
     /**
+     * Parameter name for the minimum number of connections in a pool.
+     */
+    public static final String minPoolSize = "minPoolSize";
+    /**
      * Parameter name for suppliers that create multimap instances for collecting grouped values.
      */
     public static final String multimapSupplier = "multimapSupplier";
@@ -291,6 +295,10 @@ public final class cs { // NOSONAR
      * Parameter name for collections of parameter values used in SQL query execution.
      */
     public static final String parameters = "parameters";
+    /**
+     * Parameter name for lists of parameter sets used in batch SQL execution.
+     */
+    public static final String parametersList = "parametersList";
     /**
      * Parameter name for functions that set parameters on statements during data transfer.
      */
@@ -746,5 +754,29 @@ public final class cs { // NOSONAR
      * Parameter name for the destination table of a transfer.
      */
     public static final String targetTableName = "targetTableName";
+    /**
+     * Parameter name for a bean property descriptor.
+     */
+    public static final String propInfo = "propInfo";
+    /**
+     * Parameter name for the list of result-set column labels.
+     */
+    public static final String columnLabels = "columnLabels";
+    /**
+     * Parameter name for the list of result-set column labels ({@code columnLabelList} form).
+     */
+    public static final String columnLabelList = "columnLabelList";
+    /**
+     * Parameter name for a prepared query instance.
+     */
+    public static final String preparedQuery = "preparedQuery";
+    /**
+     * Parameter name for the property names to select.
+     */
+    public static final String selectPropNames = "selectPropNames";
+    /**
+     * Parameter name for the source-entity property names to select with join entities.
+     */
+    public static final String sourceSelectPropNames = "sourceSelectPropNames";
 
 }

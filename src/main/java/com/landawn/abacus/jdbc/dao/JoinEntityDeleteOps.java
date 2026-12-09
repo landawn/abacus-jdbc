@@ -44,10 +44,11 @@ import com.landawn.abacus.util.N;
  * <p><b>&#9888; Warning:</b> Outside a transaction, parallel delete operations run on the executor, each delete on a
  * connection of its own and committed on its own, and may continue after another task fails: partial database deletion is
  * therefore possible unless the application supplies stronger coordination. Inside a transaction on the DAO's data source,
- * they delete as the sequential overloads do, on the calling thread, in the transaction, stopping at the first failure.</p>
+ * they delete as the sequential overloads do, on the calling thread, in the transaction, stopping at the first failure.
+ * A join property name listed more than once in a collection is deleted once.</p>
  *
  * @param <T> the entity type managed by this DAO
- * @param <TD> the DAO implementation type (self-referencing for method chaining)
+ * @param <TD> the self-referencing {@link Dao} interface type that owns this helper
  *
  * @see JoinEntityHelper
  * @see JoinEntityReadOps
@@ -84,14 +85,13 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @throws SQLException if preparing, binding, or executing a DELETE statement fails
      * @throws ArithmeticException if the total deleted-row count overflows an {@code int}
      */
+    @SuppressWarnings("deprecation")
     default int deleteJoinEntities(final T entity, final Class<?> joinEntityClass)
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, SQLException, ArithmeticException {
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
 
-        @SuppressWarnings("deprecation")
         final Class<?> targetEntityClass = targetEntityClass();
-        @SuppressWarnings("deprecation")
         final List<String> joinEntityPropNames = DaoUtil.getJoinEntityPropNamesByType(targetDaoInterface(), targetEntityClass, targetTableName(),
                 joinEntityClass);
         N.checkArgument(N.notEmpty(joinEntityPropNames), "No joined property of type {} found in class {}", joinEntityClass, targetEntityClass);
@@ -99,6 +99,10 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         if (joinEntityPropNames.size() == 1) {
             return deleteJoinEntities(entity, joinEntityPropNames.get(0));
         } else {
+            // Before the scope begins, as the names are: a disallowed null/default join key was rejected only while the first
+            // DELETE was bound inside the scope, whose failure then marked the caller's transaction rollback-only.
+            DaoUtil.checkJoinKeys(this, joinEntityPropNames, entity);
+
             int result = 0;
             final DataSource ds = DaoUtil.getReadOps(this).dataSource();
             final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
@@ -114,15 +118,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
                 failure = e;
                 throw e;
             } finally {
-                try {
-                    tran.rollbackIfNotCommitted();
-                } catch (final RuntimeException | Error rollbackFailure) {
-                    if (failure == null) {
-                        throw rollbackFailure;
-                    }
-
-                    DaoUtil.addSuppressedIfDifferent(failure, rollbackFailure);
-                }
+                DaoUtil.rollbackIfNotCommitted(tran, failure);
             }
 
             return result;
@@ -145,11 +141,11 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @param entities the collection of entities for which to delete join entities.
      *                 If {@code null} or empty, this method returns 0 without executing a DELETE statement
      * @param joinEntityClass the class of the join entities to delete
-     * @return the total number of deleted records
+     * @return the total number of deleted records, or 0 if {@code entities} is {@code null} or empty
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null},
      *                                  or if {@code entities} is not empty and no join property of the specified type is found in the entity class,
      *                                  or a join being deleted has a disallowed null/default key,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
      *         (required when more than one entity or join property opens a transaction scope), the ownership of the Spring connection holder bound to
@@ -161,6 +157,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @throws SQLException if preparing, binding, or executing a DELETE statement fails
      * @throws ArithmeticException if the total deleted-row count overflows an {@code int}
      */
+    @SuppressWarnings("deprecation")
     default int deleteJoinEntities(final Collection<T> entities, final Class<?> joinEntityClass)
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, SQLException, ArithmeticException {
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
@@ -169,9 +166,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             return 0;
         }
 
-        @SuppressWarnings("deprecation")
         final Class<?> targetEntityClass = targetEntityClass();
-        @SuppressWarnings("deprecation")
         final List<String> joinEntityPropNames = DaoUtil.getJoinEntityPropNamesByType(targetDaoInterface(), targetEntityClass, targetTableName(),
                 joinEntityClass);
         N.checkArgument(N.notEmpty(joinEntityPropNames), "No joined property of type {} found in class {}", joinEntityClass, targetEntityClass);
@@ -179,6 +174,11 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         if (joinEntityPropNames.size() == 1) {
             return deleteJoinEntities(entities, joinEntityPropNames.get(0));
         } else {
+            // Before the scope begins, as the names are: a null element, or a disallowed null/default join key, was rejected by
+            // the first delete inside the scope, whose failure then marked the caller's transaction rollback-only.
+            DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+            DaoUtil.checkAllJoinKeys(this, joinEntityPropNames, entities);
+
             int result = 0;
             final DataSource ds = DaoUtil.getReadOps(this).dataSource();
             final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
@@ -194,15 +194,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
                 failure = e;
                 throw e;
             } finally {
-                try {
-                    tran.rollbackIfNotCommitted();
-                } catch (final RuntimeException | Error rollbackFailure) {
-                    if (failure == null) {
-                        throw rollbackFailure;
-                    }
-
-                    DaoUtil.addSuppressedIfDifferent(failure, rollbackFailure);
-                }
+                DaoUtil.rollbackIfNotCommitted(tran, failure);
             }
 
             return result;
@@ -239,9 +231,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * }</pre>
      *
      * @param entity the entity for which to delete join entities. Must not be {@code null}
-     * @param joinEntityPropName the property name of the join entities to delete. Must be a valid
-     *                           property name that exists in the entity class and is annotated
-     *                           with {@code @JoinedBy}
+     * @param joinEntityPropName the property name of the join entities to delete. Must be the exact (case- and
+     *                           underscore-sensitive) name of a property of the DAO's entity class that is
+     *                           annotated with {@code @JoinedBy}
      * @return the total number of deleted records. Returns 0 if no matching records were found
      * @throws IllegalArgumentException if {@code entity} is {@code null}, or if {@code joinEntityPropName} is {@code null} or empty,
      *                                  or does not exist or is not properly annotated with {@code @JoinedBy},
@@ -295,15 +287,15 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *
      * @param entities the collection of entities for which to delete join entities.
      *                 If {@code null} or empty, this method returns 0 without executing a DELETE statement
-     * @param joinEntityPropName the property name of the join entities to delete. Must be a valid
-     *                           property name that exists in the entity class and is annotated
-     *                           with {@code @JoinedBy}
+     * @param joinEntityPropName the property name of the join entities to delete. Must be the exact (case- and
+     *                           underscore-sensitive) name of a property of the DAO's entity class that is
+     *                           annotated with {@code @JoinedBy}
      * @return the total number of deleted records across all parent entities. Returns 0 if no
      *         matching records were found or if {@code entities} is {@code null} or empty
      * @throws IllegalArgumentException if {@code joinEntityPropName} is {@code null} or empty,
      *                                  or does not exist or is not properly annotated with {@code @JoinedBy},
      *                                  or a join being deleted has a disallowed null/default key,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
      *         (required when more than one entity opens a transaction scope), the ownership of the Spring connection holder bound to the data source
@@ -331,9 +323,10 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *
      * @param entity the entity for which to delete join entities
      * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned
-     * @return the total number of deleted records, or 0 if {@code joinEntityPropNames} is empty
+     * @return the total number of deleted records, or 0 if {@code joinEntityPropNames} is {@code null} or empty
      * @throws IllegalArgumentException if {@code entity} is {@code null},
-     *                                  or any property name in {@code joinEntityPropNames} does not exist or is not annotated with {@code @JoinedBy},
+     *                                  or any property name in {@code joinEntityPropNames} is {@code null}, empty, does not exist,
+     *                                  or is not annotated with {@code @JoinedBy},
      *                                  or a join being deleted has a disallowed null/default key
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
@@ -356,39 +349,41 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
 
         if (joinEntityPropNames.size() == 1) {
             return deleteJoinEntities(entity, N.firstOrNullIfEmpty(joinEntityPropNames));
-        } else {
-            // Every name is checked before the scope begins: an invalid one failed once the deletes of the names before it had run
-            // in the scope, whose failure then marked the caller's transaction rollback-only.
-            JoinEntityReadOps.checkJoinEntityPropNames(this, joinEntityPropNames);
+        }
 
-            int result = 0;
-            final DataSource ds = DaoUtil.getReadOps(this).dataSource();
-            final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
-            Throwable failure = null;
+        // Every name is checked before the scope begins: an invalid one failed once the deletes of the names before it had run
+        // in the scope, whose failure then marked the caller's transaction rollback-only.
+        JoinEntityReadOps.checkJoinEntityPropNames(this, joinEntityPropNames);
 
-            try {
-                for (final String joinEntityPropName : joinEntityPropNames) {
-                    result = Math.addExact(result, deleteJoinEntities(entity, joinEntityPropName));
-                }
+        final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
 
-                tran.commit();
-            } catch (final Throwable e) { //NOSONAR
-                failure = e;
-                throw e;
-            } finally {
-                try {
-                    tran.rollbackIfNotCommitted();
-                } catch (final RuntimeException | Error rollbackFailure) {
-                    if (failure == null) {
-                        throw rollbackFailure;
-                    }
+        if (distinctPropNames.size() == 1) {
+            return deleteJoinEntities(entity, N.firstOrNullIfEmpty(distinctPropNames));
+        }
 
-                    DaoUtil.addSuppressedIfDifferent(failure, rollbackFailure);
-                }
+        // Before the scope begins, as the names are: a disallowed null/default join key was rejected only while the first DELETE
+        // was bound inside the scope, whose failure then marked the caller's transaction rollback-only.
+        DaoUtil.checkJoinKeys(this, distinctPropNames, entity);
+
+        int result = 0;
+        final DataSource ds = DaoUtil.getReadOps(this).dataSource();
+        final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
+        Throwable failure = null;
+
+        try {
+            for (final String joinEntityPropName : distinctPropNames) {
+                result = Math.addExact(result, deleteJoinEntities(entity, joinEntityPropName));
             }
 
-            return result;
+            tran.commit();
+        } catch (final Throwable e) { //NOSONAR
+            failure = e;
+            throw e;
+        } finally {
+            DaoUtil.rollbackIfNotCommitted(tran, failure);
         }
+
+        return result;
     }
 
     /**
@@ -407,9 +402,10 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @param entity the entity for which to delete join entities
      * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned
      * @param inParallel if {@code true}, join entities will be deleted in parallel
-     * @return the total number of deleted records, or 0 if {@code joinEntityPropNames} is empty
+     * @return the total number of deleted records, or 0 if {@code joinEntityPropNames} is {@code null} or empty
      * @throws IllegalArgumentException if {@code entity} is {@code null},
-     *                                  or any property name in {@code joinEntityPropNames} does not exist or is not annotated with {@code @JoinedBy},
+     *                                  or any property name in {@code joinEntityPropNames} is {@code null}, empty, does not exist,
+     *                                  or is not annotated with {@code @JoinedBy},
      *                                  or a join being deleted has a disallowed null/default key
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
@@ -417,7 +413,13 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         source cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction owning it
      *         can be identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
      * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
+     *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
+     *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
+     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
+     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
+     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
+     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
      * @throws UncheckedSQLException if {@code inParallel} is {@code false}, or the call runs inside a transaction (where the deletes run
      *         as with {@code inParallel} {@code false}), and acquiring a required database connection, or starting or completing an
      *         internally required transaction, fails; untranslated Spring acquisition failures propagate as
@@ -463,9 +465,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned
      * @param executor the executor to use for parallel deletion; not used inside a transaction on the DAO's data source, where the
      *        joins are deleted on the calling thread, in the transaction
-     * @return the total number of deleted records, or 0 if {@code joinEntityPropNames} is empty
+     * @return the total number of deleted records, or 0 if {@code joinEntityPropNames} is {@code null} or empty
      * @throws IllegalArgumentException if {@code entity} or {@code executor} is {@code null}, or if any property name in
-     *                                  {@code joinEntityPropNames} does not exist or is not annotated with {@code @JoinedBy},
+     *                                  {@code joinEntityPropNames} is {@code null}, empty, does not exist, or is not annotated with {@code @JoinedBy},
      *                                  or a join being deleted has a disallowed null/default key
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
@@ -474,8 +476,14 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         can be identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)}); inside a transaction on the
      *         DAO's data source the deletes run as {@link #deleteJoinEntities(Object, Collection)} does, and outside a transaction each delete task
      *         executes a single DELETE statement and starts no transaction
-     * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish
+     * @throws RejectedExecutionException if {@code executor} rejects a join task
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
+     *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
+     *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
+     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
+     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
+     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
+     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
      * @throws UncheckedSQLException if, inside a transaction, beginning or completing the scope the deletes of several properties
      *         run in fails (see {@link #deleteJoinEntities(Object, Collection)})
      * @throws SQLException if acquiring a database connection, or preparing, binding, or executing a DELETE statement, fails in a
@@ -510,7 +518,14 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         // it had run (and committed their deletes).
         JoinEntityReadOps.checkJoinEntityPropNames(this, joinEntityPropNames);
 
-        final List<ContinuableFuture<Integer>> futures = JoinEntityReadOps.submitJoinTasks(joinEntityPropNames,
+        final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
+
+        // WHY on the calling thread, before any task is submitted (the sequential overload checks them before its scope begins):
+        // a disallowed null/default key of one join property was rejected only in that property's task, after the tasks of the
+        // other properties had deleted (and committed) their rows.
+        DaoUtil.checkJoinKeys(this, distinctPropNames, entity);
+
+        final List<ContinuableFuture<Integer>> futures = JoinEntityReadOps.submitJoinTasks(distinctPropNames,
                 joinEntityPropName -> ContinuableFuture.call(() -> deleteJoinEntities(entity, joinEntityPropName), executor));
 
         return DaoUtil.completeSum(futures);
@@ -530,10 +545,11 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @param entities the collection of entities for which to delete join entities. If {@code null} or empty, 0 is returned once
      *                 {@code joinEntityPropNames} is checked
      * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned
-     * @return the total number of deleted records, or 0 if {@code entities} or {@code joinEntityPropNames} is empty
-     * @throws IllegalArgumentException if any property name in {@code joinEntityPropNames} does not exist or is not annotated with {@code @JoinedBy},
+     * @return the total number of deleted records, or 0 if {@code entities} or {@code joinEntityPropNames} is {@code null} or empty
+     * @throws IllegalArgumentException if any property name in {@code joinEntityPropNames} is {@code null}, empty, does not exist,
+     *                                  or is not annotated with {@code @JoinedBy},
      *                                  or a join being deleted has a disallowed null/default key,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
      *         (required when more than one entity or join property opens a transaction scope), the ownership of the Spring connection holder bound to
@@ -560,39 +576,42 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
 
         if (joinEntityPropNames.size() == 1) {
             return deleteJoinEntities(entities, N.firstOrNullIfEmpty(joinEntityPropNames));
-        } else {
-            // Every name is checked before the scope begins: an invalid one failed once the deletes of the names before it had run
-            // in the scope, whose failure then marked the caller's transaction rollback-only.
-            JoinEntityReadOps.checkJoinEntityPropNames(this, joinEntityPropNames);
+        }
 
-            int result = 0;
-            final DataSource ds = DaoUtil.getReadOps(this).dataSource();
-            final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
-            Throwable failure = null;
+        // Every name is checked before the scope begins: an invalid one failed once the deletes of the names before it had run
+        // in the scope, whose failure then marked the caller's transaction rollback-only.
+        JoinEntityReadOps.checkJoinEntityPropNames(this, joinEntityPropNames);
 
-            try {
-                for (final String joinEntityPropName : joinEntityPropNames) {
-                    result = Math.addExact(result, deleteJoinEntities(entities, joinEntityPropName));
-                }
+        final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
 
-                tran.commit();
-            } catch (final Throwable e) { //NOSONAR
-                failure = e;
-                throw e;
-            } finally {
-                try {
-                    tran.rollbackIfNotCommitted();
-                } catch (final RuntimeException | Error rollbackFailure) {
-                    if (failure == null) {
-                        throw rollbackFailure;
-                    }
+        if (distinctPropNames.size() == 1) {
+            return deleteJoinEntities(entities, N.firstOrNullIfEmpty(distinctPropNames));
+        }
 
-                    DaoUtil.addSuppressedIfDifferent(failure, rollbackFailure);
-                }
+        // Before the scope begins, as the names are: a null element, or a disallowed null/default join key, was rejected by the
+        // first delete inside the scope, whose failure then marked the caller's transaction rollback-only.
+        DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+        DaoUtil.checkAllJoinKeys(this, distinctPropNames, entities);
+
+        int result = 0;
+        final DataSource ds = DaoUtil.getReadOps(this).dataSource();
+        final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
+        Throwable failure = null;
+
+        try {
+            for (final String joinEntityPropName : distinctPropNames) {
+                result = Math.addExact(result, deleteJoinEntities(entities, joinEntityPropName));
             }
 
-            return result;
+            tran.commit();
+        } catch (final Throwable e) { //NOSONAR
+            failure = e;
+            throw e;
+        } finally {
+            DaoUtil.rollbackIfNotCommitted(tran, failure);
         }
+
+        return result;
     }
 
     /**
@@ -611,17 +630,24 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *                 {@code joinEntityPropNames} is checked
      * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned
      * @param inParallel if {@code true}, join entities will be deleted in parallel
-     * @return the total number of deleted records, or 0 if {@code entities} or {@code joinEntityPropNames} is empty
-     * @throws IllegalArgumentException if any property name in {@code joinEntityPropNames} does not exist or is not annotated with {@code @JoinedBy},
+     * @return the total number of deleted records, or 0 if {@code entities} or {@code joinEntityPropNames} is {@code null} or empty
+     * @throws IllegalArgumentException if any property name in {@code joinEntityPropNames} is {@code null}, empty, does not exist,
+     *                                  or is not annotated with {@code @JoinedBy},
      *                                  or a join being deleted has a disallowed null/default key,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
      *         (required when more than one entity or join property opens a transaction scope), the ownership of the Spring connection holder bound to
      *         the data source cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction
      *         owning it can be identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
      * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
+     *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
+     *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
+     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
+     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
+     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
+     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
      * @throws UncheckedSQLException if {@code inParallel} is {@code false}, or the call runs inside a transaction (where the deletes run
      *         as with {@code inParallel} {@code false}), and acquiring a required database connection, or starting or completing an
      *         internally required transaction, fails; untranslated Spring acquisition failures propagate as
@@ -669,18 +695,24 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned
      * @param executor the executor to use for parallel deletion; not used inside a transaction on the DAO's data source, where the
      *        joins are deleted on the calling thread, in the transaction
-     * @return the total number of deleted records, or 0 if {@code entities} or {@code joinEntityPropNames} is empty
+     * @return the total number of deleted records, or 0 if {@code entities} or {@code joinEntityPropNames} is {@code null} or empty
      * @throws IllegalArgumentException if {@code executor} is {@code null}, or if any property name in
-     *                                  {@code joinEntityPropNames} does not exist or is not annotated with {@code @JoinedBy},
+     *                                  {@code joinEntityPropNames} is {@code null}, empty, does not exist, or is not annotated with {@code @JoinedBy},
      *                                  or a join being deleted has a disallowed null/default key,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
      *         (required when more than one entity or join property opens a transaction scope), the ownership of the Spring connection holder bound to
      *         the data source cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction
      *         owning it can be identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish
+     * @throws RejectedExecutionException if {@code executor} rejects a join task
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
+     *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
+     *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
+     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
+     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
+     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
+     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
      * @throws UncheckedSQLException if, inside a transaction, beginning or completing the scope the deletes of several properties
      *         run in fails (see {@link #deleteJoinEntities(Collection, Collection)})
      * @throws SQLException if acquiring a database connection, starting or completing an internally required transaction, or preparing,
@@ -722,7 +754,20 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         // it had run (and committed their deletes).
         JoinEntityReadOps.checkJoinEntityPropNames(this, joinEntityPropNames);
 
-        final List<ContinuableFuture<Integer>> futures = JoinEntityReadOps.submitJoinTasks(joinEntityPropNames,
+        // WHY on the calling thread, before any task is submitted (the sequential overload rejects a null element before any
+        // statement runs): each task rejected it on its own, so one task per join property was submitted only to fail, the
+        // exception carried the rejections of the other tasks as suppressed duplicates, and an executor refusing a task
+        // replaced the documented IllegalArgumentException with its RejectedExecutionException.
+        DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+
+        final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
+
+        // WHY on the calling thread, before any task is submitted (the sequential overload checks them before its scope begins):
+        // a disallowed null/default key of one join property was rejected only in that property's task, after the tasks of the
+        // other properties had deleted (and committed) their rows.
+        DaoUtil.checkAllJoinKeys(this, distinctPropNames, entities);
+
+        final List<ContinuableFuture<Integer>> futures = JoinEntityReadOps.submitJoinTasks(distinctPropNames,
                 joinEntityPropName -> ContinuableFuture.call(() -> deleteJoinEntities(entities, joinEntityPropName), executor));
 
         return DaoUtil.completeSum(futures);
@@ -787,7 +832,13 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         source cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction owning it
      *         can be identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
      * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
+     *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
+     *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
+     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
+     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
+     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
+     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
      * @throws UncheckedSQLException if {@code inParallel} is {@code false}, or the call runs inside a transaction (where the deletes run
      *         as with {@code inParallel} {@code false}), and acquiring a required database connection, or starting or completing an
      *         internally required transaction, fails; untranslated Spring acquisition failures propagate as
@@ -842,8 +893,14 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         can be identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)}); inside a transaction on the
      *         DAO's data source the deletes run as {@link #deleteJoinEntities(Object, Collection)} does, and outside a transaction each delete task
      *         executes a single DELETE statement and starts no transaction
-     * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish
+     * @throws RejectedExecutionException if {@code executor} rejects a join task
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
+     *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
+     *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
+     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
+     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
+     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
+     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
      * @throws UncheckedSQLException if, inside a transaction, beginning or completing the scope the deletes of several properties
      *         run in fails (see {@link #deleteJoinEntities(Object, Collection)})
      * @throws SQLException if acquiring a database connection, or preparing, binding, or executing a DELETE statement, fails in a
@@ -880,9 +937,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *
      * @param entities the collection of entities for which to delete all join entities.
      *                 If {@code null} or empty, this method returns 0 without executing a DELETE statement
-     * @return the total number of deleted records
+     * @return the total number of deleted records, or 0 if {@code entities} is {@code null} or empty
      * @throws IllegalArgumentException if a join being deleted has a disallowed null/default key,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
      *         (required when more than one entity or join property opens a transaction scope), the ownership of the Spring connection holder bound to
@@ -901,6 +958,12 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             return 0;
         }
 
+        // Rejected here, before any statement runs (as the Executor overload does before any task): the overload called below
+        // checks it again for several join properties, leaves it to the delete of a single one (which has a message of its
+        // own), and returns without any check for an entity class without a @JoinedBy property (only a DAO double has one:
+        // JdbcUtil.createDao rejects a join-helper DAO whose entity has no join property).
+        DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+
         return deleteJoinEntities(entities, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet());
     }
 
@@ -918,16 +981,22 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *
      * @param entities the collection of entities for which to delete all join entities. If {@code null} or empty, 0 is returned
      * @param inParallel if {@code true}, join entities will be deleted in parallel
-     * @return the total number of deleted records, or 0 if {@code entities} is empty
+     * @return the total number of deleted records, or 0 if {@code entities} is {@code null} or empty
      * @throws IllegalArgumentException if a join being deleted has a disallowed null/default key,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
      *         (required when more than one entity or join property opens a transaction scope), the ownership of the Spring connection holder bound to
      *         the data source cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction
      *         owning it can be identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
      * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
+     *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
+     *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
+     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
+     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
+     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
+     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
      * @throws UncheckedSQLException if {@code inParallel} is {@code false}, or the call runs inside a transaction (where the deletes run
      *         as with {@code inParallel} {@code false}), and acquiring a required database connection, or starting or completing an
      *         internally required transaction, fails; untranslated Spring acquisition failures propagate as
@@ -972,17 +1041,23 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @param entities the collection of entities for which to delete all join entities. If {@code null} or empty, 0 is returned
      * @param executor the executor to use for parallel deletion; not used inside a transaction on the DAO's data source, where the
      *        joins are deleted on the calling thread, in the transaction
-     * @return the total number of deleted records, or 0 if {@code entities} is empty
+     * @return the total number of deleted records, or 0 if {@code entities} is {@code null} or empty
      * @throws IllegalArgumentException if {@code executor} is {@code null},
      *                                  or a join being deleted has a disallowed null/default key,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
      *         (required when more than one entity or join property opens a transaction scope), the ownership of the Spring connection holder bound to
      *         the data source cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction
      *         owning it can be identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish
+     * @throws RejectedExecutionException if {@code executor} rejects a join task
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
+     *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
+     *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
+     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
+     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
+     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
+     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
      * @throws UncheckedSQLException if, inside a transaction, beginning or completing the scope the deletes of several properties
      *         run in fails (see {@link #deleteJoinEntities(Collection, Collection)})
      * @throws SQLException if acquiring a database connection, starting or completing an internally required transaction, or preparing,
@@ -1002,6 +1077,11 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         if (N.isEmpty(entities)) {
             return 0;
         }
+
+        // Rejected here, on the calling thread, before any task is submitted. The overload called below checks it again after the
+        // names, but not for an entity class without a @JoinedBy property (only a DAO double has one: JdbcUtil.createDao rejects
+        // a join-helper DAO whose entity has no join property).
+        DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
 
         return deleteJoinEntities(entities, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet(), executor);
     }

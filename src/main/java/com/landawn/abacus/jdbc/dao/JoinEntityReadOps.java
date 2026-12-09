@@ -18,11 +18,14 @@ package com.landawn.abacus.jdbc.dao;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Function;
 import java.util.List;
+import java.util.Set;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.DuplicateResultException;
@@ -59,10 +62,11 @@ import com.landawn.abacus.util.u.Optional;
  * {@code null} or empty name or one that names no property of the DAO's entity class. Parallel loaders may partially
  * populate entities before a task fails. Inside a transaction on the DAO's data source, their tasks run on the calling
  * thread, in the transaction (on other threads they would run outside it, each on a connection of its own, and miss its
- * uncommitted writes); outside one, on the executor.</p>
+ * uncommitted writes); outside one, on the executor. A join entity class or a join property name listed more than once in
+ * a collection is processed once.</p>
  *
  * @param <T> the entity type managed by this DAO
- * @param <TD> the DAO implementation type (self-referencing for method chaining)
+ * @param <TD> the self-referencing DAO interface type, bounded by {@link DaoBase}, that owns this helper
  *
  * @see JoinEntityHelper
  * @see JoinEntityDeleteOps
@@ -81,11 +85,15 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default properties of the main entity are selected; when non-empty,
+     *                       required source join-key properties are included automatically
      * @param joinEntityClass the class of the join entities to load
      * @param cond the condition to match
      * @return an Optional containing the entity with join entities loaded, or empty if not found
      * @throws IllegalArgumentException if {@code joinEntityClass} or {@code cond} is {@code null},
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or metadata needed to augment an explicit source selection is invalid (also when no entity matches),
      *                                  or a matching entity is found and no join property of the specified type exists in the entity class,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
@@ -97,6 +105,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
         N.checkArgNotNull(cond, cs.cond);
+        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
         final Optional<T> result = DaoUtil.getReadOps(this).findFirst(DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClass), cond);
 
@@ -117,12 +127,16 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default properties of the main entity are selected; when non-empty,
+     *                       required source join-key properties are included automatically
      * @param joinEntityClasses the collection of join entity classes to load.
      *                          If {@code null} or empty, no join entities are loaded and the matched entity is returned as-is
      * @param cond the condition to match
      * @return an Optional containing the entity with join entities loaded, or empty if not found
      * @throws IllegalArgumentException if {@code joinEntityClasses} contains a {@code null} element, or {@code cond} is {@code null},
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or metadata needed to augment an explicit source selection is invalid (also when no entity matches),
      *                                  or a matching entity is found and no join property exists for one of the specified types in the entity class,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
@@ -134,11 +148,14 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkElementNotNull(joinEntityClasses, cs.joinEntityClasses);
         N.checkArgNotNull(cond, cs.cond);
+        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
-        final Optional<T> result = DaoUtil.getReadOps(this).findFirst(DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClasses), cond);
+        final Collection<Class<?>> distinctClasses = distinctJoinEntityClasses(joinEntityClasses);
+        final Optional<T> result = DaoUtil.getReadOps(this).findFirst(DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, distinctClasses), cond);
 
-        if (result.isPresent() && N.notEmpty(joinEntityClasses)) {
-            for (final Class<?> joinEntityClass : joinEntityClasses) {
+        if (result.isPresent() && N.notEmpty(distinctClasses)) {
+            for (final Class<?> joinEntityClass : distinctClasses) {
                 loadJoinEntities(result.get(), joinEntityClass);
             }
         }
@@ -156,12 +173,16 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default properties of the main entity are selected; when non-empty,
+     *                       required source join-key properties are included automatically when {@code includeAllJoinEntities} is {@code true}
      * @param includeAllJoinEntities if {@code true}, all join entities will be loaded;
      *                                  if {@code false}, no join entities are loaded
      * @param cond the condition to match
      * @return an Optional containing the entity with join entities loaded, or empty if not found
      * @throws IllegalArgumentException if {@code cond} is {@code null},
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or {@code includeAllJoinEntities} is {@code true} and metadata needed to augment an explicit source selection is invalid (also when no entity matches),
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
@@ -171,6 +192,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     default Optional<T> findFirst(final Collection<String> sourceSelectPropNames, final boolean includeAllJoinEntities, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkArgNotNull(cond, cs.cond);
+        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
         final Optional<T> result = DaoUtil.getReadOps(this)
                 .findFirst(includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceSelectPropNames) : sourceSelectPropNames, cond);
@@ -193,11 +216,15 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default properties of the main entity are selected; when non-empty,
+     *                       required source join-key properties are included automatically
      * @param joinEntityClass the class of the join entities to load
      * @param cond the condition to match
      * @return an {@code Optional} containing the only matching entity with join entities loaded, or empty if no match
      * @throws IllegalArgumentException if {@code joinEntityClass} or {@code cond} is {@code null},
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or metadata needed to augment an explicit source selection is invalid (also when no entity matches),
      *                                  or a matching entity is found and no join property of the specified type exists in the entity class,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
@@ -210,6 +237,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
         N.checkArgNotNull(cond, cs.cond);
+        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
         final Optional<T> result = DaoUtil.getReadOps(this).findOnlyOne(DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClass), cond);
 
@@ -231,12 +260,16 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default properties of the main entity are selected; when non-empty,
+     *                       required source join-key properties are included automatically
      * @param joinEntityClasses the collection of join entity classes to load.
      *                          If {@code null} or empty, no join entities are loaded and the matched entity is returned as-is
      * @param cond the condition to match
      * @return an {@code Optional} containing the only matching entity with join entities loaded, or empty if no match
      * @throws IllegalArgumentException if {@code joinEntityClasses} contains a {@code null} element, or {@code cond} is {@code null},
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or metadata needed to augment an explicit source selection is invalid (also when no entity matches),
      *                                  or a matching entity is found and no join property exists for one of the specified types in the entity class,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
@@ -249,12 +282,14 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkElementNotNull(joinEntityClasses, cs.joinEntityClasses);
         N.checkArgNotNull(cond, cs.cond);
+        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
-        final Optional<T> result = DaoUtil.getReadOps(this)
-                .findOnlyOne(DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClasses), cond);
+        final Collection<Class<?>> distinctClasses = distinctJoinEntityClasses(joinEntityClasses);
+        final Optional<T> result = DaoUtil.getReadOps(this).findOnlyOne(DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, distinctClasses), cond);
 
-        if (result.isPresent() && N.notEmpty(joinEntityClasses)) {
-            for (final Class<?> joinEntityClass : joinEntityClasses) {
+        if (result.isPresent() && N.notEmpty(distinctClasses)) {
+            for (final Class<?> joinEntityClass : distinctClasses) {
                 loadJoinEntities(result.get(), joinEntityClass);
             }
         }
@@ -273,12 +308,16 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default properties of the main entity are selected; when non-empty,
+     *                       required source join-key properties are included automatically when {@code includeAllJoinEntities} is {@code true}
      * @param includeAllJoinEntities if {@code true}, all join entities will be loaded;
      *                                  if {@code false}, no join entities are loaded
      * @param cond the condition to match
      * @return an {@code Optional} containing the only matching entity with join entities loaded, or empty if no match
      * @throws IllegalArgumentException if {@code cond} is {@code null},
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or {@code includeAllJoinEntities} is {@code true} and metadata needed to augment an explicit source selection is invalid (also when no entity matches),
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
@@ -289,6 +328,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     default Optional<T> findOnlyOne(final Collection<String> sourceSelectPropNames, final boolean includeAllJoinEntities, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(cond, cs.cond);
+        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
         final Optional<T> result = DaoUtil.getReadOps(this)
                 .findOnlyOne(includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceSelectPropNames) : sourceSelectPropNames, cond);
@@ -312,11 +353,15 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default properties of the main entity are selected; when non-empty,
+     *                       required source join-key properties are included automatically
      * @param joinEntityClass the class of the join entities to load
      * @param cond the condition to match
      * @return a list of entities matching the condition with the specified join entities loaded
      * @throws IllegalArgumentException if {@code joinEntityClass} or {@code cond} is {@code null},
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or metadata needed to augment an explicit source selection is invalid (also when no entity matches),
      *                                  or a matching entity is found and no join property of the specified type exists in the entity class,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
@@ -329,6 +374,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
         N.checkArgNotNull(cond, cs.cond);
+        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
         final List<T> result = DaoUtil.getReadOps(this).list(DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClass), cond);
 
@@ -355,12 +402,16 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default properties of the main entity are selected; when non-empty,
+     *                       required source join-key properties are included automatically
      * @param joinEntityClasses the collection of join entity classes to load.
      *                          If {@code null} or empty, no join entities are loaded and the matched entities are returned as-is
      * @param cond the condition to match
      * @return a list of entities matching the condition with the specified join entities loaded
      * @throws IllegalArgumentException if {@code joinEntityClasses} contains a {@code null} element, or {@code cond} is {@code null},
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or metadata needed to augment an explicit source selection is invalid (also when no entity matches),
      *                                  or a matching entity is found and no join property exists for one of the specified types in the entity class,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
@@ -373,17 +424,20 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkElementNotNull(joinEntityClasses, cs.joinEntityClasses);
         N.checkArgNotNull(cond, cs.cond);
+        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
-        final List<T> result = DaoUtil.getReadOps(this).list(DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClasses), cond);
+        final Collection<Class<?>> distinctClasses = distinctJoinEntityClasses(joinEntityClasses);
+        final List<T> result = DaoUtil.getReadOps(this).list(DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, distinctClasses), cond);
 
-        if (N.notEmpty(result) && N.notEmpty(joinEntityClasses)) {
+        if (N.notEmpty(result) && N.notEmpty(distinctClasses)) {
             if (result.size() <= JdbcUtil.DEFAULT_BATCH_SIZE) {
-                for (final Class<?> joinEntityClass : joinEntityClasses) {
+                for (final Class<?> joinEntityClass : distinctClasses) {
                     loadJoinEntities(result, joinEntityClass);
                 }
             } else {
                 N.runByBatch(result, JdbcUtil.DEFAULT_BATCH_SIZE, batchEntities -> {
-                    for (final Class<?> joinEntityClass : joinEntityClasses) {
+                    for (final Class<?> joinEntityClass : distinctClasses) {
                         loadJoinEntities(batchEntities, joinEntityClass);
                     }
                 });
@@ -405,12 +459,16 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default properties of the main entity are selected; when non-empty,
+     *                       required source join-key properties are included automatically when {@code includeAllJoinEntities} is {@code true}
      * @param includeAllJoinEntities if {@code true}, all join entities will be loaded;
      *                                  if {@code false}, no join entities are loaded
      * @param cond the condition to match
      * @return a list of entities matching the condition with join entities loaded as specified
      * @throws IllegalArgumentException if {@code cond} is {@code null},
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or {@code includeAllJoinEntities} is {@code true} and metadata needed to augment an explicit source selection is invalid (also when no entity matches),
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
@@ -421,6 +479,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     default List<T> list(final Collection<String> sourceSelectPropNames, final boolean includeAllJoinEntities, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkArgNotNull(cond, cs.cond);
+        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
         final List<T> result = DaoUtil.getReadOps(this)
                 .list(includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceSelectPropNames) : sourceSelectPropNames, cond);
@@ -470,11 +530,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default properties of the main entity are selected; when non-empty,
+     *                       required source join-key properties are included automatically
      * @param joinEntityClass the class of the join entities to load
      * @param cond the condition to match
      * @return a {@code Stream} of entities matching the condition with join entities loaded
      * @throws IllegalArgumentException if {@code joinEntityClass} or {@code cond} is {@code null},
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
      *                                  or metadata needed to augment an explicit source selection is invalid
      */
     @Beta
@@ -482,6 +544,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException {
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
         N.checkArgNotNull(cond, cs.cond);
+        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
         return DaoUtil.getReadOps(this)
                 .stream(DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClass), cond) //
@@ -503,6 +567,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * join entities during stream consumption is wrapped as an {@link UncheckedSQLException}; if no join property is
      * found for one of the specified types, an {@link IllegalArgumentException} is thrown during stream consumption.
      * If {@code joinEntityClasses} is {@code null} or empty, the underlying entity stream is returned unmodified.
+     * The join entity classes are copied when this method is called; later changes to {@code joinEntityClasses} do not
+     * affect the returned stream.
      * This is a beta API and may change in a future release.
      *
      * <p>When join entities are requested, the parent query keeps its connection open while each
@@ -531,12 +597,14 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default properties of the main entity are selected; when non-empty,
+     *                       required source join-key properties are included automatically
      * @param joinEntityClasses the collection of join entity classes to load.
      *                          If {@code null} or empty, no join entities are loaded
      * @param cond the condition to match
      * @return a {@code Stream} of entities matching the condition with join entities loaded
      * @throws IllegalArgumentException if {@code joinEntityClasses} contains a {@code null} element, or {@code cond} is {@code null},
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
      *                                  or metadata needed to augment an explicit source selection is invalid
      */
     @Beta
@@ -544,17 +612,24 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException {
         N.checkElementNotNull(joinEntityClasses, cs.joinEntityClasses);
         N.checkArgNotNull(cond, cs.cond);
+        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
         if (N.isEmpty(joinEntityClasses)) {
             return DaoUtil.getReadOps(this).stream(sourceSelectPropNames, cond);
         }
 
+        // Always a private copy (distinctJoinEntityClasses returns the caller's own Set or single-element collection): the
+        // lambda below runs when the stream is consumed, so a collection the caller changes or clears after this method
+        // returned must not change which join entities are loaded.
+        final Collection<Class<?>> distinctClasses = new LinkedHashSet<>(joinEntityClasses);
+
         return DaoUtil.getReadOps(this)
-                .stream(DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClasses), cond)
+                .stream(DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, distinctClasses), cond)
                 .split(JdbcUtil.DEFAULT_BATCH_SIZE) //
                 .onEach(batchEntities -> {
                     try {
-                        for (final Class<?> joinEntityClass : joinEntityClasses) {
+                        for (final Class<?> joinEntityClass : distinctClasses) {
                             loadJoinEntities(batchEntities, joinEntityClass);
                         }
                     } catch (final SQLException e) {
@@ -599,18 +674,22 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default properties of the main entity are selected; when non-empty,
+     *                       required source join-key properties are included automatically when {@code includeAllJoinEntities} is {@code true}
      * @param includeAllJoinEntities if {@code true}, all join entities will be loaded;
      *                                  if {@code false}, no join entities are loaded
      * @param cond the condition to match
      * @return a {@code Stream} of entities matching the condition with join entities loaded as specified
      * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or metadata needed to augment an explicit source selection is invalid
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or {@code includeAllJoinEntities} is {@code true} and metadata needed to augment an explicit source selection is invalid
      */
     @Beta
     default Stream<T> stream(final Collection<String> sourceSelectPropNames, final boolean includeAllJoinEntities, final Condition cond)
             throws IllegalArgumentException {
         N.checkArgNotNull(cond, cs.cond);
+        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
         if (includeAllJoinEntities) {
             return DaoUtil.getReadOps(this)
@@ -670,23 +749,27 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param entity the entity for which to load join entities
      * @param joinEntityClass the class of the join entities to load
      * @param joinSelectPropNames the properties (columns) to be selected from the join entities.
-     *                       If {@code null}, all properties of the join entities are selected
+     *                       If {@code null} or empty, all default properties of the join entities are selected; when non-empty,
+     *                       required join-key properties are included automatically
      * @throws IllegalArgumentException if {@code entity} or {@code joinEntityClass} is {@code null}, or if no join property of the
      *                                  specified type is found in the entity class,
+     *                                  or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
+     *                                  also when no join entities are to be loaded),
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
      * @throws SQLException if selecting or reading the requested joined rows fails
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      */
+    @SuppressWarnings("deprecation")
     default void loadJoinEntities(final T entity, final Class<?> joinEntityClass, final Collection<String> joinSelectPropNames)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
+        // Up front, as the other arguments (see DaoUtil.checkJoinSelectPropNames).
+        DaoUtil.checkJoinSelectPropNames(joinSelectPropNames);
 
-        @SuppressWarnings("deprecation")
         final Class<?> targetEntityClass = targetEntityClass();
-        @SuppressWarnings("deprecation")
         final List<String> joinEntityPropNames = DaoUtil.getJoinEntityPropNamesByType(targetDaoInterface(), targetEntityClass, targetTableName(),
                 joinEntityClass);
         N.checkArgument(N.notEmpty(joinEntityPropNames), "No joined property of type {} found in class {}", joinEntityClass, targetEntityClass);
@@ -713,7 +796,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null},
      *                                  or if {@code entities} is not empty and no join property of the specified type is found in the entity class,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
      * @throws SQLException if selecting or reading the requested joined rows fails
@@ -728,7 +811,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * Loads join entities of the specified type for a collection of entities with specific property selection.
      * If multiple properties in the entity class are joined to the specified type, all of them will be loaded.
      * The loaded join entities are populated in place on each entity in the collection.
-     * If {@code entities} is {@code null} or empty, this method returns immediately without performing any query.
+     * If {@code entities} is {@code null} or empty, this method returns without performing any query, once
+     * {@code joinEntityClass} and {@code joinSelectPropNames} are checked.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -738,30 +822,35 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param entities the collection of entities for which to load join entities.
-     *                 If {@code null} or empty, this method returns immediately
+     *                 If {@code null} or empty, this method returns after checking {@code joinEntityClass} and {@code joinSelectPropNames}
      * @param joinEntityClass the class of the join entities to load
      * @param joinSelectPropNames the properties (columns) to be selected from the join entities.
-     *                       If {@code null}, all properties of the join entities are selected
+     *                       If {@code null} or empty, all default properties of the join entities are selected; when non-empty,
+     *                       required join-key properties are included automatically
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null},
      *                                  or if {@code entities} is not empty and no join property of the specified type is found in the entity class,
+     *                                  or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
+     *                                  also when no join entities are to be loaded),
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
      * @throws SQLException if selecting or reading the requested joined rows fails
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      */
+    @SuppressWarnings("deprecation")
     default void loadJoinEntities(final Collection<T> entities, final Class<?> joinEntityClass, final Collection<String> joinSelectPropNames)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
+        // Before the empty return: a null/blank select name was rejected only when a join query was built, so it passed
+        // unnoticed with no entities (see DaoUtil.checkJoinSelectPropNames).
+        DaoUtil.checkJoinSelectPropNames(joinSelectPropNames);
 
         if (N.isEmpty(entities)) {
             return;
         }
 
-        @SuppressWarnings("deprecation")
         final Class<?> targetEntityClass = targetEntityClass();
-        @SuppressWarnings("deprecation")
         final List<String> joinEntityPropNames = DaoUtil.getJoinEntityPropNamesByType(targetDaoInterface(), targetEntityClass, targetTableName(),
                 joinEntityClass);
         N.checkArgument(N.notEmpty(joinEntityPropNames), "No joined property of type {} found in class {}", joinEntityClass, targetEntityClass);
@@ -822,15 +911,18 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param entity the entity for which to load join entities. Must not be {@code null}
-     * @param joinEntityPropName the property name of the join entities to load. Must be a valid
-     *                           property name that exists in the entity class and is annotated
-     *                           with {@code @JoinedBy}
+     * @param joinEntityPropName the property name of the join entities to load. Must be the exact (case- and
+     *                           underscore-sensitive) name of a property of the DAO's entity class that is
+     *                           annotated with {@code @JoinedBy}
      * @param joinSelectPropNames the properties (columns) to be selected from the join entities.
-     *                       If {@code null}, all properties of the join entities are selected.
+     *                       If {@code null} or empty, all default properties of the join entities are selected; when non-empty,
+     *                       required join-key properties are included automatically.
      *                       This parameter is useful for performance optimization when only
      *                       specific fields are needed
      * @throws IllegalArgumentException if {@code entity} is {@code null}, if {@code joinEntityPropName} is {@code null} or empty, or if the
      *                                  {@code joinEntityPropName} does not exist or is not properly annotated with {@code @JoinedBy},
+     *                                  or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
+     *                                  also when no join entities are to be loaded),
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
@@ -851,12 +943,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * // All users now have their payment methods loaded
      * }</pre>
      *
-     * @param entities the collection of entities for which to load join entities. If {@code null} or empty, no join entities are loaded
+     * @param entities the collection of entities for which to load join entities. If {@code null} or empty, this method returns
+     *                 after checking {@code joinEntityPropName}
      * @param joinEntityPropName the property name of the join entities to load
      * @throws IllegalArgumentException if {@code joinEntityPropName} is {@code null} or empty, or if the {@code joinEntityPropName} does not exist or is not
      *                                  properly annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
      * @throws SQLException if selecting or reading the requested joined rows fails
@@ -897,18 +990,21 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param entities the collection of entities for which to load join entities.
-     *                 If {@code null} or empty, no join entities are loaded
-     * @param joinEntityPropName the property name of the join entities to load. Must be a valid
-     *                           property name that exists in the entity class and is annotated
-     *                           with {@code @JoinedBy}
+     *                 If {@code null} or empty, this method returns after checking {@code joinEntityPropName} and {@code joinSelectPropNames}
+     * @param joinEntityPropName the property name of the join entities to load. Must be the exact (case- and
+     *                           underscore-sensitive) name of a property of the DAO's entity class that is
+     *                           annotated with {@code @JoinedBy}
      * @param joinSelectPropNames the properties (columns) to be selected from the join entities.
-     *                       If {@code null}, all properties of the join entities are selected.
+     *                       If {@code null} or empty, all default properties of the join entities are selected; when non-empty,
+     *                       required join-key properties are included automatically.
      *                       Specifying only needed properties can significantly improve query
      *                       performance and reduce memory usage
      * @throws IllegalArgumentException if {@code joinEntityPropName} is {@code null} or empty, or if the {@code joinEntityPropName} does not exist or is not
      *                                  properly annotated with {@code @JoinedBy},
+     *                                  or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
+     *                                  also when no join entities are to be loaded),
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
      * @throws SQLException if selecting or reading the requested joined rows fails
@@ -931,8 +1027,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param entity the entity for which to load join entities
      * @param joinEntityPropNames the property names of the join entities to load.
      *                            If {@code null} or empty, this method returns immediately
-     * @throws IllegalArgumentException if {@code entity} is {@code null}, or if any of the {@code joinEntityPropNames} does not exist or is not properly
-     *                                  annotated with {@code @JoinedBy},
+     * @throws IllegalArgumentException if {@code entity} is {@code null}, or if any of the {@code joinEntityPropNames} is {@code null}, empty,
+     *                                  does not exist, or is not properly annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
@@ -950,7 +1046,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         // Every name is checked first: an invalid one failed once the joins of the names before it had been loaded.
         JoinEntityReadOps.checkJoinEntityPropNames(this, joinEntityPropNames);
 
-        for (final String joinEntityPropName : joinEntityPropNames) {
+        for (final String joinEntityPropName : distinctJoinEntityPropNames(joinEntityPropNames)) {
             loadJoinEntities(entity, joinEntityPropName);
         }
     }
@@ -970,8 +1066,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param entity the entity for which to load join entities
      * @param joinEntityPropNames the property names of the join entities to load. If {@code null} or empty, this method returns immediately
      * @param inParallel if {@code true}, join entities will be loaded in parallel
-     * @throws IllegalArgumentException if {@code entity} is {@code null}, or if any of the {@code joinEntityPropNames} does not exist or is not properly
-     *                                  annotated with {@code @JoinedBy},
+     * @throws IllegalArgumentException if {@code entity} is {@code null}, or if any of the {@code joinEntityPropNames} is {@code null}, empty,
+     *                                  does not exist, or is not properly annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
      * @throws UncheckedSQLException if {@code inParallel} is {@code false} and acquiring a required database connection fails outside Spring
@@ -982,7 +1078,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @SuppressWarnings("deprecation")
     @Beta
@@ -1015,15 +1117,21 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param joinEntityPropNames the property names of the join entities to load. If {@code null} or empty, this method returns immediately
      * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source, where the joins
      *        are loaded on the calling thread, in the transaction
-     * @throws IllegalArgumentException if {@code entity} or {@code executor} is {@code null}, or if any of the {@code joinEntityPropNames} does not exist or is
-     *                                  not properly annotated with {@code @JoinedBy},
+     * @throws IllegalArgumentException if {@code entity} or {@code executor} is {@code null}, or if any of the {@code joinEntityPropNames}
+     *                                  is {@code null}, empty, does not exist, or is not properly annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
-     * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
+     * @throws RejectedExecutionException if {@code executor} rejects a join task
      * @throws SQLException if acquiring a database connection, or selecting or reading the requested joined rows, fails in a join task
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @Beta
     default void loadJoinEntities(final T entity, final Collection<String> joinEntityPropNames, final Executor executor)
@@ -1039,11 +1147,18 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         // it had run (and filled in their joins).
         JoinEntityReadOps.checkJoinEntityPropNames(this, joinEntityPropNames);
 
+        final Collection<String> distinctPropNames = distinctJoinEntityPropNames(joinEntityPropNames);
+
+        // WHY on the calling thread, before any task is submitted (each task reads the same keys while binding them): a
+        // disallowed null/default key was rejected in the task of each property that uses it, the exception carrying the
+        // rejections of the other tasks as suppressed duplicates, and an executor refusing a task replaced it.
+        DaoUtil.checkJoinKeys(this, distinctPropNames, entity);
+
         final Executor taskExecutor = JoinEntityReadOps.joinTaskExecutor(this, executor);
-        final List<ContinuableFuture<Void>> futures = submitJoinTasks(joinEntityPropNames,
+        final List<ContinuableFuture<Void>> futures = submitJoinTasks(distinctPropNames,
                 joinEntityPropName -> ContinuableFuture.run(() -> loadJoinEntities(entity, joinEntityPropName), taskExecutor));
 
-        DaoUtil.complete(futures);
+        DaoUtil.complete(futures, taskExecutor == DaoUtil.CALLING_THREAD);
     }
 
     /**
@@ -1060,9 +1175,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *                 If {@code null} or empty, this method returns after checking {@code joinEntityPropNames}
      * @param joinEntityPropNames the property names of the join entities to load.
      *                            If {@code null} or empty, this method returns immediately
-     * @throws IllegalArgumentException if any of the {@code joinEntityPropNames} does not exist or is not properly annotated with {@code @JoinedBy},
+     * @throws IllegalArgumentException if any of the {@code joinEntityPropNames} is {@code null}, empty, does not exist, or is not properly annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
      * @throws SQLException if selecting or reading the requested joined rows fails
@@ -1082,7 +1197,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             return;
         }
 
-        for (final String joinEntityPropName : joinEntityPropNames) {
+        for (final String joinEntityPropName : distinctJoinEntityPropNames(joinEntityPropNames)) {
             loadJoinEntities(entities, joinEntityPropName);
         }
     }
@@ -1103,9 +1218,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *                 If {@code null} or empty, this method returns after checking {@code joinEntityPropNames}
      * @param joinEntityPropNames the property names of the join entities to load. If {@code null} or empty, this method returns immediately
      * @param inParallel if {@code true}, join entities will be loaded in parallel
-     * @throws IllegalArgumentException if any of the {@code joinEntityPropNames} does not exist or is not properly annotated with {@code @JoinedBy},
+     * @throws IllegalArgumentException if any of the {@code joinEntityPropNames} is {@code null}, empty, does not exist, or is not properly annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
      * @throws UncheckedSQLException if {@code inParallel} is {@code false} and acquiring a required database connection fails outside Spring
      *         or through an unchecked DAO that translates SQL causes; untranslated Spring acquisition failures propagate as
@@ -1115,7 +1230,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @SuppressWarnings("deprecation")
     @Beta
@@ -1151,15 +1272,21 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source, where the joins
      *        are loaded on the calling thread, in the transaction
      * @throws IllegalArgumentException if {@code executor} is {@code null}, or if any of the
-     *                                  {@code joinEntityPropNames} does not exist or is not properly annotated with {@code @JoinedBy},
+     *                                  {@code joinEntityPropNames} is {@code null}, empty, does not exist, or is not properly annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
-     * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
+     * @throws RejectedExecutionException if {@code executor} rejects a join task
      * @throws SQLException if acquiring a database connection, or selecting or reading the requested joined rows, fails in a join task
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @Beta
     default void loadJoinEntities(final Collection<T> entities, final Collection<String> joinEntityPropNames, final Executor executor)
@@ -1178,11 +1305,24 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             return;
         }
 
+        // WHY on the calling thread, before any task is submitted (the sequential overload rejects a null element before any
+        // statement runs): each task rejected it on its own, so one task per join property was submitted only to fail, the
+        // exception carried the rejections of the other tasks as suppressed duplicates, and an executor refusing a task
+        // replaced the documented IllegalArgumentException with its RejectedExecutionException.
+        DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+
+        final Collection<String> distinctPropNames = distinctJoinEntityPropNames(joinEntityPropNames);
+
+        // WHY on the calling thread, before any task is submitted (each task reads the same keys while binding them): a
+        // disallowed null/default key was rejected in the task of each property that uses it, the exception carrying the
+        // rejections of the other tasks as suppressed duplicates, and an executor refusing a task replaced it.
+        DaoUtil.checkAllJoinKeys(this, distinctPropNames, entities);
+
         final Executor taskExecutor = JoinEntityReadOps.joinTaskExecutor(this, executor);
-        final List<ContinuableFuture<Void>> futures = submitJoinTasks(joinEntityPropNames,
+        final List<ContinuableFuture<Void>> futures = submitJoinTasks(distinctPropNames,
                 joinEntityPropName -> ContinuableFuture.run(() -> loadJoinEntities(entities, joinEntityPropName), taskExecutor));
 
-        DaoUtil.complete(futures);
+        DaoUtil.complete(futures, taskExecutor == DaoUtil.CALLING_THREAD);
     }
 
     /**
@@ -1236,7 +1376,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @SuppressWarnings("deprecation")
     @Beta
@@ -1270,12 +1416,18 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *        are loaded on the calling thread, in the transaction
      * @throws IllegalArgumentException if {@code entity} or {@code executor} is {@code null},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
-     * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
+     * @throws RejectedExecutionException if {@code executor} rejects a join task
      * @throws SQLException if acquiring a database connection, or selecting or reading the requested joined rows, fails in a join task
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @SuppressWarnings("deprecation")
     @Beta
@@ -1302,7 +1454,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param entities the collection of entities for which to load all join entities.
      *                 If {@code null} or empty, this method returns immediately
      * @throws IllegalArgumentException if a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
      * @throws SQLException if selecting or reading the requested joined rows fails
@@ -1314,6 +1466,11 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         if (N.isEmpty(entities)) {
             return;
         }
+
+        // Rejected here, before any statement runs (as the Executor overload does before any task): the per-property loads below
+        // reject a null element with a message of their own, and nothing would for an entity class without a @JoinedBy property
+        // (only a DAO double has one: JdbcUtil.createDao rejects a join-helper DAO whose entity has no join property).
+        DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
 
         loadJoinEntities(entities, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet());
     }
@@ -1334,7 +1491,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *                 If {@code null} or empty, this method returns immediately
      * @param inParallel if {@code true}, join entities will be loaded in parallel
      * @throws IllegalArgumentException if a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
      * @throws UncheckedSQLException if {@code inParallel} is {@code false} and acquiring a required database connection fails outside Spring
      *         or through an unchecked DAO that translates SQL causes; untranslated Spring acquisition failures propagate as
@@ -1344,7 +1501,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @SuppressWarnings("deprecation")
     @Beta
@@ -1379,13 +1542,19 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *        are loaded on the calling thread, in the transaction
      * @throws IllegalArgumentException if {@code executor} is {@code null},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
-     * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
+     * @throws RejectedExecutionException if {@code executor} rejects a join task
      * @throws SQLException if acquiring a database connection, or selecting or reading the requested joined rows, fails in a join task
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @SuppressWarnings("deprecation")
     @Beta
@@ -1396,6 +1565,11 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         if (N.isEmpty(entities)) {
             return;
         }
+
+        // Rejected here, on the calling thread, before any task is submitted. The overload called below checks it again after the
+        // names, but not for an entity class without a @JoinedBy property (only a DAO double has one: JdbcUtil.createDao rejects
+        // a join-helper DAO whose entity has no join property).
+        DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
 
         loadJoinEntities(entities, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet(), executor);
     }
@@ -1442,23 +1616,27 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param entity the entity for which to load join entities
      * @param joinEntityClass the class of the join entities to load
      * @param joinSelectPropNames the properties (columns) to be selected from the join entities.
-     *                       If {@code null}, all properties of the join entities are selected
+     *                       If {@code null} or empty, all default properties of the join entities are selected; when non-empty,
+     *                       required join-key properties are included automatically
      * @throws IllegalArgumentException if {@code entity} or {@code joinEntityClass} is {@code null}, or if no join property of the
      *                                  specified type is found in the entity class,
+     *                                  or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
+     *                                  also when no join entities are to be loaded),
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
      * @throws SQLException if selecting or reading the requested joined rows fails
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      */
+    @SuppressWarnings("deprecation")
     default void loadJoinEntitiesIfAbsent(final T entity, final Class<?> joinEntityClass, final Collection<String> joinSelectPropNames)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
+        // Up front, as the other arguments (see DaoUtil.checkJoinSelectPropNames).
+        DaoUtil.checkJoinSelectPropNames(joinSelectPropNames);
 
-        @SuppressWarnings("deprecation")
         final Class<?> targetEntityClass = targetEntityClass();
-        @SuppressWarnings("deprecation")
         final List<String> joinEntityPropNames = DaoUtil.getJoinEntityPropNamesByType(targetDaoInterface(), targetEntityClass, targetTableName(),
                 joinEntityClass);
         N.checkArgument(N.notEmpty(joinEntityPropNames), "No joined property of type {} found in class {}", joinEntityClass, targetEntityClass);
@@ -1486,7 +1664,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null},
      *                                  or if {@code entities} is not empty and no join property of the specified type is found in the entity class,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
      * @throws SQLException if selecting or reading the requested joined rows fails
@@ -1511,30 +1689,35 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param entities the collection of entities for which to load join entities.
-     *                 If {@code null} or empty, this method returns immediately
+     *                 If {@code null} or empty, this method returns after checking {@code joinEntityClass} and {@code joinSelectPropNames}
      * @param joinEntityClass the class of the join entities to load
      * @param joinSelectPropNames the properties (columns) to be selected from the join entities.
-     *                       If {@code null}, all properties of the join entities are selected
+     *                       If {@code null} or empty, all default properties of the join entities are selected; when non-empty,
+     *                       required join-key properties are included automatically
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null},
      *                                  or if {@code entities} is not empty and no join property of the specified type is found in the entity class,
+     *                                  or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
+     *                                  also when no join entities are to be loaded),
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
      * @throws SQLException if selecting or reading the requested joined rows fails
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      */
+    @SuppressWarnings("deprecation")
     default void loadJoinEntitiesIfAbsent(final Collection<T> entities, final Class<?> joinEntityClass, final Collection<String> joinSelectPropNames)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
+        // Before the empty return: a null/blank select name was rejected only when a join query was built, so it passed
+        // unnoticed with no entities (see DaoUtil.checkJoinSelectPropNames).
+        DaoUtil.checkJoinSelectPropNames(joinSelectPropNames);
 
         if (N.isEmpty(entities)) {
             return;
         }
 
-        @SuppressWarnings("deprecation")
         final Class<?> targetEntityClass = targetEntityClass();
-        @SuppressWarnings("deprecation")
         final List<String> joinEntityPropNames = DaoUtil.getJoinEntityPropNamesByType(targetDaoInterface(), targetEntityClass, targetTableName(),
                 joinEntityClass);
         N.checkArgument(N.notEmpty(joinEntityPropNames), "No joined property of type {} found in class {}", joinEntityClass, targetEntityClass);
@@ -1558,7 +1741,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param entity the entity for which to load join entities
      * @param joinEntityPropName the property name of the join entities to load
      * @throws IllegalArgumentException if {@code entity} is {@code null}, or if {@code joinEntityPropName} is {@code null} or empty,
-     *                                  or does not exist in the entity class, or names a property that is currently {@code null}
+     *                                  or is not the exact name of a property of the DAO's entity class
+     *                                  (names are case- and underscore-sensitive, so a variant such as {@code "ORDERS"} for {@code "orders"} is rejected,
+     *                                  as is a property declared only by a subclass of the DAO's entity class),
+     *                                  or names a property that is currently {@code null}
      *                                  and is not annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
@@ -1585,10 +1771,16 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param entity the entity for which to load join entities
      * @param joinEntityPropName the property name of the join entities to load
      * @param joinSelectPropNames the properties (columns) to be selected from the join entities.
-     *                       If {@code null}, all properties of the join entities are selected
+     *                       If {@code null} or empty, all default properties of the join entities are selected; when non-empty,
+     *                       required join-key properties are included automatically
      * @throws IllegalArgumentException if {@code entity} is {@code null}, or if {@code joinEntityPropName} is {@code null} or empty,
-     *                                  or does not exist in the entity class, or names a property that is currently {@code null}
+     *                                  or is not the exact name of a property of the DAO's entity class
+     *                                  (names are case- and underscore-sensitive, so a variant such as {@code "ORDERS"} for {@code "orders"} is rejected,
+     *                                  as is a property declared only by a subclass of the DAO's entity class),
+     *                                  or names a property that is currently {@code null}
      *                                  and is not annotated with {@code @JoinedBy},
+     *                                  or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
+     *                                  also when no join entities are to be loaded),
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
@@ -1600,12 +1792,11 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotEmpty(joinEntityPropName, cs.joinEntityPropName);
 
-        final Class<?> cls = entity.getClass();
-        final PropInfo propInfo = ParserUtil.getBeanInfo(cls).getPropInfo(joinEntityPropName);
-
-        if (propInfo == null) {
-            throw new IllegalArgumentException("No property found by name: \"" + joinEntityPropName + "\" in class: " + ClassUtil.getCanonicalClassName(cls));
-        }
+        final Class<?> cls = resolveEntityClass(this, entity);
+        final PropInfo propInfo = checkCanonicalPropInfo(cls, joinEntityPropName);
+        // Also when the property is already set: a null/blank select name was rejected only when the join was loaded (see
+        // DaoUtil.checkJoinSelectPropNames).
+        DaoUtil.checkJoinSelectPropNames(joinSelectPropNames);
 
         if (propInfo.getPropValue(entity) == null) {
             loadJoinEntities(entity, joinEntityPropName, joinSelectPropNames);
@@ -1627,8 +1818,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *                 If {@code null} or empty, this method returns after validating {@code joinEntityPropName}
      * @param joinEntityPropName the property name of the join entities to load
      * @throws IllegalArgumentException if {@code entities} contains {@code null},
-     *                                  if {@code joinEntityPropName} is {@code null} or empty, or if the entity class (the DAO's entity
-     *                                  class if {@code entities} is {@code null} or empty) has no property named {@code joinEntityPropName},
+     *                                  if {@code joinEntityPropName} is {@code null} or empty,
+     *                                  or is not the exact name of a property of the DAO's entity class
+     *                                  (names are case- and underscore-sensitive, so a variant such as {@code "ORDERS"} for {@code "orders"} is rejected,
+     *                                  as is a property declared only by a subclass of the DAO's entity class),
      *                                  or that property is {@code null} on at least one entity and is not annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
@@ -1653,14 +1846,19 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param entities the collection of entities for which to load join entities.
-     *                 If {@code null} or empty, this method returns after validating {@code joinEntityPropName}
+     *                 If {@code null} or empty, this method returns after validating {@code joinEntityPropName} and {@code joinSelectPropNames}
      * @param joinEntityPropName the property name of the join entities to load
      * @param joinSelectPropNames the properties (columns) to be selected from the join entities.
-     *                       If {@code null}, all properties of the join entities are selected
+     *                       If {@code null} or empty, all default properties of the join entities are selected; when non-empty,
+     *                       required join-key properties are included automatically
      * @throws IllegalArgumentException if {@code entities} contains {@code null},
-     *                                  if {@code joinEntityPropName} is {@code null} or empty, or if the entity class (the DAO's entity
-     *                                  class if {@code entities} is {@code null} or empty) has no property named {@code joinEntityPropName},
+     *                                  if {@code joinEntityPropName} is {@code null} or empty,
+     *                                  or is not the exact name of a property of the DAO's entity class
+     *                                  (names are case- and underscore-sensitive, so a variant such as {@code "ORDERS"} for {@code "orders"} is rejected,
+     *                                  as is a property declared only by a subclass of the DAO's entity class),
      *                                  or that property is {@code null} on at least one entity and is not annotated with {@code @JoinedBy},
+     *                                  or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
+     *                                  also when no join entities are to be loaded),
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
@@ -1669,35 +1867,38 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      */
     default void loadJoinEntitiesIfAbsent(final Collection<T> entities, final String joinEntityPropName, final Collection<String> joinSelectPropNames)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
-        // Reject all null elements before metadata lookup or property getters can run.
-        if (N.notEmpty(entities)) {
-            N.checkArgNotNull(N.firstOrNullIfEmpty(entities), "The first element in the specified collection 'entities' cannot be null");
-
-            for (final T entity : entities) {
-                N.checkArgNotNull(entity, "An element of 'entities' cannot be null");
-            }
-        }
-
-        N.checkArgNotEmpty(joinEntityPropName, cs.joinEntityPropName);
-
         if (N.isEmpty(entities)) {
+            N.checkArgNotEmpty(joinEntityPropName, cs.joinEntityPropName);
             // The name must still name a property of the entity class: with no entities, a misspelled name passed unchecked.
-            JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(this, entities, List.of(joinEntityPropName));
+            JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(this, entities, Collections.singletonList(joinEntityPropName));
+            // As for non-empty entities below (see DaoUtil.checkJoinSelectPropNames).
+            DaoUtil.checkJoinSelectPropNames(joinSelectPropNames);
             return;
         }
 
-        final T first = N.firstOrNullIfEmpty(entities);
+        // Reject all null elements before metadata lookup or property getters can run.
+        final T first = checkEntitiesNotNullAndGetFirst(entities);
+        N.checkArgNotEmpty(joinEntityPropName, cs.joinEntityPropName);
 
-        final Class<?> cls = first.getClass();
-        final PropInfo propInfo = ParserUtil.getBeanInfo(cls).getPropInfo(joinEntityPropName);
+        final Class<?> cls = resolveEntityClass(this, first);
+        final PropInfo propInfo = checkCanonicalPropInfo(cls, joinEntityPropName);
+        // Also when the property is set on every entity: a null/blank select name was rejected only when a join was loaded
+        // (see DaoUtil.checkJoinSelectPropNames).
+        DaoUtil.checkJoinSelectPropNames(joinSelectPropNames);
 
-        if (propInfo == null) {
-            throw new IllegalArgumentException("No property found by name: \"" + joinEntityPropName + "\" in class: " + ClassUtil.getCanonicalClassName(cls));
+        List<T> newEntities = null;
+
+        for (final T entity : entities) {
+            if (propInfo.getPropValue(entity) == null) {
+                if (newEntities == null) {
+                    newEntities = new ArrayList<>();
+                }
+
+                newEntities.add(entity);
+            }
         }
 
-        final List<T> newEntities = N.filter(entities, entity -> propInfo.getPropValue(entity) == null);
-
-        if (N.notEmpty(newEntities)) {
+        if (newEntities != null) {
             loadJoinEntities(newEntities, joinEntityPropName, joinSelectPropNames);
         }
     }
@@ -1716,8 +1917,11 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param entity the entity for which to load join entities
      * @param joinEntityPropNames the property names of the join entities to load.
      *                            If {@code null} or empty, this method returns immediately
-     * @throws IllegalArgumentException if {@code entity} is {@code null}, or if any of the {@code joinEntityPropNames} does not exist, or names a property
-     *                                  that is currently {@code null} and is not annotated with {@code @JoinedBy},
+     * @throws IllegalArgumentException if {@code entity} is {@code null}, or if any of the {@code joinEntityPropNames} is {@code null}, empty,
+     *                                  is not the exact name of a property of the DAO's entity class
+     *                                  (names are case- and underscore-sensitive, so a variant such as {@code "ORDERS"} for {@code "orders"} is rejected,
+     *                                  as is a property declared only by a subclass of the DAO's entity class),
+     *                                  or names a property that is currently {@code null} and is not annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
@@ -1734,7 +1938,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
 
         // Every name is checked first (see checkJoinEntityPropNamesIfAbsent): an invalid one failed once the joins of the names
         // before it had been loaded.
-        for (final String joinEntityPropName : JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(this, List.of(entity), joinEntityPropNames)) {
+        for (final String joinEntityPropName : JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(this, entity, joinEntityPropNames)) {
             loadJoinEntitiesIfAbsent(entity, joinEntityPropName);
         }
     }
@@ -1753,8 +1957,11 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param entity the entity for which to load join entities
      * @param joinEntityPropNames the property names of the join entities to load. If {@code null} or empty, this method returns immediately
      * @param inParallel if {@code true}, join entities will be loaded in parallel
-     * @throws IllegalArgumentException if {@code entity} is {@code null}, or if any of the {@code joinEntityPropNames} does not exist, or names a property
-     *                                  that is currently {@code null} and is not annotated with {@code @JoinedBy},
+     * @throws IllegalArgumentException if {@code entity} is {@code null}, or if any of the {@code joinEntityPropNames} is {@code null}, empty,
+     *                                  is not the exact name of a property of the DAO's entity class
+     *                                  (names are case- and underscore-sensitive, so a variant such as {@code "ORDERS"} for {@code "orders"} is rejected,
+     *                                  as is a property declared only by a subclass of the DAO's entity class),
+     *                                  or names a property that is currently {@code null} and is not annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
      * @throws UncheckedSQLException if {@code inParallel} is {@code false} and acquiring a required database connection fails outside Spring
@@ -1765,7 +1972,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @SuppressWarnings("deprecation")
     @Beta
@@ -1782,9 +1995,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     /**
      * Loads multiple join entities for a single entity only if they are currently {@code null},
      * using a custom executor for parallel execution.
-     * Every property name is checked before any task is submitted (to be non-empty, to exist in the entity class, and, if
-     * the property is currently {@code null}, to be annotated with {@code @JoinedBy}), so an invalid name fails without
-     * starting any load.
+     * Every property name is checked before any task is submitted (to be non-empty, to be the exact name of a property of the
+     * DAO's entity class, and, if the property is currently {@code null}, to be annotated with {@code @JoinedBy}), so an invalid
+     * name fails without starting any load.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1803,15 +2016,23 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source, where the joins
      *        are loaded on the calling thread, in the transaction
      * @throws IllegalArgumentException if {@code entity} or {@code executor} is {@code null}, or if any of the
-     *                                  {@code joinEntityPropNames} is {@code null} or empty or does not exist,
+     *                                  {@code joinEntityPropNames} is {@code null} or empty or is not the exact name of a property of the DAO's entity class
+     *                                  (names are case- and underscore-sensitive, so a variant such as {@code "ORDERS"} for {@code "orders"} is rejected,
+     *                                  as is a property declared only by a subclass of the DAO's entity class),
      *                                  or names a property that is currently {@code null} and is not annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
-     * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
+     * @throws RejectedExecutionException if {@code executor} rejects a join task
      * @throws SQLException if acquiring a database connection, or selecting or reading the requested joined rows, fails in a join task
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @Beta
     default void loadJoinEntitiesIfAbsent(final T entity, final Collection<String> joinEntityPropNames, final Executor executor)
@@ -1826,7 +2047,11 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         // Validate every name before dispatching any task. Rejecting a bad name part-way through the (lazy) dispatch would
         // throw while the tasks already submitted keep running un-awaited and may still write the entity after the caller
         // has seen the failure.
-        final List<String> absentJoinEntityPropNames = JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(this, List.of(entity), joinEntityPropNames);
+        final List<String> absentJoinEntityPropNames = JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(this, entity, joinEntityPropNames);
+
+        if (absentJoinEntityPropNames.isEmpty()) {
+            return;
+        }
 
         // On the calling thread inside a transaction, as the other parallel overloads: on the executor's threads the loads ran
         // outside it, each on a connection of its own, and missed its uncommitted writes.
@@ -1834,7 +2059,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         final List<ContinuableFuture<Void>> futures = submitJoinTasks(absentJoinEntityPropNames,
                 joinEntityPropName -> ContinuableFuture.run(() -> loadJoinEntitiesIfAbsent(entity, joinEntityPropName), taskExecutor));
 
-        DaoUtil.complete(futures);
+        DaoUtil.complete(futures, taskExecutor == DaoUtil.CALLING_THREAD);
     }
 
     /**
@@ -1852,11 +2077,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *                 If {@code null} or empty, this method returns after checking {@code joinEntityPropNames}
      * @param joinEntityPropNames the property names of the join entities to load.
      *                            If {@code null} or empty, this method returns immediately
-     * @throws IllegalArgumentException if any of the {@code joinEntityPropNames} is {@code null} or empty or does not exist (in the DAO's
-     *                                  entity class if {@code entities} is {@code null} or empty),
+     * @throws IllegalArgumentException if any of the {@code joinEntityPropNames} is {@code null} or empty
+     *                                  or is not the exact name of a property of the DAO's entity class
+     *                                  (names are case- and underscore-sensitive, so a variant such as {@code "ORDERS"} for {@code "orders"} is rejected,
+     *                                  as is a property declared only by a subclass of the DAO's entity class),
      *                                  or names a property that is {@code null} on at least one entity and is not annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
      * @throws SQLException if selecting or reading the requested joined rows fails
@@ -1890,11 +2117,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *                 If {@code null} or empty, this method returns after checking {@code joinEntityPropNames}
      * @param joinEntityPropNames the property names of the join entities to load. If {@code null} or empty, this method returns immediately
      * @param inParallel if {@code true}, join entities will be loaded in parallel
-     * @throws IllegalArgumentException if any of the {@code joinEntityPropNames} is {@code null} or empty or does not exist (in the DAO's
-     *                                  entity class if {@code entities} is {@code null} or empty),
+     * @throws IllegalArgumentException if any of the {@code joinEntityPropNames} is {@code null} or empty
+     *                                  or is not the exact name of a property of the DAO's entity class
+     *                                  (names are case- and underscore-sensitive, so a variant such as {@code "ORDERS"} for {@code "orders"} is rejected,
+     *                                  as is a property declared only by a subclass of the DAO's entity class),
      *                                  or names a property that is {@code null} on at least one entity and is not annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
      * @throws UncheckedSQLException if {@code inParallel} is {@code false} and acquiring a required database connection fails outside Spring
      *         or through an unchecked DAO that translates SQL causes; untranslated Spring acquisition failures propagate as
@@ -1904,7 +2133,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @SuppressWarnings("deprecation")
     @Beta
@@ -1940,17 +2175,24 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source, where the joins
      *        are loaded on the calling thread, in the transaction
      * @throws IllegalArgumentException if {@code executor} is {@code null}, or if any of the
-     *                                  {@code joinEntityPropNames} is {@code null} or empty or does not exist (in the DAO's entity class
-     *                                  if {@code entities} is {@code null} or empty),
+     *                                  {@code joinEntityPropNames} is {@code null} or empty or is not the exact name of a property of the DAO's entity class
+     *                                  (names are case- and underscore-sensitive, so a variant such as {@code "ORDERS"} for {@code "orders"} is rejected,
+     *                                  as is a property declared only by a subclass of the DAO's entity class),
      *                                  or names a property that is {@code null} on at least one entity and is not annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
-     * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
+     * @throws RejectedExecutionException if {@code executor} rejects a join task
      * @throws SQLException if acquiring a database connection, or selecting or reading the requested joined rows, fails in a join task
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @Beta
     default void loadJoinEntitiesIfAbsent(final Collection<T> entities, final Collection<String> joinEntityPropNames, final Executor executor)
@@ -1972,7 +2214,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         final List<ContinuableFuture<Void>> futures = submitJoinTasks(absentJoinEntityPropNames,
                 joinEntityPropName -> ContinuableFuture.run(() -> loadJoinEntitiesIfAbsent(entities, joinEntityPropName), taskExecutor));
 
-        DaoUtil.complete(futures);
+        DaoUtil.complete(futures, taskExecutor == DaoUtil.CALLING_THREAD);
     }
 
     /**
@@ -2026,7 +2268,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @SuppressWarnings("deprecation")
     @Beta
@@ -2060,12 +2308,18 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *        are loaded on the calling thread, in the transaction
      * @throws IllegalArgumentException if {@code entity} or {@code executor} is {@code null},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
-     * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
+     * @throws RejectedExecutionException if {@code executor} rejects a join task
      * @throws SQLException if acquiring a database connection, or selecting or reading the requested joined rows, fails in a join task
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @SuppressWarnings("deprecation")
     @Beta
@@ -2091,7 +2345,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param entities the collection of entities for which to load join entities.
      *                 If {@code null} or empty, this method returns immediately
      * @throws IllegalArgumentException if a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
      *         untranslated Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}
      * @throws SQLException if selecting or reading the requested joined rows fails
@@ -2103,6 +2357,11 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         if (N.isEmpty(entities)) {
             return;
         }
+
+        // Rejected here, before any statement runs or property is read. The overload called below checks it again with the
+        // names, but not for an entity class without a @JoinedBy property (only a DAO double has one: JdbcUtil.createDao rejects
+        // a join-helper DAO whose entity has no join property).
+        DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
 
         loadJoinEntitiesIfAbsent(entities, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet());
     }
@@ -2122,7 +2381,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *                 If {@code null} or empty, this method returns immediately
      * @param inParallel if {@code true}, join entities will be loaded in parallel
      * @throws IllegalArgumentException if a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
      * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
      * @throws UncheckedSQLException if {@code inParallel} is {@code false} and acquiring a required database connection fails outside Spring
      *         or through an unchecked DAO that translates SQL causes; untranslated Spring acquisition failures propagate as
@@ -2132,7 +2391,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @SuppressWarnings("deprecation")
     @Beta
@@ -2167,13 +2432,19 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *        are loaded on the calling thread, in the transaction
      * @throws IllegalArgumentException if {@code executor} is {@code null},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
-     *         or if a {@code null} entity is encountered while reading its join keys or properties
-     * @throws RejectedExecutionException if parallel execution is requested and the executor rejects a join task
+     *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
+     * @throws RejectedExecutionException if {@code executor} rejects a join task
      * @throws SQLException if acquiring a database connection, or selecting or reading the requested joined rows, fails in a join task
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws UnsupportedOperationException if a join property being loaded is read-only
-     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish
+     * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
+     *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
+     *         the entities), with the thread's interrupt status restored. It is also thrown when a join task itself fails with an
+     *         {@code InterruptedException}, with the interrupt status set only inside a transaction on the DAO's data source,
+     *         where the tasks run on the calling thread. It is not thrown when a task awaited before the interruption failed,
+     *         or a task threw an {@code Error}: that failure is thrown instead, with the interruption suppressed on it (the
+     *         interrupt status being restored, or set, as above)
      */
     @SuppressWarnings("deprecation")
     @Beta
@@ -2185,6 +2456,11 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             return;
         }
 
+        // Rejected here, on the calling thread, before any task is submitted. The overload called below checks it again with the
+        // names, but not for an entity class without a @JoinedBy property (only a DAO double has one: JdbcUtil.createDao rejects
+        // a join-helper DAO whose entity has no join property).
+        DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+
         loadJoinEntitiesIfAbsent(entities, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet(), executor);
     }
 
@@ -2195,13 +2471,15 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * task on another thread ran outside the transaction, on a connection of its own: it missed the transaction's uncommitted
      * writes, and it could wait on the transaction's locks, or for a connection of an exhausted pool, while the calling thread
      * waited for it. (The parallel join deletes don't use it: in such a transaction they run as their sequential overloads do.)
+     * The tasks of a load that got {@link DaoUtil#CALLING_THREAD} are completed with calling-thread semantics (see
+     * {@link DaoUtil#complete(List, boolean)}).
      *
      * @param dao the DAO the join tasks run on
      * @param executor the executor requested for the join tasks
-     * @return the executor to run them with
+     * @return the executor to run them with: {@code executor} or {@link DaoUtil#CALLING_THREAD}
      */
     static Executor joinTaskExecutor(final JoinEntityBase<?, ?> dao, final Executor executor) {
-        return isInTransaction(dao) ? Runnable::run : executor;
+        return isInTransaction(dao) ? DaoUtil.CALLING_THREAD : executor;
     }
 
     /**
@@ -2257,19 +2535,120 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         JoinInfo.getPropJoinInfo(daoInterface, entityClass, tableName, joinEntityPropName);
     }
 
+    // WHY: a join entity class listed more than once ran the join SELECTs of its properties once per occurrence (each load
+    // replacing the result of the one before), also in the find/list/stream/get/batchGet overloads taking several classes.
+    static Collection<Class<?>> distinctJoinEntityClasses(final Collection<Class<?>> joinEntityClasses) {
+        // null-safe: callers such as getOrNull/batchGet document a null collection as "no join entities loaded".
+        if (N.isEmpty(joinEntityClasses) || joinEntityClasses.size() <= 1 || joinEntityClasses instanceof Set<?>) {
+            return joinEntityClasses;
+        }
+
+        return new LinkedHashSet<>(joinEntityClasses);
+    }
+
+    // WHY: a join property name listed more than once was loaded (or deleted) once per occurrence, and an Executor overload
+    // ran one task per occurrence, two tasks then writing the same property of the same entities concurrently.
+    static Collection<String> distinctJoinEntityPropNames(final Collection<String> joinEntityPropNames) {
+        // null-safe, as distinctJoinEntityClasses; callers validate or skip a null/empty collection themselves.
+        if (N.isEmpty(joinEntityPropNames) || joinEntityPropNames.size() <= 1 || joinEntityPropNames instanceof Set<?>) {
+            return joinEntityPropNames;
+        }
+
+        return new LinkedHashSet<>(joinEntityPropNames);
+    }
+
+    static <T> T checkEntitiesNotNullAndGetFirst(final Collection<? extends T> entities) {
+        final java.util.Iterator<? extends T> it = entities.iterator();
+        final T first = it.next();
+        N.checkArgNotNull(first, "The first element in the specified collection 'entities' cannot be null");
+
+        while (it.hasNext()) {
+            if (it.next() == null) {
+                throw new IllegalArgumentException("An element of 'entities' cannot be null");
+            }
+        }
+
+        return first;
+    }
+
+    /**
+     * The class whose properties name the join properties: the DAO's entity class, or, for a DAO that reports none (a DAO
+     * double), the class of {@code fallbackEntity}.
+     */
+    @SuppressWarnings("deprecation")
+    static Class<?> resolveEntityClass(final JoinEntityBase<?, ?> dao, final Object fallbackEntity) {
+        final Class<?> targetEntityClass = dao.targetEntityClass();
+        return targetEntityClass != null ? targetEntityClass : fallbackEntity.getClass();
+    }
+
+    static PropInfo checkCanonicalPropInfo(final Class<?> cls, final String joinEntityPropName) throws IllegalArgumentException {
+        final PropInfo propInfo = ParserUtil.getBeanInfo(cls).getPropInfo(joinEntityPropName);
+
+        // BeanInfo.getPropInfo matches case-insensitively and ignores underscores; join property lookup requires the exact canonical property name.
+        if (propInfo == null || !propInfo.name.equals(joinEntityPropName)) {
+            throw new IllegalArgumentException("No property found by name: \"" + joinEntityPropName + "\" in class: " + ClassUtil.getCanonicalClassName(cls));
+        }
+
+        return propInfo;
+    }
+
+    /**
+     * Single-entity counterpart of {@link #checkJoinEntityPropNamesIfAbsent(JoinEntityBase, Collection, Collection)} that avoids
+     * allocating a wrapper collection around {@code entity} and deduplicates repeated property names.
+     */
+    @SuppressWarnings("deprecation")
+    static List<String> checkJoinEntityPropNamesIfAbsent(final JoinEntityBase<?, ?> dao, final Object entity, final Collection<String> joinEntityPropNames)
+            throws IllegalArgumentException {
+        final Class<?> cls = resolveEntityClass(dao, entity);
+        final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(cls);
+        final List<String> absentJoinEntityPropNames = new ArrayList<>(joinEntityPropNames.size());
+        boolean joinMetadataLoaded = false;
+        Class<?> daoInterface = null;
+        Class<?> targetEntityClass = null;
+        String tableName = null;
+
+        for (final String joinEntityPropName : joinEntityPropNames) {
+            N.checkArgNotEmpty(joinEntityPropName, cs.joinEntityPropName);
+
+            final PropInfo propInfo = beanInfo.getPropInfo(joinEntityPropName);
+
+            if (propInfo == null || !propInfo.name.equals(joinEntityPropName)) {
+                throw new IllegalArgumentException(
+                        "No property found by name: \"" + joinEntityPropName + "\" in class: " + ClassUtil.getCanonicalClassName(cls));
+            }
+
+            if (propInfo.getPropValue(entity) == null) {
+                if (!joinMetadataLoaded) {
+                    daoInterface = dao.targetDaoInterface();
+                    targetEntityClass = dao.targetEntityClass();
+                    tableName = dao.targetTableName();
+                    joinMetadataLoaded = true;
+                }
+
+                checkJoinEntityPropName(daoInterface, targetEntityClass, tableName, joinEntityPropName);
+
+                if (!absentJoinEntityPropNames.contains(joinEntityPropName)) {
+                    absentJoinEntityPropNames.add(joinEntityPropName);
+                }
+            }
+        }
+
+        return absentJoinEntityPropNames;
+    }
+
     /**
      * As {@link #checkJoinEntityPropNames(JoinEntityBase, Collection)}, for the {@code loadJoinEntitiesIfAbsent} of several
      * names, with the rules, the order and the exceptions of the single-name overloads, name by name: no element of
-     * {@code entities} may be {@code null}, every name must be non-empty and name a property of the entity class (the class of
-     * the first element), and one that is {@code null} on at least one entity must be a join entity property. WHY name by
-     * name: checking that every name exists first reported another name, with another message, than the sequential overload.
-     * With no entities ({@code null} or empty), no property is {@code null} on an entity: every name must be non-empty and name
-     * a property of the DAO's entity class, and none is to load. WHY: with no entities, the names went unchecked.
+     * {@code entities} may be {@code null}, every name must be non-empty and name a property of the entity class, and one that
+     * is {@code null} on at least one entity must be a join entity property. WHY name by name: checking that every name exists
+     * first reported another name, with another message, than the sequential overload. With no entities ({@code null} or empty),
+     * no property is {@code null} on an entity: every name must be non-empty and name a property of the DAO's entity class (if
+     * the DAO reports none, only non-empty), and none is to load. WHY: with no entities, the names went unchecked.
      *
      * @param dao the DAO the joins are loaded through
      * @param entities the entities; may be {@code null} or empty
      * @param joinEntityPropNames the property names
-     * @return the names whose property is {@code null} on at least one entity, in order: the ones to load
+     * @return the distinct names whose property is {@code null} on at least one entity, in first-seen order: the ones to load
      * @throws IllegalArgumentException if an element of {@code entities} is {@code null}, or a name breaks these rules
      */
     @SuppressWarnings("deprecation")
@@ -2277,45 +2656,62 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             final Collection<String> joinEntityPropNames) throws IllegalArgumentException {
         if (N.isEmpty(entities)) {
             final Class<?> entityClass = dao.targetEntityClass();
-            final ParserUtil.BeanInfo entityBeanInfo = ParserUtil.getBeanInfo(entityClass);
+            // WHY: a DAO without an entity class (a DAO double) has its names resolved against the entities' class, as by
+            // resolveEntityClass; with no entities there is no class to check them against, so only their emptiness is checked.
+            final ParserUtil.BeanInfo entityBeanInfo = entityClass == null ? null : ParserUtil.getBeanInfo(entityClass);
 
             for (final String joinEntityPropName : joinEntityPropNames) {
                 N.checkArgNotEmpty(joinEntityPropName, cs.joinEntityPropName);
 
-                if (entityBeanInfo.getPropInfo(joinEntityPropName) == null) {
+                if (entityBeanInfo == null) {
+                    continue;
+                }
+
+                final PropInfo propInfo = entityBeanInfo.getPropInfo(joinEntityPropName);
+
+                if (propInfo == null || !propInfo.name.equals(joinEntityPropName)) {
                     throw new IllegalArgumentException(
                             "No property found by name: \"" + joinEntityPropName + "\" in class: " + ClassUtil.getCanonicalClassName(entityClass));
                 }
             }
 
-            return new ArrayList<>(0);
+            return Collections.emptyList();
         }
 
-        // The messages of loadJoinEntitiesIfAbsent(Collection, String, Collection).
-        N.checkArgNotNull(N.firstOrNullIfEmpty(entities), "The first element in the specified collection 'entities' cannot be null");
-
-        for (final Object entity : entities) {
-            N.checkArgNotNull(entity, "An element of 'entities' cannot be null");
-        }
-
-        final Class<?> cls = N.firstOrNullIfEmpty(entities).getClass();
+        final Object first = checkEntitiesNotNullAndGetFirst(entities);
+        final Class<?> cls = resolveEntityClass(dao, first);
         final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(cls);
         final List<String> absentJoinEntityPropNames = new ArrayList<>(joinEntityPropNames.size());
+        boolean joinMetadataLoaded = false;
+        Class<?> daoInterface = null;
+        Class<?> targetEntityClass = null;
+        String tableName = null;
 
         for (final String joinEntityPropName : joinEntityPropNames) {
             N.checkArgNotEmpty(joinEntityPropName, cs.joinEntityPropName);
 
             final PropInfo propInfo = beanInfo.getPropInfo(joinEntityPropName);
 
-            if (propInfo == null) {
+            if (propInfo == null || !propInfo.name.equals(joinEntityPropName)) {
                 throw new IllegalArgumentException(
                         "No property found by name: \"" + joinEntityPropName + "\" in class: " + ClassUtil.getCanonicalClassName(cls));
             }
 
             for (final Object entity : entities) {
                 if (propInfo.getPropValue(entity) == null) {
-                    checkJoinEntityPropName(dao.targetDaoInterface(), dao.targetEntityClass(), dao.targetTableName(), joinEntityPropName);
-                    absentJoinEntityPropNames.add(joinEntityPropName);
+                    if (!joinMetadataLoaded) {
+                        daoInterface = dao.targetDaoInterface();
+                        targetEntityClass = dao.targetEntityClass();
+                        tableName = dao.targetTableName();
+                        joinMetadataLoaded = true;
+                    }
+
+                    checkJoinEntityPropName(daoInterface, targetEntityClass, tableName, joinEntityPropName);
+
+                    if (!absentJoinEntityPropNames.contains(joinEntityPropName)) {
+                        absentJoinEntityPropNames.add(joinEntityPropName);
+                    }
+
                     break;
                 }
             }
@@ -2327,9 +2723,11 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     /**
      * Submits one parallel join task per property name, as used by the executor-based join load/delete methods.
      * If submitting a task fails (typically a {@link RejectedExecutionException} from a saturated or shut-down executor),
-     * the tasks already submitted are awaited before that failure is rethrown, with their failures attached as suppressed.
-     * The wait is not cut short by an interrupt of the calling thread; its interrupt status is restored before the failure
-     * is rethrown.
+     * the tasks already submitted are awaited before that failure is rethrown, with their failures attached as suppressed;
+     * an {@link Error} such a task threw is rethrown instead, with the submission failure suppressed on it, as
+     * {@code DaoUtil.complete(...)} rethrows the first {@code Error} a task threw (see
+     * {@code DaoUtil.collectSubmittedTaskFailure}). The wait is not cut short by an interrupt of the calling thread; its
+     * interrupt status is restored before the failure is rethrown.
      *
      * @param <R> the task result type
      * @param joinEntityPropNames the join property names, one task per name
@@ -2351,6 +2749,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             // restores the flag, so every later wait would return at once as well), which let the rejection escape
             // while a task was still running.
             boolean interrupted = false;
+            // WHY not always the submission failure: an Error a submitted task threw stayed suppressed under the
+            // RejectedExecutionException, while DaoUtil.complete(...) makes the first task Error primary (see
+            // DaoUtil.collectFailure); a caller handling the rejection went on after an OutOfMemoryError or LinkageError.
+            Throwable failure = submitFailure;
 
             for (final ContinuableFuture<R> future : futures) {
                 while (true) {
@@ -2360,10 +2762,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
                     } catch (final InterruptedException e) {
                         interrupted = true;
                     } catch (final ExecutionException e) {
-                        DaoUtil.addSuppressedIfDifferent(submitFailure, e.getCause() == null ? e : e.getCause());
+                        failure = DaoUtil.collectSubmittedTaskFailure(failure, e.getCause() == null ? e : e.getCause());
                         break;
                     } catch (final RuntimeException e) { // e.g. CancellationException
-                        DaoUtil.addSuppressedIfDifferent(submitFailure, e);
+                        failure = DaoUtil.collectSubmittedTaskFailure(failure, e);
                         break;
                     }
                 }
@@ -2373,7 +2775,11 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
                 Thread.currentThread().interrupt();
             }
 
-            throw submitFailure;
+            if (failure instanceof final Error error) {
+                throw error;
+            }
+
+            throw (RuntimeException) failure;
         }
 
         return futures;

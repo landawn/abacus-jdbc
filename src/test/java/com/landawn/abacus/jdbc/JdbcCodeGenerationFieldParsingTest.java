@@ -47,7 +47,14 @@ class JdbcCodeGenerationFieldParsingTest extends TestBase {
                 // Delimiters in comments and literals open no text block; a statement continued on the next line stays rejected.
                 Arguments.of("// \"\"\"\nprivate static final String Q = \"\\\"\\\"\\\"\"; /* \"\"\" */", true),
                 Arguments.of("private static final String S = \"\"\"\n  x\n  \"\"\"\n  .strip();", false),
-                Arguments.of("/** doc */ @Deprecated private static final long version = 1L;", false));
+                Arguments.of("/** doc */ @Deprecated private static final long version = 1L;", false),
+                // An '@' or a brace inside a string or character literal is neither an annotation nor a body; such a
+                // constant kept @AllArgsConstructor (two no-argument constructors when every column is excluded).
+                Arguments.of("public static final String ADMIN = \"admin@example.com\";", true),
+                Arguments.of("public static final String TEMPLATE = \"{}\", OPEN = \"\\\"{\"; private static final char AT = '@', CLOSE = '}';", true),
+                // Outside a literal they still do.
+                Arguments.of("public static final String ADMIN = \"admin@example.com\"; @Deprecated private static final int N = 1;", false),
+                Arguments.of("private static final String[] NAMES = { \"a\" };", false), Arguments.of("private static final Runnable R = () -> { };", false));
     }
 
     // BUG FIX: of a line that begins inside a text block, the code after the end of the text block's statement was dropped
@@ -160,6 +167,74 @@ class JdbcCodeGenerationFieldParsingTest extends TestBase {
                 // Comparisons are still split as before.
                 Arguments.of("private boolean a = x < y, b = y > x", List.of("a", "b")),
                 Arguments.of("private boolean a = f(x) < y, b = y > x", List.of("a", "b")));
+    }
+
+    // BUG FIX: the numeric-literal check before an explicit generic-method call's '.' counted '_' as a digit, so the class
+    // name "_1" in "_1.<String, Integer>of()" was taken for a numeric literal: its type arguments were read as comparisons,
+    // and their comma split the declaration. A numeric literal starts with a digit.
+    @Test
+    void parseAdditionalFieldDeclaration_keepsTypeArgumentsOfAGenericCallOnAnUnderscoreDigitClassName() throws Exception {
+        final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFieldDeclaration", String.class, boolean.class);
+        method.setAccessible(true);
+
+        @SuppressWarnings("unchecked")
+        final List<Tuple3<String, String, Boolean>> fields = (List<Tuple3<String, String, Boolean>>) method.invoke(null,
+                "private Map<String, Integer> m = _1.<String, Integer>of(), n = null", false);
+
+        assertEquals(List.of("m", "n"), fields.stream().map(it -> it._2).toList());
+
+        assertTrue(invokeGenericTypePredicate("_1.<String>of()", 3));
+        assertTrue(invokeGenericTypePredicate("__1_2.<String>of()", 6));
+        // Numeric literals before the '.' are still recognized, also with underscores between digits.
+        assertFalse(invokeGenericTypePredicate("1. <x", 3));
+        assertFalse(invokeGenericTypePredicate("1_000. <x", 7));
+    }
+
+    // BUG FIX (false rejection): the type arguments of a method reference ("Gen::<String, Integer>of") and the type
+    // arguments of an array constructor reference, which the array dimensions separate from the "::"
+    // ("Map<?, ?>[]::new"), were taken for less-than comparisons, so their comma split the declaration (IAE for valid Java).
+    @ParameterizedTest
+    @MethodSource("methodReferenceDeclarations")
+    void parseAdditionalFieldDeclaration_keepsTypeArgumentsOfMethodReferences(final String declaration, final List<String> expectedFieldNames)
+            throws Exception {
+        final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFieldDeclaration", String.class, boolean.class);
+        method.setAccessible(true);
+
+        @SuppressWarnings("unchecked")
+        final List<Tuple3<String, String, Boolean>> fields = (List<Tuple3<String, String, Boolean>>) method.invoke(null, declaration, false);
+
+        assertEquals(expectedFieldNames, fields.stream().map(it -> it._2).toList());
+        assertTrue(fields.stream().allMatch(it -> it._1.equals(fields.get(0)._1)));
+    }
+
+    private static Stream<Arguments> methodReferenceDeclarations() {
+        return Stream.of(Arguments.of("java.util.function.Supplier<Object> s = Gen::<String, Integer>of", List.of("s")),
+                Arguments.of("java.util.function.Supplier<Object> s = Gen :: <String, Integer> of, t = null", List.of("s", "t")),
+                Arguments.of("java.util.function.Supplier<Object> s = this::<String, Integer>make, t = Gen<Long, Long>::<String, Integer>new",
+                        List.of("s", "t")),
+                Arguments.of("java.util.function.IntFunction<java.util.Map<?, ?>[]> af = java.util.Map<?, ?>[]::new", List.of("af")),
+                Arguments.of("java.util.function.IntFunction<java.util.Map<?, ?>[]> af = java.util.Map<?, ?>[]::new, ag = null", List.of("af", "ag")),
+                Arguments.of("java.util.function.IntFunction<Map<?, ?>[][]> af = Map<?, ?> [] [ ] :: new, ag", List.of("af", "ag")),
+                Arguments.of("java.util.function.IntFunction<Map<?, ?>[][]> af = Map<?, ?> @NonNull [] @Size(max = 3) []::new, ag", List.of("af", "ag")),
+                // Comparisons are still split as before, also next to an array access or a method reference.
+                Arguments.of("boolean a = x < y, b = y > x", List.of("a", "b")),
+                Arguments.of("boolean a = x < y, b = y > z[0], c = Objects::isNull == null", List.of("a", "b", "c")),
+                Arguments.of("boolean a = x < y[0], b = y[1] > x", List.of("a", "b")),
+                Arguments.of("java.util.function.Supplier<Object> s = a < b ? Gen::of : Gen::<String, Integer>of, t = c > d ? null : s", List.of("s", "t")));
+    }
+
+    @Test
+    void isGenericTypeArgumentStart_recognizesMethodReferenceTypeArguments() throws Exception {
+        assertTrue(invokeGenericTypePredicate("Gen::<String, Integer>of", "Gen::<String, Integer>of".indexOf('<')));
+        assertTrue(invokeGenericTypePredicate("Gen :: <String>of", "Gen :: <String>of".indexOf('<')));
+        assertTrue(invokeGenericTypePredicate("Map<?, ?>[]::new", 3));
+        assertTrue(invokeGenericTypePredicate("Map<?, ?> [ ] @A(1) [] :: new", 3));
+        // Not an array type followed by "::": an index expression, an unclosed dimension, or a ternary's ':'.
+        assertFalse(invokeGenericTypePredicate("a < b, c > [0]::new", 2));
+        assertFalse(invokeGenericTypePredicate("a < b, c > d[0]", 2));
+        assertFalse(invokeGenericTypePredicate("a < b, c > [", 2));
+        assertFalse(invokeGenericTypePredicate("x ? y : z < w, c > d", "x ? y : z < w, c > d".indexOf('<')));
+        assertFalse(invokeGenericTypePredicate("x ? y :< w", "x ? y :< w".indexOf('<')));
     }
 
     private static boolean invokeGenericTypePredicate(final String source, final int index) throws Exception {

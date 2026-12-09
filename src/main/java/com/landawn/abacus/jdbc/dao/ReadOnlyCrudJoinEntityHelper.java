@@ -44,7 +44,7 @@ package com.landawn.abacus.jdbc.dao;
  * List<User> users = userDao.batchGet(Arrays.asList(1L, 2L, 3L), Order.class);
  *
  * // Load join entities for existing entities
- * User existingUser = userDao.getOrNull(1L);
+ * User existingUser = userDao.get(1L).orElseThrow();
  * userDao.loadJoinEntities(existingUser, "orders");
  *
  * // Delete-join operations are absent from the type and do not compile
@@ -53,8 +53,7 @@ package com.landawn.abacus.jdbc.dao;
  *
  * @param <T> the entity type that this helper manages
  * @param <ID> the ID type of the entity
- * @param <TD> the companion {@link ReadOnlyCrudDao} type that owns this helper (used for fluent
- *             method chaining and access to CRUD operations)
+ * @param <TD> the companion {@link ReadOnlyCrudDao} self-type that owns this helper
  *
  * @see ReadOnlyJoinEntityHelper
  * @see CrudJoinEntityReadOps

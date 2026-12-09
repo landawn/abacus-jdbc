@@ -18,9 +18,9 @@ package com.landawn.abacus.jdbc.dao;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.DuplicateResultException;
@@ -35,9 +35,11 @@ import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.query.QueryUtil;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.Beans;
+import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.u.OptionalBoolean;
@@ -53,6 +55,10 @@ import com.landawn.abacus.util.u.OptionalShort;
  * Read capability of {@link CrudDao}: id-based reads ({@code get}/{@code getOrNull}/{@code batchGet}),
  * {@code exists}/{@code count} by id, {@code queryForXxx(propName, id)}, and {@code refresh}.
  * Extends {@link ReadOps}.
+ *
+ * <p>For non-unique single-property queries ({@code queryForBoolean} through {@code queryForSingleNonNull}), if more than
+ * one record matches {@code id} (for example, on a table or view without a unique key), only the first record is read;
+ * use {@link #queryForUniqueValue} or {@link #queryForUniqueNonNull} when uniqueness must be enforced.</p>
  *
  * @param <T> entity type
  * @param <ID> id type
@@ -79,7 +85,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
      * @return an {@code OptionalBoolean} holding the selected value when a record matches the id (present, holding the primitive default {@code false} when the value is SQL {@code null}), or an empty {@code OptionalBoolean} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -89,9 +95,10 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
 
     /**
      * Queries for a char value from a single property of the entity with the specified ID.
-     * Returns an empty {@code OptionalChar} only when no record matches the given id. If a matching record's value is SQL {@code null},
-     * the returned optional is <i>present</i> and holds the primitive default ({@code (char) 0}); use
-     * {@link #queryForSingleValue(String, Object, Class)} to distinguish SQL {@code null} from a real {@code (char) 0}.
+     * Returns an empty {@code OptionalChar} only when no record matches the given id. If a matching record's value is SQL {@code null}
+     * or an empty string, the returned optional is <i>present</i> and holds the primitive default ({@code (char) 0}); use
+     * {@link #queryForSingleValue(String, Object, Class)} with {@code Character.class} to distinguish SQL {@code null} or an empty
+     * string from a real {@code (char) 0}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -101,8 +108,8 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      *
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
-     * @return an {@code OptionalChar} holding the selected value when a record matches the id (present, holding the primitive default {@code (char) 0} when the value is SQL {@code null}), or an empty {@code OptionalChar} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @return an {@code OptionalChar} holding the selected value when a record matches the id (present, holding the primitive default {@code (char) 0} when the value is SQL {@code null} or an empty string), or an empty {@code OptionalChar} when no record matches the id
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -125,7 +132,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
      * @return an {@code OptionalByte} holding the selected value when a record matches the id (present, holding the primitive default {@code 0} when the value is SQL {@code null}), or an empty {@code OptionalByte} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -148,7 +155,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
      * @return an {@code OptionalShort} holding the selected value when a record matches the id (present, holding the primitive default {@code 0} when the value is SQL {@code null}), or an empty {@code OptionalShort} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -171,7 +178,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
      * @return an {@code OptionalInt} holding the selected value when a record matches the id (present, holding the primitive default {@code 0} when the value is SQL {@code null}), or an empty {@code OptionalInt} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -194,7 +201,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
      * @return an {@code OptionalLong} holding the selected value when a record matches the id (present, holding the primitive default {@code 0L} when the value is SQL {@code null}), or an empty {@code OptionalLong} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -217,7 +224,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
      * @return an {@code OptionalFloat} holding the selected value when a record matches the id (present, holding the primitive default {@code 0f} when the value is SQL {@code null}), or an empty {@code OptionalFloat} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -240,7 +247,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
      * @return an {@code OptionalDouble} holding the selected value when a record matches the id (present, holding the primitive default {@code 0d} when the value is SQL {@code null}), or an empty {@code OptionalDouble} when no record matches the id
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -255,13 +262,13 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Nullable<String> email = userDao.queryForString("email", userId);
-     * String userEmail = email.orElse("no-email@example.com");
+     * String userEmail = email.orElseIfNull("no-email@example.com");
      * }</pre>
      *
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
-     * @return a {@code Nullable} containing the String value if found, or {@code Nullable.empty()} if no record exists
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @return a present {@code Nullable} holding the {@code String} value (possibly {@code null} for a SQL {@code NULL}) when a record matches {@code id}, or {@code Nullable.empty()} if no record matches
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -276,13 +283,13 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Nullable<java.sql.Date> birthDate = userDao.queryForDate("birthDate", userId);
-     * birthDate.ifPresent(date -> System.out.println("Birth date: " + date));
+     * birthDate.ifNotNull(date -> System.out.println("Birth date: " + date));
      * }</pre>
      *
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
-     * @return a {@code Nullable} containing the Date value if found, or {@code Nullable.empty()} if no record exists
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @return a present {@code Nullable} holding the {@code Date} value (possibly {@code null} for a SQL {@code NULL}) when a record matches {@code id}, or {@code Nullable.empty()} if no record matches
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -297,13 +304,13 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Nullable<java.sql.Time> startTime = scheduleDao.queryForTime("startTime", scheduleId);
-     * startTime.ifPresent(time -> System.out.println("Start time: " + time));
+     * startTime.ifNotNull(time -> System.out.println("Start time: " + time));
      * }</pre>
      *
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
-     * @return a {@code Nullable} containing the Time value if found, or {@code Nullable.empty()} if no record exists
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @return a present {@code Nullable} holding the {@code Time} value (possibly {@code null} for a SQL {@code NULL}) when a record matches {@code id}, or {@code Nullable.empty()} if no record matches
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -318,13 +325,13 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Nullable<java.sql.Timestamp> lastModified = userDao.queryForTimestamp("lastModified", userId);
-     * lastModified.ifPresent(ts -> System.out.println("Last modified: " + ts));
+     * lastModified.ifNotNull(ts -> System.out.println("Last modified: " + ts));
      * }</pre>
      *
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
-     * @return a {@code Nullable} containing the Timestamp value if found, or {@code Nullable.empty()} if no record exists
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @return a present {@code Nullable} holding the {@code Timestamp} value (possibly {@code null} for a SQL {@code NULL}) when a record matches {@code id}, or {@code Nullable.empty()} if no record matches
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -341,13 +348,13 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Nullable<byte[]> avatar = userDao.queryForBytes("avatarImage", userId);
-     * avatar.ifPresent(bytes -> saveImageToFile(bytes));
+     * avatar.ifNotNull(bytes -> saveImageToFile(bytes));
      * }</pre>
      *
      * @param singleSelectPropName the property name to select
      * @param id the entity ID
-     * @return a {@code Nullable} containing the byte array value if found, or {@code Nullable.empty()} if no record exists
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} is {@code null}
+     * @return a present {@code Nullable} holding the byte array value (possibly {@code null} for a SQL {@code NULL}) when a record matches {@code id}, or {@code Nullable.empty()} if no record matches
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -373,7 +380,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @param targetValueType the class of the value type to convert to
      * @return a {@code Nullable} holding the value (possibly {@code null} for a SQL {@code NULL}) when a record
      *         matches, or an empty {@code Nullable} if no record exists
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -399,7 +406,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @param targetValueType the class of the value type to convert to
      * @return an {@code Optional} containing the converted non-null value when a record matches the {@code id}, or an
      *         empty {@code Optional} if no record matches
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -425,7 +432,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @param id the entity ID
      * @param rowMapper the custom mapper that transforms a single-column {@link java.sql.ResultSet} row
      * @return an {@link Optional} containing the mapped value if a record matches the {@code id}, otherwise empty
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} or {@code rowMapper} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -458,7 +465,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @param targetValueType the class of the value type to convert to
      * @return a {@code Nullable} holding the unique value (possibly {@code null} for a SQL {@code NULL}) when a
      *         record matches, or an empty {@code Nullable} if no record exists
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -487,7 +494,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @param targetValueType the class of the value type to convert to
      * @return an {@code Optional} containing the converted non-null value when exactly one record matches the {@code id},
      *         or an empty {@code Optional} if no record matches
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -515,7 +522,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @param id the entity ID
      * @param rowMapper the custom mapper that transforms a single-column {@link java.sql.ResultSet} row
      * @return an {@link Optional} containing the mapped unique value if a record matches the {@code id}, otherwise empty
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code id} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null}, empty, or blank, or if {@code id} or {@code rowMapper} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -566,9 +573,10 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      *
      * @param id the ID of the entity to retrieve
      * @param selectPropNames the properties to select, excluding properties of joining entities.
-     *                        All properties will be selected if {@code null}
+     *                        All non-join properties will be selected if {@code null} or empty
      * @return an {@link Optional} containing the entity if found, otherwise empty
      * @throws IllegalArgumentException if {@code id} is {@code null},
+     *                                  if {@code selectPropNames} contains a {@code null}, empty, or blank property name,
      *                                  or selected result columns cannot be mapped to the entity type
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
@@ -618,9 +626,10 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      *
      * @param id the ID of the entity to retrieve
      * @param selectPropNames the properties to select, excluding properties of joining entities.
-     *                        All properties will be selected if {@code null}
+     *                        All non-join properties will be selected if {@code null} or empty
      * @return the entity if found, otherwise {@code null}
      * @throws IllegalArgumentException if {@code id} is {@code null},
+     *                                  if {@code selectPropNames} contains a {@code null}, empty, or blank property name,
      *                                  or selected result columns cannot be mapped to the entity type
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
@@ -642,8 +651,11 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * }</pre>
      *
      * @param ids the collection of IDs to retrieve
-     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
-     * @throws IllegalArgumentException if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids,
+     *         and ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation,
+     *         are treated as one)
+     * @throws IllegalArgumentException if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
@@ -675,8 +687,11 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @param ids the collection of IDs to retrieve
      * @param batchSize the number of IDs to query for in each batch. The operation will split
      *                  large collections into chunks of this size.
-     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
-     * @throws IllegalArgumentException if {@code batchSize} is not positive, or if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids,
+     *         and ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation,
+     *         are treated as one)
+     * @throws IllegalArgumentException if {@code batchSize} is not positive, or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
@@ -705,14 +720,18 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      *
      * @param ids the collection of IDs to retrieve
      * @param selectPropNames the properties to select, excluding properties of joining entities.
-     *                        All properties will be selected if {@code null}
-     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
-     * @throws IllegalArgumentException if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     *                        All non-join properties will be selected if {@code null} or empty
+     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
+     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
+     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
+     * @throws IllegalArgumentException if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
      *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
      *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  if {@code selectPropNames} contains a {@code null}, empty, or blank property name,
      *                                  or selected result columns cannot be mapped to the entity type
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
@@ -744,16 +763,20 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      *
      * @param ids the collection of IDs to retrieve
      * @param selectPropNames the properties to select, excluding properties of joining entities.
-     *                        All properties will be selected if {@code null}
+     *                        All non-join properties will be selected if {@code null} or empty
      * @param batchSize the number of IDs to query for in each batch. The operation will split
      *                  large collections into chunks of this size.
-     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
-     * @throws IllegalArgumentException if {@code batchSize} is not positive, or if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
+     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
+     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
+     * @throws IllegalArgumentException if {@code batchSize} is not positive, or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
      *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
      *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  if {@code selectPropNames} contains a {@code null}, empty, or blank property name,
      *                                  or selected result columns cannot be mapped to the entity type
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
@@ -765,45 +788,59 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException {
         N.checkArgPositive(batchSize, cs.batchSize);
 
+        // Before the early returns below: whether a bad name was reported depended on the contents of ids.
+        DaoUtil.checkSelectPropNames(selectPropNames, cs.selectPropNames);
+
         if (N.isEmpty(ids)) {
             return new ArrayList<>();
         }
 
         final Class<T> entityClass = targetEntityClass();
         final List<String> idPropNameList = entityClass == null ? N.emptyList() : QueryUtil.idPropNames(entityClass);
-        final Object firstId = ids.stream().filter(id -> id != null).findFirst().orElse(null);
+        final Object firstId = firstNonNull(ids);
         final boolean isEntityId = firstId instanceof EntityId;
         final boolean isMap = firstId instanceof Map;
-        final boolean isEntity = firstId != null && Beans.isBeanClass(firstId.getClass());
-
-        N.checkArgument(idPropNameList.size() > 1 || !(isEntity || isMap || isEntityId), "Input 'ids' can not be EntityIds/Maps or entities for single id");
 
         if (idPropNameList.size() > 1) {
             // Validated before the de-duplication below: an invalid id sharing its key with a valid one was dropped silently.
             DaoUtil.checkCompositeIds(ids, idPropNameList, isEntityId, isMap);
+        } else {
+            checkSingleIds(ids);
         }
 
         // De-duplicated (like count(Collection)) so the result doesn't depend on how duplicate ids
         // happen to fall across chunk boundaries: duplicates inside one chunk collapse via the IN
         // list, but duplicates straddling chunks would return the same entity twice.
-        final List<ID> idList = distinctIds(ids, idPropNameList);
+        // Shared by the de-duplication and the matchable-id filter: the id property metadata of the last id bean/record class.
+        final Object[] idPropInfoCache = new Object[2];
+        final List<ID> idList = distinctIds(ids, idPropNameList, idPropInfoCache);
 
-        if (firstId != null && !isEntityId && idPropNameList.size() > 1) {
-            // A null composite (Map/entity) id matches nothing and is skipped by the condition, but a chunk holding
-            // only that null would be rejected as "all null", making the outcome depend on chunk boundaries.
-            idList.removeIf(id -> id == null);
+        if (idPropNameList.size() > 1) {
+            // Drop null and incomplete composite ids (missing or holding null for a declared id property) before slicing into
+            // batches so batch.size() reflects only matchable ids for DuplicateResultException detection and chunks stay full.
+            idList.removeIf(id -> !isMatchableCompositeId(id, idPropNameList, isEntityId, isMap, idPropInfoCache));
         }
 
         final List<T> resultList = new ArrayList<>(idList.size());
         // The id values are bound with the id property types (an enum id stored as its ordinal, for example).
         final BeanInfo entityInfo = entityClass == null ? null : ParserUtil.getBeanInfo(entityClass);
 
+        // WHY: two ids the database matches to one row (a case-insensitive collation matches "abc" and "ABC" to the row "abc")
+        // that fall into different chunks made each chunk's query return that row, so it was returned twice; inside one chunk
+        // the IN list returns it once. With more than one chunk, a row whose id an earlier chunk returned is skipped, as
+        // batchRefresh merges such a row once. It can be told only by the id it was read with, so only when the id properties
+        // are selected.
+        final com.landawn.abacus.util.function.Function<T, ID> rowIdExtractor = idList.size() > batchSize
+                && selectsIdProps(selectPropNames, idPropNameList, entityInfo) ? DaoUtil.createIdExtractor(idPropNameList, entityInfo) : null;
+        final Set<Object> earlierChunkRowIds = rowIdExtractor == null ? null : N.newHashSet(idList.size());
+
         for (int i = 0, size = idList.size(); i < size; i += batchSize) {
             final List<ID> batch = idList.subList(i, Math.min(i + batchSize, size));
             final Condition idsCond = DaoUtil.idsToCondition(batch, idPropNameList, isEntityId, isMap, entityInfo);
 
+            // Defensive: idsToCondition returns null only for a chunk of composite ids none of which can match a row, and the
+            // matchable-id filter above has already dropped those.
             if (idsCond == null) {
-                // No composite id of this chunk can match a row (see DaoUtil.idsToCondition): nothing to query.
                 continue;
             }
 
@@ -814,10 +851,49 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
                         + batch.size() + " (batchSize=" + batchSize + ", total distinct ids=" + idList.size() + ")");
             }
 
-            resultList.addAll(entities);
+            if (earlierChunkRowIds == null) {
+                resultList.addAll(entities);
+            } else {
+                final List<Object> chunkRowIds = new ArrayList<>(entities.size());
+
+                for (final T entity : entities) {
+                    // DaoUtil.valueKey: an array-typed id (a byte[] binary UUID) is compared by content.
+                    final Object rowId = DaoUtil.valueKey(rowIdExtractor.apply(entity));
+
+                    if (!earlierChunkRowIds.contains(rowId)) {
+                        resultList.add(entity);
+                    }
+
+                    chunkRowIds.add(rowId);
+                }
+
+                // Added after the chunk: rows of one chunk sharing an id are distinct rows, returned as before.
+                earlierChunkRowIds.addAll(chunkRowIds);
+            }
         }
 
         return resultList;
+    }
+
+    // Whether a batchGet selection reads every id property, so that the id of a loaded row is known: the default selection
+    // (null or empty) does; an explicit one must name each id property, in any spelling the entity's bean info resolves to it.
+    private static boolean selectsIdProps(final Collection<String> selectPropNames, final List<String> idPropNameList, final BeanInfo entityInfo) {
+        if (entityInfo == null || idPropNameList.isEmpty()) {
+            return false;
+        }
+
+        if (N.isEmpty(selectPropNames)) {
+            return true;
+        }
+
+        final Set<String> selected = N.newHashSet(selectPropNames.size());
+
+        for (final String propName : selectPropNames) {
+            final PropInfo propInfo = entityInfo.getPropInfo(propName);
+            selected.add(propInfo == null ? propName : propInfo.name);
+        }
+
+        return selected.containsAll(idPropNameList);
     }
 
     /**
@@ -884,7 +960,11 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      *
      * @param ids the collection of IDs to count
      * @return the number of records in the database whose IDs are contained in {@code ids}
-     * @throws IllegalArgumentException if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     *         (duplicate ids are counted once; a row that several ids match in the database, such as {@code "abc"} and
+     *         {@code "ABC"} under a case-insensitive collation, is counted once per query batch of
+     *         {@link JdbcUtil#DEFAULT_BATCH_SIZE} ids matching it)
+     * @throws IllegalArgumentException if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
@@ -904,23 +984,23 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
 
         final Class<T> entityClass = targetEntityClass();
         final List<String> idPropNameList = entityClass == null ? N.emptyList() : QueryUtil.idPropNames(entityClass);
-        final Object firstId = ids.stream().filter(id -> id != null).findFirst().orElse(null);
+        final Object firstId = firstNonNull(ids);
         final boolean isEntityId = firstId instanceof EntityId;
         final boolean isMap = firstId instanceof Map;
-        final boolean isEntity = firstId != null && Beans.isBeanClass(firstId.getClass());
-
-        N.checkArgument(idPropNameList.size() > 1 || !(isEntity || isMap || isEntityId), "Input 'ids' can not be EntityIds/Maps or entities for single id");
 
         if (idPropNameList.size() > 1) {
             // Validated before the de-duplication below: an invalid id sharing its key with a valid one was dropped silently.
             DaoUtil.checkCompositeIds(ids, idPropNameList, isEntityId, isMap);
+        } else {
+            checkSingleIds(ids);
         }
 
-        final List<ID> idList = distinctIds(ids, idPropNameList);
+        final Object[] idPropInfoCache = new Object[2]; // as in batchGet
+        final List<ID> idList = distinctIds(ids, idPropNameList, idPropInfoCache);
 
-        if (firstId != null && !isEntityId && idPropNameList.size() > 1) {
-            // Same as batchGet: drop the null composite id so a trailing chunk holding only it isn't rejected as "all null".
-            idList.removeIf(id -> id == null);
+        if (idPropNameList.size() > 1) {
+            // Same as batchGet: drop null and incomplete composite ids before chunking so batches contain only matchable ids.
+            idList.removeIf(id -> !isMatchableCompositeId(id, idPropNameList, isEntityId, isMap, idPropInfoCache));
         }
 
         final int batchSize = JdbcUtil.DEFAULT_BATCH_SIZE;
@@ -931,13 +1011,90 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
             final List<ID> batch = idList.subList(i, Math.min(i + batchSize, size));
             final Condition idsCond = DaoUtil.idsToCondition(batch, idPropNameList, isEntityId, isMap, entityInfo);
 
-            // null: no composite id of this chunk can match a row (see DaoUtil.idsToCondition), so it counts nothing.
+            // Defensive, as in batchGet: the matchable-id filter above leaves no chunk without a condition.
             if (idsCond != null) {
                 result += count(idsCond);
             }
         }
 
         return Math.toIntExact(result);
+    }
+
+    private static Object firstNonNull(final Collection<?> values) {
+        for (final Object value : values) {
+            if (value != null) {
+                return value;
+            }
+        }
+
+        return null;
+    }
+
+    // WHY every element (per distinct class): only the first non-null id used to be tested, so an EntityId, Map or bean after a
+    // scalar id ([1L, Map.of("id", 1L)]) slipped through to the SQL binding instead of being rejected here.
+    private static void checkSingleIds(final Collection<?> ids) {
+        Class<?> checkedScalarClass = null;
+
+        for (final Object id : ids) {
+            if (id == null) {
+                continue;
+            }
+
+            final Class<?> cls = id.getClass();
+
+            if (cls == checkedScalarClass) {
+                continue;
+            }
+
+            // No Beans.isRecordClass term: isBeanClass already covers records, and a record registered with
+            // Beans.registerNonBeanClass (bound by a custom Type) is a scalar id here, as for get/exists/deleteById.
+            if (id instanceof EntityId || id instanceof Map || Beans.isBeanClass(cls)) {
+                throw new IllegalArgumentException("Input 'ids' can not be EntityIds/Maps or entities for single id");
+            }
+
+            checkedScalarClass = cls;
+        }
+    }
+
+    private static boolean isMatchableCompositeId(final Object id, final List<String> idPropNameList, final boolean isEntityId, final boolean isMap,
+            final Object[] idPropInfoCache) {
+        if (id == null) {
+            return false;
+        }
+
+        if (isEntityId) {
+            return isMatchableExtractedCompositeId((EntityId) id, idPropNameList);
+        } else if (isMap) {
+            final Map<?, ?> map = (Map<?, ?>) id;
+
+            for (final String idPropName : idPropNameList) {
+                if (map.get(idPropName) == null) {
+                    return false;
+                }
+            }
+
+            return true;
+        } else {
+            // WHY: cached per class (shared with distinctIds) instead of resolving the bean info and id properties again per id.
+            for (final PropInfo idPropInfo : idPropInfos(id.getClass(), idPropNameList, idPropInfoCache)) {
+                // Never null: DaoUtil.checkCompositeIds rejected an id class lacking a declared id property.
+                if (idPropInfo.getPropValue(id) == null) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+    }
+
+    private static boolean isMatchableExtractedCompositeId(final EntityId entityId, final List<String> idPropNameList) {
+        for (final String idPropName : idPropNameList) {
+            if (entityId.get(idPropName) == null) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     // De-duplicates the ids for batchGet/count(Collection), so the result doesn't depend on how duplicate ids fall across
@@ -949,16 +1106,13 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     // so a byte[] component still matches. Elements that are null or not composite ids are passed through unchanged: an invalid
     // one (a null EntityId, a value that is no composite id) was already rejected by DaoUtil.checkCompositeIds, which the callers run
     // BEFORE this de-duplication (rejecting it afterwards depended on the order of the ids), and a null Map/bean id is skipped.
-    private static <ID> List<ID> distinctIds(final Collection<? extends ID> ids, final List<String> idPropNameList) {
+    private static <ID> List<ID> distinctIds(final Collection<? extends ID> ids, final List<String> idPropNameList, final Object[] idPropInfoCache) {
         if (idPropNameList.size() <= 1) {
-            // Compared by content, even for a Set: an array id (e.g. a byte[] binary UUID, as collected into a Set from the
-            // rows of a join column) has identity equals/hashCode, so a Set can hold equal ids; such duplicates straddling a
-            // chunk boundary returned/counted the same row twice. Only single ids reach this branch: the callers reject
-            // EntityId/Map/entity ids for a single-id entity, and composite ids are keyed by declaredIdValuesKey below.
+            // Separate arrays can represent the same database ID, even in a Set. Compare their contents before splitting into batches.
             return N.distinctBy(ids, DaoUtil::valueKey);
         }
 
-        return N.distinctBy(ids, id -> declaredIdValuesKey(id, idPropNameList));
+        return N.distinctBy(ids, id -> declaredIdValuesKey(id, idPropNameList, idPropInfoCache));
     }
 
     /**
@@ -972,34 +1126,106 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @return the content-comparison key, or {@code id} itself when it is {@code null} or is not an entity ID, map, bean, or record
      */
     static Object declaredIdValuesKey(final Object id, final List<String> idPropNameList) {
-        final Object[] idPropValues = new Object[idPropNameList.size()];
+        // WHY: the key batchGet/count(Collection) de-duplicate by (one implementation; distinctIds passes its class cache).
+        return declaredIdValuesKey(id, idPropNameList, new Object[2]);
+    }
+
+    // The key batchGet/count(Collection) de-duplicate composite ids by (see distinctIds); idPropInfoCache holds the id property
+    // metadata of the last id bean/record class (see idPropInfos), so a batch of ids of one class resolves it once.
+    private static Object declaredIdValuesKey(final Object id, final List<String> idPropNameList, final Object[] idPropInfoCache) {
+        if (id == null) {
+            return null;
+        }
+
+        final int propCount = idPropNameList.size();
+        final Object[] idPropValues = new Object[propCount];
 
         if (id instanceof final EntityId entityId) {
-            for (int i = 0; i < idPropValues.length; i++) {
+            for (int i = 0; i < propCount; i++) {
                 idPropValues[i] = entityId.get(idPropNameList.get(i));
             }
         } else if (id instanceof final Map<?, ?> map) {
-            for (int i = 0; i < idPropValues.length; i++) {
+            for (int i = 0; i < propCount; i++) {
                 idPropValues[i] = map.get(idPropNameList.get(i));
             }
-        } else if (id != null && (Beans.isBeanClass(id.getClass()) || Beans.isRecordClass(id.getClass()))) {
-            final BeanInfo idInfo = ParserUtil.getBeanInfo(id.getClass());
+        } else {
+            final Class<?> cls = id.getClass();
 
-            for (int i = 0; i < idPropValues.length; i++) {
-                final PropInfo idPropInfo = idInfo.getPropInfo(idPropNameList.get(i));
+            if (cls != idPropInfoCache[0] && !Beans.isBeanClass(cls) && !Beans.isRecordClass(cls)) {
+                return id;
+            }
+
+            final PropInfo[] propInfos = idPropInfos(cls, idPropNameList, idPropInfoCache);
+
+            for (int i = 0; i < propCount; i++) {
+                final PropInfo idPropInfo = propInfos[i];
                 // A bean lacking a declared id property is rejected by DaoUtil.checkCompositeIds before the de-duplication, so this
-                // branch is reached only by a direct caller; keyed by what it has here.
+                // is reached only by a direct caller; keyed by what it has here.
                 idPropValues[i] = idPropInfo == null ? null : idPropInfo.getPropValue(id);
             }
-        } else {
-            return id;
         }
 
         return new DaoUtil.IdValuesKey(idPropValues);
     }
 
+    // Returns the PropInfos (null for a missing one) of the declared id properties of id bean/record class 'cls', in
+    // idPropNameList order. idPropInfoCache ({class, PropInfo[]}) keeps them for the last class seen.
+    private static PropInfo[] idPropInfos(final Class<?> cls, final List<String> idPropNameList, final Object[] idPropInfoCache) {
+        if (cls != idPropInfoCache[0]) {
+            final BeanInfo idInfo = ParserUtil.getBeanInfo(cls);
+            final PropInfo[] propInfos = new PropInfo[idPropNameList.size()];
+
+            for (int i = 0; i < propInfos.length; i++) {
+                propInfos[i] = idInfo.getPropInfo(idPropNameList.get(i));
+            }
+
+            idPropInfoCache[0] = cls;
+            idPropInfoCache[1] = propInfos;
+        }
+
+        return (PropInfo[]) idPropInfoCache[1];
+    }
+
+    // The class whose properties name the columns to refresh: the DAO's entity class, not entity.getClass() (a property only
+    // a subclass declares is not a column of the DAO's table); the class of fallbackEntity only for a DAO that reports none
+    // (a DAO double).
+    @SuppressWarnings("deprecation")
+    private Class<?> resolveEntityClass(final Object fallbackEntity) {
+        final Class<T> targetClass = targetEntityClass();
+        return targetClass != null ? targetClass : fallbackEntity.getClass();
+    }
+
+    // Returns the canonical property names of propNamesToRefresh (the names that are selected and then merged into the
+    // entities, whatever spelling the caller used); a null, empty, blank or unknown name is rejected.
+    private static List<String> normalizeRefreshPropNames(final Collection<String> propNamesToRefresh, final BeanInfo entityInfo) {
+        final List<String> result = new ArrayList<>(propNamesToRefresh.size());
+
+        for (final String propName : propNamesToRefresh) {
+            checkRefreshPropName(propName, propNamesToRefresh);
+
+            final PropInfo propInfo = entityInfo.getPropInfo(propName);
+
+            if (propInfo == null) {
+                throw new IllegalArgumentException(
+                        "Property '" + propName + "' is not a valid property of " + ClassUtil.getCanonicalClassName(entityInfo.clazz));
+            }
+
+            result.add(propInfo.name);
+        }
+
+        return result;
+    }
+
+    // WHY not N.checkArgNotBlank(propName, "propName in propNamesToRefresh"): a label longer than 9 characters that contains a
+    // space is taken as the whole message, so the exception said only "propName in propNamesToRefresh".
+    private static void checkRefreshPropName(final String propName, final Collection<String> propNamesToRefresh) {
+        if (Strings.isBlank(propName)) {
+            throw new IllegalArgumentException("'propNamesToRefresh' cannot contain a null, empty or blank property name: " + propNamesToRefresh);
+        }
+    }
+
     /**
-     * Refreshes the given entity by reloading all of its (non-join) properties from the database
+     * Refreshes the given entity by reloading the (non-join) properties of the DAO's entity class from the database
      * and copying them into the entity in place. The ID property of {@code entity} is used to
      * locate the database record.
      * This is useful when you want to ensure an entity has the latest values from the database.
@@ -1032,7 +1258,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(entity, cs.entity);
 
-        final Class<?> cls = entity.getClass();
+        final Class<?> cls = resolveEntityClass(entity);
         final Collection<String> propNamesToRefresh = JdbcUtil.getSelectPropNames(cls);
 
         return refresh(entity, propNamesToRefresh);
@@ -1057,7 +1283,8 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @param propNamesToRefresh the properties to refresh from the database (must not be {@code null} or empty)
      * @return {@code true} if the matching database row was found and {@code entity} was updated;
      *         {@code false} if no matching row exists
-     * @throws IllegalArgumentException if {@code entity} is {@code null} or {@code propNamesToRefresh} is {@code null} or empty,
+     * @throws IllegalArgumentException if {@code entity} is {@code null}, {@code propNamesToRefresh} is {@code null} or empty,
+     *                                  {@code propNamesToRefresh} contains a {@code null}, empty or blank property name, or one unknown to the DAO's entity class,
      *                                  or the entity's single ID value is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
@@ -1073,12 +1300,13 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotEmpty(propNamesToRefresh, cs.propNamesToRefresh);
 
-        final Class<?> cls = entity.getClass();
+        final Class<?> cls = resolveEntityClass(entity);
         final List<String> idPropNameList = QueryUtil.idPropNames(cls); // guaranteed non-empty for a CRUD entity class.
         final BeanInfo entityInfo = ParserUtil.getBeanInfo(cls);
+        final List<String> canonicalPropNames = normalizeRefreshPropNames(propNamesToRefresh, entityInfo);
 
         final ID id = DaoUtil.extractId(entity, idPropNameList, entityInfo);
-        final Collection<String> selectPropNames = DaoUtil.getRefreshSelectPropNames(propNamesToRefresh, idPropNameList);
+        final Collection<String> selectPropNames = DaoUtil.getRefreshSelectPropNames(canonicalPropNames, idPropNameList);
 
         final T dbEntity;
 
@@ -1100,7 +1328,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
             return false;
         } else {
             // selectFirst: copy the database value even when it is null (the default merge keeps the stale target value).
-            Beans.mergeInto(dbEntity, entity, propNamesToRefresh, Fn.selectFirst());
+            Beans.mergeInto(dbEntity, entity, canonicalPropNames, Fn.selectFirst());
 
             return true;
         }
@@ -1108,7 +1336,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
 
     /**
      * Refreshes multiple entities from the database using the default batch size
-     * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}). All non-join properties are reloaded.
+     * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}). The (non-join) properties of the DAO's entity class are reloaded.
      * Returns the count of entities that were successfully refreshed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1125,7 +1353,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if selecting the current database values or reading the result fails
-     * @throws DuplicateResultException if a query batch returns more rows than its number of distinct IDs
+     * @throws DuplicateResultException if more than one record matches an entity's id, or if a query batch returns more rows than its number of distinct IDs
      * @throws UnsupportedOperationException if a matching database row is found but the entity cannot be written to in
      *                                       place because its class is treated as an immutable bean (a record, a builder-based
      *                                       class, one with no writable property, or one with no accessible no-arg constructor)
@@ -1138,7 +1366,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
 
     /**
      * Refreshes multiple entities from the database with a specified batch size.
-     * All non-join properties are reloaded.
+     * The (non-join) properties of the DAO's entity class are reloaded.
      * Large collections will be processed in batches of the specified size.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1157,7 +1385,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if selecting the current database values or reading the result fails
-     * @throws DuplicateResultException if a query batch returns more rows than its number of distinct IDs
+     * @throws DuplicateResultException if more than one record matches an entity's id, or if a query batch returns more rows than its number of distinct IDs
      * @throws UnsupportedOperationException if a matching database row is found but the entity cannot be written to in
      *                                       place because its class is treated as an immutable bean (a record, a builder-based
      *                                       class, one with no writable property, or one with no accessible no-arg constructor)
@@ -1165,22 +1393,15 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     @Beta
     default int batchRefresh(final Collection<? extends T> entities, final int batchSize)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
-        if (N.notEmpty(entities)) {
-            N.checkArgNotNull(N.firstOrNullIfEmpty(entities), "The first element in the specified collection 'entities' cannot be null");
-            for (final T entity : entities) {
-                N.checkArgNotNull(entity, "An element of 'entities' cannot be null");
-            }
-        }
-
-        N.checkArgPositive(batchSize, cs.batchSize);
-
         if (N.isEmpty(entities)) {
+            N.checkArgPositive(batchSize, cs.batchSize);
             return 0;
         }
 
-        final T first = N.firstOrNullIfEmpty(entities);
+        final T first = DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+        N.checkArgPositive(batchSize, cs.batchSize);
 
-        final Class<?> cls = first.getClass();
+        final Class<?> cls = resolveEntityClass(first);
         final Collection<String> propNamesToRefresh = JdbcUtil.getSelectPropNames(cls);
 
         return batchRefresh(entities, propNamesToRefresh, batchSize);
@@ -1203,11 +1424,12 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @return the number of entities (input elements) that were updated from a matching database row.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element,
-     *                                  or {@code propNamesToRefresh} is {@code null} or empty
+     *                                  {@code propNamesToRefresh} is {@code null} or empty,
+     *                                  or {@code propNamesToRefresh} contains a {@code null}, empty or blank property name, or one unknown to the DAO's entity class
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if selecting the current database values or reading the result fails
-     * @throws DuplicateResultException if a query batch returns more rows than its number of distinct IDs
+     * @throws DuplicateResultException if more than one record matches an entity's id, or if a query batch returns more rows than its number of distinct IDs
      * @throws UnsupportedOperationException if a matching database row is found but the entity cannot be written to in
      *                                       place because its class is treated as an immutable bean (a record, a builder-based
      *                                       class, one with no writable property, or one with no accessible no-arg constructor)
@@ -1224,7 +1446,10 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      *
      * <p>Loaded rows are matched to the entities by ID; array-typed ID values (e.g. a {@code byte[]} binary
      * UUID) are matched by content. An entity whose single ID is {@code null}, or whose composite ID holds
-     * {@code null} for a declared id property, is not queried: it is left unrefreshed and not counted.</p>
+     * {@code null} for a declared id property, is not queried: it is left unrefreshed and not counted.
+     * Duplicate rows are detected per query batch: a row that the queries of two batches both return (a case-insensitive
+     * collation matches the IDs {@code "abc"} and {@code "ABC"} to the same row) is not a duplicate; it refreshes the
+     * entities whose ID equals the row's ID, once.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1242,50 +1467,63 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * @return the number of entities (input elements) that were updated from a matching database row.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element,
-     *                                  or {@code propNamesToRefresh} is {@code null} or empty, or {@code batchSize} is not positive
+     *                                  {@code propNamesToRefresh} is {@code null} or empty,
+     *                                  {@code propNamesToRefresh} contains a {@code null}, empty or blank property name, or one unknown to the DAO's entity class,
+     *                                  or {@code batchSize} is not positive (the property names are validated against the DAO's
+     *                                  entity class also when {@code entities} is empty)
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if selecting the current database values or reading the result fails
-     * @throws DuplicateResultException if a query batch returns more rows than its number of distinct IDs
+     * @throws DuplicateResultException if a query batch returns more than one row for an entity's id, or more rows than its
+     *         number of distinct IDs; it is thrown before any entity is refreshed
      * @throws UnsupportedOperationException if a matching database row is found but the entity cannot be written to in
      *                                       place because its class is treated as an immutable bean (a record, a builder-based
      *                                       class, one with no writable property, or one with no accessible no-arg constructor)
      */
+    @SuppressWarnings("deprecation")
     @Beta
     default int batchRefresh(final Collection<? extends T> entities, final Collection<String> propNamesToRefresh, final int batchSize)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
-        if (N.notEmpty(entities)) {
-            N.checkArgNotNull(N.firstOrNullIfEmpty(entities), "The first element in the specified collection 'entities' cannot be null");
-            for (final T entity : entities) {
-                N.checkArgNotNull(entity, "An element of 'entities' cannot be null");
-            }
-        }
-
-        N.checkArgNotEmpty(propNamesToRefresh, cs.propNamesToRefresh);
-        N.checkArgPositive(batchSize, cs.batchSize);
-
         if (N.isEmpty(entities)) {
+            N.checkArgNotEmpty(propNamesToRefresh, cs.propNamesToRefresh);
+            N.checkArgPositive(batchSize, cs.batchSize);
+
+            // Validated as for non-empty entities: a null, blank or unknown name used to pass unnoticed when entities was empty.
+            final Class<T> targetClass = targetEntityClass();
+
+            if (targetClass != null) {
+                normalizeRefreshPropNames(propNamesToRefresh, ParserUtil.getBeanInfo(targetClass));
+            } else {
+                for (final String propName : propNamesToRefresh) {
+                    checkRefreshPropName(propName, propNamesToRefresh);
+                }
+            }
+
             return 0;
         }
 
-        final T first = N.firstOrNullIfEmpty(entities);
+        final T first = DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+        N.checkArgNotEmpty(propNamesToRefresh, cs.propNamesToRefresh);
+        N.checkArgPositive(batchSize, cs.batchSize);
 
-        final Class<?> cls = first.getClass();
+        final Class<?> cls = resolveEntityClass(first);
         final List<String> idPropNameList = QueryUtil.idPropNames(cls); // guaranteed non-empty for a CRUD entity class.
         final BeanInfo entityInfo = ParserUtil.getBeanInfo(cls);
+        final List<String> canonicalPropNames = normalizeRefreshPropNames(propNamesToRefresh, entityInfo);
+        final boolean isCompositeId = idPropNameList.size() > 1;
 
         final com.landawn.abacus.util.function.Function<T, ID> idExtractorFunc = DaoUtil.createIdExtractor(idPropNameList, entityInfo);
-        // An entity whose single id is null matches no row (as a composite id with a null component doesn't), so it is
-        // left unrefreshed; grouping it under a null key used to fail the whole batch with a NullPointerException.
+        // An entity whose single id is null (or whose composite id holds null for a declared id property) matches no row,
+        // so it is left unrefreshed; grouping a null key used to fail the whole batch with a NullPointerException.
         // Entities are grouped by DaoUtil.valueKey(id): a single array-typed id (e.g. a byte[] binary UUID) has identity
         // equals/hashCode, so the loaded rows, which carry their own array instances, never matched and nothing was refreshed.
-        final Map<Object, List<T>> idEntityMap = new HashMap<>();
-        final List<ID> idsToLoad = new ArrayList<>();
+        final Map<Object, List<T>> idEntityMap = N.newHashMap(entities.size());
+        final List<ID> idsToLoad = new ArrayList<>(entities.size());
 
         for (final T entity : entities) {
             final ID id = idExtractorFunc.apply(entity);
 
-            if (id != null) {
+            if (id != null && (!isCompositeId || isMatchableExtractedCompositeId((EntityId) id, idPropNameList))) {
                 idEntityMap.computeIfAbsent(DaoUtil.valueKey(id), k -> {
                     idsToLoad.add(id);
                     return new ArrayList<>(1);
@@ -1293,26 +1531,64 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
             }
         }
 
-        final Collection<String> selectPropNames = DaoUtil.getRefreshSelectPropNames(propNamesToRefresh, idPropNameList);
-
-        final List<T> dbEntities = batchGet(idsToLoad, selectPropNames, batchSize);
-
-        if (N.isEmpty(dbEntities)) {
+        if (idsToLoad.isEmpty()) {
             return 0;
-        } else {
-            return dbEntities.stream().mapToInt(dbEntity -> {
-                final ID id = idExtractorFunc.apply(dbEntity);
-                final List<T> matchingEntities = idEntityMap.get(DaoUtil.valueKey(id));
+        }
 
-                if (N.notEmpty(matchingEntities)) {
-                    for (final T entity : matchingEntities) {
-                        Beans.mergeInto(dbEntity, entity, propNamesToRefresh, Fn.selectFirst());
-                    }
+        final Collection<String> selectPropNames = DaoUtil.getRefreshSelectPropNames(canonicalPropNames, idPropNameList);
+
+        // Guard against duplicate database rows for the same ID: when some IDs in a batch have no row while another ID
+        // has duplicate rows, rows.size() <= batch.size() does not fire in batchGet, so check uniqueness per ID key here.
+        // WHY two passes: the duplicate was detected in the middle of the merge loop, after the entities of earlier rows had
+        // already been refreshed, so the caller got the exception with its input partly modified.
+        // WHY per query batch (one batchGet call per chunk of idsToLoad): two rows for one id always come back from the
+        // query of that id's batch, but one row can come back from the queries of two batches, when a case-insensitive
+        // collation (MySQL) matches it by the ids "abc" and "ABC" queried in different batches. Checked across all batches,
+        // that row was reported as a duplicate although the table holds it once; it is now merged once.
+        final List<T> dbEntities = new ArrayList<>(idsToLoad.size());
+        final List<Object> dbKeys = new ArrayList<>(idsToLoad.size());
+        final Set<Object> seenDbKeys = N.newHashSet(idsToLoad.size());
+
+        for (int i = 0, size = idsToLoad.size(); i < size; i += batchSize) {
+            final List<T> batchRows = batchGet(idsToLoad.subList(i, Math.min(i + batchSize, size)), selectPropNames, batchSize);
+
+            if (N.isEmpty(batchRows)) {
+                continue;
+            }
+
+            final Set<Object> batchKeys = N.newHashSet(batchRows.size());
+
+            for (final T dbEntity : batchRows) {
+                final ID id = idExtractorFunc.apply(dbEntity);
+                final Object key = DaoUtil.valueKey(id);
+
+                if (!batchKeys.add(key)) {
+                    throw new DuplicateResultException("More than one record found for id: " + id);
                 }
 
-                return N.size(matchingEntities);
-            }).sum();
+                if (seenDbKeys.add(key)) {
+                    dbEntities.add(dbEntity);
+                    dbKeys.add(key);
+                }
+            }
         }
+
+        int refreshedCount = 0;
+        int idx = 0;
+
+        for (final T dbEntity : dbEntities) {
+            final List<T> matchingEntities = idEntityMap.get(dbKeys.get(idx++));
+
+            if (N.notEmpty(matchingEntities)) {
+                for (final T entity : matchingEntities) {
+                    Beans.mergeInto(dbEntity, entity, canonicalPropNames, Fn.selectFirst());
+                }
+
+                refreshedCount += matchingEntities.size();
+            }
+        }
+
+        return refreshedCount;
     }
 
 }

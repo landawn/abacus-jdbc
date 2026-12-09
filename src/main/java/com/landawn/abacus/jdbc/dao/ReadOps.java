@@ -221,11 +221,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * );
      * }</pre>
      *
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @return an {@code Optional} containing the first matching entity, or an empty {@code Optional} if no record matches
      * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or selected result columns cannot be mapped to the entity type
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -237,11 +239,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Combines property selection with custom result mapping.
      *
      * @param <R> the result type after applying the mapping function
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper the function to map the result
      * @return an {@code Optional} containing the mapped result, or an empty {@code Optional} if no record matches
-     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -257,11 +261,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Provides maximum flexibility for property selection and result mapping.
      *
      * @param <R> the result type after applying the mapping function
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper the bi-function to map the result
      * @return an {@code Optional} containing the mapped result, or an empty {@code Optional} if no record matches
-     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -337,11 +343,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Finds at most one record with the specified properties, throwing an exception if multiple are found.
      * Combines property selection with uniqueness constraint.
      *
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @return an {@code Optional} containing the single matching entity, or an empty {@code Optional} if no record matches
      * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or selected result columns cannot be mapped to the entity type
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -355,11 +363,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Ensures both property selection and uniqueness with custom mapping.
      *
      * @param <R> the result type after applying the mapping function
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper the function to map the result
      * @return an {@code Optional} containing the mapped result, or an empty {@code Optional} if no record matches
-     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -376,11 +386,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Maximum flexibility with property selection, uniqueness, and custom mapping.
      *
      * @param <R> the result type after applying the mapping function
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper the bi-function to map the result
      * @return an {@code Optional} containing the mapped result, or an empty {@code Optional} if no record matches
-     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -410,7 +422,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *         or an empty {@code OptionalBoolean} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code false}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code false}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -435,9 +447,10 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param cond the search condition
      * @return an {@code OptionalChar} holding the selected value when at least one record matches,
      *         or an empty {@code OptionalChar} if no record matches the condition. A SQL {@code NULL}
-     *         value is returned as <i>present</i> holding the primitive default {@code (char) 0}; use
-     *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code (char) 0}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     *         or empty-string value is returned as <i>present</i> holding the primitive default {@code (char) 0}; use
+     *         {@link #queryForSingleValue(String, Condition, Class)} with {@code Character.class} to distinguish SQL {@code NULL}
+     *         or an empty string from a real {@code (char) 0}.
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -460,7 +473,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *         or an empty {@code OptionalByte} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -483,7 +496,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *         or an empty {@code OptionalShort} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -507,7 +520,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *         or an empty {@code OptionalInt} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -528,9 +541,9 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param cond the search condition
      * @return an {@code OptionalLong} holding the selected value when at least one record matches,
      *         or an empty {@code OptionalLong} if no record matches the condition. A SQL {@code NULL}
-     *         value is returned as <i>present</i> holding the primitive default {@code 0}; use
-     *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     *         value is returned as <i>present</i> holding the primitive default {@code 0L}; use
+     *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0L}.
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -553,7 +566,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *         or an empty {@code OptionalFloat} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0f}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0f}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -576,7 +589,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *         or an empty {@code OptionalDouble} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0d}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0d}.
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -591,7 +604,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Nullable<String> name = dao.queryForString("name", Filters.eq("id", 123));
-     * System.out.println("Name: " + name.orElse("Unknown"));
+     * System.out.println("Name: " + name.orElseIfNull("Unknown"));
      * }</pre>
      *
      * @param singleSelectPropName the name of the single property/column to select
@@ -599,7 +612,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @return a <i>present</i> {@code Nullable} holding the selected value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -622,7 +635,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @return a <i>present</i> {@code Nullable} holding the selected value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -645,7 +658,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @return a <i>present</i> {@code Nullable} holding the selected value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -668,7 +681,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @return a <i>present</i> {@code Nullable} holding the selected value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -691,7 +704,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @return a <i>present</i> {@code Nullable} holding the selected value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -723,7 +736,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @return a <i>present</i> {@code Nullable} holding the converted value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -754,7 +767,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param targetValueType the class of the target value type to convert the column value to
      * @return an {@code Optional} containing the converted non-null value when a record matches, or an empty
      *         {@code Optional} if no record matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -785,7 +798,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param rowMapper the function to map the selected value
      * @return an {@code Optional} containing the mapped value, or an empty {@code Optional} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code rowMapper} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -821,7 +834,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @return a <i>present</i> {@code Nullable} holding the converted value (possibly {@code null} for a
      *         SQL {@code NULL}) when exactly one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -853,7 +866,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param targetValueType the class of the target value type to convert the column value to
      * @return an {@code Optional} containing the converted non-null value when a record matches, or an empty
      *         {@code Optional} if no record matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} or {@code targetValueType} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code targetValueType} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -887,7 +900,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param rowMapper the function to map the selected value
      * @return an {@code Optional} containing the unique mapped value, or an empty {@code Optional} if no record
      *         matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code rowMapper} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -925,11 +938,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Executes a query for specific columns and returns results as a Dataset.
      * Only the specified properties will be included in the result.
      *
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @return a {@code Dataset} containing the query results; never {@code null} (an empty {@code Dataset} is
      *         returned when no record matches)
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -974,12 +989,14 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Combines column selection with custom result processing.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param resultExtractor function to process the ResultSet; it is responsible for iterating the
      *                        {@code ResultSet} and must not save or hold a reference to it after returning
      * @return the result produced by {@code resultExtractor} (may be {@code null} if the extractor returns {@code null})
-     * @throws IllegalArgumentException if {@code cond} or {@code resultExtractor} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code resultExtractor} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -1014,13 +1031,15 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Maximum flexibility for column selection and result processing.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param resultExtractor bi-function to process the ResultSet; it receives the {@code ResultSet} and the
      *                        list of column labels, and must not save or hold a reference to the {@code ResultSet}
      *                        after returning
      * @return the result produced by {@code resultExtractor} (may be {@code null} if the extractor returns {@code null})
-     * @throws IllegalArgumentException if {@code cond} or {@code resultExtractor} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code resultExtractor} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -1149,11 +1168,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * );
      * }</pre>
      *
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @return a list of partially loaded entities, or an empty list if no record matches the condition
      * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or selected result columns cannot be mapped to the entity type
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -1165,11 +1186,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Combines property selection with custom mapping.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper function to map each row
      * @return a list of mapped results, or an empty list if no record matches the condition
-     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -1183,11 +1206,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * The mapper receives column labels for the selected properties.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper bi-function to map each row
      * @return a list of mapped results, or an empty list if no record matches the condition
-     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -1201,12 +1226,14 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Combines property selection, filtering, and mapping.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowFilter predicate to filter rows
      * @param rowMapper function to map filtered rows
      * @return a list of filtered and mapped results, or an empty list if no record matches or passes the filter
-     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -1220,12 +1247,14 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Maximum flexibility for property selection, filtering, and mapping.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowFilter bi-predicate to filter rows
      * @param rowMapper bi-function to map filtered rows
      * @return a list of filtered and mapped results, or an empty list if no record matches or passes the filter
-     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -1250,19 +1279,21 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param singleSelectPropName the single property to select
      * @param cond the search condition
      * @return a list of property values, or an empty list if no record matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
      */
-    @SuppressWarnings("deprecation")
     default <R> List<R> list(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+        N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
         N.checkArgNotNull(cond, cs.cond);
 
+        @SuppressWarnings("deprecation")
         final PropInfo propInfo = ParserUtil.getBeanInfo(targetEntityClass()).getPropInfo(singleSelectPropName);
         final Jdbc.RowMapper<? extends R> rowMapper = propInfo == null ? ColumnOne.getObject() : ColumnOne.get((Type<R>) propInfo.dbType);
 
+        // Dispatches through the three-argument single-property overload, as 4.10.0 did, so that an override of that
+        // overload (a default method of the DAO interface) or a handler bound to it also applies to this call.
         return list(singleSelectPropName, cond, rowMapper);
     }
 
@@ -1284,7 +1315,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param cond the search condition
      * @param rowMapper function to map the property value
      * @return a list of mapped values, or an empty list if no record matches the condition
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code rowMapper} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -1292,7 +1323,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      */
     default <R> List<R> list(final String singleSelectPropName, final Condition cond, final Jdbc.RowMapper<? extends R> rowMapper)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+        N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
         N.checkArgNotNull(cond, cs.cond);
         N.checkArgNotNull(rowMapper, cs.rowMapper);
 
@@ -1309,7 +1340,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param rowFilter predicate to filter values
      * @param rowMapper function to map filtered values
      * @return a list of filtered and mapped values, or an empty list if no record matches or passes the filter
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond}, {@code rowFilter}, or {@code rowMapper} is
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond}, {@code rowFilter}, or {@code rowMapper} is
      *                                  {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
@@ -1318,7 +1349,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      */
     default <R> List<R> list(final String singleSelectPropName, final Condition cond, final Jdbc.RowFilter rowFilter,
             final Jdbc.RowMapper<? extends R> rowMapper) throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+        N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
         N.checkArgNotNull(cond, cs.cond);
         N.checkArgNotNull(rowFilter, cs.rowFilter);
         N.checkArgNotNull(rowMapper, cs.rowMapper);
@@ -1329,8 +1360,10 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     /**
      * Returns a lazy Stream of entities matching the condition.
      * The stream uses lazy evaluation — no database connection or query execution occurs until a terminal operation is called.
-     * Any {@link SQLException} raised during stream consumption is wrapped as an
-     * {@link UncheckedSQLException}. Mapping selected columns to the entity type can also raise
+     * During stream consumption, direct (non-Spring) connection acquisition failures and any {@link SQLException} raised
+     * are thrown/wrapped as {@link UncheckedSQLException}. A Spring connection acquisition failure propagates as
+     * {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao})
+     * translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. Mapping selected columns to the entity type can also raise
      * {@link IllegalArgumentException} during consumption. The stream must be closed
      * (e.g. via try-with-resources) to release the underlying JDBC resources.
      *
@@ -1412,15 +1445,20 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     /**
      * Returns a lazy Stream of entities with selected properties.
      * Only specified properties are loaded for each entity.
-     * Any {@link SQLException} raised during stream consumption is wrapped as an
-     * {@link UncheckedSQLException}. Mapping selected columns to the entity type can also raise
+     * The stream uses lazy evaluation — no database connection or query execution occurs until a terminal operation is called.
+     * During stream consumption, direct (non-Spring) connection acquisition failures and any {@link SQLException} raised
+     * are thrown/wrapped as {@link UncheckedSQLException}. A Spring connection acquisition failure propagates as
+     * {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao})
+     * translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. Mapping selected columns to the entity type can also raise
      * {@link IllegalArgumentException} during consumption. The stream must be closed
      * (e.g. via try-with-resources) to release the underlying JDBC resources.
      *
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @return lazy stream of partially loaded entities
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      */
     @LazyEvaluation
     Stream<T> stream(final Collection<String> selectPropNames, final Condition cond) throws IllegalArgumentException;
@@ -1431,11 +1469,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * This stream has the same lazy, close, and SQLException wrapping contract as {@link #stream(Collection, Condition)}.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper function to map each row
      * @return lazy stream of mapped results
-     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      */
     @LazyEvaluation
     <R> Stream<R> stream(final Collection<String> selectPropNames, final Condition cond, final Jdbc.RowMapper<? extends R> rowMapper)
@@ -1447,11 +1487,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * This stream has the same lazy, close, and SQLException wrapping contract as {@link #stream(Collection, Condition)}.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper bi-function to map each row
      * @return lazy stream of mapped results
-     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      */
     @LazyEvaluation
     <R> Stream<R> stream(final Collection<String> selectPropNames, final Condition cond, final Jdbc.BiRowMapper<? extends R> rowMapper)
@@ -1463,12 +1505,14 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * This stream has the same lazy, close, and SQLException wrapping contract as {@link #stream(Collection, Condition)}.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowFilter predicate to filter rows
      * @param rowMapper function to map filtered rows
      * @return lazy stream of filtered and mapped results
-     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      */
     @LazyEvaluation
     <R> Stream<R> stream(final Collection<String> selectPropNames, final Condition cond, final Jdbc.RowFilter rowFilter,
@@ -1480,12 +1524,14 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * This stream has the same lazy, close, and SQLException wrapping contract as {@link #stream(Collection, Condition)}.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowFilter bi-predicate to filter rows
      * @param rowMapper bi-function to map filtered rows
      * @return lazy stream of filtered and mapped results
-     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      */
     @LazyEvaluation
     <R> Stream<R> stream(final Collection<String> selectPropNames, final Condition cond, final Jdbc.BiRowFilter rowFilter,
@@ -1509,17 +1555,19 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param singleSelectPropName the single property to select
      * @param cond the search condition
      * @return lazy stream of property values
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
      */
     @LazyEvaluation
     default <R> Stream<R> stream(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException {
-        N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+        N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
         N.checkArgNotNull(cond, cs.cond);
 
         @SuppressWarnings("deprecation")
         final PropInfo propInfo = ParserUtil.getBeanInfo(targetEntityClass()).getPropInfo(singleSelectPropName);
         final Jdbc.RowMapper<? extends R> rowMapper = propInfo == null ? ColumnOne.getObject() : ColumnOne.get((Type<R>) propInfo.dbType);
 
+        // Dispatches through the three-argument single-property overload, as 4.10.0 did, so that an override of that
+        // overload (a default method of the DAO interface) or a handler bound to it also applies to this call.
         return stream(singleSelectPropName, cond, rowMapper);
     }
 
@@ -1533,12 +1581,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param cond the search condition
      * @param rowMapper function to map property values
      * @return lazy stream of mapped values
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond} or {@code rowMapper} is {@code null}
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code rowMapper} is {@code null}
      */
     @LazyEvaluation
     default <R> Stream<R> stream(final String singleSelectPropName, final Condition cond, final Jdbc.RowMapper<? extends R> rowMapper)
             throws IllegalArgumentException {
-        N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+        N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
         N.checkArgNotNull(cond, cs.cond);
         N.checkArgNotNull(rowMapper, cs.rowMapper);
 
@@ -1556,13 +1604,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param rowFilter predicate to filter values
      * @param rowMapper function to map filtered values
      * @return lazy stream of filtered and mapped values
-     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or empty, or if {@code cond}, {@code rowFilter}, or {@code rowMapper} is
+     * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond}, {@code rowFilter}, or {@code rowMapper} is
      *                                  {@code null}
      */
     @LazyEvaluation
     default <R> Stream<R> stream(final String singleSelectPropName, final Condition cond, final Jdbc.RowFilter rowFilter,
             final Jdbc.RowMapper<? extends R> rowMapper) throws IllegalArgumentException {
-        N.checkArgNotEmpty(singleSelectPropName, cs.singleSelectPropName);
+        N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
         N.checkArgNotNull(cond, cs.cond);
         N.checkArgNotNull(rowFilter, cs.rowFilter);
         N.checkArgNotNull(rowMapper, cs.rowMapper);
@@ -1592,9 +1640,11 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * }
      * }</pre>
      *
-     * <p>Database access and callbacks run during stream consumption. Any {@link SQLException}
-     * from preparing or executing a page, setting parameters, or extracting results is wrapped in
-     * {@link UncheckedSQLException} when the stream is consumed.</p>
+     * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
+     * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
+     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
+     * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
+     * {@link UncheckedDao}) translates one caused by an {@link SQLException} to {@link UncheckedSQLException}.</p>
      *
      * @param cond the condition; must include an {@code orderBy} clause for consistent pagination
      * @param pageSize the number of records per page, applied as a {@code LIMIT}; if {@code cond} already carries its own
@@ -1616,11 +1666,15 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * The parameter setter must advance the query to the next page. Iteration stops when the extractor returns
      * {@code null} or an empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}, or {@code Iterator};
      * that terminating result is not emitted. For any other result type, the extractor must return {@code null}
-     * when no rows remain.
+     * when no rows remain. Note that {@code paramSetter} receives the same page instance emitted to the stream after
+     * downstream consumption of that page, so if {@code R} is a single-pass {@code Iterator} consumed by the caller,
+     * it will already be exhausted when {@code paramSetter} runs unless cursor state is retained separately.
      *
-     * <p>Database access and callbacks run during stream consumption. Any {@link SQLException}
-     * from preparing or executing a page, setting parameters, or extracting results is wrapped in
-     * {@link UncheckedSQLException} when the stream is consumed. An extractor that returns a
+     * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
+     * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
+     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
+     * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
+     * {@link UncheckedDao}) translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
      * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
      *
      * @param <R> the result type
@@ -1645,11 +1699,15 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * The parameter setter must advance the query to the next page. Iteration stops when the extractor returns
      * {@code null} or an empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}, or {@code Iterator};
      * that terminating result is not emitted. For any other result type, the extractor must return {@code null}
-     * when no rows remain.
+     * when no rows remain. Note that {@code paramSetter} receives the same page instance emitted to the stream after
+     * downstream consumption of that page, so if {@code R} is a single-pass {@code Iterator} consumed by the caller,
+     * it will already be exhausted when {@code paramSetter} runs unless cursor state is retained separately.
      *
-     * <p>Database access and callbacks run during stream consumption. Any {@link SQLException}
-     * from preparing or executing a page, setting parameters, or extracting results is wrapped in
-     * {@link UncheckedSQLException} when the stream is consumed. An extractor that returns a
+     * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
+     * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
+     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
+     * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
+     * {@link UncheckedDao}) translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
      * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
      *
      * @param <R> the result type
@@ -1674,11 +1732,14 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * The parameter setter must advance the query to the next page; no offset is advanced automatically.
      * Iteration stops at the first empty Dataset, which is not included in the stream.
      *
-     * <p>Database access and callbacks run during stream consumption. Any {@link SQLException}
-     * from preparing or executing a page, setting parameters, or extracting results is wrapped in
-     * {@link UncheckedSQLException} when the stream is consumed.</p>
+     * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
+     * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
+     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
+     * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
+     * {@link UncheckedDao}) translates one caused by an {@link SQLException} to {@link UncheckedSQLException}.</p>
      *
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition; must include an {@code orderBy} clause for consistent pagination
      * @param pageSize the number of records per page, applied as a {@code LIMIT}; if {@code cond} already carries its own
      *                 limit, that limit is kept and {@code pageSize} only sets the fetch size
@@ -1686,7 +1747,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *                   (the second argument is {@code null} when fetching the first page)
      * @return stream of Dataset pages with selected properties
      * @throws IllegalArgumentException if {@code cond} or {@code paramSetter} is {@code null}, {@code pageSize} is not positive,
-     *                                  or {@code cond} does not include an {@code orderBy} clause
+     *                                  or {@code cond} does not include an {@code orderBy} clause,
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      */
     @Beta
     @LazyEvaluation
@@ -1699,15 +1761,20 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * The parameter setter must advance the query to the next page. Iteration stops when the extractor returns
      * {@code null} or an empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}, or {@code Iterator};
      * that terminating result is not emitted. For any other result type, the extractor must return {@code null}
-     * when no rows remain.
+     * when no rows remain. Note that {@code paramSetter} receives the same page instance emitted to the stream after
+     * downstream consumption of that page, so if {@code R} is a single-pass {@code Iterator} consumed by the caller,
+     * it will already be exhausted when {@code paramSetter} runs unless cursor state is retained separately.
      *
-     * <p>Database access and callbacks run during stream consumption. Any {@link SQLException}
-     * from preparing or executing a page, setting parameters, or extracting results is wrapped in
-     * {@link UncheckedSQLException} when the stream is consumed. An extractor that returns a
+     * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
+     * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
+     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
+     * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
+     * {@link UncheckedDao}) translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
      * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition; must include an {@code orderBy} clause for consistent pagination
      * @param pageSize the number of records per page, applied as a {@code LIMIT}; if {@code cond} already carries its own
      *                 limit, that limit is kept and {@code pageSize} only sets the fetch size
@@ -1716,7 +1783,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param resultExtractor function to process each page
      * @return stream of processed page results
      * @throws IllegalArgumentException if {@code cond}, {@code paramSetter}, or {@code resultExtractor} is {@code null}, {@code pageSize} is not positive,
-     *                                  or {@code cond} does not include an {@code orderBy} clause
+     *                                  or {@code cond} does not include an {@code orderBy} clause,
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      */
     @Beta
     @LazyEvaluation
@@ -1730,15 +1798,20 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * The parameter setter must advance the query to the next page. Iteration stops when the extractor returns
      * {@code null} or an empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}, or {@code Iterator};
      * that terminating result is not emitted. For any other result type, the extractor must return {@code null}
-     * when no rows remain.
+     * when no rows remain. Note that {@code paramSetter} receives the same page instance emitted to the stream after
+     * downstream consumption of that page, so if {@code R} is a single-pass {@code Iterator} consumed by the caller,
+     * it will already be exhausted when {@code paramSetter} runs unless cursor state is retained separately.
      *
-     * <p>Database access and callbacks run during stream consumption. Any {@link SQLException}
-     * from preparing or executing a page, setting parameters, or extracting results is wrapped in
-     * {@link UncheckedSQLException} when the stream is consumed. An extractor that returns a
+     * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
+     * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
+     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
+     * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
+     * {@link UncheckedDao}) translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
      * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition; must include an {@code orderBy} clause for consistent pagination
      * @param pageSize the number of records per page, applied as a {@code LIMIT}; if {@code cond} already carries its own
      *                 limit, that limit is kept and {@code pageSize} only sets the fetch size
@@ -1747,7 +1820,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param resultExtractor bi-function to process each page
      * @return stream of processed page results
      * @throws IllegalArgumentException if {@code cond}, {@code paramSetter}, or {@code resultExtractor} is {@code null}, {@code pageSize} is not positive,
-     *                                  or {@code cond} does not include an {@code orderBy} clause
+     *                                  or {@code cond} does not include an {@code orderBy} clause,
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      */
     @Beta
     @LazyEvaluation
@@ -1827,10 +1901,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Iterates over selected properties, applying the consumer to each row.
      * Only specified properties are retrieved and processed.
      *
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowConsumer consumer to process each row
-     * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -1843,10 +1919,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Iterates over selected properties with a bi-consumer.
      * The consumer receives column labels for the selected properties.
      *
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowConsumer bi-consumer to process each row
-     * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -1859,11 +1937,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Iterates over filtered results of selected properties.
      * Combines property selection, filtering, and processing.
      *
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowFilter predicate to filter rows
      * @param rowConsumer consumer for filtered rows
-     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowConsumer} is {@code null}
+     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowConsumer} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -1876,11 +1956,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Iterates over filtered results of selected properties with a bi-function filter and consumer.
      * Both the filter and the consumer receive the ResultSet and column labels.
      *
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowFilter bi-predicate to filter rows
      * @param rowConsumer bi-consumer for filtered rows
-     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowConsumer} is {@code null}
+     * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowConsumer} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails, or a supplied JDBC
@@ -1914,10 +1996,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * );
      * }</pre>
      *
-     * @param selectPropNames the properties to select, {@code null} for all
+     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowConsumer consumer that receives reusable row array
-     * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails

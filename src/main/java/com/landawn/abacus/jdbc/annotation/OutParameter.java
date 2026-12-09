@@ -47,7 +47,7 @@ import java.sql.Types;
  *
  * <p><b>Usage Example:</b></p>
  * <pre>{@code
- * @Query(value = "{call calculate_discount(:price, :customerId, :discount, :finalPrice)}",
+ * @Query(value = "{call calculate_discount(?, ?, ?, ?)}",
  *        procedure = true, op = QueryOperation.executeAndGetOutParameters)
  * @OutParameter(name = "discount",   sqlType = Types.DECIMAL)
  * @OutParameter(name = "finalPrice", sqlType = Types.DECIMAL)
@@ -77,11 +77,12 @@ public @interface OutParameter {
      * at DAO initialization time. Named parameters are generally preferred for readability and
      * maintainability when the JDBC driver and procedure support them.</p>
      *
-     * <p>The parameter name should match the name used in the stored procedure call syntax.</p>
+     * <p>The parameter name is forwarded directly to {@link CallableStatement#registerOutParameter(String, int)}
+     * and must match the parameter name defined by the stored procedure in the database.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * @Query(value = "{call calculate_discount(:price, :customerId, :discount, :finalPrice)}",
+     * @Query(value = "{call calculate_discount(?, ?, ?, ?)}",
      *        procedure = true, op = QueryOperation.executeAndGetOutParameters)
      * @OutParameter(name = "discount", sqlType = Types.DECIMAL)
      * @OutParameter(name = "finalPrice", sqlType = Types.DECIMAL)

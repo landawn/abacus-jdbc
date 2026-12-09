@@ -849,15 +849,15 @@ public class DaoImplTest extends TestBase {
     @Test
     void testMergedByIdReturnsAbacusOptional() throws Exception {
         Method daoMethod = MergedDao.class.getMethod("findMerged");
-        Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, String.class, List.class, Map.class,
-                boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
+        Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, Map.class, String.class, List.class,
+                Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
         factory.setAccessible(true);
 
         Dataset dataset = new RowDataset(ImmutableList.of("id", "name"), ImmutableList.of(ImmutableList.of(1L), ImmutableList.of("name")));
 
         @SuppressWarnings("unchecked")
         Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException> func = (Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException>) factory
-                .invoke(null, TestEntity.class, daoMethod, null, List.of("id"), null, true, false, false, QueryOperation.DEFAULT, false,
+                .invoke(null, TestEntity.class, daoMethod, Map.of(), null, List.of("id"), null, true, false, false, QueryOperation.DEFAULT, false,
                         "MergedDao.findMerged");
 
         Object result = func.apply(new StubQuery(dataset), new Object[0]);
@@ -873,15 +873,15 @@ public class DaoImplTest extends TestBase {
     @Test
     public void testMergedByIdReturnsEmptyOptionalForEmptyDataset() throws Exception {
         Method daoMethod = MergedDao.class.getMethod("findMerged");
-        Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, String.class, List.class, Map.class,
-                boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
+        Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, Map.class, String.class, List.class,
+                Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
         factory.setAccessible(true);
 
         Dataset dataset = new RowDataset(List.of("id", "name"), List.of(List.of(), List.of()));
 
         @SuppressWarnings("unchecked")
         Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException> func = (Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException>) factory
-                .invoke(null, TestEntity.class, daoMethod, null, List.of("id"), null, true, false, false, QueryOperation.DEFAULT, false,
+                .invoke(null, TestEntity.class, daoMethod, Map.of(), null, List.of("id"), null, true, false, false, QueryOperation.DEFAULT, false,
                         "MergedDao.findMergedEmpty");
 
         Object result = func.apply(new StubQuery(dataset), new Object[0]);
@@ -935,8 +935,8 @@ public class DaoImplTest extends TestBase {
     // Suppliers.ofCollection creates, which failed with ClassCastException at the proxy boundary.
     @Test
     public void testRowMapperBranchesWrapImmutableCollectionReturnTypes() throws Exception {
-        final Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, String.class, List.class, Map.class,
-                boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
+        final Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, Map.class, String.class, List.class,
+                Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
         factory.setAccessible(true);
 
         final Object[][] cases = { { "list", new Class<?>[] { Jdbc.RowMapper.class } },
@@ -949,7 +949,7 @@ public class DaoImplTest extends TestBase {
 
             @SuppressWarnings("unchecked")
             final Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException> func = (Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException>) factory
-                    .invoke(null, TestEntity.class, daoMethod, null, null, null, false, true, paramTypes.length == 2, QueryOperation.DEFAULT, false,
+                    .invoke(null, TestEntity.class, daoMethod, Map.of(), null, null, null, false, true, paramTypes.length == 2, QueryOperation.DEFAULT, false,
                             daoMethod.toString());
 
             final Object result = func.apply(new RowStreamStubQuery(), new Object[paramTypes.length]);
@@ -1173,13 +1173,14 @@ public class DaoImplTest extends TestBase {
     @Test
     void testResultExtractorPrimitiveReturnTypeCompatibility() throws Exception {
         Method daoMethod = PrimitiveExtractorDao.class.getMethod("count", Jdbc.ResultExtractor.class);
-        Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, String.class, List.class, Map.class,
-                boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
+        Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, Map.class, String.class, List.class,
+                Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
         factory.setAccessible(true);
 
         @SuppressWarnings("unchecked")
         Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException> func = (Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException>) factory
-                .invoke(null, TestEntity.class, daoMethod, null, null, null, true, true, false, QueryOperation.DEFAULT, false, "PrimitiveExtractorDao.count");
+                .invoke(null, TestEntity.class, daoMethod, Map.of(), null, null, null, true, true, false, QueryOperation.DEFAULT, false,
+                        "PrimitiveExtractorDao.count");
 
         assertNotNull(func);
 
@@ -1381,11 +1382,11 @@ public class DaoImplTest extends TestBase {
     @Test
     public void testIsListQuery_ListOpRejectsNonCollection() throws Exception {
         Method method = QueryClassifierDao.class.getMethod("getEntities");
-        Method classifier = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Class.class, QueryOperation.class, String.class);
+        Method classifier = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Map.class, Class.class, QueryOperation.class, String.class);
         classifier.setAccessible(true);
 
         InvocationTargetException ex = assertThrows(InvocationTargetException.class,
-                () -> classifier.invoke(null, method, TestEntity.class, QueryOperation.list, "QueryClassifierDao.getEntities"));
+                () -> classifier.invoke(null, method, Map.of(), TestEntity.class, QueryOperation.list, "QueryClassifierDao.getEntities"));
 
         assertTrue(ex.getCause() instanceof UnsupportedOperationException);
     }
@@ -1393,10 +1394,10 @@ public class DaoImplTest extends TestBase {
     @Test
     public void testIsListQuery_DefaultSinglePrefixCollection() throws Exception {
         Method method = QueryClassifierDao.class.getMethod("getEntities");
-        Method classifier = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Class.class, QueryOperation.class, String.class);
+        Method classifier = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Map.class, Class.class, QueryOperation.class, String.class);
         classifier.setAccessible(true);
 
-        Object result = classifier.invoke(null, method, List.class, QueryOperation.DEFAULT, "QueryClassifierDao.getEntities");
+        Object result = classifier.invoke(null, method, Map.of(), List.class, QueryOperation.DEFAULT, "QueryClassifierDao.getEntities");
 
         assertEquals(false, result);
     }
@@ -1404,10 +1405,10 @@ public class DaoImplTest extends TestBase {
     @Test
     public void testIsListQuery_ResultExtractorParameter() throws Exception {
         Method method = QueryClassifierDao.class.getMethod("selectWithExtractor", Jdbc.ResultExtractor.class);
-        Method classifier = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Class.class, QueryOperation.class, String.class);
+        Method classifier = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Map.class, Class.class, QueryOperation.class, String.class);
         classifier.setAccessible(true);
 
-        Object result = classifier.invoke(null, method, List.class, QueryOperation.DEFAULT, "QueryClassifierDao.selectWithExtractor");
+        Object result = classifier.invoke(null, method, Map.of(), List.class, QueryOperation.DEFAULT, "QueryClassifierDao.selectWithExtractor");
 
         assertEquals(false, result);
     }
@@ -1415,11 +1416,11 @@ public class DaoImplTest extends TestBase {
     @Test
     public void testIsExistsQuery_ExplicitOpRejectsNonBoolean() throws Exception {
         Method method = QueryClassifierDao.class.getMethod("existsAsString");
-        Method classifier = DaoImpl.class.getDeclaredMethod("isExistsQuery", Method.class, QueryOperation.class, String.class);
+        Method classifier = DaoImpl.class.getDeclaredMethod("isExistsQuery", Method.class, Class.class, QueryOperation.class, String.class);
         classifier.setAccessible(true);
 
         InvocationTargetException ex = assertThrows(InvocationTargetException.class,
-                () -> classifier.invoke(null, method, QueryOperation.exists, "QueryClassifierDao.existsAsString"));
+                () -> classifier.invoke(null, method, method.getReturnType(), QueryOperation.exists, "QueryClassifierDao.existsAsString"));
 
         assertTrue(ex.getCause() instanceof UnsupportedOperationException);
     }
@@ -1427,10 +1428,10 @@ public class DaoImplTest extends TestBase {
     @Test
     public void testIsExistsQuery_MapperParameter() throws Exception {
         Method method = QueryClassifierDao.class.getMethod("existsWithMapper", Jdbc.RowMapper.class);
-        Method classifier = DaoImpl.class.getDeclaredMethod("isExistsQuery", Method.class, QueryOperation.class, String.class);
+        Method classifier = DaoImpl.class.getDeclaredMethod("isExistsQuery", Method.class, Class.class, QueryOperation.class, String.class);
         classifier.setAccessible(true);
 
-        Object result = classifier.invoke(null, method, QueryOperation.DEFAULT, "QueryClassifierDao.existsWithMapper");
+        Object result = classifier.invoke(null, method, method.getReturnType(), QueryOperation.DEFAULT, "QueryClassifierDao.existsWithMapper");
 
         assertEquals(false, result);
     }
@@ -1439,11 +1440,12 @@ public class DaoImplTest extends TestBase {
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public void testExistsOperationDoesNotNegateMethodMerelyStartingWithNot() throws Exception {
         final Method method = QueryClassifierDao.class.getMethod("notifyExists");
-        final Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, String.class, List.class, Map.class,
-                boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
+        final Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, Map.class, String.class, List.class,
+                Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
         factory.setAccessible(true);
         final Throwables.BiFunction<AbstractQuery, Object[], Boolean, SQLException> function = (Throwables.BiFunction<AbstractQuery, Object[], Boolean, SQLException>) factory
-                .invoke(null, TestEntity.class, method, null, null, null, false, false, false, QueryOperation.exists, false, "QueryClassifierDao.notifyExists");
+                .invoke(null, TestEntity.class, method, Map.of(), null, null, null, false, false, false, QueryOperation.exists, false,
+                        "QueryClassifierDao.notifyExists");
         final AbstractQuery query = mock(AbstractQuery.class);
         org.mockito.Mockito.when(query.exists()).thenReturn(true);
 
@@ -1456,11 +1458,11 @@ public class DaoImplTest extends TestBase {
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public void testExplicitExistsOperationOverridesNotExistsMethodName() throws Exception {
         final Method method = QueryClassifierDao.class.getMethod("notExistsExplicit");
-        final Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, String.class, List.class, Map.class,
-                boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
+        final Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, Map.class, String.class, List.class,
+                Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
         factory.setAccessible(true);
         final Throwables.BiFunction<AbstractQuery, Object[], Boolean, SQLException> function = (Throwables.BiFunction<AbstractQuery, Object[], Boolean, SQLException>) factory
-                .invoke(null, TestEntity.class, method, null, null, null, false, false, false, QueryOperation.exists, false,
+                .invoke(null, TestEntity.class, method, Map.of(), null, null, null, false, false, false, QueryOperation.exists, false,
                         "QueryClassifierDao.notExistsExplicit");
         final AbstractQuery query = mock(AbstractQuery.class);
         org.mockito.Mockito.when(query.exists()).thenReturn(true);
@@ -1478,11 +1480,11 @@ public class DaoImplTest extends TestBase {
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public void testNullableFindOnlyOneMethodNameHonorsUniqueContract() throws Exception {
         final Method method = NullableOnlyOneDao.class.getMethod("findOnlyOneByName", String.class);
-        final Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, String.class, List.class, Map.class,
-                boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
+        final Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, Map.class, String.class, List.class,
+                Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
         factory.setAccessible(true);
         final Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException> function = (Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException>) factory
-                .invoke(null, TestEntity.class, method, null, null, null, false, false, false, QueryOperation.DEFAULT, false,
+                .invoke(null, TestEntity.class, method, Map.of(), null, null, null, false, false, false, QueryOperation.DEFAULT, false,
                         "NullableOnlyOneDao.findOnlyOneByName");
         final AbstractQuery query = mock(AbstractQuery.class);
         final u.Nullable<TestEntity> expected = u.Nullable.of(new TestEntity());
@@ -1499,11 +1501,11 @@ public class DaoImplTest extends TestBase {
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public void testNullableFindFirstMethodNameStillUsesSingleValue() throws Exception {
         final Method method = NullableOnlyOneDao.class.getMethod("findFirstByName", String.class);
-        final Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, String.class, List.class, Map.class,
-                boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
+        final Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, Map.class, String.class, List.class,
+                Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
         factory.setAccessible(true);
         final Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException> function = (Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException>) factory
-                .invoke(null, TestEntity.class, method, null, null, null, false, false, false, QueryOperation.DEFAULT, false,
+                .invoke(null, TestEntity.class, method, Map.of(), null, null, null, false, false, false, QueryOperation.DEFAULT, false,
                         "NullableOnlyOneDao.findFirstByName");
         final AbstractQuery query = mock(AbstractQuery.class);
         final u.Nullable<TestEntity> expected = u.Nullable.of(new TestEntity());
@@ -1522,14 +1524,14 @@ public class DaoImplTest extends TestBase {
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public void testBeanQueryForUniqueHonorsUniqueContract() throws Exception {
         final Method method = BeanUniqueDao.class.getMethod("queryForUniqueByName", String.class);
-        final Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, String.class, List.class, Map.class,
-                boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
+        final Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, Map.class, String.class, List.class,
+                Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
         factory.setAccessible(true);
         final TestEntity entity = new TestEntity();
 
         for (final QueryOperation op : new QueryOperation[] { QueryOperation.DEFAULT, QueryOperation.queryForUnique }) {
             final Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException> function = (Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException>) factory
-                    .invoke(null, TestEntity.class, method, null, null, null, false, false, false, op, false, "BeanUniqueDao.queryForUniqueByName");
+                    .invoke(null, TestEntity.class, method, Map.of(), null, null, null, false, false, false, op, false, "BeanUniqueDao.queryForUniqueByName");
             final AbstractQuery query = mock(AbstractQuery.class);
             org.mockito.Mockito.when(query.findOnlyOne(ArgumentMatchers.any(Jdbc.BiRowMapper.class))).thenReturn(Optional.of(entity));
 
@@ -1645,11 +1647,11 @@ public class DaoImplTest extends TestBase {
     @Test
     void testIsListQuery_TypeVariableArgument_DoesNotThrow() throws Exception {
         Method method = GenericListDao.class.getMethod("listAll");
-        Method classifier = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Class.class, QueryOperation.class, String.class);
+        Method classifier = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Map.class, Class.class, QueryOperation.class, String.class);
         classifier.setAccessible(true);
 
         // Should not throw ClassCastException — returns false because paramClassInReturnType is null
-        assertDoesNotThrow(() -> classifier.invoke(null, method, List.class, QueryOperation.DEFAULT, "GenericListDao.listAll"));
+        assertDoesNotThrow(() -> classifier.invoke(null, method, Map.of(), List.class, QueryOperation.DEFAULT, "GenericListDao.listAll"));
     }
 
     /**
@@ -1659,12 +1661,12 @@ public class DaoImplTest extends TestBase {
     @Test
     void testCreateQueryFunctionByMethod_ResultExtractorWithTypeVariable_DoesNotThrow() throws Exception {
         Method method = GenericExtractorDao.class.getMethod("listWithExtractor", Jdbc.ResultExtractor.class);
-        Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, String.class, List.class, Map.class,
-                boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
+        Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, Map.class, String.class, List.class,
+                Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
         factory.setAccessible(true);
 
         // Should not throw ClassCastException when ResultExtractor<T> (TypeVariable) is the last param.
-        assertDoesNotThrow(() -> factory.invoke(null, TestEntity.class, method, null, null, null, true, false, true, QueryOperation.DEFAULT, false,
+        assertDoesNotThrow(() -> factory.invoke(null, TestEntity.class, method, Map.of(), null, null, null, true, false, true, QueryOperation.DEFAULT, false,
                 "GenericExtractorDao.listWithExtractor"));
     }
 
@@ -1675,11 +1677,11 @@ public class DaoImplTest extends TestBase {
     @Test
     void testIsListQuery_WildcardTypeArgument_DoesNotThrow() throws Exception {
         Method method = GenericListDao.class.getMethod("listWildcard");
-        Method classifier = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Class.class, QueryOperation.class, String.class);
+        Method classifier = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Map.class, Class.class, QueryOperation.class, String.class);
         classifier.setAccessible(true);
 
         // Should not throw ClassCastException — returns false because paramClassInReturnType is null
-        assertDoesNotThrow(() -> classifier.invoke(null, method, List.class, QueryOperation.DEFAULT, "GenericListDao.listWildcard"));
+        assertDoesNotThrow(() -> classifier.invoke(null, method, Map.of(), List.class, QueryOperation.DEFAULT, "GenericListDao.listWildcard"));
     }
 
     @CacheResult(enabled = true)
@@ -2009,20 +2011,20 @@ public class DaoImplTest extends TestBase {
     @Test
     public void testIsListQuery_ListAllOpWithValidCollection() throws Exception {
         Method method = ListAllOpDao.class.getMethod("getEntities");
-        Method m = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Class.class, QueryOperation.class, String.class);
+        Method m = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Map.class, Class.class, QueryOperation.class, String.class);
         m.setAccessible(true);
 
-        assertTrue((boolean) m.invoke(null, method, java.util.Set.class, QueryOperation.listAll, "ListAllOpDao.getEntities"));
+        assertTrue((boolean) m.invoke(null, method, Map.of(), java.util.Set.class, QueryOperation.listAll, "ListAllOpDao.getEntities"));
     }
 
     // isListQuery: @MappedByKey annotation returns true (line 439)
     @Test
     public void testIsListQuery_MappedByKeyAnnotation() throws Exception {
         Method method = MappedByKeyDao.class.getMethod("findMapped");
-        Method m = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Class.class, QueryOperation.class, String.class);
+        Method m = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Map.class, Class.class, QueryOperation.class, String.class);
         m.setAccessible(true);
 
-        assertTrue((boolean) m.invoke(null, method, java.util.Map.class, QueryOperation.DEFAULT, "MappedByKeyDao.findMapped"));
+        assertTrue((boolean) m.invoke(null, method, Map.of(), java.util.Map.class, QueryOperation.DEFAULT, "MappedByKeyDao.findMapped"));
     }
 
     @Test
@@ -2108,30 +2110,30 @@ public class DaoImplTest extends TestBase {
     @Test
     public void testIsListQuery_UpdateOpReturnsFalse() throws Exception {
         Method method = UpdateOpDao.class.getMethod("updateCount");
-        Method m = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Class.class, QueryOperation.class, String.class);
+        Method m = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Map.class, Class.class, QueryOperation.class, String.class);
         m.setAccessible(true);
 
-        assertFalse((boolean) m.invoke(null, method, int.class, QueryOperation.update, "UpdateOpDao.updateCount"));
+        assertFalse((boolean) m.invoke(null, method, Map.of(), int.class, QueryOperation.update, "UpdateOpDao.updateCount"));
     }
 
     // isExistsQuery: QueryOperation.exists with boolean return returns true (line 500)
     @Test
     public void testIsExistsQuery_OpExistsReturnsTrue() throws Exception {
         Method method = ExistsOpDao.class.getMethod("checkExists");
-        Method m = DaoImpl.class.getDeclaredMethod("isExistsQuery", Method.class, QueryOperation.class, String.class);
+        Method m = DaoImpl.class.getDeclaredMethod("isExistsQuery", Method.class, Class.class, QueryOperation.class, String.class);
         m.setAccessible(true);
 
-        assertTrue((boolean) m.invoke(null, method, QueryOperation.exists, "ExistsOpDao.checkExists"));
+        assertTrue((boolean) m.invoke(null, method, method.getReturnType(), QueryOperation.exists, "ExistsOpDao.checkExists"));
     }
 
     // isExistsQuery: non-DEFAULT non-exists QueryOperation returns false (line 502)
     @Test
     public void testIsExistsQuery_ListOpReturnsFalse() throws Exception {
         Method method = ExistsOpDao.class.getMethod("checkExists");
-        Method m = DaoImpl.class.getDeclaredMethod("isExistsQuery", Method.class, QueryOperation.class, String.class);
+        Method m = DaoImpl.class.getDeclaredMethod("isExistsQuery", Method.class, Class.class, QueryOperation.class, String.class);
         m.setAccessible(true);
 
-        assertFalse((boolean) m.invoke(null, method, QueryOperation.list, "ExistsOpDao.checkExists"));
+        assertFalse((boolean) m.invoke(null, method, method.getReturnType(), QueryOperation.list, "ExistsOpDao.checkExists"));
     }
 
     // isSingleReturnType: checks Optional, Nullable, primitive types
@@ -2166,50 +2168,50 @@ public class DaoImplTest extends TestBase {
     @Test
     public void testGetFirstReturnEleType_List() throws Exception {
         Method method = FirstReturnEleDao.class.getMethod("getEntities");
-        Method m = DaoImpl.class.getDeclaredMethod("getFirstReturnEleType", Method.class);
+        Method m = DaoImpl.class.getDeclaredMethod("getFirstReturnEleType", Method.class, Map.class);
         m.setAccessible(true);
 
-        assertEquals(TestEntity.class, m.invoke(null, method));
+        assertEquals(TestEntity.class, m.invoke(null, method, Map.of()));
     }
 
     // getFirstReturnEleType: null for non-parameterized return type
     @Test
     public void testGetFirstReturnEleType_PlainReturn() throws Exception {
         Method method = PlainReturnDao.class.getMethod("getEntity");
-        Method m = DaoImpl.class.getDeclaredMethod("getFirstReturnEleType", Method.class);
+        Method m = DaoImpl.class.getDeclaredMethod("getFirstReturnEleType", Method.class, Map.class);
         m.setAccessible(true);
 
-        assertEquals(null, m.invoke(null, method));
+        assertEquals(null, m.invoke(null, method, Map.of()));
     }
 
     // getSecondReturnEleType: returns second element type from Map return
     @Test
     public void testGetSecondReturnEleType_Map() throws Exception {
         Method method = SecondReturnEleDao.class.getMethod("getMapped");
-        Method m = DaoImpl.class.getDeclaredMethod("getSecondReturnEleType", Method.class);
+        Method m = DaoImpl.class.getDeclaredMethod("getSecondReturnEleType", Method.class, Map.class);
         m.setAccessible(true);
 
-        assertEquals(TestEntity.class, m.invoke(null, method));
+        assertEquals(TestEntity.class, m.invoke(null, method, Map.of()));
     }
 
     // getFirstReturnEleEleType: returns nested element type from List<List<>> return
     @Test
     public void testGetFirstReturnEleEleType_NestedList() throws Exception {
         Method method = FirstReturnEleEleDao.class.getMethod("getNested");
-        Method m = DaoImpl.class.getDeclaredMethod("getFirstReturnEleEleType", Method.class);
+        Method m = DaoImpl.class.getDeclaredMethod("getFirstReturnEleEleType", Method.class, Map.class);
         m.setAccessible(true);
 
-        assertEquals(TestEntity.class, m.invoke(null, method));
+        assertEquals(TestEntity.class, m.invoke(null, method, Map.of()));
     }
 
     // getFirstReturnEleEleType: returns nested element type from List<Set<>> return
     @Test
     public void testGetFirstReturnEleEleType_NestedSet() throws Exception {
         Method method = SecondReturnEleEleDao.class.getMethod("getNestedSets");
-        Method m = DaoImpl.class.getDeclaredMethod("getFirstReturnEleEleType", Method.class);
+        Method m = DaoImpl.class.getDeclaredMethod("getFirstReturnEleEleType", Method.class, Map.class);
         m.setAccessible(true);
 
-        assertEquals(TestEntity.class, m.invoke(null, method));
+        assertEquals(TestEntity.class, m.invoke(null, method, Map.of()));
     }
 
     // createMethodHandle: creates a method handle for a default interface method (line 375)
@@ -2883,10 +2885,10 @@ public class DaoImplTest extends TestBase {
     @Test
     public void testIsListQuery_IncompatibleRowMapperTypeIsNotListQuery() throws Exception {
         Method daoMethod = IncompatibleRowMapperListDao.class.getMethod("list", Jdbc.RowMapper.class);
-        Method isListQuery = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Class.class, QueryOperation.class, String.class);
+        Method isListQuery = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Map.class, Class.class, QueryOperation.class, String.class);
         isListQuery.setAccessible(true);
 
-        assertFalse((Boolean) isListQuery.invoke(null, daoMethod, List.class, QueryOperation.DEFAULT, "IncompatibleRowMapperListDao.list"));
+        assertFalse((Boolean) isListQuery.invoke(null, daoMethod, Map.of(), List.class, QueryOperation.DEFAULT, "IncompatibleRowMapperListDao.list"));
     }
 
     private static DataSource mockDataSourceForDaoCreation() throws SQLException {
@@ -3130,18 +3132,19 @@ public class DaoImplTest extends TestBase {
     @Test
     public void testProcedureListAllResolvesInnermostEntityTypeAndRejectsShallowShape() throws Exception {
         final Method daoMethod = ProcedureListAllDao.class.getMethod("callProc");
-        final Method typeResolver = DaoImpl.class.getDeclaredMethod("getFirstReturnEleEleEleType", Method.class);
+        final Method typeResolver = DaoImpl.class.getDeclaredMethod("getFirstReturnEleEleEleType", Method.class, Map.class);
         typeResolver.setAccessible(true);
 
-        assertSame(TestEntity.class, typeResolver.invoke(null, daoMethod));
+        assertSame(TestEntity.class, typeResolver.invoke(null, daoMethod, Map.of()));
 
-        final Method queryFunctionFactory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, String.class, List.class,
-                Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
+        final Method queryFunctionFactory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, Map.class, String.class,
+                List.class, Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
         queryFunctionFactory.setAccessible(true);
 
         @SuppressWarnings("unchecked")
         final Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException> queryFunction = (Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException>) queryFunctionFactory
-                .invoke(null, TestEntity.class, daoMethod, null, null, null, false, false, false, QueryOperation.listAll, true, "ProcedureListAllDao.callProc");
+                .invoke(null, TestEntity.class, daoMethod, Map.of(), null, null, null, false, false, false, QueryOperation.listAll, true,
+                        "ProcedureListAllDao.callProc");
         final CallableQuery callableQuery = mock(CallableQuery.class);
 
         queryFunction.apply(callableQuery, new Object[0]);
@@ -3237,5 +3240,233 @@ public class DaoImplTest extends TestBase {
         final com.landawn.abacus.exception.UncheckedSQLException namedThrown = assertThrows(com.landawn.abacus.exception.UncheckedSQLException.class,
                 () -> dao.prepareNamedQuery(List.of("id", "name"), Filters.eq("name", "x")));
         assertSame(bindingFailure, namedThrown.getCause());
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Custom INSERT destination matching (sameTable): case sensitivity is decided per identifier part, so a quoted
+    // schema does not force a case-sensitive comparison of an unquoted table name (or vice versa).
+    // ---------------------------------------------------------------------------------------------------------------
+
+    private static Connection identifierCaseConnection(final boolean storesUpperCase, final boolean storesLowerCase, final boolean mixedCaseUnquoted,
+            final boolean mixedCaseQuoted, final String currentSchema) throws SQLException {
+        final Connection conn = mock(Connection.class);
+        final DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        Mockito.when(conn.getMetaData()).thenReturn(metadata);
+        Mockito.when(conn.getSchema()).thenReturn(currentSchema);
+        Mockito.when(metadata.storesUpperCaseIdentifiers()).thenReturn(storesUpperCase);
+        Mockito.when(metadata.storesLowerCaseIdentifiers()).thenReturn(storesLowerCase);
+        Mockito.when(metadata.supportsMixedCaseIdentifiers()).thenReturn(mixedCaseUnquoted);
+        Mockito.when(metadata.supportsMixedCaseQuotedIdentifiers()).thenReturn(mixedCaseQuoted);
+        Mockito.when(metadata.supportsSchemasInTableDefinitions()).thenReturn(true);
+        Mockito.when(metadata.supportsCatalogsInTableDefinitions()).thenReturn(false);
+        return conn;
+    }
+
+    private static boolean invokeSameTable(final Connection conn, final String insertTable, final String daoTable) throws Exception {
+        final Method sameTable = DaoImpl.class.getDeclaredMethod("sameTable", Connection.class, String.class, String.class);
+        sameTable.setAccessible(true);
+        return (boolean) sameTable.invoke(null, conn, insertTable, daoTable);
+    }
+
+    // A database that keeps the written spelling, matches unquoted names case-insensitively and quoted names exactly.
+    @Test
+    public void testSameTable_QuotedSchemaWithUnquotedTable_CaseRulesPerPart_NoFolding() throws Exception {
+        final Connection conn = identifierCaseConnection(false, false, false, true, "Sales");
+
+        // The unquoted table part keeps case-insensitive matching although the schema part is quoted.
+        assertTrue(invokeSameTable(conn, "\"Sales\".users", "\"Sales\".USERS"));
+        assertTrue(invokeSameTable(conn, "[Sales].users", "Sales.Users"));
+        assertTrue(invokeSameTable(conn, "Sales.users", "SALES.Users"));
+        // The quoted schema part is compared exactly.
+        assertFalse(invokeSameTable(conn, "\"Sales\".users", "SALES.users"));
+        assertFalse(invokeSameTable(conn, "\"Sales\".users", "\"SALES\".users"));
+        // A quoted table part is compared exactly as well.
+        assertFalse(invokeSameTable(conn, "Sales.\"users\"", "Sales.USERS"));
+
+        // Different part counts: the omitted schema is the connection's current one (an unquoted part there).
+        assertTrue(invokeSameTable(conn, "\"Sales\".users", "Users"));
+        assertTrue(invokeSameTable(identifierCaseConnection(false, false, false, true, "SALES"), "Sales.users", "Users"));
+        assertFalse(invokeSameTable(identifierCaseConnection(false, false, false, true, "SALES"), "\"Sales\".users", "Users"));
+        assertFalse(invokeSameTable(conn, "other.users", "users"));
+    }
+
+    // SQL Server's default (case-insensitive) collation: quoting does not make a part case-sensitive either.
+    @Test
+    public void testSameTable_SqlServerCaseInsensitiveQuotedAndUnquoted() throws Exception {
+        final Connection conn = identifierCaseConnection(false, false, false, false, "dbo");
+
+        assertTrue(invokeSameTable(conn, "[DBO].users", "dbo.[USERS]"));
+        assertTrue(invokeSameTable(conn, "[Dbo].[Users]", "users"));
+        assertFalse(invokeSameTable(conn, "[sales].users", "users"));
+    }
+
+    // H2 folds unquoted names to upper case and compares quoted names exactly.
+    @Test
+    public void testSameTable_H2UpperCaseFolding() throws Exception {
+        final Connection conn = identifierCaseConnection(true, false, false, true, "PUBLIC");
+
+        assertTrue(invokeSameTable(conn, "\"PUBLIC\".users", "public.USERS"));
+        assertFalse(invokeSameTable(conn, "\"public\".users", "PUBLIC.users"));
+        assertFalse(invokeSameTable(conn, "PUBLIC.\"users\"", "PUBLIC.USERS"));
+        assertTrue(invokeSameTable(conn, "PUBLIC.\"USERS\"", "public.users"));
+        assertTrue(invokeSameTable(conn, "\"PUBLIC\".users", "users"));
+        assertFalse(invokeSameTable(identifierCaseConnection(true, false, false, true, "OTHER"), "\"PUBLIC\".users", "users"));
+    }
+
+    // PostgreSQL folds unquoted names to lower case and compares quoted names exactly.
+    @Test
+    public void testSameTable_PostgreSqlLowerCaseFolding() throws Exception {
+        final Connection conn = identifierCaseConnection(false, true, false, true, "sales");
+
+        assertTrue(invokeSameTable(conn, "\"sales\".USERS", "Sales.users"));
+        assertFalse(invokeSameTable(conn, "\"Sales\".users", "sales.users"));
+        assertTrue(invokeSameTable(conn, "\"sales\".Users", "users"));
+        assertFalse(invokeSameTable(conn, "\"Sales\".users", "users"));
+        // A table name differing in more than case never matches.
+        assertFalse(invokeSameTable(conn, "sales.users2", "sales.users"));
+    }
+
+    // customInsertGeneratedKeyColumn filters getColumns rows by the returned identifiers too (a driver may not escape
+    // wildcards), but a row whose TABLE_SCHEM (or TABLE_CAT) is null - a driver not reporting it - is accepted.
+    @Test
+    public void testCustomInsertGeneratedKeyColumn_AcceptsRowsWithNullSchema() throws Exception {
+        final Method method = DaoImpl.class.getDeclaredMethod("customInsertGeneratedKeyColumn", DatabaseMetaData.class, String[].class, String.class);
+        method.setAccessible(true);
+
+        assertEquals("ID", method.invoke(null, generatedKeyColumnMetadata(null, null), new String[] { null, "SALES", "USERS" }, "ID"));
+        assertEquals("ID", method.invoke(null, generatedKeyColumnMetadata("SALES", null), new String[] { null, "SALES", "USERS" }, "ID"));
+        assertEquals("ID", method.invoke(null, generatedKeyColumnMetadata(null, null), new String[] { "DB", "SALES", "USERS" }, "ID"));
+
+        // A row of another schema is skipped: the primary key is then not found and no key column can be chosen.
+        final InvocationTargetException otherSchema = assertThrows(InvocationTargetException.class,
+                () -> method.invoke(null, generatedKeyColumnMetadata("OTHER", null), new String[] { null, "SALES", "USERS" }, "ID"));
+        assertTrue(otherSchema.getCause() instanceof SQLException, String.valueOf(otherSchema.getCause()));
+        assertTrue(otherSchema.getCause().getMessage().contains("Cannot determine an unambiguous generated key"), otherSchema.getCause().getMessage());
+
+        // Likewise a row of another catalog when both catalogs are known.
+        final InvocationTargetException otherCatalog = assertThrows(InvocationTargetException.class,
+                () -> method.invoke(null, generatedKeyColumnMetadata(null, "OTHER_DB"), new String[] { "DB", "SALES", "USERS" }, "ID"));
+        assertTrue(otherCatalog.getCause().getMessage().contains("Cannot determine an unambiguous generated key"), otherCatalog.getCause().getMessage());
+    }
+
+    private static DatabaseMetaData generatedKeyColumnMetadata(final String rowSchema, final String rowCatalog) throws SQLException {
+        final DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        final java.sql.ResultSet columns = mock(java.sql.ResultSet.class);
+        Mockito.when(metadata.getColumns(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any())).thenReturn(columns);
+        Mockito.when(columns.next()).thenReturn(true, false);
+        Mockito.when(columns.getString("TABLE_CAT")).thenReturn(rowCatalog);
+        Mockito.when(columns.getString("TABLE_SCHEM")).thenReturn(rowSchema);
+        Mockito.when(columns.getString("TABLE_NAME")).thenReturn("USERS");
+        Mockito.when(columns.getString("COLUMN_NAME")).thenReturn("ID");
+        Mockito.when(columns.getString("IS_AUTOINCREMENT")).thenReturn("YES");
+        Mockito.when(columns.getString("IS_GENERATEDCOLUMN")).thenReturn("NO");
+        return metadata;
+    }
+
+    // count(Condition)'s trailing-clause scanner reads a PostgreSQL positional parameter ($1, $2, ...) as a row count after
+    // LIMIT/OFFSET/FETCH, not as the start of a dollar-quoted string; "$1abc" is an identifier, not a parameter.
+    @Test
+    public void testStripTrailingRowClauses_PostgreSqlPositionalParameters() throws Exception {
+        final Method strip = DaoImpl.class.getDeclaredMethod("stripTrailingRowClauses", SqlExpression.class);
+        strip.setAccessible(true);
+
+        final String[][] cut = { { "id > $1 LIMIT $2", "id > $1" }, { "id > 0 LIMIT $1 OFFSET $2", "id > 0" }, { "id > 0 OFFSET $12", "id > 0" },
+                { "id > 0 OFFSET $1 ROWS FETCH NEXT $2 ROWS ONLY", "id > 0" }, { "a = $1 AND b = $2 ORDER BY id", "a = $1 AND b = $2" },
+                { "name = $$x$$ AND id = $1 ORDER BY id", "name = $$x$$ AND id = $1" } };
+
+        for (final String[] c : cut) {
+            final SqlExpression stripped = (SqlExpression) strip.invoke(null, Filters.expr(c[0]));
+            assertNotNull(stripped, c[0]);
+            assertEquals(c[1], stripped.literal(), c[0]);
+        }
+
+        // Not a row count: the identifier "$1abc" (or "$1_x") after LIMIT, and a bare '$' after LIMIT.
+        for (final String literal : List.of("id > 0 LIMIT $1abc", "id > 0 LIMIT $1_x", "id > 0 LIMIT $")) {
+            final SqlExpression expr = Filters.expr(literal);
+            assertSame(expr, strip.invoke(null, expr), literal);
+        }
+    }
+
+    // A custom INSERT's generated key is converted to a primitive declared type through its wrapper: a key already of the
+    // wrapper type is returned as is, another numeric type is converted, and null stays null.
+    @Test
+    public void testConvertGeneratedKey_PrimitiveDeclaredType() throws Exception {
+        final Method convert = DaoImpl.class.getDeclaredMethod("convertGeneratedKey", Object.class, Class.class);
+        convert.setAccessible(true);
+
+        final Integer intKey = Integer.valueOf(1234567);
+        assertSame(intKey, convert.invoke(null, intKey, int.class));
+        assertEquals(Integer.valueOf(7), convert.invoke(null, 7L, int.class));
+        assertEquals(Long.valueOf(8L), convert.invoke(null, 8, long.class));
+        assertEquals(Long.valueOf(9L), convert.invoke(null, java.math.BigDecimal.valueOf(9), long.class));
+        assertEquals(Short.valueOf((short) 3), convert.invoke(null, 3L, short.class));
+
+        final Long longKey = Long.valueOf(5L);
+        assertSame(longKey, convert.invoke(null, longKey, long.class));
+        assertSame(longKey, convert.invoke(null, longKey, null));
+        assertEquals(null, convert.invoke(null, null, long.class));
+    }
+
+    // Join-DAO resolution: a DAO overriding targetEntityClass() is matched by what that method returns (not by the entity
+    // type argument it was created with), and a DAO not overriding dataSource() only for the data source it was created with.
+    public static class JoinTargetBaseEntity {
+        @Id
+        private long id;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+    }
+
+    public static class JoinTargetSubEntity extends JoinTargetBaseEntity {
+    }
+
+    public static class JoinTargetPlainEntity {
+        @Id
+        private long id;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+    }
+
+    interface TargetOverridingJoinDao extends CrudDao<JoinTargetBaseEntity, Long, TargetOverridingJoinDao> {
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        @Override
+        @NonDBOperation
+        default Class<JoinTargetBaseEntity> targetEntityClass() {
+            return (Class) JoinTargetSubEntity.class;
+        }
+    }
+
+    interface PlainJoinTargetDao extends CrudDao<JoinTargetPlainEntity, Long, PlainJoinTargetDao> {
+    }
+
+    @Test
+    public void testGetApplicableDaoForJoinEntity_OverriddenTargetEntityClassAndDataSourceSelection() throws Exception {
+        final DataSource ds = mockDataSourceForDaoCreation();
+        final DataSource otherDs = mockDataSourceForDaoCreation();
+        final TargetOverridingJoinDao overriding = DaoImpl.createDao(TargetOverridingJoinDao.class, null, ds, PSC, null, null, null);
+        final PlainJoinTargetDao plain = DaoImpl.createDao(PlainJoinTargetDao.class, null, ds, PSC, null, null, null);
+        final IdOnlyCrudDao fallback = DaoImpl.createDao(IdOnlyCrudDao.class, null, ds, PSC, null, null, null);
+
+        assertSame(JoinTargetSubEntity.class, overriding.targetEntityClass());
+
+        // Matched by the overriding targetEntityClass(), not by the entity type it was created for.
+        assertSame(overriding, DaoImpl.getApplicableDaoForJoinEntity(JoinTargetSubEntity.class, ds, fallback));
+        assertSame(fallback, DaoImpl.getApplicableDaoForJoinEntity(JoinTargetBaseEntity.class, ds, fallback));
+
+        // A DAO not overriding dataSource() is selected by the data source it was created with (its pool key's).
+        assertSame(plain, DaoImpl.getApplicableDaoForJoinEntity(JoinTargetPlainEntity.class, ds, fallback));
+        assertSame(fallback, DaoImpl.getApplicableDaoForJoinEntity(JoinTargetPlainEntity.class, otherDs, fallback));
+        assertSame(fallback, DaoImpl.getApplicableDaoForJoinEntity(JoinTargetSubEntity.class, otherDs, fallback));
     }
 }

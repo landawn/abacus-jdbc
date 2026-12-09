@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -191,9 +192,9 @@ class JdbcColumnAccessTest extends JdbcTestSupport {
         // unlike the primitive-style ColumnGetter.GET_* constants which return 0 / false for null.
         // Previously the static initializer cached Boolean/Integer/Long/etc. as the primitive ResultSet::getXxx
         // getters, which silently converted SQL NULL to 0 / false. That has now been fixed.
-        // Most wrapper Type.get() implementations call rs.getObject(); ShortType uses rs.getShort()+wasNull().
+        // The wrapper Type.get() implementations call rs.getObject(); as of abacus-common 8.3.5 ShortType does too
+        // (it used rs.getShort()+wasNull()).
         when(mockResultSet.getObject(1)).thenReturn(null);
-        when(mockResultSet.wasNull()).thenReturn(true);
 
         assertNull(Jdbc.ColumnGetter.forType(Boolean.class).get(mockResultSet, 1));
         assertNull(Jdbc.ColumnGetter.forType(Byte.class).get(mockResultSet, 1));
@@ -202,6 +203,8 @@ class JdbcColumnAccessTest extends JdbcTestSupport {
         assertNull(Jdbc.ColumnGetter.forType(Long.class).get(mockResultSet, 1));
         assertNull(Jdbc.ColumnGetter.forType(Float.class).get(mockResultSet, 1));
         assertNull(Jdbc.ColumnGetter.forType(Double.class).get(mockResultSet, 1));
+        verify(mockResultSet, never()).getShort(1);
+        verify(mockResultSet, never()).wasNull();
 
         // Sanity check: the primitive-class lookup still maps to the primitive ResultSet::getXxx getters
         // (which is the only valid behavior for primitive types).

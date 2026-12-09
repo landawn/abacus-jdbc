@@ -295,7 +295,15 @@ class UncheckedDaoPreparationTest extends TestBase {
                 // The lookup acquires first, through the unchecked prepare* methods; several entities open a transaction first.
                 new DaoOperation("upsert", dao -> dao.upsert(acquisitionEntity(1L)), true),
                 new DaoOperation("batchUpsert of one entity", dao -> dao.batchUpsert(List.of(acquisitionEntity(1L))), true),
-                new DaoOperation("batchUpsert of two entities", dao -> dao.batchUpsert(List.of(acquisitionEntity(1L), acquisitionEntity(2L))), false));
+                new DaoOperation("batchUpsert of two entities", dao -> dao.batchUpsert(List.of(acquisitionEntity(1L), acquisitionEntity(2L))), false),
+                // The lazy stream/paginate reads inherit ReadOps' documentation (UncheckedReadOps does not redeclare them): they
+                // acquire while being consumed, through the unchecked prepareQuery, so this DAO translates the failure too.
+                new DaoOperation("stream", dao -> dao.stream(Filters.eq("name", "a")).count(), true),
+                new DaoOperation("stream of selected properties", dao -> dao.stream(List.of("id"), Filters.eq("name", "a")).count(), true),
+                new DaoOperation("paginate", dao -> dao.paginate(Filters.expr("1 = 1 ORDER BY id"), 10, (q, page) -> {
+                }).first(), true),
+                new DaoOperation("paginate of selected properties", dao -> dao.paginate(List.of("id"), Filters.expr("1 = 1 ORDER BY id"), 10, (q, page) -> {
+                }).first(), true));
     }
 
     private static Stream<Preparation> preparations() {
@@ -494,6 +502,11 @@ class UncheckedDaoPreparationTest extends TestBase {
                 assertInstanceOf(cause,
                         assertThrows(CannotGetJdbcConnectionException.class, () -> parent.loadJoinEntities(joinParent(1L), "ownChildren")).getCause());
                 assertInstanceOf(cause, assertThrows(CannotGetJdbcConnectionException.class, () -> parent.get(1L, OwnChild.class)).getCause());
+                // A checked DAO's lazy stream/paginate let it through while being consumed (see ReadOps#stream(Condition)).
+                assertInstanceOf(cause, assertThrows(CannotGetJdbcConnectionException.class, () -> dao.stream(Filters.eq("name", "a")).count()).getCause());
+                assertInstanceOf(cause,
+                        assertThrows(CannotGetJdbcConnectionException.class, () -> dao.paginate(Filters.expr("1 = 1 ORDER BY id"), 10, (q, page) -> {
+                        }).first()).getCause());
             }
         } finally {
             ACQUISITION_MODE.set(0);

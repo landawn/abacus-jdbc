@@ -1915,6 +1915,11 @@ public class DaoImplIntegrationTest extends TestBase {
             uncheckedCrossDao.batchInsertAuditNoteMaps(rows);
 
             assertEquals(6, JdbcUtil.prepareQuery(ds, "SELECT COUNT(*) FROM dao_it_audit_note").queryForInt().orElseThrow());
+
+            // classOf has no class for a generic array type: counted as a possible entity, this void INSERT requested the
+            // entity's key columns ("Column id not found" on H2); the erased Object[] is a non-entity argument.
+            crossDao.insertAuditNoteArray(new String[] { "array-single" });
+            assertEquals(7, JdbcUtil.prepareQuery(ds, "SELECT COUNT(*) FROM dao_it_audit_note").queryForInt().orElseThrow());
         } finally {
             try (Connection conn = ds.getConnection();
                  Statement st = conn.createStatement()) {
@@ -3070,6 +3075,10 @@ public class DaoImplIntegrationTest extends TestBase {
 
         @Query("INSERT INTO dao_it_audit_note (note) VALUES (:note)")
         void insertAuditNoteMap(Map<String, Object> note) throws SQLException;
+
+        // A generic array parameter (GenericArrayType): never the DAO entity.
+        @Query("INSERT INTO dao_it_audit_note (note) VALUES (?)")
+        <N> void insertAuditNoteArray(N[] note) throws SQLException;
 
         @Query(value = "INSERT INTO dao_it_audit_note (note) VALUES (:note)", batch = true)
         void batchInsertAuditNoteMaps(Collection<? extends Map<String, Object>> notes) throws SQLException;

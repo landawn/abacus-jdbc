@@ -40,7 +40,7 @@ import java.lang.annotation.Target;
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * // Implicit form — preferred. The compiler wraps the two @OutParameter annotations in an @OutParameters container.
- * @Query(value = "{call calculate_discount(:price, :customerId, :discount, :finalPrice)}",
+ * @Query(value = "{call calculate_discount(?, ?, ?, ?)}",
  *        procedure = true, op = QueryOperation.executeAndGetOutParameters)
  * @OutParameter(name = "discount",   sqlType = Types.DECIMAL)
  * @OutParameter(name = "finalPrice", sqlType = Types.DECIMAL)
@@ -49,7 +49,7 @@ import java.lang.annotation.Target;
  *         @Bind("customerId") long       customerId) throws SQLException;
  *
  * // Explicit form — equivalent to the above.
- * @Query(value = "{call calculate_discount(:price, :customerId, :discount, :finalPrice)}",
+ * @Query(value = "{call calculate_discount(?, ?, ?, ?)}",
  *        procedure = true, op = QueryOperation.executeAndGetOutParameters)
  * @OutParameters({
  *     @OutParameter(name = "discount",   sqlType = Types.DECIMAL),

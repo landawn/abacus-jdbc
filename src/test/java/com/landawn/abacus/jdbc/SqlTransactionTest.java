@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
@@ -1354,6 +1355,39 @@ public class SqlTransactionTest extends TestBase {
         assertEquals(SqlTransaction.Status.ROLLED_BACK, transaction.status());
     }
 
+    // A transaction left open by the command is reported as left in the method actually called: runOutsideTransaction delegated
+    // to callOutsideTransaction, whose hard-coded name the report carried.
+    @Test
+    public void testOutsideTransactionLeakReportNamesTheCalledMethod() throws SQLException {
+        for (final boolean run : new boolean[] { true, false }) {
+            final SqlTransaction outerTx = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+            final AtomicReference<SqlTransaction> opened = new AtomicReference<>();
+
+            try {
+                final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> {
+                    if (run) {
+                        outerTx.runOutsideTransaction(() -> opened.set(JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)));
+                    } else {
+                        outerTx.callOutsideTransaction(() -> {
+                            opened.set(JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED));
+                            return null;
+                        });
+                    }
+                });
+                final String expected = run ? "not closed in 'SqlTransaction.runOutsideTransaction'" : "not closed in 'SqlTransaction.callOutsideTransaction'";
+                assertTrue(thrown.getMessage().contains(expected), thrown.getMessage());
+            } finally {
+                if (opened.get() != null) {
+                    opened.get().rollbackIfNotCommitted();
+                }
+
+                outerTx.rollbackIfNotCommitted();
+            }
+
+            assertNull(TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+        }
+    }
+
     // Round 16 review: callOutsideTransaction noticed a transaction its command left open only while this transaction was still
     // open: once the command had completed this one too, the transaction it left open stayed registered on the (pooled) thread,
     // where later work on the data source joined it.
@@ -1487,6 +1521,46 @@ public class SqlTransactionTest extends TestBase {
             assertTrue(thrown.getMessage().endsWith("it could not be rolled back"), thrown.getMessage());
             assertEquals(1, thrown.getSuppressed().length);
             assertTrue(thrown.getSuppressed()[0] instanceof UncheckedSQLException, String.valueOf(thrown.getSuppressed()[0]));
+
+            assertEquals(SqlTransaction.Status.ACTIVE, outerTx.status());
+            assertSame(outerTx.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+        } finally {
+            outerTx.rollbackIfNotCommitted();
+        }
+
+        assertNull(TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+    }
+
+    // Pins the documented contract when cmd throws and the rollback of the transaction it left open fails: that transaction
+    // ends in FAILED_ROLLBACK, and the IllegalStateException, carrying the rollback failure, is suppressed on cmd's exception.
+    @Test
+    public void testRunOutsideTransactionWhoseCmdThrowsAttachesTheFailedRollbackOfTheTransactionItLeftOpen() throws Exception {
+        clearThreadTransactionMap();
+
+        final Connection connection2 = Mockito.mock(Connection.class);
+        when(connection2.getAutoCommit()).thenReturn(true);
+        when(connection2.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
+        doThrow(new SQLException("simulated rollback failure")).when(connection2).rollback();
+        when(dataSource.getConnection()).thenReturn(connection, connection2);
+
+        final SqlTransaction outerTx = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        final AtomicReference<SqlTransaction> opened = new AtomicReference<>();
+        final RuntimeException cmdFailure = new RuntimeException("cmd error");
+
+        try {
+            final RuntimeException thrown = assertThrows(RuntimeException.class, () -> outerTx.runOutsideTransaction(() -> {
+                opened.set(JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED));
+                throw cmdFailure;
+            }));
+
+            assertSame(cmdFailure, thrown);
+            assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, opened.get().status());
+            assertEquals(1, thrown.getSuppressed().length);
+
+            final IllegalStateException leak = assertInstanceOf(IllegalStateException.class, thrown.getSuppressed()[0]);
+            assertTrue(leak.getMessage().endsWith("it could not be rolled back"), leak.getMessage());
+            assertEquals(1, leak.getSuppressed().length);
+            assertInstanceOf(UncheckedSQLException.class, leak.getSuppressed()[0]);
 
             assertEquals(SqlTransaction.Status.ACTIVE, outerTx.status());
             assertSame(outerTx.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
@@ -2360,6 +2434,115 @@ public class SqlTransactionTest extends TestBase {
         }
 
         assertNull(TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+    }
+
+    // callOutsideTransaction of a shadowed (non-head) handle unregisters the whole chain under its key, headed by the newer
+    // transaction, and registers that same chain again afterwards.
+    @Test
+    public void testCallOutsideTransactionOfAShadowedHandleSuspendsAndRestoresTheNewerHead() throws SQLException {
+        final SqlTransaction bottom = unregisteredScope();
+        TransactionContext.putTransaction(bottom.context());
+        final SqlTransaction top = unregisteredScope();
+        TransactionContext.putTransaction(top.context());
+
+        try {
+            assertEquals("outside", bottom.callOutsideTransaction(() -> {
+                assertNull(TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+                return "outside";
+            }));
+
+            assertSame(top.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+
+            top.commit();
+            assertSame(bottom.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL),
+                    "the shadowed transaction is still in the chain");
+            bottom.commit();
+        } finally {
+            top.rollbackIfNotCommitted();
+            bottom.rollbackIfNotCommitted();
+        }
+
+        assertNull(TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+    }
+
+    // The command of a shadowed handle's callOutsideTransaction completes the suspended head: the chain is compacted, and the
+    // transaction the head hid is registered again.
+    @Test
+    public void testCallOutsideTransactionWhoseCmdCompletesTheSuspendedHeadRegistersTheHiddenTransaction() throws SQLException {
+        final SqlTransaction bottom = unregisteredScope();
+        TransactionContext.putTransaction(bottom.context());
+        final SqlTransaction top = unregisteredScope();
+        TransactionContext.putTransaction(top.context());
+
+        try {
+            bottom.callOutsideTransaction(() -> {
+                top.commit();
+                return null;
+            });
+
+            assertSame(bottom.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL),
+                    "the transaction the completed head hid is registered again");
+            bottom.commit();
+        } finally {
+            top.rollbackIfNotCommitted();
+            bottom.rollbackIfNotCommitted();
+        }
+
+        assertNull(TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+    }
+
+    // The command of a shadowed handle's callOutsideTransaction completes a mid-chain member: it is unlinked, the head is
+    // registered again and, once it completes, the transaction below the unlinked one.
+    @Test
+    public void testCallOutsideTransactionWhoseCmdCompletesAMidChainMemberUnlinksIt() throws SQLException {
+        final SqlTransaction bottom = unregisteredScope();
+        TransactionContext.putTransaction(bottom.context());
+        final SqlTransaction middle = unregisteredScope();
+        TransactionContext.putTransaction(middle.context());
+        final SqlTransaction top = unregisteredScope();
+        TransactionContext.putTransaction(top.context());
+
+        try {
+            bottom.callOutsideTransaction(() -> {
+                middle.rollbackIfNotCommitted();
+                return null;
+            });
+
+            assertSame(top.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+
+            top.commit();
+            assertSame(bottom.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL),
+                    "the completed mid-chain transaction was unlinked");
+            bottom.commit();
+        } finally {
+            top.rollbackIfNotCommitted();
+            middle.rollbackIfNotCommitted();
+            bottom.rollbackIfNotCommitted();
+        }
+
+        assertNull(TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+    }
+
+    // The command completes every transaction of the suspended chain: nothing is registered again.
+    @Test
+    public void testCallOutsideTransactionWhoseCmdCompletesTheWholeChainRegistersNothing() throws SQLException {
+        final SqlTransaction bottom = unregisteredScope();
+        TransactionContext.putTransaction(bottom.context());
+        final SqlTransaction top = unregisteredScope();
+        TransactionContext.putTransaction(top.context());
+
+        try {
+            bottom.callOutsideTransaction(() -> {
+                bottom.commit();
+                top.commit();
+                return null;
+            });
+
+            assertNull(TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+        } finally {
+            top.rollbackIfNotCommitted();
+            bottom.rollbackIfNotCommitted();
+        }
     }
 
     private SqlTransaction unregisteredScope() throws SQLException {
@@ -3542,6 +3725,130 @@ public class SqlTransactionTest extends TestBase {
         }
 
         verify(connection, never()).rollback();
+    }
+
+    @Test
+    public void testNestedCallOutsideTransactionDetectsAndRollsBackLeakedTransaction() throws SQLException {
+        final Connection connection2 = Mockito.mock(Connection.class);
+        when(connection2.getAutoCommit()).thenReturn(true);
+        when(connection2.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
+        when(dataSource.getConnection()).thenReturn(connection, connection2);
+
+        final SqlTransaction outerTx = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        final AtomicReference<SqlTransaction> leaked = new AtomicReference<>();
+
+        try {
+            outerTx.callOutsideTransaction(() -> {
+                final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> outerTx.callOutsideTransaction(() -> {
+                    leaked.set(JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED));
+                    return "never";
+                }));
+                assertTrue(thrown.getMessage().contains("Another transaction is opened but not closed"), thrown.getMessage());
+                assertNull(TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL),
+                        "inner callOutsideTransaction must roll back and unregister the leaked transaction");
+                return "ok";
+            });
+
+            assertSame(outerTx.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+            assertEquals(SqlTransaction.Status.ROLLED_BACK, leaked.get().status());
+            verify(connection2).rollback();
+        } finally {
+            if (leaked.get() != null) {
+                leaked.get().rollbackIfNotCommitted();
+            }
+            outerTx.rollbackIfNotCommitted();
+        }
+    }
+
+    @Test
+    public void testCallOutsideTransactionOnCompletedHandleSuspendsCurrentActiveTransactionAndDetectsLeaks() throws SQLException {
+        final Connection connection2 = Mockito.mock(Connection.class);
+        final Connection connection3 = Mockito.mock(Connection.class);
+        for (final Connection c : List.of(connection2, connection3)) {
+            when(c.getAutoCommit()).thenReturn(true);
+            when(c.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
+        }
+        when(dataSource.getConnection()).thenReturn(connection, connection2, connection3);
+
+        final SqlTransaction completedTx = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        completedTx.commit();
+
+        final SqlTransaction activeTx = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        final AtomicReference<SqlTransaction> leaked = new AtomicReference<>();
+
+        try {
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> completedTx.callOutsideTransaction(() -> {
+                assertNull(TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL),
+                        "current active transaction on the DataSource must be suspended while cmd runs");
+                leaked.set(JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED));
+                return null;
+            }));
+
+            assertTrue(thrown.getMessage().contains("Another transaction is opened but not closed"), thrown.getMessage());
+            assertEquals(SqlTransaction.Status.ROLLED_BACK, leaked.get().status());
+            verify(connection3).rollback();
+            assertSame(activeTx.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL),
+                    "previously active transaction must be restored after cmd exits");
+        } finally {
+            if (leaked.get() != null) {
+                leaked.get().rollbackIfNotCommitted();
+            }
+            activeTx.rollbackIfNotCommitted();
+        }
+    }
+
+    // An InterruptedException that the driver throws undeclared from the rollback of a transaction the command left open is
+    // attached to the leak failure as suppressed, so the thread's interrupt flag is set again.
+    @Test
+    public void testCallOutsideTransactionRestoresInterruptOfLeakedTransactionRollback() throws SQLException {
+        final Connection connection2 = Mockito.mock(Connection.class);
+        when(connection2.getAutoCommit()).thenReturn(true);
+        when(connection2.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
+        final InterruptedException interrupted = new InterruptedException("rollback interrupted");
+        Mockito.doAnswer(invocation -> {
+            throw interrupted;
+        }).when(connection2).rollback();
+        when(dataSource.getConnection()).thenReturn(connection, connection2);
+
+        final SqlTransaction outerTx = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        final AtomicReference<SqlTransaction> leaked = new AtomicReference<>();
+
+        try {
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> outerTx.callOutsideTransaction(() -> {
+                leaked.set(JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED));
+                return null;
+            }));
+
+            assertTrue(Thread.interrupted(), "the interrupt of the leaked transaction's rollback must be restored");
+            assertTrue(thrown.getMessage().contains("Another transaction is opened but not closed"), thrown.getMessage());
+            assertTrue(List.of(thrown.getSuppressed()).contains(interrupted), List.of(thrown.getSuppressed()).toString());
+            verify(connection2).rollback();
+            assertSame(outerTx.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+        } finally {
+            Thread.interrupted();
+            outerTx.rollbackIfNotCommitted();
+        }
+
+        // A leaked transaction whose rollback succeeds leaves the flag alone.
+        final Connection connection3 = Mockito.mock(Connection.class);
+        when(connection3.getAutoCommit()).thenReturn(true);
+        when(connection3.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
+        when(dataSource.getConnection()).thenReturn(connection, connection3);
+
+        final SqlTransaction outerTx2 = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+
+        try {
+            assertThrows(IllegalStateException.class, () -> outerTx2.callOutsideTransaction(() -> {
+                JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+                return null;
+            }));
+
+            assertFalse(Thread.interrupted());
+            verify(connection3).rollback();
+        } finally {
+            Thread.interrupted();
+            outerTx2.rollbackIfNotCommitted();
+        }
     }
 
     /** An {@link Error} thrown by a rollback action. */

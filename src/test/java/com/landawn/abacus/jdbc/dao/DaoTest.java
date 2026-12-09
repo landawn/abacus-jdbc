@@ -291,20 +291,6 @@ public class DaoTest extends TestBase {
     }
 
     @Test
-    public void testPrepareQueryForLargeResult_WithPropsConfigsStmt() throws SQLException {
-        final TestDao dao = Mockito.mock(TestDao.class, Mockito.CALLS_REAL_METHODS);
-        final Condition cond = Mockito.mock(Condition.class);
-        final PreparedQuery pq = Mockito.mock(PreparedQuery.class);
-        final List<String> props = List.of("id", "name");
-
-        Mockito.doReturn(pq).when(dao).prepareQuery(props, cond);
-        when(pq.configureStatement(ArgumentMatchers.<Throwables.Consumer<? super PreparedStatement, ? extends SQLException>> any())).thenReturn(pq);
-
-        assertSame(pq, dao.prepareQueryForLargeResult(props, cond));
-        verify(pq).configureStatement(DaoUtil.stmtSetterForBigQueryResult);
-    }
-
-    @Test
     public void testPrepareNamedQuery_WithGenerateKeys() throws SQLException {
         final TestDao dao = Mockito.mock(TestDao.class, Mockito.CALLS_REAL_METHODS);
         final DataSource dataSource = Mockito.mock(DataSource.class);
@@ -458,20 +444,6 @@ public class DaoTest extends TestBase {
     }
 
     @Test
-    public void testPrepareNamedQueryForLargeResult_WithPropsConfigsStmt() throws SQLException {
-        final TestDao dao = Mockito.mock(TestDao.class, Mockito.CALLS_REAL_METHODS);
-        final Condition cond = Mockito.mock(Condition.class);
-        final NamedQuery nq = Mockito.mock(NamedQuery.class);
-        final List<String> props = List.of("id");
-
-        Mockito.doReturn(nq).when(dao).prepareNamedQuery(props, cond);
-        when(nq.configureStatement(ArgumentMatchers.<Throwables.Consumer<? super PreparedStatement, ? extends SQLException>> any())).thenReturn(nq);
-
-        assertSame(nq, dao.prepareNamedQueryForLargeResult(props, cond));
-        verify(nq).configureStatement(DaoUtil.stmtSetterForBigQueryResult);
-    }
-
-    @Test
     public void testUpdate_SinglePropDelegatesToUpdateMap() throws SQLException {
         final TestDao dao = Mockito.mock(TestDao.class, Mockito.CALLS_REAL_METHODS);
         final Condition cond = Mockito.mock(Condition.class);
@@ -489,7 +461,58 @@ public class DaoTest extends TestBase {
 
         assertThrows(IllegalArgumentException.class, () -> dao.update(null, "Alice", cond));
         assertThrows(IllegalArgumentException.class, () -> dao.update("", "Alice", cond));
+        assertThrows(IllegalArgumentException.class, () -> dao.update("   ", "Alice", cond));
         assertThrows(IllegalArgumentException.class, () -> dao.update("name", "Alice", (Condition) null));
+    }
+
+    static final class ReadOnlyPropEntity {
+        @com.landawn.abacus.annotation.Id
+        private Long id;
+        private String name;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public String getDisplayLabel() {
+            return id + ":" + name;
+        }
+    }
+
+    interface ReadOnlyPropDao extends Dao<ReadOnlyPropEntity, ReadOnlyPropDao> {
+    }
+
+    @Test
+    public void testUpsert_UpdatePath_IgnoresReadOnlyGetterProperty() throws SQLException {
+        final ReadOnlyPropDao dao = Mockito.mock(ReadOnlyPropDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(transactionDataSource()).when(dao).dataSource();
+        final Condition condition = Mockito.mock(Condition.class);
+        final ReadOnlyPropEntity input = new ReadOnlyPropEntity();
+        input.setId(99L);
+        input.setName("updated");
+        final ReadOnlyPropEntity stored = new ReadOnlyPropEntity();
+        stored.setId(1L);
+        stored.setName("original");
+
+        when(dao.findOnlyOne(condition)).thenReturn(Optional.of(stored));
+        when(dao.targetEntityClass()).thenReturn(ReadOnlyPropEntity.class);
+        when(dao.update(eq(stored), anyCollection(), any(Condition.class))).thenReturn(1);
+
+        assertSame(stored, dao.upsert(input, condition));
+        assertEquals(1L, stored.getId());
+        assertEquals("updated", stored.getName());
     }
 
     @Test
@@ -821,6 +844,88 @@ public class DaoTest extends TestBase {
         }
     }
 
+    static class IdBaseEntity {
+        @com.landawn.abacus.annotation.Id
+        private Long id;
+        private String name;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    // A subclass the DAO does not persist: its extra id property and column exist only here.
+    static final class IdSubEntity extends IdBaseEntity {
+        @com.landawn.abacus.annotation.Id
+        private Long subKey;
+        private String extra;
+
+        public Long getSubKey() {
+            return subKey;
+        }
+
+        public void setSubKey(final Long subKey) {
+            this.subKey = subKey;
+        }
+
+        public String getExtra() {
+            return extra;
+        }
+
+        public void setExtra(final String extra) {
+            this.extra = extra;
+        }
+    }
+
+    interface IdBaseEntityDao extends Dao<IdBaseEntity, IdBaseEntityDao> {
+    }
+
+    // Dao.upsert(entity, matchPropNames) of an entity subclass resolves the match names against the DAO's entity class (a
+    // subclass-only property is rejected before the lookup), and the update of the loaded row uses that class's id and
+    // updatable properties (the subclass's extra id property and column used to decide them).
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testUpsertByMatchProperties_EntitySubclass_UsesTheDaoEntityClass() throws SQLException {
+        final IdBaseEntityDao dao = Mockito.mock(IdBaseEntityDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(transactionDataSource()).when(dao).dataSource();
+        Mockito.doReturn(IdBaseEntity.class).when(dao).targetEntityClass();
+        final IdSubEntity entity = new IdSubEntity();
+        entity.setId(1L);
+        entity.setName("new");
+
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> dao.upsert(entity, List.of("extra"))).getMessage().contains("extra"));
+        verify(dao, Mockito.never()).findOnlyOne(any(Condition.class));
+
+        // The loaded row is a subclass instance too, so the merge accepts the subclass's properties; only the class that decides
+        // the id and update properties differs (its subKey is null: as an id property it would select the by-cond path).
+        final IdSubEntity stored = new IdSubEntity();
+        stored.setId(1L);
+        stored.setName("old");
+        Mockito.doReturn(Optional.of(stored)).when(dao).findOnlyOne(any(Condition.class));
+        Mockito.doReturn(1).when(dao).update(ArgumentMatchers.same(stored), anyCollection(), any(Condition.class));
+
+        assertSame(stored, dao.upsert(entity, List.of("name")));
+        assertEquals("new", stored.getName());
+        final org.mockito.ArgumentCaptor<Collection<String>> propNames = org.mockito.ArgumentCaptor.forClass(Collection.class);
+        final org.mockito.ArgumentCaptor<Condition> updateCond = org.mockito.ArgumentCaptor.forClass(Condition.class);
+        verify(dao).update(ArgumentMatchers.same(stored), propNames.capture(), updateCond.capture());
+        // The DAO entity's updatable properties (not extra), and its id (not subKey) addresses the row.
+        assertEquals(List.of("name"), List.copyOf(propNames.getValue()));
+        assertEquals(List.of(1L), updateCond.getValue().parameters().stream().map(p -> p instanceof final DaoUtil.TypedParameter t ? t.value() : p).toList());
+    }
+
     /**
      * A data source for the DAO's {@code dataSource()}: upsert and batchUpsert ask whether a transaction is active on it (they
      * run their lookup and writes in one scope inside a transaction, and batchUpsert of several entities outside one too), and
@@ -839,5 +944,159 @@ public class DaoTest extends TestBase {
         } catch (final java.sql.SQLException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    /** A mocked statement whose fetch direction (initially REVERSE) and fetch size (initially 17) are tracked in the arrays. */
+    static PreparedStatement fetchTrackingStatement(final int[] fetchDirection, final int[] fetchSize) throws SQLException {
+        final PreparedStatement stmt = Mockito.mock(PreparedStatement.class);
+        fetchDirection[0] = java.sql.ResultSet.FETCH_REVERSE;
+        fetchSize[0] = 17;
+        when(stmt.getFetchDirection()).thenAnswer(inv -> fetchDirection[0]);
+        when(stmt.getFetchSize()).thenAnswer(inv -> fetchSize[0]);
+        Mockito.doAnswer(inv -> {
+            fetchDirection[0] = inv.getArgument(0);
+            return null;
+        }).when(stmt).setFetchDirection(ArgumentMatchers.anyInt());
+        Mockito.doAnswer(inv -> {
+            fetchSize[0] = inv.getArgument(0);
+            return null;
+        }).when(stmt).setFetchSize(ArgumentMatchers.anyInt());
+        return stmt;
+    }
+
+    // Regression: the Condition overloads of prepare(Named)QueryForLargeResult changed the fetch direction/size directly on
+    // the statement, so closing the query did not restore them and a driver/pool statement cache handed them to later
+    // users of the statement; the String/ParsedSql overloads (JdbcUtil) already restored them.
+    @Test
+    public void testPrepareQueryForLargeResult_ConditionOverloadsRestoreFetchPropertiesOnClose() throws SQLException {
+        final TestDao dao = Mockito.mock(TestDao.class, Mockito.CALLS_REAL_METHODS);
+        final Condition cond = Mockito.mock(Condition.class);
+        final List<String> props = List.of("id");
+        final int[] fetchDirection = new int[1];
+        final int[] fetchSize = new int[1];
+        final PreparedStatement stmt = fetchTrackingStatement(fetchDirection, fetchSize);
+        final Connection conn = Mockito.mock(Connection.class);
+        when(conn.prepareStatement(anyString())).thenReturn(stmt);
+
+        Mockito.doReturn(JdbcUtil.prepareQuery(conn, "SELECT 1")).when(dao).prepareQuery(props, cond);
+        try (PreparedQuery pq = dao.prepareQueryForLargeResult(props, cond)) {
+            assertEquals(java.sql.ResultSet.FETCH_FORWARD, fetchDirection[0]);
+            assertEquals(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, fetchSize[0]);
+        }
+        assertEquals(java.sql.ResultSet.FETCH_REVERSE, fetchDirection[0]);
+        assertEquals(17, fetchSize[0]);
+
+        Mockito.doReturn(JdbcUtil.prepareNamedQuery(conn, "SELECT :id")).when(dao).prepareNamedQuery(props, cond);
+        try (NamedQuery nq = dao.prepareNamedQueryForLargeResult(props, cond)) {
+            assertEquals(java.sql.ResultSet.FETCH_FORWARD, fetchDirection[0]);
+            assertEquals(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, fetchSize[0]);
+        }
+        assertEquals(java.sql.ResultSet.FETCH_REVERSE, fetchDirection[0]);
+        assertEquals(17, fetchSize[0]);
+
+        // A negative driver streaming fetch size (MySQL Integer.MIN_VALUE) is preserved, and so is a larger one.
+        for (final int preset : new int[] { Integer.MIN_VALUE, JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET + 1 }) {
+            Mockito.doReturn(JdbcUtil.prepareQuery(conn, "SELECT 1")).when(dao).prepareQuery(props, cond);
+            fetchSize[0] = preset;
+            try (PreparedQuery pq = dao.prepareQueryForLargeResult(props, cond)) {
+                assertEquals(preset, fetchSize[0]);
+            }
+        }
+    }
+
+    @Test
+    public void testPrepareQueryForLargeResult_ConfigurationFailureClosesQueryAndKeepsFailure() throws SQLException {
+        final TestDao dao = Mockito.mock(TestDao.class, Mockito.CALLS_REAL_METHODS);
+        final Condition cond = Mockito.mock(Condition.class);
+        final List<String> props = List.of("id");
+        final int[] fetchDirection = new int[1];
+        final int[] fetchSize = new int[1];
+        final PreparedStatement stmt = fetchTrackingStatement(fetchDirection, fetchSize);
+        final SQLException failure = new SQLException("fetch size rejected");
+        Mockito.doThrow(failure).when(stmt).setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+        final Connection conn = Mockito.mock(Connection.class);
+        when(conn.prepareStatement(anyString())).thenReturn(stmt);
+
+        final PreparedQuery pq = JdbcUtil.prepareQuery(conn, "SELECT 1");
+        Mockito.doReturn(pq).when(dao).prepareQuery(props, cond);
+
+        assertSame(failure, assertThrows(SQLException.class, () -> dao.prepareQueryForLargeResult(props, cond)));
+        verify(stmt).close();
+        assertEquals(java.sql.ResultSet.FETCH_REVERSE, fetchDirection[0], "the changed fetch direction is restored by the close");
+    }
+
+    // list/stream of a single property reject a blank name (they used to reject only a null or empty one).
+    @Test
+    public void testListAndStreamOfSingleProperty_RejectBlankName() {
+        final TestDao dao = Mockito.mock(TestDao.class, Mockito.CALLS_REAL_METHODS);
+        final Condition cond = Mockito.mock(Condition.class);
+
+        for (final String blank : List.of(" ", "\t")) {
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> dao.list(blank, cond)).getMessage().contains("singleSelectPropName"));
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> dao.stream(blank, cond)).getMessage().contains("singleSelectPropName"));
+        }
+    }
+
+    static final class NothingUpdatableEntity {
+        @com.landawn.abacus.annotation.NonUpdatable
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    interface NothingUpdatableDao extends Dao<NothingUpdatableEntity, NothingUpdatableDao> {
+    }
+
+    static final class IdOnlyEntity {
+        @com.landawn.abacus.annotation.Id
+        private Long id;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+    }
+
+    interface IdOnlyDao extends Dao<IdOnlyEntity, IdOnlyDao> {
+    }
+
+    // An upsert that finds the row but has nothing to update (no updatable property, or only ID properties) issues no UPDATE.
+    @Test
+    public void testUpsertWithCondition_NothingToUpdate_IssuesNoUpdate() throws SQLException {
+        final NothingUpdatableDao noIdDao = Mockito.mock(NothingUpdatableDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(transactionDataSource()).when(noIdDao).dataSource();
+        Mockito.doReturn(NothingUpdatableEntity.class).when(noIdDao).targetEntityClass();
+        final NothingUpdatableEntity stored = new NothingUpdatableEntity();
+        stored.setName("stored");
+        final Condition cond = Mockito.mock(Condition.class);
+        when(noIdDao.findOnlyOne(cond)).thenReturn(Optional.of(stored));
+
+        final NothingUpdatableEntity input = new NothingUpdatableEntity();
+        input.setName("input");
+        assertSame(stored, noIdDao.upsert(input, cond));
+        verify(noIdDao, Mockito.never()).update(any(NothingUpdatableEntity.class), any(Condition.class));
+        verify(noIdDao, Mockito.never()).update(any(NothingUpdatableEntity.class), anyCollection(), any(Condition.class));
+
+        final IdOnlyDao idOnlyDao = Mockito.mock(IdOnlyDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(transactionDataSource()).when(idOnlyDao).dataSource();
+        Mockito.doReturn(IdOnlyEntity.class).when(idOnlyDao).targetEntityClass();
+        final IdOnlyEntity storedRow = new IdOnlyEntity();
+        storedRow.setId(5L);
+        when(idOnlyDao.findOnlyOne(cond)).thenReturn(Optional.of(storedRow));
+
+        final IdOnlyEntity idInput = new IdOnlyEntity();
+        idInput.setId(5L);
+        assertSame(storedRow, idOnlyDao.upsert(idInput, cond));
+        verify(idOnlyDao, Mockito.never()).update(any(IdOnlyEntity.class), any(Condition.class));
+        verify(idOnlyDao, Mockito.never()).update(any(IdOnlyEntity.class), anyCollection(), any(Condition.class));
     }
 }

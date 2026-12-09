@@ -72,7 +72,8 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or configuring the SQL statement fails
      */
     @Override
@@ -111,7 +112,8 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or configuring the SQL statement fails
      */
     @Override
@@ -119,14 +121,15 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     @NonDBOperation
     default PreparedQuery prepareQueryForLargeResult(final Collection<String> selectPropNames, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException {
-        return DaoUtil.uncheckedSql(() -> prepareQuery(selectPropNames, cond).configureStatement(DaoUtil.stmtSetterForBigQueryResult));
+        return DaoUtil.uncheckedSql(() -> DaoUtil.configureForLargeResult(prepareQuery(selectPropNames, cond)));
     }
 
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code namedSql} is {@code null} or empty,
-     *                                  or if {@code namedSql} contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank,
+     *                                  mixes parameter styles, contains a malformed parameter placeholder,
+     *                                  or contains positional (unnamed) parameters
      * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
      *                                       or on a non-update DAO with SQL other than SELECT/INSERT
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or configuring the SQL statement fails
@@ -157,7 +160,8 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, or if the generated SQL mixes parameter styles,
+     *                                  contains a malformed parameter placeholder, or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or configuring the SQL statement fails
      */
     @Override
@@ -170,7 +174,9 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, if {@code selectPropNames} contains a {@code null}, empty
+     *                                  or blank element, or if the generated SQL mixes parameter styles, contains a malformed
+     *                                  parameter placeholder, or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or configuring the SQL statement fails
      */
     @Override
@@ -181,8 +187,9 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code namedSql} is {@code null} or empty,
-     *                                  or if {@code namedSql} contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank,
+     *                                  mixes parameter styles, contains a malformed parameter placeholder,
+     *                                  or contains positional (unnamed) parameters
      * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
      *                                       or on a non-update DAO with SQL other than SELECT/INSERT
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or configuring the SQL statement fails
@@ -215,7 +222,8 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, or if the generated SQL mixes parameter styles,
+     *                                  contains a malformed parameter placeholder, or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or configuring the SQL statement fails
      */
     @Override
@@ -228,7 +236,9 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, if {@code selectPropNames} contains a {@code null}, empty
+     *                                  or blank element, or if the generated SQL mixes parameter styles, contains a malformed
+     *                                  parameter placeholder, or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or configuring the SQL statement fails
      */
     @Override
@@ -236,6 +246,6 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     @NonDBOperation
     default NamedQuery prepareNamedQueryForLargeResult(final Collection<String> selectPropNames, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException {
-        return DaoUtil.uncheckedSql(() -> prepareNamedQuery(selectPropNames, cond).configureStatement(DaoUtil.stmtSetterForBigQueryResult));
+        return DaoUtil.uncheckedSql(() -> DaoUtil.configureForLargeResult(prepareNamedQuery(selectPropNames, cond)));
     }
 }

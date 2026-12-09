@@ -1579,9 +1579,12 @@ public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupp
                 () -> JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "data", "SELECT * FROM order_history WHERE 1 > 2", null));
         assertTrue(ex.getMessage().contains("lombok.Data"), ex.getMessage());
 
-        // Also the always-used column annotation, and the nested property-name interface (JLS 8.1).
-        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history",
-                "SELECT * FROM order_history WHERE 1 > 2", JdbcCodeGenerationUtil.EntityCodeConfig.builder().className("Column").build()));
+        // A class named like the always-used column annotation can't import it: the annotation is emitted fully qualified
+        // instead. The nested property-name interface still collides (JLS 8.1).
+        final String column = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", "SELECT * FROM order_history WHERE 1 > 2",
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder().className("Column").build());
+        assertTrue(column.contains("public class Column {") && column.contains("    @com.landawn.abacus.annotation.Column(name = \"id\")"), column);
+        assertTrue(!column.contains("import com.landawn.abacus.annotation.Column;"), column);
         assertThrows(IllegalArgumentException.class,
                 () -> JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", "SELECT * FROM order_history WHERE 1 > 2",
                         JdbcCodeGenerationUtil.EntityCodeConfig.builder().className(JdbcCodeGenerationUtil.X).generatePropNameTable(true).build()));
@@ -2048,6 +2051,598 @@ public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupp
         Mockito.verifyNoInteractions(unusedConnection);
     }
 
+    @Test
+    public void testMinAndMaxFunctionsValidateArguments() {
+        assertEquals("min(score)", JdbcCodeGenerationUtil.MIN_FUNC.apply(Object.class, int.class, "score"));
+        assertEquals("max(score)", JdbcCodeGenerationUtil.MAX_FUNC.apply(Object.class, String.class, "score"));
+        assertEquals(null, JdbcCodeGenerationUtil.MIN_FUNC.apply(Object.class, Object.class, "payload"));
+        assertEquals(null, JdbcCodeGenerationUtil.MAX_FUNC.apply(Object.class, Object.class, "payload"));
+
+        assertEquals(null, JdbcCodeGenerationUtil.MIN_FUNC.apply(Object.class, null, "score"));
+        assertEquals(null, JdbcCodeGenerationUtil.MAX_FUNC.apply(Object.class, null, "score"));
+        assertEquals(null, JdbcCodeGenerationUtil.MIN_FUNC.apply(Object.class, Integer.class, " "));
+        assertEquals(null, JdbcCodeGenerationUtil.MAX_FUNC.apply(Object.class, Integer.class, ""));
+    }
+
+    @Test
+    public void testCaseFoldedMetadataMatchesFieldFiltersAndAnnotations() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn("ID");
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("CREATED_AT");
+        when(resultSetMetaData.getColumnLabel(3)).thenReturn("STATUS");
+
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("OrderHistory")
+                .idFields(List.of("id"))
+                .readOnlyFields(List.of("created_at"))
+                .excludedFields(List.of("status"))
+                .fieldTypeAnnotationArguments(List.of(Tuple.of("created_at", "name = \"Timestamp\"")))
+                .build();
+
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+        assertTrue(generated.contains("@Id"), generated);
+        assertTrue(generated.contains("@ReadOnly"), generated);
+        assertTrue(generated.contains("@Type(name = \"Timestamp\")"), generated);
+        assertFalse(generated.contains("status") || generated.contains("STATUS"), generated);
+
+        final JdbcCodeGenerationUtil.EntityCodeConfig conflictingConfig = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("OrderHistory")
+                .readOnlyFields(List.of("CREATED_AT"))
+                .nonUpdatableFields(List.of("created_at"))
+                .build();
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, conflictingConfig));
+    }
+
+    @Test
+    public void testStripsMixedUnicodeWhitespaceAndControlCharsFromEntityName() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        final String[] observedEntityName = new String[1];
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("OrderHistory")
+                .fieldNameConverter((table, col) -> {
+                    observedEntityName[0] = table;
+                    return col;
+                })
+                .build();
+
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("\u2003\u0001order_history\u0000 ", resultSet, config);
+
+        assertEquals("order_history", observedEntityName[0]);
+        assertTrue(generated.contains("order_history"), generated);
+    }
+
+    @Test
+    public void testRejectsInvalidColumnLabelsSrcDirClassNamesAndLombokCollisions() throws SQLException {
+        setupFullGenerateEntityClassMock();
+
+        // Each case checks a message fragment, so it can't pass on an unrelated IllegalArgumentException.
+        assertIaeContains("entityName", () -> JdbcCodeGenerationUtil.generateEntityClass(" ", resultSet, null));
+        assertIaeContains("rs", () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", null, null));
+
+        final JdbcCodeGenerationUtil.EntityCodeConfig blankSrcDir = JdbcCodeGenerationUtil.EntityCodeConfig.builder().srcDir("   ").build();
+        assertIaeContains("config.srcDir must not be blank", () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, blankSrcDir));
+
+        for (final String reservedPkgClass : List.of("java", "lombok")) {
+            final JdbcCodeGenerationUtil.EntityCodeConfig pkgConfig = JdbcCodeGenerationUtil.EntityCodeConfig.builder().className(reservedPkgClass).build();
+            assertIaeContains("obscures top-level package '" + reservedPkgClass + "'",
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, pkgConfig));
+        }
+
+        // A field named "java" obscures that package too, in the expressions of the equals/hashCode/toString Lombok
+        // generates for a float, double or array field ("java.lang.Double.compare(...)"); the source did not compile.
+        // (JdbcCodeGenerationJavaNamedFieldTest compiles each case.)
+        final JdbcCodeGenerationUtil.EntityCodeConfig javaFieldConfig = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .customFieldMappings(List.of(new FieldMapping("status", "java", null), new FieldMapping("id", "score", double.class)))
+                .build();
+        assertIaeContains(
+                "Generated field 'java' for column 'status' in entity class 'OrderHistory' obscures top-level package 'java' in the code Lombok @Data "
+                        + "generates for generated field 'score' of type 'double'",
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, javaFieldConfig));
+
+        final JdbcCodeGenerationUtil.EntityCodeConfig additionalJavaFieldConfig = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .additionalClassBodySource("private int java;\nprivate byte[] data;")
+                .build();
+        assertIaeContains(
+                "Additional field 'java' in entity class 'OrderHistory' obscures top-level package 'java' in the code Lombok @Data generates "
+                        + "for additional field 'data' of type 'byte[]'",
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, additionalJavaFieldConfig));
+
+        // Still accepted: without a float, double or array field the class compiles, and a field named "lombok" obscures
+        // nothing in the generated code.
+        assertTrue(JdbcCodeGenerationUtil
+                .generateEntityClass("order_history", resultSet,
+                        JdbcCodeGenerationUtil.EntityCodeConfig.builder().customFieldMappings(List.of(new FieldMapping("status", "java", null))).build())
+                .contains("    private String java;"));
+        assertTrue(
+                JdbcCodeGenerationUtil
+                        .generateEntityClass("order_history", resultSet,
+                                JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                                        .customFieldMappings(List.of(new FieldMapping("status", "lombok", null), new FieldMapping("id", "score", double.class)))
+                                        .build())
+                        .contains("    private String lombok;"));
+
+        final JdbcCodeGenerationUtil.EntityCodeConfig obscuringAdditional = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("com")
+                .additionalClassBodySource("private com.landawn.abacus.util.NamingPolicy policy;")
+                .build();
+        assertIaeContains("Generated class name 'com' obscures the package of type 'com.landawn.abacus.util.NamingPolicy' used by additional field 'policy'",
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, obscuringAdditional));
+
+        // An additional field's simple type naming the generated class is a self-reference written inside the class (it
+        // compiles), not a java.lang.Integer reference shadowed by the class: accepted (see JdbcCodeGenerationBodyResolutionTest).
+        final JdbcCodeGenerationUtil.EntityCodeConfig selfReferencingAdditional = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .excludedFields(List.of("id", "created_at", "status"))
+                .className("Integer")
+                .additionalClassBodySource("private Integer extra;")
+                .build();
+        assertTrue(JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, selfReferencingAdditional).contains("private Integer extra;"));
+
+        // Lombok getter/builder collisions with java.lang.Object methods:
+        final JdbcCodeGenerationUtil.EntityCodeConfig getClassCollision = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("OrderHistory")
+                .customFieldMappings(List.of(new FieldMapping("status", "Class", String.class)))
+                .build();
+        assertIaeContains("causes Lombok @Data to generate getClass(), colliding with java.lang.Object.getClass()",
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, getClassCollision));
+
+        final JdbcCodeGenerationUtil.EntityCodeConfig waitBuilderCollision = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("OrderHistory")
+                .generateBuilder(true)
+                .customFieldMappings(List.of(new FieldMapping("id", "wait", long.class)))
+                .build();
+        assertIaeContains("causes Lombok @Builder to generate Builder.wait(long), colliding with java.lang.Object.wait(long)",
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, waitBuilderCollision));
+
+        final JdbcCodeGenerationUtil.EntityCodeConfig equalsBuilderCollision = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("OrderHistory")
+                .generateBuilder(true)
+                .customFieldMappings(List.of(new FieldMapping("status", "equals", Object.class)))
+                .build();
+        assertIaeContains("causes Lombok @Builder to generate Builder.equals(Object), colliding with java.lang.Object.equals(Object)",
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, equalsBuilderCollision));
+
+        // Blank or whitespace-padded column labels cannot round-trip through Abacus @Column:
+        when(resultSetMetaData.getColumnLabel(3)).thenReturn(" status ");
+        assertIaeContains("Column ' status ' has leading or trailing whitespace, which is rejected by @Column",
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, null));
+
+        when(resultSetMetaData.getColumnLabel(3)).thenReturn("   ");
+        assertIaeContains("Column at index 3 has a null or blank name/label",
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, null));
+    }
+
+    // The obscuring check also covers the types of the generated fields (not only additional fields and annotations): a field
+    // of type com.acme.Money inside a class named "com" doesn't compile (JLS 6.4.2).
+    @Test
+    public void testRejectsClassNameObscuringThePackageOfAGeneratedFieldType() throws SQLException {
+        setupFullGenerateEntityClassMock();
+
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("com")
+                .fieldTypeConverter((entity, field, column, className) -> "status".equals(column) ? "com.acme.Money" : className)
+                .build();
+
+        assertIaeContains("Generated class name 'com' obscures the package of type 'com.acme.Money' used by generated field 'status'",
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config));
+
+        // Another lower-case class name doesn't obscure the com package.
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                        .className("acme")
+                        .fieldTypeConverter((entity, field, column, className) -> "status".equals(column) ? "com.acme.Money" : className)
+                        .build());
+        assertTrue(generated.contains("private com.acme.Money status;"), generated);
+    }
+
+    private static void assertIaeContains(final String expectedMessageFragment, final org.junit.jupiter.api.function.Executable executable) {
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, executable);
+        assertNotNull(failure.getMessage());
+        assertTrue(failure.getMessage().contains(expectedMessageFragment), failure.getMessage());
+    }
+
+    @Test
+    public void testFieldMappingAndFieldTypeAnnotationValidation() {
+        assertThrows(IllegalArgumentException.class, () -> new FieldMapping("status", "status", void.class));
+        assertThrows(IllegalArgumentException.class, () -> new FieldMapping("status", "status", new Object() {
+        }.getClass()));
+        // Accessibility depends on the package the entity is generated into: checked at generation (see the test below).
+        assertDoesNotThrow(() -> new FieldMapping("status", "status", PrivateType.class));
+
+        final JdbcCodeGenerationUtil.EntityCodeConfig blankTarget = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .fieldTypeAnnotationArguments(List.of(Tuple.of(" ", "name = \"String\"")))
+                .build();
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, blankTarget));
+
+        final JdbcCodeGenerationUtil.EntityCodeConfig nullValue = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .fieldTypeAnnotationArguments(List.of(Tuple.of("status", null)))
+                .build();
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, nullValue));
+    }
+
+    @Test
+    public void testAdditionalClassBodySourceParsingImportsAndJsonXmlConfig() throws SQLException {
+        setupFullGenerateEntityClassMock();
+
+        final String additionalBody = """
+                private @Deprecated final int constantVal = 1;
+                public native void helperMethod() throws java.io.IOException;
+                private int annotatedCArray @Deprecated [];
+                private boolean ok = 1. < 2., flag = true;
+                private @JoinedBy("id=orderId") List<String> items;
+                @Type(
+                    enumerated = EnumType.ORDINAL
+                )
+                private NamingPolicy policy;
+                """;
+
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("OrderHistory")
+                .generateCopyMethod(true)
+                .classNamesToImport(List.of("com.landawn.abacus.util.NamingPolicy"))
+                .additionalClassBodySource(additionalBody)
+                .jsonXmlConfig(JdbcCodeGenerationUtil.EntityCodeConfig.JsonXmlConfig.builder()
+                        .namingPolicy(NamingPolicy.SNAKE_CASE)
+                        .ignoredFields("id, , status, ")
+                        .build())
+                .build();
+
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+        assertFalse(generated.contains("copy.constantVal"), generated);
+        assertFalse(generated.contains("copy.IOException"), generated);
+        assertTrue(generated.contains("copy.annotatedCArray = this.annotatedCArray;"), generated);
+        assertTrue(generated.contains("copy.ok = this.ok;"), generated);
+        assertTrue(generated.contains("copy.flag = this.flag;"), generated);
+        assertTrue(generated.contains("copy.items = this.items;"), generated);
+        assertTrue(generated.contains("import com.landawn.abacus.annotation.JoinedBy;"), generated);
+        assertTrue(generated.contains("import com.landawn.abacus.annotation.Type;"), generated);
+        assertTrue(generated.contains("import com.landawn.abacus.util.EnumType;"), generated);
+        assertTrue(generated.contains("ignoredFields = { \"id\", \"status\" }"), generated);
+    }
+
+    // BUG FIX: the package-obscuring check covered the column and id annotations but not the table annotation, which is
+    // emitted fully qualified on the class declaration (already in the scope of the class's own name, JLS 6.3):
+    // "@com.landawn...CustomTable(name = ...) public class com" did not compile, and no IllegalArgumentException was thrown.
+    @Test
+    public void rejectsClassNameObscuringThePackageOfACustomTableAnnotation() {
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("com")
+                .tableAnnotationClass(CustomTable.class)
+                .build();
+
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config));
+
+        assertTrue(failure.getMessage().contains("obscures the package of annotation '" + CustomTable.class.getCanonicalName() + "'"), failure.getMessage());
+
+        // A class name that does not match the annotation's leading package segment is fine.
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder().className("Landawn").tableAnnotationClass(CustomTable.class).build());
+        assertTrue(generated.contains("@" + CustomTable.class.getCanonicalName() + "(name = \"order_history\")"), generated);
+    }
+
+    // The same check for a custom column annotation (emitted on every field) and a custom id annotation (emitted only when
+    // an id field is generated).
+    @Test
+    public void rejectsClassNameObscuringThePackageOfACustomColumnOrIdAnnotation() {
+        final JdbcCodeGenerationUtil.EntityCodeConfig columnConfig = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("com")
+                .columnAnnotationClass(CustomColumn.class)
+                .build();
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, columnConfig));
+        assertTrue(failure.getMessage().contains("obscures the package of annotation '" + CustomColumn.class.getCanonicalName() + "'"), failure.getMessage());
+
+        final JdbcCodeGenerationUtil.EntityCodeConfig idConfig = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("com")
+                .idAnnotationClass(CustomId.class)
+                .idFields(List.of("id"))
+                .build();
+        failure = assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, idConfig));
+        assertTrue(failure.getMessage().contains("obscures the package of annotation '" + CustomId.class.getCanonicalName() + "'"), failure.getMessage());
+
+        // Without an id field, the custom id annotation is not emitted, so it obscures nothing.
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder().className("com").idAnnotationClass(CustomId.class).build());
+        assertTrue(generated.contains("public class com"), generated);
+        assertFalse(generated.contains("@" + CustomId.class.getCanonicalName()), generated);
+    }
+
+    // BUG FIX: the case-insensitive fallback of excludedFields only skipped a selector that exactly names a column, not one
+    // that exactly names a field (as idFields/readOnlyFields/nonUpdatableFields do): "fullName", the field of full_name, also
+    // excluded column FULLNAME (field fullname).
+    @Test
+    public void excludedFieldsSelectorExactlyNamingAFieldDoesNotAlsoExcludeAnotherColumnCaseInsensitively() throws SQLException {
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("full_name");
+        when(resultSetMetaData.getColumnLabel(3)).thenReturn("FULLNAME");
+        when(resultSetMetaData.getColumnClassName(1)).thenReturn("java.lang.Long");
+        when(resultSetMetaData.getColumnClassName(2)).thenReturn("java.lang.String");
+        when(resultSetMetaData.getColumnClassName(3)).thenReturn("java.lang.String");
+        final java.util.Map<String, String> fieldNames = java.util.Map.of("id", "id", "full_name", "fullName", "FULLNAME", "fullname");
+
+        final java.util.function.Function<List<String>, String> generate = excluded -> JdbcCodeGenerationUtil.generateEntityClass("people", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                        .className("People")
+                        .fieldNameConverter((table, column) -> fieldNames.get(column))
+                        .excludedFields(excluded)
+                        .build());
+
+        String generated = generate.apply(List.of("fullName"));
+        assertFalse(generated.contains(" fullName;"), generated);
+        assertTrue(generated.contains(" fullname;"), generated);
+
+        generated = generate.apply(List.of("fullname"));
+        assertTrue(generated.contains(" fullName;"), generated);
+        assertFalse(generated.contains(" fullname;"), generated);
+
+        // A selector that names no column or field exactly still falls back to case-insensitive column-name matching.
+        generated = generate.apply(List.of("Full_Name"));
+        assertFalse(generated.contains(" fullName;"), generated);
+        assertTrue(generated.contains(" fullname;"), generated);
+
+        generated = generate.apply(List.of("ID"));
+        assertFalse(generated.contains(" id;"), generated);
+        assertTrue(generated.contains(" fullName;"), generated);
+        assertTrue(generated.contains(" fullname;"), generated);
+    }
+
+    @Test
+    public void excludedFieldsSelectorNamingAMappedFieldDoesNotAlsoExcludeAColumnSpelledLikeIt() throws SQLException {
+        // FOO is mapped to field "other" and BAR to field "foo": excluding "foo" names field foo exactly, so column FOO
+        // (spelled like the selector ignoring case) must keep its field "other".
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("FOO");
+        when(resultSetMetaData.getColumnLabel(3)).thenReturn("BAR");
+        when(resultSetMetaData.getColumnClassName(1)).thenReturn("java.lang.Long");
+        when(resultSetMetaData.getColumnClassName(2)).thenReturn("java.lang.String");
+        when(resultSetMetaData.getColumnClassName(3)).thenReturn("java.lang.String");
+
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("things", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                        .className("Things")
+                        .customFieldMappings(List.of(new FieldMapping("FOO", "other", null), new FieldMapping("BAR", "foo", null)))
+                        .excludedFields(List.of("foo"))
+                        .build());
+
+        assertTrue(generated.contains(" other;"), generated);
+        assertFalse(generated.contains(" foo;"), generated);
+    }
+
+    private static final class PrivateType {
+    }
+
+    static final class PackagePrivateNestedType {
+    }
+
+    static final class PackagePrivateOuterType {
+        public static final class PublicNestedType {
+        }
+    }
+
+    // A public nested type is only as accessible as its enclosing types: inside a package-private outer class it can't be
+    // named from another package. An array type is accessible exactly when its component type is.
+    @Test
+    public void testFieldMappingTypeAccessibilityChecksEnclosingTypesAndArrayComponents() {
+        final String ownPackage = JdbcCodeGenerationEntityTest.class.getPackageName();
+        final FieldMapping publicInPackagePrivate = new FieldMapping("status", "status", PackagePrivateOuterType.PublicNestedType.class);
+
+        assertIaeContains(
+                "must be accessible from generated source in package 'com.example.other': " + PackagePrivateOuterType.PublicNestedType.class.getCanonicalName(),
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                        JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                                .packageName("com.example.other")
+                                .customFieldMappings(List.of(publicInPackagePrivate))
+                                .build()));
+
+        final String samePackage = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder().packageName(ownPackage).customFieldMappings(List.of(publicInPackagePrivate)).build());
+        assertTrue(samePackage.contains("PackagePrivateOuterType.PublicNestedType status;"), samePackage);
+
+        final FieldMapping packagePrivateArray = new FieldMapping("status", "status", PackagePrivateNestedType[][].class);
+
+        assertIaeContains("must be accessible from generated source in package 'com.example.other': " + PackagePrivateNestedType[][].class.getCanonicalName(),
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                        JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                                .packageName("com.example.other")
+                                .customFieldMappings(List.of(packagePrivateArray))
+                                .build()));
+
+        final String arrayInSamePackage = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder().packageName(ownPackage).customFieldMappings(List.of(packagePrivateArray)).build());
+        assertTrue(arrayInSamePackage.contains("PackagePrivateNestedType[][] status;"), arrayInSamePackage);
+
+        // A private component type is rejected in its own package too.
+        assertIaeContains("must be accessible from generated source in package '" + ownPackage + "'",
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                        JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                                .packageName(ownPackage)
+                                .customFieldMappings(List.of(new FieldMapping("status", "status", PrivateType[].class)))
+                                .build()));
+    }
+
+    // A package-private type is accessible from an entity generated into its own package: the FieldMapping constructor
+    // rejected every non-public type although such a configuration generated compilable code.
+    @Test
+    public void testFieldMappingTypeAccessibilityIsCheckedAgainstTargetPackage() {
+        final FieldMapping packagePrivate = new FieldMapping("status", "status", PackagePrivateNestedType.class);
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                        .packageName(JdbcCodeGenerationEntityTest.class.getPackageName())
+                        .customFieldMappings(List.of(packagePrivate))
+                        .build());
+        assertTrue(generated.contains("PackagePrivateNestedType status;"), generated);
+
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder().packageName("com.example.other").customFieldMappings(List.of(packagePrivate)).build()));
+
+        // A private nested type is accessible from no other class, whatever the package.
+        assertThrows(IllegalArgumentException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                        JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                                .packageName(JdbcCodeGenerationEntityTest.class.getPackageName())
+                                .customFieldMappings(List.of(new FieldMapping("status", "status", PrivateType.class)))
+                                .build()));
+    }
+
+    // A built-in import kept because the class body uses its simple name is dropped when classNamesToImport imports another
+    // type of that simple name: two single-type imports of one simple name don't compile (JLS 7.5.1).
+    @Test
+    public void testBuiltInImportDroppedWhenRequestedImportHasSameSimpleName() {
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                        .className("OrderHistory")
+                        .classNamesToImport(List.of("com.acme.EnumType", "com.acme.NamingPolicy", "com.acme.Type"))
+                        .additionalClassBodySource("private EnumType kind;\nprivate NamingPolicy policy;\n@Type private String typed;")
+                        .build());
+
+        assertTrue(generated.contains("import com.acme.EnumType;"), generated);
+        assertTrue(generated.contains("import com.acme.NamingPolicy;"), generated);
+        assertTrue(generated.contains("import com.acme.Type;"), generated);
+        assertFalse(generated.contains("import com.landawn.abacus.util.EnumType;"), generated);
+        assertFalse(generated.contains("import com.landawn.abacus.util.NamingPolicy;"), generated);
+        assertFalse(generated.contains("import com.landawn.abacus.annotation.Type;"), generated);
+    }
+
+    // BUG FIX: a requested import of another type with the simple name of a built-in type the generator emits dropped the
+    // built-in import, but the generator's own uses stayed simple names and resolved to the requested type (readOnlyFields
+    // silently produced a field annotated with com.acme.ReadOnly). Only the built-in type whose simple name is requested
+    // elsewhere is emitted fully qualified; the others keep their simple names and imports.
+    @ParameterizedTest
+    @ValueSource(strings = { "com.landawn.abacus.annotation.ReadOnly", "com.landawn.abacus.annotation.NonUpdatable", "com.landawn.abacus.annotation.Type",
+            "com.landawn.abacus.annotation.JsonXmlConfig", "com.landawn.abacus.util.NamingPolicy", "com.landawn.abacus.util.EnumType" })
+    void onlyTheBuiltInTypeWhoseSimpleNameIsRequestedElsewhereIsQualified(final String qualifiedBuiltIn) {
+        final String requestedSimpleName = qualifiedBuiltIn.substring(qualifiedBuiltIn.lastIndexOf('.') + 1);
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("OrderHistory")
+                .readOnlyFields(List.of("status"))
+                .nonUpdatableFields(List.of("created_at"))
+                .fieldTypeAnnotationArguments(List.of(Tuple.of("id", "\"long\"")))
+                .jsonXmlConfig(JdbcCodeGenerationUtil.EntityCodeConfig.JsonXmlConfig.builder()
+                        .namingPolicy(NamingPolicy.SNAKE_CASE)
+                        .enumerated(com.landawn.abacus.util.EnumType.NAME)
+                        .build())
+                .classNamesToImport(List.of("com.acme." + requestedSimpleName))
+                .build();
+
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+        assertTrue(generated.contains("import com.acme." + requestedSimpleName + ";"), generated);
+
+        for (final String builtIn : List.of("com.landawn.abacus.annotation.ReadOnly", "com.landawn.abacus.annotation.NonUpdatable",
+                "com.landawn.abacus.annotation.Type", "com.landawn.abacus.annotation.JsonXmlConfig", "com.landawn.abacus.util.NamingPolicy",
+                "com.landawn.abacus.util.EnumType")) {
+            final String simpleName = builtIn.substring(builtIn.lastIndexOf('.') + 1);
+            final String emitted = builtIn.equals(qualifiedBuiltIn) ? builtIn : simpleName;
+            final String expectedUse = switch (simpleName) {
+                case "ReadOnly" -> "    @" + emitted + "\n    @Column(name = \"status\")";
+                case "NonUpdatable" -> "    @" + emitted + "\n    @Column(name = \"created_at\")";
+                case "Type" -> "    @" + emitted + "(\"long\")\n";
+                case "JsonXmlConfig" -> "\n@" + emitted + "(namingPolicy = ";
+                case "NamingPolicy" -> "(namingPolicy = " + emitted + ".SNAKE_CASE";
+                default -> "enumerated = " + emitted + ".NAME)";
+            };
+
+            assertTrue(generated.contains(expectedUse), expectedUse + "\n" + generated);
+            assertEquals(!builtIn.equals(qualifiedBuiltIn), generated.contains("import " + builtIn + ";"), generated);
+        }
+    }
+
+    // The same for the selected built-in Table/Column/Id annotation and a requested import from outside the built-in
+    // families: the default Abacus Table next to org.hibernate.annotations.Table emitted both imports.
+    @Test
+    void selectedBuiltInTableColumnIdAreQualifiedWhenTheirSimpleNameIsRequestedFromElsewhere() {
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                        .className("OrderHistory")
+                        .idFields(List.of("id"))
+                        .classNamesToImport(List.of("org.hibernate.annotations.Table", "com.acme.Column"))
+                        .build());
+
+        assertTrue(generated.contains("import org.hibernate.annotations.Table;"), generated);
+        assertTrue(generated.contains("import com.acme.Column;"), generated);
+        assertFalse(generated.contains("import com.landawn.abacus.annotation.Table;"), generated);
+        assertFalse(generated.contains("import com.landawn.abacus.annotation.Column;"), generated);
+        assertTrue(generated.contains("@com.landawn.abacus.annotation.Table(name = \"order_history\")\npublic class OrderHistory"), generated);
+        assertTrue(generated.contains("    @Id\n    @com.landawn.abacus.annotation.Column(name = \"id\")"), generated);
+        // Id is not requested from elsewhere: it keeps its simple name and import.
+        assertTrue(generated.contains("import com.landawn.abacus.annotation.Id;"), generated);
+
+        // A requested competitor of another built-in family is still removed in favor of the simple name (not qualified).
+        final String withCompetitor = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder().className("OrderHistory").classNamesToImport(List.of("jakarta.persistence.Table")).build());
+        assertTrue(withCompetitor.contains("import com.landawn.abacus.annotation.Table;"), withCompetitor);
+        assertFalse(withCompetitor.contains("import jakarta.persistence.Table;"), withCompetitor);
+        assertTrue(withCompetitor.contains("\n@Table(name = \"order_history\")"), withCompetitor);
+    }
+
+    // A built-in type emitted fully qualified in a class named after its leading package segment would not compile
+    // ("@com.landawn.abacus.annotation.ReadOnly" inside "class com", JLS 6.4.2), so the class name is rejected - only when
+    // the qualified type is actually emitted.
+    @Test
+    void rejectsClassNameObscuringThePackageOfAQualifiedBuiltInType() {
+        final java.util.function.Function<JdbcCodeGenerationUtil.EntityCodeConfig.EntityCodeConfigBuilder, String> generate = builder -> JdbcCodeGenerationUtil
+                .generateEntityClass("order_history", resultSet, builder.className("com").build());
+
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> generate
+                .apply(JdbcCodeGenerationUtil.EntityCodeConfig.builder().classNamesToImport(List.of("org.acme.ReadOnly")).readOnlyFields(List.of("status"))));
+        assertTrue(failure.getMessage().contains("obscures the package of annotation 'com.landawn.abacus.annotation.ReadOnly'"), failure.getMessage());
+
+        failure = assertThrows(IllegalArgumentException.class,
+                () -> generate.apply(JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                        .classNamesToImport(List.of("org.acme.NamingPolicy"))
+                        .jsonXmlConfig(JdbcCodeGenerationUtil.EntityCodeConfig.JsonXmlConfig.builder().namingPolicy(NamingPolicy.SNAKE_CASE).build())));
+        assertTrue(failure.getMessage().contains("obscures the package of type 'com.landawn.abacus.util.NamingPolicy'"), failure.getMessage());
+
+        failure = assertThrows(IllegalArgumentException.class,
+                () -> generate.apply(JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                        .classNamesToImport(List.of("org.acme.JsonXmlConfig"))
+                        .jsonXmlConfig(JdbcCodeGenerationUtil.EntityCodeConfig.JsonXmlConfig.builder().dateFormat("yyyy").build())));
+        assertTrue(failure.getMessage().contains("obscures the package of annotation 'com.landawn.abacus.annotation.JsonXmlConfig'"), failure.getMessage());
+
+        failure = assertThrows(IllegalArgumentException.class,
+                () -> generate.apply(JdbcCodeGenerationUtil.EntityCodeConfig.builder().classNamesToImport(List.of("org.hibernate.annotations.Table"))));
+        assertTrue(failure.getMessage().contains("obscures the package of annotation 'com.landawn.abacus.annotation.Table'"), failure.getMessage());
+
+        // Not emitted (no read-only field, no NamingPolicy): nothing is obscured.
+        final String generated = generate.apply(JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .classNamesToImport(List.of("org.acme.ReadOnly", "org.acme.NamingPolicy"))
+                .jsonXmlConfig(JdbcCodeGenerationUtil.EntityCodeConfig.JsonXmlConfig.builder().dateFormat("yyyy").build()));
+        assertTrue(generated.contains("public class com"), generated);
+        assertTrue(generated.contains("@JsonXmlConfig(dateFormat = \"yyyy\")"), generated);
+    }
+
+    // BUG FIX: the accessibility of every customFieldMappings type was checked against the target package, also for mappings
+    // that select no generated column: one configuration shared by many tables, with a type that is package-private in another
+    // package mapped for one table, failed for every table.
+    @Test
+    public void testFieldMappingTypeAccessibilityIsCheckedOnlyForAppliedMappings() {
+        final FieldMapping packagePrivate = new FieldMapping("other_table_column", "other", PackagePrivateNestedType.class);
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .packageName("com.example.other")
+                .customFieldMappings(List.of(packagePrivate))
+                .build();
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+        assertFalse(generated.contains("PackagePrivateNestedType"), generated);
+
+        // A mapping of an excluded column is not applied either.
+        final String excluded = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                        .packageName("com.example.other")
+                        .customFieldMappings(List.of(new FieldMapping("status", "status", PackagePrivateNestedType.class)))
+                        .excludedFields(List.of("status"))
+                        .build());
+        assertFalse(excluded.contains("PackagePrivateNestedType"), excluded);
+
+        // Applied (matched by the camelCase form of the column name), it is still rejected.
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                        JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                                .packageName("com.example.other")
+                                .customFieldMappings(List.of(packagePrivate, new FieldMapping("createdAt", null, PackagePrivateNestedType.class)))
+                                .build()));
+        assertTrue(failure.getMessage().contains("must be accessible from generated source in package 'com.example.other'"), failure.getMessage());
+    }
+
     @Target(ElementType.TYPE)
     public @interface WrongTableMember {
         int name();
@@ -2108,5 +2703,198 @@ public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupp
         // cannot be deleted on Windows until the flag is cleared.
         file.setWritable(true);
         file.delete();
+    }
+
+    // BUG FIX: a requested import of another type with the simple name of a Lombok annotation the generator emits (for example
+    // java.util.Locale.Builder) was emitted next to the Lombok import: two single-type imports of one simple name did not
+    // compile. Only that Lombok annotation is now emitted fully qualified, without its import; the others keep their simple
+    // names and imports, and the requested import owns the simple name.
+    @ParameterizedTest
+    @ValueSource(strings = { "lombok.Builder", "lombok.Data", "lombok.NoArgsConstructor", "lombok.AllArgsConstructor", "lombok.experimental.Accessors" })
+    void onlyTheLombokAnnotationWhoseSimpleNameIsRequestedElsewhereIsQualified(final String qualifiedLombok) {
+        final String requestedSimpleName = qualifiedLombok.substring(qualifiedLombok.lastIndexOf('.') + 1);
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("OrderHistory")
+                .generateBuilder(true)
+                .generateChainAccessors(true)
+                .classNamesToImport(List.of("com.acme." + requestedSimpleName))
+                .build();
+
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+        assertTrue(generated.contains("import com.acme." + requestedSimpleName + ";"), generated);
+
+        for (final String lombok : List.of("lombok.Builder", "lombok.Data", "lombok.NoArgsConstructor", "lombok.AllArgsConstructor",
+                "lombok.experimental.Accessors")) {
+            final String simpleName = lombok.substring(lombok.lastIndexOf('.') + 1);
+            final String emitted = lombok.equals(qualifiedLombok) ? lombok : simpleName;
+            final String expectedUse = "\n@" + emitted + ("Accessors".equals(simpleName) ? "(chain = true)\n" : "\n");
+
+            assertTrue(generated.contains(expectedUse), expectedUse + " expected in:\n" + generated);
+            assertEquals(!lombok.equals(qualifiedLombok), generated.contains("import " + lombok + ";"), generated);
+        }
+    }
+
+    // The requested import of the Lombok annotation itself is not a conflict: the annotation keeps its simple name.
+    @Test
+    void requestedImportOfTheLombokAnnotationItselfKeepsItsSimpleName() {
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("OrderHistory")
+                .generateBuilder(true)
+                .classNamesToImport(List.of("lombok.Builder"))
+                .build();
+
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+        assertTrue(generated.contains("\n@Builder\n"), generated);
+        assertFalse(generated.contains("@lombok.Builder"), generated);
+        assertTrue(generated.contains("import lombok.Builder;"), generated);
+    }
+
+    // With @Builder / @Accessors disabled, a requested type of the same simple name owns it: no Lombok annotation of that name
+    // is emitted (qualified or not), its Lombok import is dropped, and the requested import is kept.
+    @ParameterizedTest
+    @ValueSource(strings = { "lombok.Builder", "lombok.experimental.Accessors" })
+    void aDisabledLombokAnnotationIsNotEmittedNextToARequestedTypeOfItsSimpleName(final String disabledLombok) {
+        final String simpleName = disabledLombok.substring(disabledLombok.lastIndexOf('.') + 1);
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("OrderHistory")
+                .generateBuilder(false)
+                .generateChainAccessors(false)
+                .classNamesToImport(List.of("com.acme." + simpleName))
+                .build();
+
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+        assertTrue(generated.contains("import com.acme." + simpleName + ";"), generated);
+        assertFalse(generated.contains("@" + disabledLombok), generated);
+        assertFalse(generated.contains("\n@" + simpleName), generated);
+        assertFalse(generated.contains("import " + disabledLombok + ";"), generated);
+        assertTrue(generated.contains("\n@Data\n"), generated);
+        assertTrue(generated.contains("import lombok.Data;"), generated);
+    }
+
+    // Lombok's @Data/@Builder also generate accessors for the top-level fields of the additional body: a field whose accessor
+    // collides with a java.lang.Object method is rejected as a generated column field is (the source did not compile).
+    @Test
+    void additionalBodyFieldsWhoseLombokAccessorCollidesWithAnObjectMethodAreRejected() {
+        assertIaeContains("Additional field 'wait' of type 'long' in entity class 'OrderHistory' causes Lombok @Builder to generate Builder.wait(long)",
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                        JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                                .className("OrderHistory")
+                                .generateBuilder(true)
+                                .additionalClassBodySource("private long wait;")
+                                .build()));
+
+        assertIaeContains("Additional field 'Class' of type 'Object' in entity class 'OrderHistory' causes Lombok @Data to generate getClass()",
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                        JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                                .className("OrderHistory")
+                                .additionalClassBodySource("private Object Class;")
+                                .build()));
+
+        assertIaeContains("Rename the field in EntityCodeConfig.additionalClassBodySource",
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                        JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                                .className("OrderHistory")
+                                .generateBuilder(true)
+                                .additionalClassBodySource("private java.lang.Object equals;")
+                                .build()));
+    }
+
+    // Only fields Lombok generates such an accessor for are rejected: wait(long) only with @Builder; a static field (no Lombok
+    // accessor) and a field of a nested type are accepted.
+    @Test
+    void additionalBodyFieldsWithoutACollidingLombokAccessorAreAccepted() {
+        for (final String body : List.of("private static long wait;", "private static Object Class;",
+                "public static class Nested {\nprivate Object Class;\nprivate long wait;\n}", "private boolean Class;")) {
+            final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    JdbcCodeGenerationUtil.EntityCodeConfig.builder().className("OrderHistory").generateBuilder(true).additionalClassBodySource(body).build());
+            assertTrue(generated.contains(body.lines().findFirst().orElseThrow()), generated);
+        }
+
+        final String withoutBuilder = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                        .className("OrderHistory")
+                        .generateBuilder(false)
+                        .additionalClassBodySource("private long wait;")
+                        .build());
+        assertTrue(withoutBuilder.contains("private long wait;"), withoutBuilder);
+    }
+
+    // BUG FIX: final additional-body fields were never checked, but @Data generates a getter also for a final field and
+    // @Builder includes an uninitialized final field: the source did not compile. Non-Lombok annotations on the field's line
+    // or the preceding lines don't exempt the field (a field carrying a Lombok annotation is not checked).
+    @Test
+    void finalOrAnnotatedAdditionalBodyFieldsWithACollidingLombokAccessorAreRejected() {
+        for (final String body : List.of("private final long wait;", "private transient final long wait;", "@Deprecated\nprivate long wait;",
+                "@Deprecated private long wait;", "private @Deprecated final long wait, other = 2L;")) {
+            assertIaeContains("Additional field 'wait' of type 'long' in entity class 'OrderHistory' causes Lombok @Builder to generate Builder.wait(long)",
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                            JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                                    .className("OrderHistory")
+                                    .generateBuilder(true)
+                                    .additionalClassBodySource(body)
+                                    .build()));
+        }
+
+        assertIaeContains("Additional field 'equals' of type 'Object' in entity class 'OrderHistory' causes Lombok @Builder to generate Builder.equals(Object)",
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                        JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                                .className("OrderHistory")
+                                .generateBuilder(true)
+                                .additionalClassBodySource("private final Object equals;")
+                                .build()));
+
+        for (final String body : List.of("private final Object Class = null;", "private final Object Class;",
+                "@lombok.Getter(lombok.AccessLevel.NONE)\nprivate Object other;\nprivate Object Class;",
+                "@lombok.Getter(lombok.AccessLevel.NONE) private Object other; private Object Class;", "@Deprecated\n\n/* note */\nprivate Object Class;")) {
+            assertIaeContains("Additional field 'Class' of type 'Object' in entity class 'OrderHistory' causes Lombok @Data to generate getClass()",
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                            JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                                    .className("OrderHistory")
+                                    .generateBuilder(false)
+                                    .additionalClassBodySource(body)
+                                    .build()));
+        }
+    }
+
+    // An initialized final field is left out of @Builder (Lombok's only per-field builder exclusion), a static field gets no
+    // accessor, and a field carrying a Lombok annotation (such as @Getter(AccessLevel.NONE) on its own line or the preceding
+    // ones, or @Builder.Default) is not checked.
+    @Test
+    void additionalBodyFieldsWhoseCollidingLombokAccessorIsNotGeneratedAreAccepted() {
+        for (final String body : List.of("private final long wait = 1L;", "private final Object equals = null;", "private static final long wait = 1L;",
+                "@lombok.Builder.Default private final long wait = 1L;", "@lombok.Getter(lombok.AccessLevel.PRIVATE)\nprivate Object Class;",
+                "private static final Object Class = null;", "@lombok.Getter(lombok.AccessLevel.NONE)\nprivate Object Class;",
+                "@lombok.Getter(lombok.AccessLevel.NONE) private Object Class;",
+                "@Getter(value = AccessLevel.NONE) @Deprecated\nprivate final Object Class = null;",
+                "@Deprecated\n@Getter( AccessLevel.NONE )\n// note\nprivate Object Class;", "private @lombok.Getter(lombok.AccessLevel.NONE) Object Class;",
+                "@lombok.Getter(\n        lombok.AccessLevel.NONE)\nprivate Object Class;")) {
+            final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    JdbcCodeGenerationUtil.EntityCodeConfig.builder().className("OrderHistory").generateBuilder(true).additionalClassBodySource(body).build());
+            assertTrue(generated.contains(body), generated);
+        }
+    }
+
+    // A public type in the unnamed package can't be referenced from a named package (JLS 7.5): an entity generated into one
+    // did not compile. It is accepted for an entity generated into the unnamed package.
+    @Test
+    void aCustomFieldTypeInTheUnnamedPackageIsRejectedForANamedPackage() throws ClassNotFoundException {
+        final Class<?> defaultPackageType = Class.forName("JdbcCodeGenerationDefaultPackageType");
+
+        for (final Class<?> fieldType : List.of(defaultPackageType, defaultPackageType.arrayType())) {
+            final FieldMapping mapping = new FieldMapping("status", "status", fieldType);
+
+            assertIaeContains(
+                    "FieldMapping.fieldType in the unnamed package can't be referenced from generated source in package 'com.example': "
+                            + fieldType.getCanonicalName(),
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                            JdbcCodeGenerationUtil.EntityCodeConfig.builder().packageName("com.example").customFieldMappings(List.of(mapping)).build()));
+
+            final String unnamedPackage = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    JdbcCodeGenerationUtil.EntityCodeConfig.builder().customFieldMappings(List.of(mapping)).build());
+            assertTrue(unnamedPackage.contains(fieldType.getCanonicalName() + " status;"), unnamedPackage);
+        }
     }
 }

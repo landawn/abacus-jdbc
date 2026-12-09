@@ -258,4 +258,75 @@ public class UncheckedCrudJoinEntityHelperTest extends TestBase {
         verify(dao, never()).getOrNull(ArgumentMatchers.any(), ArgumentMatchers.<Collection<String>> any());
         verify(dao, never()).batchGet(ArgumentMatchers.<Collection<Long>> any(), ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.anyInt());
     }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testEmptyIdsShortCircuitAndDuplicateJoinClassesDeduplicated() {
+        final TestUncheckedCrudJoinDao dao = Mockito.mock(TestUncheckedCrudJoinDao.class, Mockito.CALLS_REAL_METHODS);
+
+        // The join metadata of a source selection is still resolved for empty ids (see
+        // testEmptyIdsStillRejectInvalidJoinMetadata); this mocked DAO has none, so it is stubbed out (no join properties).
+        try (org.mockito.MockedStatic<com.landawn.abacus.jdbc.JoinInfo> joinInfo = Mockito.mockStatic(com.landawn.abacus.jdbc.JoinInfo.class)) {
+            assertEquals(List.of(), dao.batchGet(List.of(), List.of("name"), String.class, 2));
+            assertEquals(List.of(), dao.batchGet(List.of(), List.of("name"), List.of(String.class, Integer.class), 2));
+            assertEquals(List.of(), dao.batchGet(List.of(), List.of("name"), true, 2));
+        }
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> dao.batchGet(List.of(), List.of("name"), String.class, 0));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> dao.batchGet(List.of(), List.of("name"), (Class<?>) null, 2));
+        verify(dao, never()).batchGet(ArgumentMatchers.<Collection<Long>> any(), ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.anyInt());
+
+        final TestEntity entity = new TestEntity();
+        final List<Class<?>> dupClasses = List.of(String.class, Integer.class, String.class);
+        when(dao.getOrNull(1L, (Collection<String>) null)).thenReturn(entity);
+        Mockito.doReturn(List.of(entity)).when(dao).batchGet(List.of(1L), (Collection<String>) null, 2);
+        doNothing().when(dao).loadJoinEntities(eq(entity), ArgumentMatchers.<Class<?>> any());
+        doNothing().when(dao).loadJoinEntities(ArgumentMatchers.<Collection<TestEntity>> any(), ArgumentMatchers.<Class<?>> any());
+
+        assertSame(entity, dao.getOrNull(1L, null, dupClasses));
+        assertEquals(1, dao.batchGet(List.of(1L), null, dupClasses, 2).size());
+        verify(dao, times(1)).loadJoinEntities(entity, String.class);
+        verify(dao, times(1)).loadJoinEntities(entity, Integer.class);
+        verify(dao, times(1)).loadJoinEntities(ArgumentMatchers.<Collection<TestEntity>> any(), eq(String.class));
+        verify(dao, times(1)).loadJoinEntities(ArgumentMatchers.<Collection<TestEntity>> any(), eq(Integer.class));
+    }
+
+    // BUG FIX (validation before early return): the empty-ids return of the batchGet overloads with source property names
+    // ran before the join metadata of the source selection was resolved, so invalid join metadata (IAE) went unreported
+    // for empty ids, while it was reported before that return was added. It is resolved first again; still no SQL runs.
+    @Test
+    public void testEmptyIdsStillRejectInvalidJoinMetadata() {
+        final TestUncheckedCrudJoinDao dao = Mockito.mock(TestUncheckedCrudJoinDao.class, Mockito.CALLS_REAL_METHODS);
+        final IllegalArgumentException invalid = new IllegalArgumentException("invalid join metadata");
+
+        try (org.mockito.MockedStatic<com.landawn.abacus.jdbc.JoinInfo> joinInfo = Mockito.mockStatic(com.landawn.abacus.jdbc.JoinInfo.class)) {
+            joinInfo.when(() -> com.landawn.abacus.jdbc.JoinInfo.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(),
+                    ArgumentMatchers.any(), ArgumentMatchers.any())).thenThrow(invalid);
+            joinInfo.when(() -> com.landawn.abacus.jdbc.JoinInfo.getEntityJoinInfo(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
+                    .thenThrow(invalid);
+
+            for (final List<Long> ids : java.util.Arrays.<List<Long>> asList(null, List.of())) {
+                assertSame(invalid, org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> dao.batchGet(ids, List.of("name"), String.class, 2)));
+                assertSame(invalid, org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> dao.batchGet(ids, List.of("name"), List.of(String.class), 2)));
+                assertSame(invalid,
+                        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> dao.batchGet(ids, List.of("name"), true, 2)));
+                assertSame(invalid,
+                        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> dao.batchGet(ids, List.of("name"), String.class)));
+
+                // No join metadata is needed without a source selection, or without join entities to load.
+                assertEquals(List.of(), dao.batchGet(ids, null, String.class, 2));
+                assertEquals(List.of(), dao.batchGet(ids, List.of(), List.of(String.class), 2));
+                assertEquals(List.of(), dao.batchGet(ids, List.of("name"), List.<Class<?>> of(), 2));
+                assertEquals(List.of(), dao.batchGet(ids, List.of("name"), false, 2));
+            }
+        }
+
+        // A blank source property name is rejected for empty ids too.
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> dao.batchGet(List.of(), java.util.Arrays.asList("name", " "), String.class, 2));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> dao.batchGet(List.of(), java.util.Arrays.asList("name", null), true));
+        verify(dao, never()).batchGet(ArgumentMatchers.<Collection<Long>> any(), ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.anyInt());
+    }
 }

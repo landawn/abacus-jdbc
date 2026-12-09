@@ -20,23 +20,16 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.Collection;
-import java.util.List;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.CallableQuery;
-import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.NamedQuery;
 import com.landawn.abacus.jdbc.PreparedQuery;
-import com.landawn.abacus.jdbc.SqlTransaction;
-import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.jdbc.annotation.NonDBOperation;
 import com.landawn.abacus.query.ParsedSql;
-import com.landawn.abacus.query.QueryUtil;
 import com.landawn.abacus.query.condition.Condition;
-import com.landawn.abacus.util.Beans;
-import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Throwables;
 
 /**
@@ -44,11 +37,11 @@ import com.landawn.abacus.util.Throwables;
  * Its methods throw {@link UncheckedSQLException} instead of {@link SQLException}, providing a more
  * convenient API for developers who prefer unchecked exceptions.
  *
- * <p>Through its {@code Unchecked*Ops} super-interfaces it redeclares the save operations and the
- * condition-based query, update, and delete operations so callers do not need to handle checked
- * exceptions for those methods; this interface itself redeclares the {@code upsert} operations and the
- * {@link Dao}-only {@code prepareQuery}/{@code prepareNamedQuery}/{@code prepareCallableQuery} overloads.
- * Inherited methods that are not redeclared keep the checked-exception contract from {@link Dao}.</p>
+ * <p>Through its {@code Unchecked*Ops} super-interfaces it redeclares the save operations, the
+ * condition-based query, update, and delete operations, and the {@code DaoBase} statement-preparation methods
+ * so callers do not need to handle checked exceptions; this interface itself redeclares the {@code upsert}
+ * operations and the {@link Dao}-only {@code prepareQuery}/{@code prepareNamedQuery}/{@code prepareCallableQuery}
+ * overloads.</p>
  *
  * <p><b>Connection acquisition failures:</b> with Spring connection acquisition enabled, Spring reports every failure to
  * obtain a connection as an unchecked runtime exception. The built-in operations of this DAO obtain their
@@ -123,7 +116,7 @@ public non-sealed interface UncheckedDao<T, TD extends UncheckedDao<T, TD>>
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code sql} is {@code null} or empty, or {@code stmtCreator} is {@code null}
+     * @throws IllegalArgumentException if {@code sql} is {@code null} or empty, or if {@code stmtCreator} is {@code null} or returns {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or configuring the SQL statement fails, or a supplied JDBC callback
      *         throws {@link SQLException}
      */
@@ -138,8 +131,9 @@ public non-sealed interface UncheckedDao<T, TD extends UncheckedDao<T, TD>>
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code namedSql} is {@code null} or empty,
-     *                                  or if {@code namedSql} contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank,
+     *                                  mixes parameter styles, contains a malformed parameter placeholder,
+     *                                  or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or configuring the SQL statement fails
      */
     @Override
@@ -152,8 +146,9 @@ public non-sealed interface UncheckedDao<T, TD extends UncheckedDao<T, TD>>
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code namedSql} is {@code null} or empty, or if {@code generatedKeyColumnIndexes} is {@code null} or empty,
-     *                                  or if {@code namedSql} contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank, or if {@code generatedKeyColumnIndexes} is {@code null} or empty,
+     *                                  or if {@code namedSql} mixes parameter styles, contains a malformed parameter placeholder,
+     *                                  or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or configuring the SQL statement fails
      */
     @Override
@@ -166,8 +161,9 @@ public non-sealed interface UncheckedDao<T, TD extends UncheckedDao<T, TD>>
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code namedSql} is {@code null} or empty, or if {@code generatedKeyColumnNames} is {@code null} or empty,
-     *                                  or if {@code namedSql} contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank, or if {@code generatedKeyColumnNames} is {@code null} or empty,
+     *                                  or if {@code namedSql} mixes parameter styles, contains a malformed parameter placeholder,
+     *                                  or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or configuring the SQL statement fails
      */
     @Override
@@ -224,8 +220,9 @@ public non-sealed interface UncheckedDao<T, TD extends UncheckedDao<T, TD>>
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code namedSql} is {@code null} or empty, or {@code stmtCreator} is {@code null},
-     *                                  or if {@code namedSql} contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank, or if {@code stmtCreator} is {@code null} or returns {@code null},
+     *                                  or if {@code namedSql} mixes parameter styles, contains a malformed parameter placeholder,
+     *                                  or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or configuring the SQL statement fails, or a supplied JDBC callback
      *         throws {@link SQLException}
      */
@@ -240,7 +237,7 @@ public non-sealed interface UncheckedDao<T, TD extends UncheckedDao<T, TD>>
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code namedSql} is {@code null}, or {@code stmtCreator} is {@code null},
+     * @throws IllegalArgumentException if {@code namedSql} is {@code null}, or if {@code stmtCreator} is {@code null} or returns {@code null},
      *                                  or if {@code namedSql} contains positional (unnamed) parameters
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or configuring the SQL statement fails, or a supplied JDBC callback
      *         throws {@link SQLException}
@@ -269,7 +266,7 @@ public non-sealed interface UncheckedDao<T, TD extends UncheckedDao<T, TD>>
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code sql} is {@code null} or empty, or {@code stmtCreator} is {@code null}
+     * @throws IllegalArgumentException if {@code sql} is {@code null} or empty, or if {@code stmtCreator} is {@code null} or returns {@code null}
      * @throws UncheckedSQLException if acquiring a connection fails, or preparing or configuring the SQL statement fails, or a supplied JDBC callback
      *         throws {@link SQLException}
      */
@@ -306,10 +303,11 @@ public non-sealed interface UncheckedDao<T, TD extends UncheckedDao<T, TD>>
      *            (a spelling the entity's property lookup accepts, such as the column name, is resolved to the property name)
      * @return the saved entity (the input entity if it was newly inserted; otherwise the merged existing entity that was updated)
      * @throws IllegalArgumentException if {@code entity} is {@code null} or {@code matchPropNames} is {@code null} or empty,
-     *                                  or if any name in {@code matchPropNames} is not a readable property of the entity class
-     *                                  (a nested property path such as {@code "address.street"} is not accepted),
-     *                                  or an existing row is updated, {@code entity} has ID properties and a non-ID property the loaded
-     *                                  entity does not
+     *                                  or if any name in {@code matchPropNames} is not a readable property of the DAO's entity class
+     *                                  ({@code targetEntityClass()}; a property declared only by a subclass, or a nested property path
+     *                                  such as {@code "address.street"}, is rejected),
+     *                                  or an existing row is updated, the target entity class has ID properties and {@code entity}
+     *                                  has a non-ID property the loaded entity does not
      * @throws UncheckedSQLException if acquiring a connection fails, starting or completing the transaction scope (inside a transaction),
      *         or telling whether a transaction is active (from the auto-commit mode of a Spring-bound connection), fails, or looking up
      *         an existing row or executing the required INSERT or UPDATE statement fails
@@ -322,19 +320,11 @@ public non-sealed interface UncheckedDao<T, TD extends UncheckedDao<T, TD>>
     @Override
     default T upsert(final T entity, final Collection<String> matchPropNames)
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, DuplicateResultException, UnsupportedOperationException {
-        N.checkArgNotNull(entity, cs.entity);
-        N.checkArgNotEmpty(matchPropNames, cs.matchPropNames);
-
-        // The bean-info lookup that reads the values is lenient but the name is rendered into SQL as given, so a spelling
-        // such as "FIRSTNAME" would read the right value yet reference a non-existent column.
-        // WHY: a null match value renders IS NULL on purpose, the rule batchUpsert documents as well. An upsert matches by
-        // values and must be repeatable; the by-id rule (DaoUtil.entityIdToCondition: a null component matches no row) would
-        // insert a duplicate on every upsert of an entity holding null for a nullable key column, as most databases allow
-        // several NULLs in a unique column. For NOT NULL key columns both rules match no row. The other values are bound with
-        // their property types (see DaoUtil.typedAllEqual).
-        final Condition cond = DaoUtil.typedAllEqual(entity, DaoUtil.toCanonicalPropNames(entity, matchPropNames));
-
-        return upsert(entity, cond);
+        try {
+            return Dao.super.upsert(entity, matchPropNames);
+        } catch (final SQLException e) {
+            throw new UncheckedSQLException(e);
+        }
     }
 
     /**
@@ -343,10 +333,12 @@ public non-sealed interface UncheckedDao<T, TD extends UncheckedDao<T, TD>>
      *
      * <p>When a record is found, the non-{@code null} non-id properties of {@code entity} are copied into
      * the loaded record before it is updated; a {@code null} property keeps the existing value, so an
-     * upsert cannot clear a column to {@code NULL}. When the input has no ID properties, properties absent from the loaded
+     * upsert cannot clear a column to {@code NULL}. When the target entity class has no ID properties, properties absent from the loaded
      * entity are ignored, and the update addresses the row by {@code cond}. With ID properties, an unmatched non-ID property
      * is rejected, and the update never assigns the ID columns: it addresses the row by its loaded ID values, or, if one of
-     * them is {@code null}, by {@code cond}, since a nullable ID need not be unique.</p>
+     * them is {@code null}, by {@code cond}, since a nullable ID need not be unique. When the class has no property the update
+     * can assign (every non-ID property is read-only, non-updatable or transient), no UPDATE statement runs: the row is
+     * left unchanged, and the loaded record is returned holding the values copied from {@code entity}.</p>
      *
      * <p>Inside a transaction on the DAO's data source, the lookup and the write run in one transaction scope: a nested scope of
      * the transaction active on the thread (a failure, also one of the lookup, then marks that transaction rollback-only, so its
@@ -376,7 +368,7 @@ public non-sealed interface UncheckedDao<T, TD extends UncheckedDao<T, TD>>
      * @param cond the condition to verify if the record exists
      * @return the saved entity (the input entity if it was newly inserted; otherwise the merged existing entity that was updated)
      * @throws IllegalArgumentException if {@code entity} or {@code cond} is {@code null}, or an existing row is updated
-     *                                  and {@code entity} has ID properties and a non-ID property the loaded entity does not
+     *                                  and the target entity class has ID properties and {@code entity} has a non-ID property the loaded entity does not
      * @throws UncheckedSQLException if acquiring a connection fails, starting or completing the transaction scope (inside a transaction),
      *         or telling whether a transaction is active (from the auto-commit mode of a Spring-bound connection), fails, or looking up
      *         an existing row or executing the required INSERT or UPDATE statement fails
@@ -391,73 +383,11 @@ public non-sealed interface UncheckedDao<T, TD extends UncheckedDao<T, TD>>
     @Override
     default T upsert(final T entity, final Condition cond)
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, DuplicateResultException, UnsupportedOperationException {
-        N.checkArgNotNull(entity, cs.entity);
-        N.checkArgNotNull(cond, cs.cond);
-
-        // Inside a transaction on the data source, the lookup and the write run in a nested scope of it (or one participating in
-        // the Spring-managed transaction that owns its connection), so that a failure of either marks that transaction
-        // rollback-only: a caller that catches it can't commit the lookup's locks without the write (nor can Spring, whose own
-        // rules don't roll back for a checked SQLException). Outside one, they run as the statements of any single write do. WHY not a transaction of its own there: on a connection a JTA transaction manages,
-        // which this library can't tell (see SqlTransaction), its commit failed and aborted the connection, where an upsert
-        // used to work.
-        final SqlTransaction tran = JdbcUtil.isInTransaction(dataSource()) ? JdbcUtil.beginTransaction(dataSource()) : null;
-        Throwable failure = null;
-        T result = null;
-
         try {
-            final T dbEntity = findOnlyOne(cond).orElseNull();
-
-            if (dbEntity == null) {
-                save(entity);
-                result = entity;
-            } else {
-                final Class<?> cls = entity.getClass();
-                final List<String> idPropNameList = QueryUtil.idPropNames(cls);
-
-                if (N.isEmpty(idPropNameList)) {
-                    // Preserve the lenient no-ID merge: a subtype may carry properties not stored by this DAO.
-                    Beans.mergeInto(entity, dbEntity);
-                    update(dbEntity, cond);
-                } else {
-                    Beans.mergeInto(entity, dbEntity, false, N.newHashSet(idPropNameList));
-
-                    // As in CrudDao.upsert: ID columns are never assigned (a generated identity cannot be assigned even its
-                    // current value), and a null ID component is neither addressable with `= NULL` nor necessarily unique with
-                    // IS NULL (which updated every row sharing it), so then the lookup condition, which matched this row alone,
-                    // addresses it.
-                    @SuppressWarnings("deprecation")
-                    final Collection<String> propNamesToUpdate = JdbcUtil.getUpdatePropNames(targetEntityClass(), N.newHashSet(idPropNameList));
-
-                    if (N.notEmpty(propNamesToUpdate)) {
-                        final boolean hasNullId = N.anyMatch(idPropNameList, idName -> Beans.getPropValue(dbEntity, idName) == null);
-                        update(dbEntity, propNamesToUpdate, hasNullId ? cond : DaoUtil.typedAllEqual(dbEntity, idPropNameList));
-                    }
-                }
-
-                result = dbEntity;
-            }
-
-            if (tran != null) {
-                tran.commit();
-            }
-        } catch (final Throwable e) { //NOSONAR
-            failure = e;
-            throw e;
-        } finally {
-            try {
-                if (tran != null) {
-                    tran.rollbackIfNotCommitted();
-                }
-            } catch (final RuntimeException | Error rollbackFailure) {
-                if (failure == null) {
-                    throw rollbackFailure;
-                }
-
-                DaoUtil.addSuppressedIfDifferent(failure, rollbackFailure);
-            }
+            return Dao.super.upsert(entity, cond);
+        } catch (final SQLException e) {
+            throw new UncheckedSQLException(e);
         }
-
-        return result;
     }
 
 }

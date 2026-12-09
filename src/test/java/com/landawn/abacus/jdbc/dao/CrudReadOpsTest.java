@@ -227,6 +227,21 @@ public class CrudReadOpsTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> dao.batchGet(List.of(1L), null, -1));
     }
 
+    // Validated before the early returns: the SQL builder rejected a blank name only once a query ran, so the documented
+    // IllegalArgumentException depended on the contents of ids.
+    @Test
+    public void testBatchGet_BlankSelectPropName_RejectedEvenForEmptyIds() throws SQLException {
+        final IdAnnotatedCrudDao dao = newDao();
+
+        assertThrows(IllegalArgumentException.class, () -> dao.batchGet(List.of(), java.util.Arrays.asList("name", " "), 10));
+        assertThrows(IllegalArgumentException.class, () -> dao.batchGet(List.of(), java.util.Arrays.asList("name", null), 10));
+        assertThrows(IllegalArgumentException.class, () -> dao.batchGet(List.of(), List.of(""), 10));
+        assertThrows(IllegalArgumentException.class, () -> dao.batchGet((Collection<Long>) null, List.of(" ")));
+        // null or empty selectPropNames still select all properties
+        assertEquals(List.of(), dao.batchGet(List.of(), List.of(), 10));
+        verify(dao, never()).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+    }
+
     @Test
     public void testBatchGet_ChunksIdsByBatchSizeAndPreservesChunkOrder() throws SQLException {
         final IdAnnotatedCrudDao dao = newDao();
@@ -397,6 +412,38 @@ public class CrudReadOpsTest extends TestBase {
 
         assertEquals(JdbcUtil.DEFAULT_BATCH_SIZE, dao.count(manyIds));
         verify(dao, Mockito.times(1)).count(ArgumentMatchers.any(Condition.class));
+    }
+
+    public record CompositeIdRecord(Long tenantId, Long rowId) {
+    }
+
+    // The de-duplication and the incomplete-id filter of batchGet/count(ids) share a per-class cache of the id property
+    // metadata (the filter used to resolve it per id): ids of alternating bean/record classes must still be keyed and
+    // filtered with the properties of their own class.
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    @Test
+    public void testBatchGetAndCount_CompositeIdsOfAlternatingClasses_DeduplicatedAndFilteredPerClass() throws SQLException {
+        final CompositeIdCrudDao dao = Mockito.mock(CompositeIdCrudDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(CompositeIdEntity.class).when(dao).targetEntityClass();
+        final List<List<Object>> queriedParams = new ArrayList<>();
+        Mockito.doAnswer(inv -> {
+            final List<Object> params = idParams((Condition) inv.getArgument(1));
+            queriedParams.add(params);
+            final List<CompositeIdEntity> result = new ArrayList<>();
+            for (int i = 0; i < params.size(); i += 2) {
+                result.add(new CompositeIdEntity((Long) params.get(i), (Long) params.get(i + 1)));
+            }
+            return result;
+        }).when(dao).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+        Mockito.doAnswer(inv -> idParams((Condition) inv.getArgument(0)).size() / 2).when(dao).count(ArgumentMatchers.any(Condition.class));
+
+        final List ids = Arrays.asList(new CompositeId(1L, 2L), new CompositeIdRecord(1L, 2L), new CompositeId(3L, null), new CompositeIdRecord(5L, 6L),
+                new CompositeIdRecord(7L, null), new CompositeId(5L, 6L), null, new CompositeId(8L, 9L));
+
+        // (1, 2), (5, 6) and (8, 9): equal ids of the two classes are one, incomplete ones of either class are dropped.
+        assertEquals(3, dao.batchGet(ids, null, 10).size());
+        assertEquals(List.of(List.of(1L, 2L, 5L, 6L, 8L, 9L)), queriedParams);
+        assertEquals(3, dao.count(ids));
     }
 
     interface BinaryKeyCrudDao extends CrudDao<BinaryKeyEntity, BinaryKeyId, BinaryKeyCrudDao> {
@@ -683,6 +730,121 @@ public class CrudReadOpsTest extends TestBase {
         verify(dao, Mockito.times(1)).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
     }
 
+    // With no entities, the property names are still validated against the DAO's entity class: a null, blank or unknown name
+    // used to be accepted when entities was empty and rejected otherwise.
+    @Test
+    public void testBatchRefresh_EmptyEntities_StillValidatesPropNames() throws SQLException {
+        final IdAnnotatedCrudDao dao = newDao();
+
+        assertEquals(0, dao.batchRefresh(List.of(), List.of("name"), 10));
+        assertEquals(0, dao.batchRefresh(List.of(), List.of("NAME"), 10)); // resolvable spelling, as for non-empty entities
+        assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(List.of(), List.of("noSuchProp"), 10));
+        // A blank or null name is reported with a full message naming the parameter, not with the bare check label.
+        assertEquals("'propNamesToRefresh' cannot contain a null, empty or blank property name: [ ]",
+                assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(List.of(), List.of(" "), 10)).getMessage());
+        assertEquals("'propNamesToRefresh' cannot contain a null, empty or blank property name: [name, null]",
+                assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(List.of(), Arrays.asList("name", null), 10)).getMessage());
+        assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(List.of(new IdAnnotatedEntity(1L)), List.of("noSuchProp"), 10));
+        assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(List.of(), List.of("name"), 0));
+
+        verify(dao, never()).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+
+        // A DAO that reports no entity class has no class to resolve the names against: only a null/blank name is rejected,
+        // with the same message.
+        Mockito.doReturn(null).when(dao).targetEntityClass();
+        assertEquals(0, dao.batchRefresh(List.of(), List.of("anything"), 10));
+        assertEquals("'propNamesToRefresh' cannot contain a null, empty or blank property name: [name, ]",
+                assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(List.of(), List.of("name", ""), 10)).getMessage());
+    }
+
+    // Duplicate rows for one id are detected before any entity is refreshed: the exception used to be thrown in the middle of
+    // the merge, after the entities of earlier rows had already been modified.
+    @Test
+    public void testBatchRefresh_DuplicateRows_ThrowsBeforeModifyingAnyEntity() throws SQLException {
+        final IdAnnotatedCrudDao dao = newDao();
+        final IdAnnotatedEntity e1 = new IdAnnotatedEntity(1L);
+        e1.setName("stale1");
+        final IdAnnotatedEntity e2 = new IdAnnotatedEntity(2L);
+        e2.setName("stale2");
+        final IdAnnotatedEntity e3 = new IdAnnotatedEntity(3L);
+        e3.setName("stale3");
+
+        final IdAnnotatedEntity row1 = new IdAnnotatedEntity(1L);
+        row1.setName("fresh1");
+        final IdAnnotatedEntity row2 = new IdAnnotatedEntity(2L);
+        row2.setName("fresh2");
+        final IdAnnotatedEntity row2Again = new IdAnnotatedEntity(2L);
+        row2Again.setName("fresh2b");
+
+        // 3 rows for 3 ids (id 3 has none, id 2 has two): batchGet's own row-count check does not fire.
+        Mockito.doReturn(List.of(row1, row2, row2Again)).when(dao).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+
+        assertThrows(DuplicateResultException.class, () -> dao.batchRefresh(List.of(e1, e2, e3), List.of("name"), 10));
+        assertEquals("stale1", e1.getName());
+        assertEquals("stale2", e2.getName());
+        assertEquals("stale3", e3.getName());
+    }
+
+    // Duplicate rows are checked per query batch: one row that the queries of two batches both return (a case-insensitive
+    // collation matching the ids "abc" and "ABC" to the same row) is no duplicate. Checked across all batches, it was
+    // reported as one although the table holds it once.
+    @Test
+    public void testBatchRefresh_SameRowReturnedByTwoBatches_IsNotADuplicate() throws SQLException {
+        final IdAnnotatedCrudDao dao = newDao();
+        final IdAnnotatedEntity e1 = new IdAnnotatedEntity(1L);
+        e1.setName("stale1");
+        final IdAnnotatedEntity e1Too = new IdAnnotatedEntity(1L);
+        e1Too.setName("stale1b");
+        final IdAnnotatedEntity e2 = new IdAnnotatedEntity(2L);
+        e2.setName("stale2");
+
+        final IdAnnotatedEntity row1 = new IdAnnotatedEntity(1L);
+        row1.setName("fresh1");
+
+        // batchSize 1: ids 1 and 2 are queried by separate batches, and both queries return the row of id 1.
+        Mockito.doReturn(List.of(row1)).when(dao).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+
+        assertEquals(2, dao.batchRefresh(List.of(e1, e1Too, e2), List.of("name"), 1)); // the entities of id 1, each counted once
+        assertEquals("fresh1", e1.getName());
+        assertEquals("fresh1", e1Too.getName());
+        assertEquals("stale2", e2.getName()); // no row has id 2
+        verify(dao, Mockito.times(2)).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+    }
+
+    // Two rows for one id in a later batch are still a duplicate, detected before the entities of the earlier batch are refreshed.
+    @Test
+    public void testBatchRefresh_DuplicateRowsInALaterBatch_ThrowsBeforeModifyingAnyEntity() throws SQLException {
+        final IdAnnotatedCrudDao dao = newDao();
+        final IdAnnotatedEntity e1 = new IdAnnotatedEntity(1L);
+        e1.setName("stale1");
+        final IdAnnotatedEntity e2 = new IdAnnotatedEntity(2L);
+        e2.setName("stale2");
+        final IdAnnotatedEntity e3 = new IdAnnotatedEntity(3L);
+        e3.setName("stale3");
+        final IdAnnotatedEntity e4 = new IdAnnotatedEntity(4L);
+        e4.setName("stale4");
+
+        final IdAnnotatedEntity row1 = new IdAnnotatedEntity(1L);
+        row1.setName("fresh1");
+        final IdAnnotatedEntity row3 = new IdAnnotatedEntity(3L);
+        row3.setName("fresh3");
+        final IdAnnotatedEntity row3Again = new IdAnnotatedEntity(3L);
+        row3Again.setName("fresh3b");
+
+        // batchSize 2: batch [1, 2] returns the row of id 1; batch [3, 4] returns two rows of id 3 (no more rows than ids,
+        // so batchGet's own row-count check does not fire).
+        Mockito.doReturn(List.of(row1))
+                .doReturn(List.of(row3, row3Again))
+                .when(dao)
+                .list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+
+        assertThrows(DuplicateResultException.class, () -> dao.batchRefresh(List.of(e1, e2, e3, e4), List.of("name"), 2));
+        assertEquals("stale1", e1.getName());
+        assertEquals("stale2", e2.getName());
+        assertEquals("stale3", e3.getName());
+        assertEquals("stale4", e4.getName());
+    }
+
     @Test
     public void testCount_SumsAcrossChunksAndDeduplicates() throws SQLException {
         final IdAnnotatedCrudDao dao = newDao();
@@ -709,5 +871,184 @@ public class CrudReadOpsTest extends TestBase {
         assertEquals(0, dao.count(List.of()));
         assertEquals(0, dao.count((Collection<Long>) null));
         verify(dao, never()).count(ArgumentMatchers.any(Condition.class));
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    @Test
+    public void testBatchGetAndCount_SingleId_RejectsNonScalarEvenAfterNullOrValidScalar() throws SQLException {
+        final IdAnnotatedCrudDao dao = newDao();
+
+        for (final Object badId : List.of(Map.of("id", 1L), EntityId.of("id", 1L), new IdAnnotatedEntity(1L), new RowKeyRecord(1L, new byte[] { 1 }, "x"))) {
+            final List afterNull = Arrays.asList(null, badId);
+            final List afterScalar = Arrays.asList(1L, badId);
+
+            assertThrows(IllegalArgumentException.class, () -> dao.batchGet(afterNull, null, 5));
+            assertThrows(IllegalArgumentException.class, () -> dao.batchGet(afterScalar, null, 5));
+            assertThrows(IllegalArgumentException.class, () -> dao.count(afterNull));
+            assertThrows(IllegalArgumentException.class, () -> dao.count(afterScalar));
+        }
+
+        verify(dao, never()).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+        verify(dao, never()).count(ArgumentMatchers.any(Condition.class));
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    @Test
+    public void testBatchGet_CompositeIds_DropsIncompleteIdsBeforeChunkingAndDuplicateCheck() throws SQLException {
+        final CompositeIdCrudDao dao = Mockito.mock(CompositeIdCrudDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(CompositeIdEntity.class).when(dao).targetEntityClass();
+        Mockito.doAnswer(inv -> {
+            final List<Object> params = idParams((Condition) inv.getArgument(1));
+            final List<CompositeIdEntity> result = new ArrayList<>();
+            for (int i = 0; i < params.size(); i += 2) {
+                result.add(new CompositeIdEntity((Long) params.get(i), (Long) params.get(i + 1)));
+            }
+            return result;
+        }).when(dao).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+
+        // 2 matchable ids separated by an incomplete id and a null id with batchSize=2 must issue 1 full batch of 2, not 2 batches.
+        final List ids = Arrays.asList(Map.of("tenantId", 1L, "rowId", 2L), Map.of("tenantId", 9L), null, Map.of("tenantId", 3L, "rowId", 4L));
+        assertEquals(2, dao.batchGet(ids, null, 2).size());
+        verify(dao, Mockito.times(1)).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+
+        // Returning 2 rows when only 1 composite id in the chunk was matchable must still raise DuplicateResultException.
+        Mockito.doReturn(List.of(new CompositeIdEntity(1L, 2L), new CompositeIdEntity(1L, 2L)))
+                .when(dao)
+                .list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+        final List oneMatchableOneIncomplete = Arrays.asList(Map.of("tenantId", 1L, "rowId", 2L), Map.of("tenantId", 9L));
+        assertThrows(DuplicateResultException.class, () -> dao.batchGet(oneMatchableOneIncomplete, null, 2));
+    }
+
+    // refresh/batchRefresh resolve a property-name spelling the bean info accepts to the canonical name (selected and merged
+    // as such), and reject an unknown or blank one before querying.
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testRefreshAndBatchRefresh_ResolveNameSpellingAndRejectUnknownOrBlank() throws SQLException {
+        final IdAnnotatedCrudDao dao = newDao();
+        final IdAnnotatedEntity entity = new IdAnnotatedEntity(1L);
+        entity.setName("stale");
+        final IdAnnotatedEntity row = new IdAnnotatedEntity(1L);
+        row.setName("fresh");
+
+        Mockito.doReturn(row).when(dao).getOrNull(ArgumentMatchers.eq(1L), ArgumentMatchers.<Collection<String>> any());
+        assertTrue(dao.refresh(entity, List.of("NAME")));
+        assertEquals("fresh", entity.getName());
+
+        final ArgumentCaptor<Collection<String>> selected = ArgumentCaptor.forClass(Collection.class);
+        verify(dao).getOrNull(ArgumentMatchers.eq(1L), selected.capture());
+        assertTrue(selected.getValue().contains("name"), String.valueOf(selected.getValue()));
+        assertFalse(selected.getValue().contains("NAME"), String.valueOf(selected.getValue()));
+
+        entity.setName("stale");
+        Mockito.doReturn(List.of(row)).when(dao).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+        assertEquals(1, dao.batchRefresh(List.of(entity), List.of("NAME"), 10));
+        assertEquals("fresh", entity.getName());
+
+        for (final List<String> bad : List.of(List.of("noSuchProp"), List.of(" "))) {
+            final IllegalArgumentException e1 = assertThrows(IllegalArgumentException.class, () -> dao.refresh(entity, bad));
+            final IllegalArgumentException e2 = assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(List.of(entity), bad, 10));
+            // The blank name is reported with a full message naming the parameter, not with the bare check label.
+            if (bad.get(0).isBlank()) {
+                assertEquals("'propNamesToRefresh' cannot contain a null, empty or blank property name: " + bad, e1.getMessage());
+            } else {
+                assertTrue(e1.getMessage().startsWith("Property 'noSuchProp' is not a valid property of "), e1.getMessage());
+            }
+            assertEquals(e1.getMessage(), e2.getMessage());
+        }
+
+        verify(dao, Mockito.times(1)).getOrNull(ArgumentMatchers.any(), ArgumentMatchers.<Collection<String>> any());
+        verify(dao, Mockito.times(1)).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+    }
+
+    // An entity whose composite id holds null for a declared id property matches no row: batchRefresh leaves it unrefreshed and
+    // does not query it, while the complete ids of the batch are refreshed.
+    @Test
+    public void testBatchRefresh_CompositeIdHoldingNull_IsNotQueriedOrCounted() throws SQLException {
+        final CompositeIdCrudDao dao = Mockito.mock(CompositeIdCrudDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(CompositeIdEntity.class).when(dao).targetEntityClass();
+        Mockito.doReturn(List.of(new CompositeIdEntity(1L, 2L)))
+                .when(dao)
+                .list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+
+        final CompositeIdEntity complete = new CompositeIdEntity(1L, 2L);
+        final CompositeIdEntity incomplete = new CompositeIdEntity(1L, null);
+
+        assertEquals(1, dao.batchRefresh(List.of(incomplete, complete), List.of("rowId"), 10));
+        assertEquals(null, incomplete.getRowId());
+
+        final ArgumentCaptor<Condition> cond = ArgumentCaptor.forClass(Condition.class);
+        verify(dao).list(ArgumentMatchers.<Collection<String>> any(), cond.capture());
+        assertEquals(List.of(1L, 2L), idParams(cond.getValue()));
+
+        // Only incomplete ids: nothing is queried.
+        assertEquals(0, dao.batchRefresh(List.of(incomplete), List.of("rowId"), 10));
+        verify(dao, Mockito.times(1)).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+    }
+
+    static class BaseEntity {
+        @Id
+        private Long id;
+        private String name;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    static final class SubEntity extends BaseEntity {
+        private String extra;
+
+        public String getExtra() {
+            return extra;
+        }
+
+        public void setExtra(final String extra) {
+            this.extra = extra;
+        }
+    }
+
+    interface BaseEntityDao extends CrudDao<BaseEntity, Long, BaseEntityDao> {
+    }
+
+    // refresh of an entity subclass uses the DAO's entity class: it selects the DAO entity's properties only, and a property
+    // declared only by the subclass is not a property to refresh (the runtime class used to be used).
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testRefresh_EntitySubclass_UsesTheDaoEntityClass() throws SQLException {
+        final BaseEntityDao dao = Mockito.mock(BaseEntityDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(BaseEntity.class).when(dao).targetEntityClass();
+        final BaseEntity row = new BaseEntity();
+        row.setId(3L);
+        row.setName("fresh");
+        Mockito.doReturn(row).when(dao).getOrNull(ArgumentMatchers.eq(3L), ArgumentMatchers.<Collection<String>> any());
+
+        final SubEntity entity = new SubEntity();
+        entity.setId(3L);
+        entity.setName("stale");
+        entity.setExtra("kept");
+
+        assertTrue(dao.refresh(entity));
+        assertEquals("fresh", entity.getName());
+        assertEquals("kept", entity.getExtra());
+
+        final ArgumentCaptor<Collection<String>> selected = ArgumentCaptor.forClass(Collection.class);
+        verify(dao).getOrNull(ArgumentMatchers.eq(3L), selected.capture());
+        assertFalse(selected.getValue().contains("extra"), String.valueOf(selected.getValue()));
+
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> dao.refresh(entity, List.of("extra")));
+        assertTrue(e.getMessage().contains("extra"), e.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(List.of(entity), List.of("extra"), 10));
     }
 }

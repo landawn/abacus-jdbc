@@ -16,6 +16,7 @@
 package com.landawn.abacus.jdbc.dao;
 
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 
@@ -41,7 +42,8 @@ import com.landawn.abacus.util.u.Optional;
  * <p>Join entities are populated <i>in place</i>: the loaded related entities are set directly onto the
  * corresponding {@code @JoinedBy} properties of the entity instance returned by each {@code get},
  * {@code getOrNull}, and {@code batchGet} method. When a method accepts a collection of join entity classes,
- * a {@code null} or empty collection results in no join entities being loaded.</p>
+ * a {@code null} or empty collection results in no join entities being loaded, and a class listed more than once is
+ * loaded once.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -66,7 +68,7 @@ import com.landawn.abacus.util.u.Optional;
  *
  * @param <T> the entity type managed by this DAO
  * @param <ID> the ID type of the entity
- * @param <TD> the concrete DAO type, bounded by {@link UncheckedDaoBase}, that owns this helper;
+ * @param <TD> the self-referencing DAO interface type, bounded by {@link UncheckedDaoBase}, that owns this helper;
  *             the DAO must also implement {@link UncheckedCrudReadOps} (read-only CRUD DAOs qualify)
  * @see UncheckedJoinEntityHelper
  * @see UncheckedCrudDao
@@ -95,7 +97,8 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      * @param id the entity ID to retrieve
      * @param joinEntityClass the class of the join entities to load
      * @return an Optional containing the entity with join entities loaded, or empty if not found
-     * @throws IllegalArgumentException if {@code id} or {@code joinEntityClass} is {@code null}, or, when a matching record is found,
+     * @throws IllegalArgumentException if {@code id} or {@code joinEntityClass} is {@code null},
+     *                                  or selected result columns cannot be mapped to the entity type, or, when a matching record is found,
      *                                  if no join property of the specified type is found in the entity class,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a connection fails with a translated SQL cause (untranslated Spring failures
@@ -128,6 +131,7 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      *                                  if {@code false}, no join entities are loaded
      * @return an Optional containing the entity with join entities loaded as specified, or empty if not found
      * @throws IllegalArgumentException if {@code id} is {@code null},
+     *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a connection fails with a translated SQL cause (untranslated Spring failures
      *         propagate as {@code CannotGetJdbcConnectionException}, as described in {@link UncheckedJoinEntityReadOps}), or preparing or executing the SELECT statement, binding its parameters, or reading
@@ -159,11 +163,15 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      *
      * @param id the entity ID to retrieve
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default (non-join) properties of the main entity are selected;
+     *                       otherwise, any required source join key properties are included automatically
      * @param joinEntityClass the class of the join entities to load
      * @return an Optional containing the entity with selected properties and join entities loaded, or empty if not found
-     * @throws IllegalArgumentException if {@code id} or {@code joinEntityClass} is {@code null}, or, when a matching record is found,
-     *                                  if no join property of the specified type is found in the entity class,
+     * @throws IllegalArgumentException if {@code id} or {@code joinEntityClass} is {@code null},
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or metadata needed to augment an explicit source selection is invalid (also when no entity matches),
+     *                                  or, when a matching record is found, if no join property of the specified type is found in the entity class,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a connection fails with a translated SQL cause (untranslated Spring failures
      *         propagate as {@code CannotGetJdbcConnectionException}, as described in {@link UncheckedJoinEntityReadOps}), or preparing or executing the SELECT statement, binding its parameters, or reading
@@ -196,10 +204,14 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      *
      * @param id the entity ID to retrieve
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default (non-join) properties of the main entity are selected;
+     *                       otherwise, any required source join key properties are included automatically
      * @param joinEntityClasses the collection of join entity classes to load
      * @return an Optional containing the entity with selected properties and specified join entities loaded, or empty if not found
      * @throws IllegalArgumentException if {@code id} is {@code null}, or if {@code joinEntityClasses} contains a {@code null} element,
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or metadata needed to augment an explicit source selection is invalid (also when no entity matches),
      *                                  or, when a matching record is found, if no join property is found for one of the specified types
      *                                  in the entity class, or a join being loaded has a disallowed null/default key or multiple rows for a
      *                                  map-valued property
@@ -234,11 +246,16 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      *
      * @param id the entity ID to retrieve
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default (non-join) properties of the main entity are selected;
+     *                       otherwise, when {@code includeAllJoinEntities} is {@code true}, any required source join key properties
+     *                       are included automatically
      * @param includeAllJoinEntities if {@code true}, all join entities will be loaded;
      *                                  if {@code false}, no join entities are loaded
      * @return an Optional containing the entity with selected properties and join entities as specified, or empty if not found
      * @throws IllegalArgumentException if {@code id} is {@code null},
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or {@code includeAllJoinEntities} is {@code true} and metadata needed to augment an explicit source selection is invalid (also when no entity matches),
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a connection fails with a translated SQL cause (untranslated Spring failures
      *         propagate as {@code CannotGetJdbcConnectionException}, as described in {@link UncheckedJoinEntityReadOps}), or preparing or executing the SELECT statement, binding its parameters, or reading
@@ -270,7 +287,8 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      * @param id the entity ID to retrieve
      * @param joinEntityClass the class of the join entities to load
      * @return the entity with specified join entities loaded, or {@code null} if not found
-     * @throws IllegalArgumentException if {@code id} or {@code joinEntityClass} is {@code null}, or, when a matching record is found,
+     * @throws IllegalArgumentException if {@code id} or {@code joinEntityClass} is {@code null},
+     *                                  or selected result columns cannot be mapped to the entity type, or, when a matching record is found,
      *                                  if no join property of the specified type is found in the entity class,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a connection fails with a translated SQL cause (untranslated Spring failures
@@ -315,6 +333,7 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      *                                  if {@code false}, no join entities are loaded
      * @return the entity with join entities loaded as specified, or {@code null} if not found
      * @throws IllegalArgumentException if {@code id} is {@code null},
+     *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a connection fails with a translated SQL cause (untranslated Spring failures
      *         propagate as {@code CannotGetJdbcConnectionException}, as described in {@link UncheckedJoinEntityReadOps}), or preparing or executing the SELECT statement, binding its parameters, or reading
@@ -354,11 +373,15 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      *
      * @param id the entity ID to retrieve
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default (non-join) properties of the main entity are selected;
+     *                       otherwise, any required source join key properties are included automatically
      * @param joinEntityClass the class of the join entities to load
      * @return the entity with selected properties and join entities loaded, or {@code null} if not found
-     * @throws IllegalArgumentException if {@code id} or {@code joinEntityClass} is {@code null}, or, when a matching record is found,
-     *                                  if no join property of the specified type is found in the entity class,
+     * @throws IllegalArgumentException if {@code id} or {@code joinEntityClass} is {@code null},
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or metadata needed to augment an explicit source selection is invalid (also when no entity matches),
+     *                                  or, when a matching record is found, if no join property of the specified type is found in the entity class,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a connection fails with a translated SQL cause (untranslated Spring failures
      *         propagate as {@code CannotGetJdbcConnectionException}, as described in {@link UncheckedJoinEntityReadOps}), or preparing or executing the SELECT statement, binding its parameters, or reading
@@ -372,6 +395,8 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
             throws IllegalArgumentException, UncheckedSQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(id, cs.id);
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
+        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
         final T result = DaoUtil.getCrudReadOps(this).getOrNull(id, DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClass));
 
@@ -400,10 +425,14 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      *
      * @param id the entity ID to retrieve
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default (non-join) properties of the main entity are selected;
+     *                       otherwise, any required source join key properties are included automatically
      * @param joinEntityClasses the collection of join entity classes to load
      * @return the entity with selected properties and specified join entities loaded, or {@code null} if not found
      * @throws IllegalArgumentException if {@code id} is {@code null}, or if {@code joinEntityClasses} contains a {@code null} element,
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or metadata needed to augment an explicit source selection is invalid (also when no entity matches),
      *                                  or, when a matching record is found, if no join property is found for one of the specified types
      *                                  in the entity class, or a join being loaded has a disallowed null/default key or multiple rows for a
      *                                  map-valued property
@@ -419,11 +448,14 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
             throws IllegalArgumentException, UncheckedSQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(id, cs.id);
         N.checkElementNotNull(joinEntityClasses, cs.joinEntityClasses);
+        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
-        final T result = DaoUtil.getCrudReadOps(this).getOrNull(id, DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClasses));
+        final Collection<Class<?>> distinctJoinEntityClasses = JoinEntityReadOps.distinctJoinEntityClasses(joinEntityClasses);
+        final T result = DaoUtil.getCrudReadOps(this).getOrNull(id, DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, distinctJoinEntityClasses));
 
-        if (result != null && N.notEmpty(joinEntityClasses)) {
-            for (final Class<?> joinEntityClass : joinEntityClasses) {
+        if (result != null && N.notEmpty(distinctJoinEntityClasses)) {
+            for (final Class<?> joinEntityClass : distinctJoinEntityClasses) {
                 loadJoinEntities(result, joinEntityClass);
             }
         }
@@ -449,11 +481,16 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      *
      * @param id the entity ID to retrieve
      * @param sourceSelectPropNames the properties (columns) to be selected from the main entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the main entity are selected
+     *                       If {@code null} or empty, all default (non-join) properties of the main entity are selected;
+     *                       otherwise, when {@code includeAllJoinEntities} is {@code true}, any required source join key properties
+     *                       are included automatically
      * @param includeAllJoinEntities if {@code true}, all join entities will be loaded;
      *                                  if {@code false}, no join entities are loaded
      * @return the entity with selected properties and join entities as specified, or {@code null} if not found
      * @throws IllegalArgumentException if {@code id} is {@code null},
+     *                                  or {@code sourceSelectPropNames} contains a {@code null}, empty or blank property name,
+     *                                  or selected result columns cannot be mapped to the entity type,
+     *                                  or {@code includeAllJoinEntities} is {@code true} and metadata needed to augment an explicit source selection is invalid (also when no entity matches),
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a connection fails with a translated SQL cause (untranslated Spring failures
      *         propagate as {@code CannotGetJdbcConnectionException}, as described in {@link UncheckedJoinEntityReadOps}), or preparing or executing the SELECT statement, binding its parameters, or reading
@@ -466,6 +503,8 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
     default T getOrNull(final ID id, final Collection<String> sourceSelectPropNames, final boolean includeAllJoinEntities)
             throws IllegalArgumentException, UncheckedSQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(id, cs.id);
+        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
         final T result = DaoUtil.getCrudReadOps(this)
                 .getOrNull(id, includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceSelectPropNames) : sourceSelectPropNames);
@@ -493,14 +532,18 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      *
      * @param ids the collection of IDs to retrieve
      * @param joinEntityClass the class of the join entities to load for each entity
-     * @return a list of entities with the specified join entities loaded (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
+     * @return a list of entities with the specified join entities loaded (order is not guaranteed to match the input IDs; duplicate ids,
+     *         and ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation,
+     *         are treated as one)
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null},
-     *                                  or if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     *                                  or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
      *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
      *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or, when matching records are found, if no join property of the specified type is found in the
      *                                  entity class, or a join being loaded has a disallowed null/default key or multiple rows for a
      *                                  map-valued property
@@ -535,13 +578,17 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      * @param ids the collection of IDs to retrieve
      * @param includeAllJoinEntities if {@code true}, all join entities will be loaded;
      *                                  if {@code false}, no join entities are loaded
-     * @return a list of entities with join entities loaded as specified (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
-     * @throws IllegalArgumentException if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     * @return a list of entities with join entities loaded as specified (order is not guaranteed to match the input IDs; duplicate ids,
+     *         and ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation,
+     *         are treated as one)
+     * @throws IllegalArgumentException if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
      *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
      *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a connection fails with a translated SQL cause (untranslated Spring failures
      *         propagate as {@code CannotGetJdbcConnectionException}, as described in {@link UncheckedJoinEntityReadOps}), or preparing or executing the SELECT statement, binding its parameters, or reading
@@ -573,16 +620,25 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      *
      * @param ids the collection of IDs to retrieve
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the entities are selected
+     *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
+     *                       otherwise, any required source join key properties are included automatically
      * @param joinEntityClass the class of the join entities to load for each entity
-     * @return a list of entities with selected properties and join entities loaded (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
+     * @return a list of entities with selected properties and join entities loaded (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
+     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
+     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null},
-     *                                  or if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     *                                  or if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
+     *                                  (also for empty {@code ids}),
+     *                                  or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
+     *                                  annotation of the entity class is invalid (also for empty {@code ids}),
+     *                                  or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
      *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
      *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or, when matching records are found, if no join property of the specified type is found in the
      *                                  entity class, or a join being loaded has a disallowed null/default key or multiple rows for a
      *                                  map-valued property
@@ -616,16 +672,25 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      *
      * @param ids the collection of IDs to retrieve
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the entities are selected
+     *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
+     *                       otherwise, any required source join key properties are included automatically
      * @param joinEntityClasses the collection of join entity classes to load for each entity
-     * @return a list of entities with selected properties and specified join entities loaded (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
+     * @return a list of entities with selected properties and specified join entities loaded (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
+     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
+     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
      * @throws IllegalArgumentException if {@code joinEntityClasses} contains a {@code null} element,
-     *                                  or if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     *                                  or if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
+     *                                  (also for empty {@code ids}),
+     *                                  or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
+     *                                  annotation of the entity class is invalid (also for empty {@code ids}),
+     *                                  or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
      *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
      *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or, when matching records are found, if no join property is found for one of the specified types
      *                                  in the entity class, or a join being loaded has a disallowed null/default key or multiple rows for
      *                                  a map-valued property
@@ -660,16 +725,26 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      *
      * @param ids the collection of IDs to retrieve
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the entities are selected
+     *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
+     *                       otherwise, when {@code includeAllJoinEntities} is {@code true}, any required source join key properties
+     *                       are included automatically
      * @param includeAllJoinEntities if {@code true}, all join entities will be loaded;
      *                                  if {@code false}, no join entities are loaded
-     * @return a list of entities with selected properties and join entities as specified (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
-     * @throws IllegalArgumentException if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     * @return a list of entities with selected properties and join entities as specified (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
+     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
+     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
+     * @throws IllegalArgumentException if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
+     *                                  (also for empty {@code ids}),
+     *                                  or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
+     *                                  annotation of the entity class is invalid (also for empty {@code ids}),
+     *                                  or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
      *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
      *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a connection fails with a translated SQL cause (untranslated Spring failures
      *         propagate as {@code CannotGetJdbcConnectionException}, as described in {@link UncheckedJoinEntityReadOps}), or preparing or executing the SELECT statement, binding its parameters, or reading
@@ -702,18 +777,27 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      *
      * @param ids the collection of IDs to retrieve
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the entities are selected
+     *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
+     *                       otherwise, any required source join key properties are included automatically
      * @param joinEntityClass the class of the join entities to load for each entity
      * @param batchSize the number of entities to process in each batch. The operation will split
      *                     large collections into chunks of this size for optimal performance.
-     * @return a list of entities with selected properties and join entities loaded (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
+     * @return a list of entities with selected properties and join entities loaded (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
+     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
+     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null}, or {@code batchSize} is not positive,
-     *                                  or if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     *                                  or if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
+     *                                  (also for empty {@code ids}),
+     *                                  or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
+     *                                  annotation of the entity class is invalid (also for empty {@code ids}),
+     *                                  or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
      *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
      *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or, when matching records are found, if no join property of the specified type is found in the
      *                                  entity class, or a join being loaded has a disallowed null/default key or multiple rows for a
      *                                  map-valued property
@@ -729,9 +813,16 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
             final int batchSize) throws IllegalArgumentException, UncheckedSQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
         N.checkArgPositive(batchSize, cs.batchSize);
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
+        // WHY: resolved before the empty-ids return, which runs no SQL: it rejects invalid join metadata (IAE), and argument
+        // validation precedes any early return (as before the empty-ids return was added).
+        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClass);
 
-        final List<T> result = DaoUtil.getCrudReadOps(this)
-                .batchGet(ids, DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClass), batchSize);
+        if (N.isEmpty(ids)) {
+            return new ArrayList<>();
+        }
+
+        final List<T> result = DaoUtil.getCrudReadOps(this).batchGet(ids, selectPropNames, batchSize);
 
         if (N.notEmpty(result)) {
             if (result.size() <= batchSize) {
@@ -763,19 +854,28 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      *
      * @param ids the collection of IDs to retrieve
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the entities are selected
+     *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
+     *                       otherwise, any required source join key properties are included automatically
      * @param joinEntityClasses the collection of join entity classes to load for each entity
      * @param batchSize the number of entities to process in each batch. The operation will split
      *                     large collections into chunks of this size for optimal performance.
-     * @return a list of entities with selected properties and specified join entities loaded (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
+     * @return a list of entities with selected properties and specified join entities loaded (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
+     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
+     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
      * @throws IllegalArgumentException if {@code joinEntityClasses} contains a {@code null} element,
      *                                  or if {@code batchSize} is not positive,
-     *                                  or if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     *                                  or if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
+     *                                  (also for empty {@code ids}),
+     *                                  or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
+     *                                  annotation of the entity class is invalid (also for empty {@code ids}),
+     *                                  or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
      *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
      *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or, when matching records are found, if no join property is found for one of the specified types
      *                                  in the entity class, or a join being loaded has a disallowed null/default key or multiple rows for
      *                                  a map-valued property
@@ -791,18 +891,27 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
             final int batchSize) throws IllegalArgumentException, UncheckedSQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkElementNotNull(joinEntityClasses, cs.joinEntityClasses);
         N.checkArgPositive(batchSize, cs.batchSize);
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
-        final List<T> result = DaoUtil.getCrudReadOps(this)
-                .batchGet(ids, DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClasses), batchSize);
+        final Collection<Class<?>> distinctJoinEntityClasses = JoinEntityReadOps.distinctJoinEntityClasses(joinEntityClasses);
+        // WHY: resolved before the empty-ids return, which runs no SQL: it rejects invalid join metadata (IAE), and argument
+        // validation precedes any early return (as before the empty-ids return was added).
+        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, distinctJoinEntityClasses);
 
-        if (N.notEmpty(result) && N.notEmpty(joinEntityClasses)) {
+        if (N.isEmpty(ids)) {
+            return new ArrayList<>();
+        }
+
+        final List<T> result = DaoUtil.getCrudReadOps(this).batchGet(ids, selectPropNames, batchSize);
+
+        if (N.notEmpty(result) && N.notEmpty(distinctJoinEntityClasses)) {
             if (result.size() <= batchSize) {
-                for (final Class<?> joinEntityClass : joinEntityClasses) {
+                for (final Class<?> joinEntityClass : distinctJoinEntityClasses) {
                     loadJoinEntities(result, joinEntityClass);
                 }
             } else {
                 N.runByBatch(result, batchSize, batchEntities -> {
-                    for (final Class<?> joinEntityClass : joinEntityClasses) {
+                    for (final Class<?> joinEntityClass : distinctJoinEntityClasses) {
                         loadJoinEntities(batchEntities, joinEntityClass);
                     }
                 });
@@ -831,19 +940,29 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      *
      * @param ids the collection of IDs to retrieve
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
-     *                       If {@code null}, all properties of the entities are selected
+     *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
+     *                       otherwise, when {@code includeAllJoinEntities} is {@code true}, any required source join key properties
+     *                       are included automatically
      * @param includeAllJoinEntities if {@code true}, all join entities will be loaded;
      *                                  if {@code false}, no join entities are loaded
      * @param batchSize the number of entities to process in each batch. The operation will split
      *                     large collections into chunks of this size for optimal performance.
-     * @return a list of entities with selected properties and join entities as specified (order is not guaranteed to match the input IDs; duplicate ids are treated as one)
+     * @return a list of entities with selected properties and join entities as specified (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
+     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
+     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
      * @throws IllegalArgumentException if {@code batchSize} is not positive,
-     *                                  or if {@code ids} are {@code EntityId}s/{@code Map}s or entities for a single-id entity,
+     *                                  or if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
+     *                                  (also for empty {@code ids}),
+     *                                  or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
+     *                                  annotation of the entity class is invalid (also for empty {@code ids}),
+     *                                  or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
+     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
      *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
      *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
      *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
      *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
      *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a connection fails with a translated SQL cause (untranslated Spring failures
      *         propagate as {@code CannotGetJdbcConnectionException}, as described in {@link UncheckedJoinEntityReadOps}), or preparing or executing the SELECT statement, binding its parameters, or reading
@@ -856,9 +975,17 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
     default List<T> batchGet(final Collection<? extends ID> ids, final Collection<String> sourceSelectPropNames, final boolean includeAllJoinEntities,
             final int batchSize) throws IllegalArgumentException, UncheckedSQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgPositive(batchSize, cs.batchSize);
+        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
+        // WHY: resolved before the empty-ids return, which runs no SQL: it rejects invalid join metadata (IAE), and argument
+        // validation precedes any early return (as before the empty-ids return was added).
+        final Collection<String> selectPropNames = includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceSelectPropNames)
+                : sourceSelectPropNames;
 
-        final List<T> result = DaoUtil.getCrudReadOps(this)
-                .batchGet(ids, includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceSelectPropNames) : sourceSelectPropNames, batchSize);
+        if (N.isEmpty(ids)) {
+            return new ArrayList<>();
+        }
+
+        final List<T> result = DaoUtil.getCrudReadOps(this).batchGet(ids, selectPropNames, batchSize);
 
         if (includeAllJoinEntities && N.notEmpty(result)) {
             if (result.size() <= batchSize) {

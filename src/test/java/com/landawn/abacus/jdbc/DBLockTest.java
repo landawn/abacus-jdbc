@@ -39,6 +39,7 @@ import java.lang.reflect.Field;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
@@ -941,6 +942,276 @@ public class DBLockTest extends TestBase {
         assertTrue(fixture.lock.unlock("close-failure", code));
         assertTrue(targetCodePool(fixture.lock).isEmpty());
         verify(fixture.connection, times(2)).close();
+    }
+
+    @Test
+    public void testUnlock_RemovesLocalEntryBeforeExecutingDeleteSoConcurrentRefreshSkipsTarget() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1);
+        final String code = fixture.lock.tryLock("concurrent-unlock-refresh", 60_000L, 0L);
+
+        assertNotNull(code);
+        assertEquals(1, targetCodePool(fixture.lock).size());
+
+        clearInvocations(fixture.dataSource, fixture.preparedStatement);
+        when(fixture.preparedStatement.executeUpdate()).thenAnswer(invocation -> {
+            assertTrue(targetCodePool(fixture.lock).isEmpty(), "local lock entry must already be removed before DELETE executes");
+            fixture.lock.refreshLocks();
+            return 1;
+        });
+
+        assertTrue(fixture.lock.unlock("concurrent-unlock-refresh", code));
+        // Only the unlock DELETE statement ran; refreshLocks() saw an empty pool and skipped opening a connection.
+        verify(fixture.dataSource, times(1)).getConnection();
+        verify(fixture.preparedStatement, times(1)).executeUpdate();
+    }
+
+    @Test
+    public void testRefreshLocks_SkipsExecutionWhenClosed() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1);
+        assertNotNull(fixture.lock.tryLock("closed-refresh", 60_000L, 0L));
+
+        setField(fixture.lock, "isClosed", true);
+        clearInvocations(fixture.dataSource, fixture.preparedStatement);
+
+        fixture.lock.refreshLocks();
+
+        verify(fixture.dataSource, never()).getConnection();
+        verify(fixture.preparedStatement, never()).executeUpdate();
+    }
+
+    // The iteration of the pool is weakly consistent: it can hand out an entry that was unlocked, or unlocked and locked again
+    // with a new code, after the cycle began. Only the current mapping is refreshed; a stale one would run an UPDATE with the old
+    // code that matches no row.
+    @Test
+    public void testRefreshLocks_SkipsAnEntryRemovedOrReplacedAfterTheCycleBegan() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1, 0, 1, 0, 1, 0, 1);
+        setField(fixture.lock, "refreshSQL", "UPDATE test_lock SET update_time = ?, expiry_time = ? WHERE target = ? AND code = ?");
+        assertNotNull(fixture.lock.tryLock("refresh-first", 60_000L, 50L));
+        assertNotNull(fixture.lock.tryLock("refresh-replaced", 60_000L, 50L));
+        assertNotNull(fixture.lock.tryLock("refresh-removed", 60_000L, 50L));
+        assertNotNull(fixture.lock.tryLock("refresh-other", 60_000L, 50L));
+
+        final Map<String, Object> acquired = targetCodePool(fixture.lock);
+        final Object relockedInfo = acquired.get("refresh-other");
+        final Map<String, Object> pool = new SnapshotIterationMap();
+        pool.put("refresh-first", acquired.get("refresh-first"));
+        pool.put("refresh-replaced", acquired.get("refresh-replaced"));
+        pool.put("refresh-removed", acquired.get("refresh-removed"));
+        setField(fixture.lock, "targetCodePool", pool);
+
+        clearInvocations(fixture.preparedStatement);
+        when(fixture.preparedStatement.executeUpdate()).thenAnswer(invocation -> {
+            // While the first lock is refreshed: one target is locked again with a new code, another one is unlocked.
+            pool.put("refresh-replaced", relockedInfo);
+            pool.remove("refresh-removed");
+            return 1;
+        });
+
+        fixture.lock.refreshLocks();
+
+        // Only "refresh-first" was refreshed: the replaced and the removed entries were skipped.
+        verify(fixture.preparedStatement, times(1)).executeUpdate();
+        assertSame(relockedInfo, pool.get("refresh-replaced"));
+        assertEquals(2, pool.size());
+    }
+
+    // close() can run while a cycle is in progress: the cycle stops at the next entry instead of refreshing locks that are no
+    // longer this instance's to keep alive.
+    @Test
+    public void testRefreshLocks_StopsMidCycleOnceClosed() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1, 0, 1);
+        assertNotNull(fixture.lock.tryLock("refresh-before-close", 60_000L, 50L));
+        assertNotNull(fixture.lock.tryLock("refresh-after-close", 60_000L, 50L));
+
+        final Map<String, Object> acquired = targetCodePool(fixture.lock);
+        final Map<String, Object> ordered = new LinkedHashMap<>();
+        ordered.put("refresh-before-close", acquired.get("refresh-before-close"));
+        ordered.put("refresh-after-close", acquired.get("refresh-after-close"));
+        setField(fixture.lock, "targetCodePool", ordered);
+
+        clearInvocations(fixture.preparedStatement);
+        when(fixture.preparedStatement.executeUpdate()).thenAnswer(invocation -> {
+            setField(fixture.lock, "isClosed", true);
+            return 1;
+        });
+
+        fixture.lock.refreshLocks();
+
+        verify(fixture.preparedStatement, times(1)).executeUpdate();
+        assertEquals(2, targetCodePool(fixture.lock).size());
+    }
+
+    // close() can delete a lock's row while a cycle refreshes it (after the closed and current-mapping checks): the UPDATE then
+    // matches no row. That is close()'s release, not a stale lock: the entry is not removed as stale (with a false "Removed
+    // stale lock" warning), and the cycle stops.
+    @Test
+    public void testRefreshLocks_ZeroUpdateAfterConcurrentCloseIsNotTreatedAsStale() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1, 0, 1);
+        assertNotNull(fixture.lock.tryLock("refresh-released-by-close", 60_000L, 50L));
+        assertNotNull(fixture.lock.tryLock("refresh-not-reached", 60_000L, 50L));
+
+        final Map<String, Object> acquired = targetCodePool(fixture.lock);
+        final Map<String, Object> ordered = new LinkedHashMap<>();
+        ordered.put("refresh-released-by-close", acquired.get("refresh-released-by-close"));
+        ordered.put("refresh-not-reached", acquired.get("refresh-not-reached"));
+        setField(fixture.lock, "targetCodePool", ordered);
+
+        clearInvocations(fixture.preparedStatement);
+        when(fixture.preparedStatement.executeUpdate()).thenAnswer(invocation -> {
+            // close() runs during this UPDATE and deletes the row first: nothing is updated.
+            setField(fixture.lock, "isClosed", true);
+            return 0;
+        });
+
+        fixture.lock.refreshLocks();
+
+        verify(fixture.preparedStatement, times(1)).executeUpdate();
+        assertEquals(2, targetCodePool(fixture.lock).size(), "close() clears the pool; the refresh must not remove the entry as stale");
+    }
+
+    // close() cancels the refresh task with interruption and releases the locks itself: a refresh failing meanwhile (such as a
+    // pool failing the connection request of the interrupted thread) is not reported as a WARN "Failed to refresh DB lock"
+    // for a lock that close() is releasing on purpose, and the run ends.
+    @Test
+    public void testRefreshLocks_FailureAfterConcurrentCloseIsNotWarned() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1, 0, 1);
+        assertNotNull(fixture.lock.tryLock("refresh-failing-on-close", 60_000L, 50L));
+        assertNotNull(fixture.lock.tryLock("refresh-not-reached-after-close", 60_000L, 50L));
+
+        final Map<String, Object> acquired = targetCodePool(fixture.lock);
+        final Map<String, Object> ordered = new LinkedHashMap<>();
+        ordered.put("refresh-failing-on-close", acquired.get("refresh-failing-on-close"));
+        ordered.put("refresh-not-reached-after-close", acquired.get("refresh-not-reached-after-close"));
+        setField(fixture.lock, "targetCodePool", ordered);
+
+        clearInvocations(fixture.preparedStatement);
+        when(fixture.preparedStatement.executeUpdate()).thenAnswer(invocation -> {
+            setField(fixture.lock, "isClosed", true);
+            throw new java.sql.SQLException("interrupted by close()");
+        });
+
+        final List<org.apache.logging.log4j.core.LogEvent> events = captureDBLockLogEvents(fixture.lock::refreshLocks);
+
+        verify(fixture.preparedStatement, times(1)).executeUpdate();
+        assertEquals(2, targetCodePool(fixture.lock).size());
+        assertTrue(events.stream().noneMatch(e -> e.getLevel().isMoreSpecificThan(org.apache.logging.log4j.Level.WARN)), events::toString);
+        assertTrue(
+                events.stream()
+                        .anyMatch(e -> e.getLevel() == org.apache.logging.log4j.Level.DEBUG
+                                && e.getMessage().getFormattedMessage().contains("DBLock closed during refresh(target=refresh-failing-on-close)")),
+                events::toString);
+    }
+
+    // While open, a failed refresh is still warned, and the cycle goes on with the next lock.
+    @Test
+    public void testRefreshLocks_FailureWhileOpenIsWarned() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1, 0, 1);
+        assertNotNull(fixture.lock.tryLock("refresh-failing-open", 60_000L, 50L));
+        assertNotNull(fixture.lock.tryLock("refresh-next-open", 60_000L, 50L));
+
+        final Map<String, Object> acquired = targetCodePool(fixture.lock);
+        final Map<String, Object> ordered = new LinkedHashMap<>();
+        ordered.put("refresh-failing-open", acquired.get("refresh-failing-open"));
+        ordered.put("refresh-next-open", acquired.get("refresh-next-open"));
+        setField(fixture.lock, "targetCodePool", ordered);
+
+        clearInvocations(fixture.preparedStatement);
+        when(fixture.preparedStatement.executeUpdate()).thenThrow(new java.sql.SQLException("transient")).thenReturn(1);
+
+        final List<org.apache.logging.log4j.core.LogEvent> events = captureDBLockLogEvents(fixture.lock::refreshLocks);
+
+        verify(fixture.preparedStatement, times(2)).executeUpdate();
+        assertTrue(events.stream()
+                .anyMatch(e -> e.getLevel() == org.apache.logging.log4j.Level.WARN
+                        && e.getMessage().getFormattedMessage().contains("Failed to refresh DB lock(target=refresh-failing-open)")),
+                events::toString);
+    }
+
+    private static List<org.apache.logging.log4j.core.LogEvent> captureDBLockLogEvents(final Runnable action) {
+        final List<org.apache.logging.log4j.core.LogEvent> events = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final org.apache.logging.log4j.core.appender.AbstractAppender appender = new org.apache.logging.log4j.core.appender.AbstractAppender(
+                "dblock-refresh-log-capture", null, null, true, org.apache.logging.log4j.core.config.Property.EMPTY_ARRAY) {
+            @Override
+            public void append(final org.apache.logging.log4j.core.LogEvent event) {
+                events.add(event.toImmutable());
+            }
+        };
+        final org.apache.logging.log4j.core.Logger logger = (org.apache.logging.log4j.core.Logger) org.apache.logging.log4j.LogManager
+                .getLogger(DBLock.class.getName());
+        final org.apache.logging.log4j.Level previousLevel = logger.getLevel();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(org.apache.logging.log4j.Level.DEBUG);
+
+        try {
+            action.run();
+        } finally {
+            logger.removeAppender(appender);
+            logger.setLevel(previousLevel);
+            appender.stop();
+        }
+
+        return events;
+    }
+
+    // Without a concurrent close, a refresh that updates no row still removes the stale lock.
+    @Test
+    public void testRefreshLocks_ZeroUpdateRemovesStaleLockWhileOpen() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1, 0);
+        assertNotNull(fixture.lock.tryLock("refresh-stale", 60_000L, 50L));
+
+        clearInvocations(fixture.preparedStatement);
+        when(fixture.preparedStatement.executeUpdate()).thenReturn(0);
+
+        fixture.lock.refreshLocks();
+
+        verify(fixture.preparedStatement, times(1)).executeUpdate();
+        assertTrue(targetCodePool(fixture.lock).isEmpty());
+    }
+
+    // A cancelled refresh task (not yet running, or interrupted by cancel(true)) is not awaited: get() would only throw
+    // CancellationException.
+    @Test
+    public void testClose_DoesNotAwaitACancelledRefreshTask() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1, 1);
+        assertNotNull(fixture.lock.tryLock("resource-cancelled-refresh", 60_000L, 50L));
+        when(fixture.scheduledFuture.isCancelled()).thenReturn(true);
+
+        fixture.lock.close();
+
+        verify(fixture.scheduledFuture).cancel(true);
+        verify(fixture.scheduledFuture, never()).get();
+        assertEquals(0, targetCodePool(fixture.lock).size());
+    }
+
+    @Test
+    public void testClose_AwaitsARefreshTaskThatCouldNotBeCancelled() throws Exception {
+        final LockFixture fixture = newLockFixture();
+        when(fixture.scheduledFuture.isCancelled()).thenReturn(false);
+
+        fixture.lock.close();
+
+        verify(fixture.scheduledFuture).cancel(true);
+        verify(fixture.scheduledFuture).get();
+    }
+
+    // Not tested: tryLock's Math.max(1L, toMillis(remaining)) sleep floor applies only while less than one millisecond of the
+    // timeout is left, a window that cannot be hit deterministically (and whose only effect is avoiding a zero-length sleep).
+
+    /** A pool whose iteration sees the mappings as of its start, as a weakly consistent ConcurrentHashMap iteration can. */
+    private static final class SnapshotIterationMap extends LinkedHashMap<String, Object> {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public java.util.Set<Map.Entry<String, Object>> entrySet() {
+            final java.util.Set<Map.Entry<String, Object>> snapshot = new java.util.LinkedHashSet<>();
+
+            for (final Map.Entry<String, Object> entry : super.entrySet()) {
+                snapshot.add(new java.util.AbstractMap.SimpleImmutableEntry<>(entry));
+            }
+
+            return snapshot;
+        }
     }
 
     // TODO: L207 — tableExists returns false after creation (defensive; createTableIfNotExists +

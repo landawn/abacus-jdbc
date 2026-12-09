@@ -1107,6 +1107,8 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
                     () -> DaoUtil.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
                     .thenReturn(List.of("orders", "addresses"));
             daoUtil.when(() -> DaoUtil.getReadOps(dao)).thenReturn(dao);
+            // The scope is ended through DaoUtil, which is mocked here.
+            daoUtil.when(() -> DaoUtil.rollbackIfNotCommitted(ArgumentMatchers.any(), ArgumentMatchers.any())).thenCallRealMethod();
             jdbcUtil.when(() -> JdbcUtil.beginTransaction(dataSource)).thenReturn(tran);
             doReturn(Integer.MAX_VALUE).when(dao).deleteJoinEntities(entity, "orders");
             doReturn(1).when(dao).deleteJoinEntities(entity, "addresses");
@@ -1248,6 +1250,8 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
                     () -> DaoUtil.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
                     .thenReturn(List.of("orders", "addresses"));
             daoUtil.when(() -> DaoUtil.getReadOps(dao)).thenReturn(dao);
+            // The scope is ended through DaoUtil, which is mocked here.
+            daoUtil.when(() -> DaoUtil.rollbackIfNotCommitted(ArgumentMatchers.any(), ArgumentMatchers.any())).thenCallRealMethod();
             jdbcUtil.when(() -> JdbcUtil.beginTransaction(dataSource)).thenReturn(tran);
             doReturn(3).when(dao).deleteJoinEntities(entity, "orders");
             doReturn(4).when(dao).deleteJoinEntities(entity, "addresses");
@@ -1281,6 +1285,8 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
                     () -> DaoUtil.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
                     .thenReturn(List.of("orders", "addresses"));
             daoUtil.when(() -> DaoUtil.getReadOps(dao)).thenReturn(dao);
+            // The scope is ended through DaoUtil, which is mocked here.
+            daoUtil.when(() -> DaoUtil.rollbackIfNotCommitted(ArgumentMatchers.any(), ArgumentMatchers.any())).thenCallRealMethod();
             jdbcUtil.when(() -> JdbcUtil.beginTransaction(dataSource)).thenReturn(tran);
             doReturn(2).when(dao).deleteJoinEntities(entities, "orders");
             doReturn(3).when(dao).deleteJoinEntities(entities, "addresses");
@@ -1313,6 +1319,8 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
                     () -> DaoUtil.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
                     .thenReturn(List.of("orders", "addresses"));
             daoUtil.when(() -> DaoUtil.getReadOps(dao)).thenReturn(dao);
+            // The scope is ended through DaoUtil, which is mocked here.
+            daoUtil.when(() -> DaoUtil.rollbackIfNotCommitted(ArgumentMatchers.any(), ArgumentMatchers.any())).thenCallRealMethod();
             jdbcUtil.when(() -> JdbcUtil.beginTransaction(dataSource)).thenReturn(tran);
             doReturn(Integer.MAX_VALUE).when(dao).deleteJoinEntities(entities, "orders");
             doReturn(1).when(dao).deleteJoinEntities(entities, "addresses");
@@ -1550,6 +1558,80 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
                 tran.rollbackIfNotCommitted();
             }
         }
+    }
+
+    @Test
+    public void testDuplicateJoinClassesAndPropNames_AreDeduplicated() {
+        final TestUncheckedJoinDao dao = Mockito.mock(TestUncheckedJoinDao.class, Mockito.CALLS_REAL_METHODS);
+        final TestEntity entity = new TestEntity();
+        final List<TestEntity> entities = List.of(entity);
+        final Condition cond = Mockito.mock(Condition.class);
+        final List<Class<?>> dupClasses = List.of(String.class, Integer.class, String.class);
+
+        when(dao.findFirst((Collection<String>) null, cond)).thenReturn(Optional.of(entity));
+        when(dao.findOnlyOne((Collection<String>) null, cond)).thenReturn(Optional.of(entity));
+        when(dao.list((Collection<String>) null, cond)).thenReturn(entities);
+        when(dao.stream((Collection<String>) null, cond)).thenReturn(com.landawn.abacus.util.stream.Stream.of(entity));
+        doNothing().when(dao).loadJoinEntities(eq(entity), ArgumentMatchers.<Class<?>> any());
+        doNothing().when(dao).loadJoinEntities(ArgumentMatchers.<Collection<TestEntity>> any(), ArgumentMatchers.<Class<?>> any());
+
+        dao.findFirst(null, dupClasses, cond);
+        dao.findOnlyOne(null, dupClasses, cond);
+        dao.list(null, dupClasses, cond);
+        dao.stream(null, dupClasses, cond).toList();
+
+        verify(dao, Mockito.times(2)).loadJoinEntities(entity, String.class);
+        verify(dao, Mockito.times(2)).loadJoinEntities(entity, Integer.class);
+        verify(dao, Mockito.times(2)).loadJoinEntities(ArgumentMatchers.<Collection<TestEntity>> any(), eq(String.class));
+        verify(dao, Mockito.times(2)).loadJoinEntities(ArgumentMatchers.<Collection<TestEntity>> any(), eq(Integer.class));
+
+        try (MockedStatic<JoinInfo> joinInfo = Mockito.mockStatic(JoinInfo.class)) {
+            final TestUncheckedJoinDao propDao = Mockito.mock(TestUncheckedJoinDao.class, Mockito.CALLS_REAL_METHODS);
+            doReturn(Mockito.mock(javax.sql.DataSource.class)).when(propDao).dataSource();
+            doNothing().when(propDao).loadJoinEntities(eq(entity), ArgumentMatchers.anyString());
+            doNothing().when(propDao).loadJoinEntities(eq(entities), ArgumentMatchers.anyString());
+            doReturn(4).when(propDao).deleteJoinEntities(entity, "orders");
+            doReturn(6).when(propDao).deleteJoinEntities(entities, "orders");
+
+            final List<String> dupProps = List.of("orders", "orders");
+            final List<Runnable> submitted = new ArrayList<>();
+            final Executor countingExecutor = command -> {
+                submitted.add(command);
+                command.run();
+            };
+
+            propDao.loadJoinEntities(entity, dupProps);
+            propDao.loadJoinEntities(entities, dupProps);
+            propDao.loadJoinEntities(entity, dupProps, countingExecutor);
+            propDao.loadJoinEntities(entities, dupProps, countingExecutor);
+
+            assertEquals(4, propDao.deleteJoinEntities(entity, dupProps));
+            assertEquals(6, propDao.deleteJoinEntities(entities, dupProps));
+            assertEquals(4, propDao.deleteJoinEntities(entity, dupProps, countingExecutor));
+            assertEquals(6, propDao.deleteJoinEntities(entities, dupProps, countingExecutor));
+
+            assertEquals(4, submitted.size());
+            verify(propDao, Mockito.times(2)).loadJoinEntities(entity, "orders");
+            verify(propDao, Mockito.times(2)).loadJoinEntities(entities, "orders");
+            verify(propDao, Mockito.times(2)).deleteJoinEntities(entity, "orders");
+            verify(propDao, Mockito.times(2)).deleteJoinEntities(entities, "orders");
+        }
+    }
+
+    @Test
+    public void testLoadJoinEntitiesIfAbsent_RejectsNonCanonicalPropertyNameEvenWhenLoadedOrEmpty() {
+        final TestUncheckedJoinDao dao = Mockito.mock(TestUncheckedJoinDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(TestEntity.class).when(dao).targetEntityClass();
+        final TestEntity loaded = new TestEntity();
+        loaded.setOrders("alreadyLoaded");
+
+        assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntitiesIfAbsent(loaded, "ORDERS", null));
+        assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntitiesIfAbsent(List.of(loaded), "ORDERS", null));
+        assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntitiesIfAbsent(List.<TestEntity> of(), "ORDERS", null));
+        assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntitiesIfAbsent(loaded, List.of("ORDERS")));
+        assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntitiesIfAbsent(loaded, List.of("ORDERS"), Runnable::run));
+        assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntitiesIfAbsent(List.of(loaded), List.of("ORDERS")));
+        assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntitiesIfAbsent(List.of(loaded), List.of("ORDERS"), Runnable::run));
     }
 
 }

@@ -68,10 +68,49 @@ public enum CacheSerialization {
      * <p>The top-level copy is rebuilt as the value's runtime class, using the element, key/value or wrapped types
      * declared by the DAO method's generic return type (for example {@code List<User>},
      * {@code Map<Long, User>} or {@code u.Optional<User>}). Where the declared return type does not resolve these
-     * types beyond {@code Object} (for example, it uses a type variable), the value held by an optional/nullable
-     * wrapper uses its runtime class, and collection elements and map keys/values use their common runtime class
-     * when all non-null values have the same class. Otherwise the unresolved types fall back to the serializer's
-     * defaults; nested generic type arguments cannot be recovered from runtime classes alone.</p>
+     * types beyond {@code Object} (for example, it uses a type variable of the method, or one the DAO interface does
+     * not bind), the value held by an optional/nullable wrapper uses its runtime class, and collection elements and
+     * map keys/values use their common runtime class when all non-null values have the same class. Otherwise the
+     * unresolved types fall back to the serializer's defaults; nested generic type arguments cannot be recovered from
+     * runtime classes alone.</p>
+     *
+     * <p>Beans that are elements or map values of the top-level collection or map are copied as beans also when they do
+     * not share one class and their declared type is not resolved beyond {@code Object} (a type variable, a wildcard,
+     * {@code Object}, or a raw collection or map): each is then copied as its own runtime class, with the properties of
+     * that class, element by element, and the other elements keep the serializer's defaults. The same holds, at any depth
+     * of the result's collection, map or optional/nullable container tree, for a position declared through a type variable
+     * that the DAO interface binds to an abstract class or an interface (for example a {@code List<T>},
+     * {@code Map<String, List<T>>} or {@code List<Optional<T>>} inherited from a generic base interface, with {@code T}
+     * bound to an abstract class and the elements being instances of several subclasses), and for a position declared as
+     * a wildcard of a type variable that the DAO interface binds to a bean class
+     * ({@code Map<String, List<? extends T>>}). Only a bean whose class the JSON parser cannot construct (an anonymous
+     * class, or one without a no-argument constructor, an all-arguments constructor or a builder) comes back as a
+     * {@code Map} of its properties there, also when all the beans are of that class, and so does such a bean held by
+     * an optional/nullable wrapper whose value type is not resolved. A position declared as a concrete bean class is
+     * read as that class, whatever subclass an element has; a bean in any other unresolved position below the
+     * top-level container keeps the serializer's defaults (generally a {@code Map}). So do the elements of an array of
+     * a type variable that the DAO interface binds to an abstract class or an interface ({@code List<T[]>}), which is
+     * read as an {@code Object[]}.</p>
+     *
+     * <p>A position declared through a type variable that the DAO interface binds to a concrete class is read as that
+     * class, with one exception, at any depth of the result's collection, map or optional/nullable container tree: the
+     * elements of a collection (the values of a map, or the value held by an optional/nullable wrapper) that all have
+     * the same subclass of the bound class are read as that subclass, with its properties, if the JSON parser can
+     * construct it; elements of different subclasses are read as the bound class. Likewise, where the type variable is
+     * bound to a parameterized collection or map type (for example {@code T} bound to {@code Map<String, Object>} or
+     * {@code Set<String>}), elements that all have the same class are rebuilt as that class (for example as
+     * {@code LinkedHashMap}s or {@code TreeSet}s, iterating like the source), with the element, key and value types of
+     * the bound type, if the parser can construct it; otherwise they are read as the bound type (as the serializer's
+     * default container for it, such as a {@code HashMap}).</p>
+     *
+     * <p>A type variable bound to another parameterized type counts as bound to its class in these rules when the JSON
+     * parser reads that class as a bean or has no type for it (for example {@code T} bound to {@code Box<String>}, to an
+     * abstract {@code ABox<String>} or to {@code Comparable<Long>}); one bound to a parameterized type the parser reads
+     * itself (for example {@code Map.Entry<String, Long>}) is read as that type, with its type arguments. A result
+     * declared as such a type variable itself ({@code R get()} with {@code R} bound to {@code Box<String>}) is read as
+     * its own class if that is a subclass of the bound class the parser can construct, otherwise as the bound type. A
+     * result whose declared type the parser cannot read it as (an abstract class, or an interface it has no type for,
+     * such as {@code Comparable<Long>}), bound or declared directly, is rebuilt as its runtime class.</p>
      *
      * <p>A top-level collection or map whose runtime class is not public and cannot be constructed by the JSON
      * parser (such as the class of {@code List.of(...)}, of a JDK stream's {@code toList()}, of
@@ -80,9 +119,14 @@ public enum CacheSerialization {
      * {@code LinkedHashSet} or {@code LinkedHashMap}, iterating like the source, or, for a sorted one, a
      * {@code TreeSet} or {@code TreeMap} with the source's ordering (its comparator, see below). If the return type
      * does not accept that container (for example a declared {@code Queue} returning
-     * {@code Collections.asLifoQueue(...)}), the copy fails. Such a container held by an optional/nullable wrapper
-     * whose declared value type is not resolved beyond {@code Object} is rebuilt the same way. An {@code EnumSet},
-     * as the result or as a wrapper's value, is copied as an {@code EnumSet} holding the same enum constants.</p>
+     * {@code Collections.asLifoQueue(...)}), the copy fails. A library {@code ImmutableCollection} of such a class that
+     * is not a {@code Set} (for example the one {@code N.slice(Collection, int, int)} returns for a collection that is
+     * not a {@code List}) is rebuilt as an {@code ImmutableList} instead. Such a container held by an optional/nullable wrapper
+     * whose declared value type is not resolved beyond {@code Object}, or is a type variable that the DAO interface binds
+     * to a parameterized collection or map type accepting that container, is rebuilt the same way. An {@code EnumSet},
+     * as the result, as a wrapper's value or anywhere in a container, is copied as an {@code EnumSet} holding the same
+     * enum constants, and an {@code EnumMap} in any of those positions is likewise copied as an {@code EnumMap} of the
+     * same key type with JSON-copied values (also where a plain {@code Map} or {@code Object} is declared).</p>
      *
      * <p>A {@code Dataset} is copied together with its column types (the common class of each column's non-null
      * values). Other values typed only as {@code Object}, such as the values of a {@code Map<String, Object>} row,

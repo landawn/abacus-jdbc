@@ -29,6 +29,7 @@ import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -254,7 +255,7 @@ public final class JoinInfo {
     /**
      * Constructs a new JoinInfo instance for managing join relationships between entities.
      * This constructor performs comprehensive validation and initialization of join metadata,
-     * including parsing the {@code @JoinedBy} annotation, determining join type (one-to-many or many-to-many),
+     * including parsing the {@code @JoinedBy} annotation, determining join type (one-to-one, one-to-many, or many-to-many),
      * and building optimized SQL statements for join operations.
      *
      * <p>The constructor validates the join configuration. SQL builders and parameter setters for each
@@ -262,7 +263,7 @@ public final class JoinInfo {
      * prepares the dialect of the DAO, so a join whose SQL cannot be planned fails when the DAO is created.
      * It supports two main join patterns:</p>
      * <ul>
-     *   <li><b>One-to-Many Join:</b> Direct foreign key relationship (e.g., "employeeId" or "employeeId = id")</li>
+     *   <li><b>One-to-One / One-to-Many Join:</b> Direct foreign key relationship (e.g., "employeeId" or "employeeId = id")</li>
      *   <li><b>Many-to-Many Join:</b> Relationship through intermediate table (e.g., "employeeId = EmployeeProject.employeeId, EmployeeProject.projectId = projectId")</li>
      * </ul>
      *
@@ -352,7 +353,7 @@ public final class JoinInfo {
         for (final String joinColumnPair : joinColumnPairs) {
             final String[] columns = Strings.splitPreserveAllTokens(joinColumnPair, '=', true);
 
-            if (columns.length == 0 || columns.length > 2 || N.anyMatch(columns, Strings::isBlank)) {
+            if (columns.length == 0 || columns.length > 2 || N.anyMatch(columns, it -> Strings.isBlank(it) || it.startsWith(".") || it.endsWith("."))) {
                 throw new IllegalArgumentException("Invalid value: " + joinByVal + " for annotation @JoinedBy on property '" + joinPropInfo.name
                         + "' in class: " + ClassUtil.getCanonicalClassName(entityClass)
                         + ". Each join must be a property name or two nonempty property names separated by one '='");
@@ -404,9 +405,14 @@ public final class JoinInfo {
                         + "' in class: " + ClassUtil.getCanonicalClassName(entityClass) + ". Expected dot notation format in: '" + left[1] + "'");
             }
 
-            final String middleEntity = left[1].substring(0, dotIndexInLeft1);
+            final String middleEntity = left[1].substring(0, dotIndexInLeft1).trim();
+            final String leftMiddlePropName = left[1].substring(dotIndexInLeft1 + 1).trim();
+            final int dotIndexInRight0 = right[0].indexOf('.');
+            final String rightMiddlePropName = dotIndexInRight0 < 0 ? "" : right[0].substring(dotIndexInRight0 + 1).trim();
 
-            if (!right[0].startsWith(middleEntity + ".")) {
+            if (Strings.isEmpty(middleEntity) || Strings.isEmpty(leftMiddlePropName) || Strings.isEmpty(rightMiddlePropName)
+                    || left[1].indexOf('.', dotIndexInLeft1 + 1) >= 0 || right[0].indexOf('.', dotIndexInRight0 + 1) >= 0
+                    || !middleEntity.equals(right[0].substring(0, dotIndexInRight0).trim())) {
                 throw new IllegalArgumentException("Invalid value: " + joinByVal + " for annotation @JoinedBy on property '" + joinPropInfo.name
                         + "' in class: " + ClassUtil.getCanonicalClassName(entityClass)
                         + ". The format for many-many join should be: employeeId = EmployeeProject.employeeId, EmployeeProject.projectId=projectId");
@@ -429,8 +435,6 @@ public final class JoinInfo {
                         e);
             }
             final ParserUtil.BeanInfo middleEntityInfo = ParserUtil.getBeanInfo(middleEntityClass);
-            final String leftMiddlePropName = left[1].substring(dotIndexInLeft1 + 1);
-            final String rightMiddlePropName = right[0].substring(right[0].indexOf('.') + 1);
 
             final PropInfo leftMiddlePropInfo = middleEntityInfo.getPropInfo(leftMiddlePropName);
             final PropInfo rightMiddlePropInfo = middleEntityInfo.getPropInfo(rightMiddlePropName);
@@ -494,7 +498,7 @@ public final class JoinInfo {
                     if (N.isEmpty(selectPropNames)) {
                         return selectSql;
                     } else {
-                        if (!selectPropNames.contains(referencedPropInfos[0].name)) {
+                        if (!containsProp(referencedBeanInfo, selectPropNames, referencedPropInfos[0])) {
                             final List<String> newSelectPropNames = new ArrayList<>(selectPropNames.size() + 1);
                             newSelectPropNames.add(referencedPropInfos[0].name);
                             newSelectPropNames.addAll(selectPropNames);
@@ -566,7 +570,7 @@ public final class JoinInfo {
                     } else {
                         Collection<String> newSelectPropNames = selectPropNames;
 
-                        if (!selectPropNames.contains(referencedPropInfos[0].name)) {
+                        if (!containsProp(referencedBeanInfo, selectPropNames, referencedPropInfos[0])) {
                             newSelectPropNames = new ArrayList<>(selectPropNames.size() + 1);
                             newSelectPropNames.add(referencedPropInfos[0].name);
                             newSelectPropNames.addAll(selectPropNames);
@@ -574,15 +578,15 @@ public final class JoinInfo {
 
                         final StringBuilder sb = Objectory.createStringBuilder();
 
-                        final String tmpSql = funcs._1.apply(newSelectPropNames).from(referencedEntityClass, leftTableQualifier).build().query();
+                        try {
+                            final String tmpSql = funcs._1.apply(newSelectPropNames).from(referencedEntityClass, leftTableQualifier).build().query();
 
-                        sb.append(tmpSql, 0, tmpSql.length() - fromLength).append(", ").append(middleCondPropName).append(batchSelectFromToJoinOn);
+                            sb.append(tmpSql, 0, tmpSql.length() - fromLength).append(", ").append(middleCondPropName).append(batchSelectFromToJoinOn);
 
-                        final String sql = sb.toString();
-
-                        Objectory.recycle(sb);
-
-                        return Strings.repeat("?", batchSize, ", ", sql, ")");
+                            return Strings.repeat("?", batchSize, ", ", sb.toString(), ")");
+                        } finally {
+                            Objectory.recycle(sb);
+                        }
                     }
                 };
 
@@ -718,21 +722,38 @@ public final class JoinInfo {
                         dsl);
 
                 final String selectSql = funcs._2.apply(referencedEntityClass).where(cond).build().query();
+                final String deleteSql = funcs._3.apply(referencedEntityClass).where(cond).build().query();
 
                 final Function<Collection<String>, String> sqlBuilder = selectPropNames -> {
                     if (N.isEmpty(selectPropNames)) {
                         return selectSql;
                     } else {
-                        return funcs._1.apply(selectPropNames).from(referencedEntityClass).where(cond).build().query();
+                        // WHY the missing join keys are added here too, as in the batch plan and the many-to-many plans: a
+                        // partial selection left the referenced join key (order.userId) null on the join entities loaded for
+                        // ONE source entity, while the same selection loaded for several source entities filled it, so the
+                        // shape of the loaded entities depended on how many sources (still) needed loading.
+                        return funcs._1.apply(withMissingProps(referencedBeanInfo, selectPropNames, referencedPropInfos))
+                                .from(referencedEntityClass)
+                                .where(cond)
+                                .build()
+                                .query();
                     }
                 };
 
                 selectSqlBuilderAndParamSetterPool.put(dsl, Tuple.of(sqlBuilder, paramSetter));
 
-                final BiFunction<SqlBuilder, Integer, SqlBuilder> appendWhereFunc = referencedPropInfos.length == 1
-                        ? (sb, batchSize) -> sb.append(Filters.expr(referencedPropInfos[0].name)) //
-                                .append(Strings.repeat("?", batchSize, ", ", " IN (", ")")) //
-                        : (sb, batchSize) -> sb.where(Filters.or(N.repeat(cond, batchSize)));
+                final int selectWhereIdx = selectSql.lastIndexOf(" WHERE ");
+                final int deleteWhereIdx = deleteSql.lastIndexOf(" WHERE ");
+                N.checkState(selectWhereIdx >= 0 && deleteWhereIdx >= 0, "SQL query does not contain ' WHERE ' clause: %s / %s", selectSql, deleteSql);
+                final String selectSingleCond = "(" + selectSql.substring(selectWhereIdx + 7) + ")";
+                final String deleteSingleCond = "(" + deleteSql.substring(deleteWhereIdx + 7) + ")";
+
+                final BiFunction<SqlBuilder, Integer, String> buildBatchSelectQuery = referencedPropInfos.length == 1
+                        ? (sb, batchSize) -> sb.append(Filters.expr(referencedPropInfos[0].name))
+                                .append(Strings.repeat("?", batchSize, ", ", " IN (", ")"))
+                                .build()
+                                .query()
+                        : (sb, batchSize) -> Strings.repeat(selectSingleCond, batchSize, " OR ", sb.build().query() + " WHERE (", ")");
 
                 final BiFunction<Collection<String>, Integer, String> batchSelectSqlBuilder = (selectPropNames, batchSize) -> {
                     N.checkArgNotNull(batchSize, cs.batchSize);
@@ -740,55 +761,38 @@ public final class JoinInfo {
 
                     if (batchSize == 1) {
                         // The batch consumer matches fetched rows back to their source entities by the
-                        // referenced join-key props, so they must be selected even for a 1-element chunk
-                        // (same augmentation as the batchSize > 1 path below).
-                        if (N.notEmpty(selectPropNames) && !N.allMatch(referencedPropInfos, it -> selectPropNames.contains(it.name))) {
-                            final Collection<String> newSelectPropNames = N.newLinkedHashSet(referencedPropInfos.length + selectPropNames.size());
-
-                            for (final PropInfo propInfo : referencedPropInfos) {
-                                newSelectPropNames.add(propInfo.name);
-                            }
-
-                            newSelectPropNames.addAll(selectPropNames);
-
-                            return sqlBuilder.apply(newSelectPropNames);
-                        }
-
+                        // referenced join-key props, so they must be selected even for a 1-element chunk:
+                        // sqlBuilder adds the missing ones (same augmentation as the batchSize > 1 path below).
                         return sqlBuilder.apply(selectPropNames);
                     } else {
                         if (N.isEmpty(selectPropNames)) {
-                            return appendWhereFunc.apply(funcs._2.apply(referencedEntityClass), batchSize).build().query();
+                            return buildBatchSelectQuery.apply(funcs._2.apply(referencedEntityClass), batchSize);
                         } else {
-                            if (!N.allMatch(referencedPropInfos, it -> selectPropNames.contains(it.name))) {
-                                final Collection<String> newSelectPropNames = N.newLinkedHashSet(referencedPropInfos.length + selectPropNames.size());
-
-                                for (final PropInfo propInfo : referencedPropInfos) {
-                                    newSelectPropNames.add(propInfo.name);
-                                }
-
-                                newSelectPropNames.addAll(selectPropNames);
-
-                                return appendWhereFunc.apply(funcs._1.apply(newSelectPropNames).from(referencedEntityClass), batchSize).build().query();
-                            }
-
-                            return appendWhereFunc.apply(funcs._1.apply(selectPropNames).from(referencedEntityClass), batchSize).build().query();
+                            return buildBatchSelectQuery.apply(
+                                    funcs._1.apply(withMissingProps(referencedBeanInfo, selectPropNames, referencedPropInfos)).from(referencedEntityClass),
+                                    batchSize);
                         }
                     }
                 };
 
                 batchSelectSqlBuilderAndParamSetterPool.put(dsl, Tuple.of(batchSelectSqlBuilder, batchParaSetter));
 
-                final String deleteSql = funcs._3.apply(referencedEntityClass).where(cond).build().query();
-
                 deleteSqlAndParamSetterPool.put(dsl, Tuple.of(deleteSql, null, paramSetter));
 
+                final String deleteBaseSql = deleteSql.substring(0, deleteWhereIdx);
                 final IntFunction<String> batchDeleteSqlBuilder = batchSize -> {
                     N.checkArgPositive(batchSize, cs.batchSize);
 
                     if (batchSize == 1) {
                         return deleteSql;
+                    } else if (referencedPropInfos.length == 1) {
+                        return funcs._3.apply(referencedEntityClass)
+                                .append(Filters.expr(referencedPropInfos[0].name))
+                                .append(Strings.repeat("?", batchSize, ", ", " IN (", ")"))
+                                .build()
+                                .query();
                     } else {
-                        return appendWhereFunc.apply(funcs._3.apply(referencedEntityClass), batchSize).build().query();
+                        return Strings.repeat(deleteSingleCond, batchSize, " OR ", deleteBaseSql + " WHERE (", ")");
                     }
                 };
 
@@ -887,7 +891,8 @@ public final class JoinInfo {
      *            DAO created with a custom {@link SqlDialect}) are built on first use and cached per dialect.
      * @return a non-{@code null} tuple whose {@code _1} is a function that builds the SELECT SQL from a collection
      *         of selected property names (a {@code null} or empty collection yields the default all-columns SELECT;
-     *         for a many-to-many join the referenced join-key property is prepended when the collection omits it),
+     *         otherwise only the referenced join-key properties that no selected name covers, under any spelling such as
+     *         its column name, are prepended, under their property names, as by {@link #batchSelectSqlPlan(Dsl)}),
      *         and whose {@code _2} is a parameter setter that binds the join key(s) of a single source entity onto a
      *         {@link PreparedStatement}.
      * @throws IllegalArgumentException if {@code dsl} is {@code null} or does not render parameterized SQL.
@@ -927,8 +932,9 @@ public final class JoinInfo {
      *            DAO created with a custom {@link SqlDialect}) are built on first use and cached per dialect.
      * @return a non-{@code null} tuple whose {@code _1} is a function that builds the batch SELECT SQL from a collection
      *         of selected property names and the batch size (a {@code null} or empty collection yields the default
-     *         all-columns SELECT; the referenced join-key property(ies) are prepended when the collection omits them,
-     *         and a many-to-many join appends the junction table's source-key column as the last, unaliased column),
+     *         all-columns SELECT; only the referenced join-key properties that no selected name covers are prepended, under
+     *         their property names, while a key the collection names, also under another spelling such as its column name,
+     *         keeps its position; and a many-to-many join appends the junction table's source-key column as the last, unaliased column),
      *         and whose {@code _2} is a parameter setter that binds the join key(s) of every entity
      *         in the batch onto a {@link PreparedStatement}. The SQL-builder function requires a positive batch size
      *         and throws {@link IllegalArgumentException} if the boxed {@link Integer} is {@code null}, zero, or negative.
@@ -1165,7 +1171,9 @@ public final class JoinInfo {
                     + "or have the framework load join entities via DaoImpl.");
         }
 
-        final Map<Object, List<Object>> groupedPropEntities = new HashMap<>();
+        // One entry per distinct join key, not per joined row: the keys that matter are bounded by the source entities,
+        // so a one-to-many load of many rows for few sources does not allocate a table sized for every row.
+        final Map<Object, List<Object>> groupedPropEntities = N.newHashMap(joinPropEntities == null ? 0 : Math.min(joinPropEntities.size(), entities.size()));
 
         if (joinPropEntities != null) {
             for (final Object propEntity : joinPropEntities) {
@@ -1259,11 +1267,17 @@ public final class JoinInfo {
      */
     private void assignJoinPropEntities(final Collection<?> entities, final Map<Object, List<Object>> propEntitiesByKey)
             throws IllegalArgumentException, UnsupportedOperationException {
+        if (entities.isEmpty()) {
+            return;
+        }
+
         final boolean isCollectionProp = joinPropInfo.type.isCollection();
         final boolean isMapProp = joinPropInfo.type.isMap();
         // Source entities with equal join keys (the same entity listed twice, or a join on a non-unique column) match one
         // group: only the first one is given the group's list itself, so that mutating one's collection leaves the others'.
-        final Set<List<Object>> assignedGroups = isCollectionProp && entities.size() > 1 ? Collections.newSetFromMap(new IdentityHashMap<>()) : null;
+        final Set<List<Object>> assignedGroups = isCollectionProp && entities.size() > 1 && !propEntitiesByKey.isEmpty()
+                ? Collections.newSetFromMap(new IdentityHashMap<>(Math.min(entities.size(), propEntitiesByKey.size())))
+                : null;
 
         for (final Object entity : entities) {
             final Object joinKey = srcEntityKeyExtractor.apply(entity);
@@ -1384,6 +1398,49 @@ public final class JoinInfo {
         }
 
         return value;
+    }
+
+    /**
+     * Checks that every source join-key property of this join holds an allowed value on {@code entity}: the check the
+     * parameter setters of the select and delete plans apply to each key while they bind it.
+     *
+     * <p>WHY: a join delete of several properties or entities runs in a transaction scope of its own, and the key was
+     * rejected only while the first DELETE was bound, inside that scope, whose failure then marked the caller's transaction
+     * rollback-only. The scope-opening methods call this before the scope begins, as they check the names and
+     * {@code null} elements.</p>
+     *
+     * @param entity the source entity
+     * @throws IllegalArgumentException if {@code entity} is {@code null}, or if a source join-key value is {@code null} or
+     *                                  its type default and the owning DAO does not set
+     *                                  {@code @DaoConfig(allowNullOrDefaultJoinKeys = true)}
+     */
+    public void checkJoinKeys(final Object entity) throws IllegalArgumentException {
+        if (allowNullOrDefaultJoinKeys) {
+            // Every value is allowed: only the entity itself is checked, without reading its keys (getJoinPropValue would
+            // read each one only to accept it).
+            N.checkArgNotNull(entity, cs.entity);
+            return;
+        }
+
+        for (final PropInfo srcPropInfo : srcPropInfos) {
+            getJoinPropValue(srcPropInfo, entity);
+        }
+    }
+
+    /**
+     * Checks the source join keys of every element of {@code entities}, as {@link #checkJoinKeys(Object)} does for one.
+     *
+     * @param entities the source entities; must not be {@code null}
+     * @throws IllegalArgumentException if {@code entities} is {@code null}, an element is {@code null}, or a source join-key
+     *                                  value of an element is {@code null} or its type default and the owning DAO does not
+     *                                  set {@code @DaoConfig(allowNullOrDefaultJoinKeys = true)}
+     */
+    public void checkAllJoinKeys(final Collection<?> entities) throws IllegalArgumentException {
+        N.checkArgNotNull(entities, cs.entities);
+
+        for (final Object entity : entities) {
+            checkJoinKeys(entity);
+        }
     }
 
     // DAO proxies held by the DAO pool keep the join map captured at creation, so that metadata is retained anyway.
@@ -1669,7 +1726,7 @@ public final class JoinInfo {
      *     if (joinInfo.isManyToManyJoin()) {
      *         System.out.println("  - Many-to-many relationship");
      *     } else {
-     *         System.out.println("  - One-to-many relationship");
+     *         System.out.println("  - One-to-one or one-to-many relationship");
      *     }
      * }
      * }</pre>
@@ -1924,5 +1981,88 @@ public final class JoinInfo {
      */
     private static String qualify(final String qualifier, final String reference) {
         return qualifierOf(reference) == null ? qualifier + "." + reference : reference;
+    }
+
+    /**
+     * Tests whether {@code selectPropNames} already selects {@code targetProp}: under the canonical bean property name, under
+     * any column/case-variant spelling accepted by {@code beanInfo.getPropInfo(...)}, or under a spelling of its declared
+     * column name that only the column-to-property map resolves (one that is no spelling of any property, such as a mixed-case
+     * variant of a column name longer than 128 characters). A name that is a spelling of another property means that property.
+     */
+    private static boolean containsProp(final ParserUtil.BeanInfo beanInfo, final Collection<String> selectPropNames, final PropInfo targetProp) {
+        if (selectPropNames.contains(targetProp.name)) {
+            return true;
+        }
+
+        Map<String, String> columnToPropNameMap = null;
+
+        for (final String name : selectPropNames) {
+            if (name == null) {
+                continue;
+            }
+
+            final PropInfo namedProp = beanInfo.getPropInfo(name);
+
+            if (namedProp == targetProp) {
+                return true;
+            }
+
+            // A name that is (a spelling of) another property means that property, even when it equals the key's column name.
+            if (namedProp != null) {
+                continue;
+            }
+
+            // WHY: 4.10.0 compared only the canonical property name. getPropInfo resolves the column name and its all-lower/
+            // all-upper variants, but not another case variant of a column name over 128 characters, which the row mapper still
+            // maps to the key: with a naming policy that keeps such a name's letters (camel case) and a case-insensitive
+            // database, the key column was then selected a second time. Same rule as the source side
+            // (DaoUtil.containsSourceProp); the map is looked up only for names that are no property spelling.
+            if (columnToPropNameMap == null) {
+                columnToPropNameMap = JdbcUtil.getColumnToPropNameMap(beanInfo.clazz);
+            }
+
+            String mappedPropName = columnToPropNameMap.get(name);
+
+            if (mappedPropName == null) {
+                mappedPropName = columnToPropNameMap.get(name.toLowerCase(Locale.ROOT));
+            }
+
+            if (targetProp.name.equals(mappedPropName)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Returns {@code selectPropNames} itself when it already selects every one of {@code targetProps} (under any spelling
+     * {@link #containsProp(ParserUtil.BeanInfo, Collection, PropInfo)} accepts); otherwise a new collection with the canonical
+     * names of only the missing {@code targetProps}, followed by {@code selectPropNames}.
+     */
+    private static Collection<String> withMissingProps(final ParserUtil.BeanInfo beanInfo, final Collection<String> selectPropNames,
+            final PropInfo[] targetProps) {
+        Collection<String> result = null;
+
+        for (final PropInfo targetProp : targetProps) {
+            // WHY: add only the keys no selected name covers. Adding every canonical key name whenever one was missing
+            // selected a key the caller had named under its column spelling ("a_id" for aId) a second time, under
+            // another alias, because the set de-duplicates spellings, not columns.
+            if (!containsProp(beanInfo, selectPropNames, targetProp)) {
+                if (result == null) {
+                    result = N.newLinkedHashSet(targetProps.length + selectPropNames.size());
+                }
+
+                result.add(targetProp.name);
+            }
+        }
+
+        if (result == null) {
+            return selectPropNames;
+        }
+
+        result.addAll(selectPropNames);
+
+        return result;
     }
 }

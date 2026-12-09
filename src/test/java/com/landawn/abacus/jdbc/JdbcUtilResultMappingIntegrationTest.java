@@ -1,14 +1,14 @@
 package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.lang.reflect.Field;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -22,8 +22,7 @@ class JdbcUtilResultMappingIntegrationTest extends JdbcUtilTestSupport {
     @Test
     @DisplayName("skip(): H2 forward-only cursor past the end reports the rows actually consumed and keeps absolute() enabled")
     public void testSkip_H2ForwardOnly_PastEnd_ReportsConsumedRows() throws Exception {
-        final Field rsNoAbsoluteField = JdbcUtil.class.getDeclaredField("resultSetClassNotSupportAbsolute");
-        rsNoAbsoluteField.setAccessible(true);
+        final List<Class<?>> resultSetClasses = new ArrayList<>();
 
         try (Connection conn = JdbcUtil.createConnection("jdbc:h2:mem:skipForwardOnly" + System.nanoTime(), "sa", "")) {
             JdbcUtil.execute(conn, "CREATE TABLE skip_fwd (id INT PRIMARY KEY)");
@@ -34,6 +33,7 @@ class JdbcUtilResultMappingIntegrationTest extends JdbcUtilTestSupport {
 
             try (Statement stmt = conn.createStatement();
                  ResultSet rs = stmt.executeQuery("SELECT id FROM skip_fwd ORDER BY id")) {
+                resultSetClasses.add(rs.getClass());
                 assertEquals(ResultSet.TYPE_FORWARD_ONLY, rs.getType());
                 assertEquals(3, JdbcUtil.skip(rs, 3));
                 assertEquals(7, JdbcUtil.skip(rs, 100L));
@@ -43,12 +43,15 @@ class JdbcUtilResultMappingIntegrationTest extends JdbcUtilTestSupport {
 
             try (Statement stmt = conn.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_READ_ONLY);
                  ResultSet rs = stmt.executeQuery("SELECT id FROM skip_fwd ORDER BY id")) {
+                resultSetClasses.add(rs.getClass());
                 assertEquals(3, JdbcUtil.skip(rs, 3));
                 assertEquals(7, JdbcUtil.skip(rs, 100L));
                 assertTrue(rs.isAfterLast());
             }
 
-            assertTrue(((Set<?>) rsNoAbsoluteField.get(null)).isEmpty(), "H2 result sets must not be blacklisted for absolute()");
+            for (final Class<?> resultSetClass : resultSetClasses) {
+                assertFalse(JdbcUtil.isRecordedAsAbsoluteNotSupported(resultSetClass), "H2 result sets must not be blacklisted for absolute()");
+            }
         }
     }
 

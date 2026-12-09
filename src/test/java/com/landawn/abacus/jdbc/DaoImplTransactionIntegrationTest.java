@@ -1,5 +1,6 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -57,6 +58,7 @@ class DaoImplTransactionIntegrationTest extends TestBase {
     private final JdbcDataSource dataSource = new JdbcDataSource();
     private final Map<Logging, TransactionDao<?>> daos = new EnumMap<>(Logging.class);
     private GeneratedDao generatedDao;
+    private BinaryDao binaryDao;
     private AtomicDao atomicDao;
     private Connection keeper;
     private SqlLogConfig previousSqlLog;
@@ -69,10 +71,12 @@ class DaoImplTransactionIntegrationTest extends TestBase {
         try (Statement statement = keeper.createStatement()) {
             statement.execute("CREATE TABLE transaction_record (id BIGINT PRIMARY KEY)");
             statement.execute("CREATE TABLE generated_record (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(10))");
+            statement.execute("CREATE TABLE binary_record (id VARBINARY(16) PRIMARY KEY, name VARCHAR(10))");
             statement.execute("CREATE TABLE atomic_record (id BIGINT PRIMARY KEY, name VARCHAR(3))");
             statement.execute("CREATE TABLE atomic_child (id BIGINT PRIMARY KEY, record_id BIGINT REFERENCES atomic_record (id))");
         }
         generatedDao = JdbcUtil.createDao(GeneratedDao.class, dataSource);
+        binaryDao = JdbcUtil.createDao(BinaryDao.class, dataSource);
         atomicDao = JdbcUtil.createDao(AtomicDao.class, dataSource);
         daos.put(Logging.NONE, JdbcUtil.createDao(PlainDao.class, dataSource));
         daos.put(Logging.SQL, JdbcUtil.createDao(SqlLoggingDao.class, dataSource));
@@ -85,6 +89,7 @@ class DaoImplTransactionIntegrationTest extends TestBase {
         try (Statement statement = keeper.createStatement()) {
             statement.executeUpdate("DELETE FROM transaction_record");
             statement.executeUpdate("DELETE FROM generated_record");
+            statement.executeUpdate("DELETE FROM binary_record");
             statement.executeUpdate("DELETE FROM atomic_child");
             statement.executeUpdate("DELETE FROM atomic_record");
             statement.executeUpdate("INSERT INTO atomic_record (id, name) VALUES (1, 'a'), (2, 'b')");
@@ -1316,6 +1321,59 @@ class DaoImplTransactionIntegrationTest extends TestBase {
         assertNull(generatedOne.getId(), "the generated ID is put back");
     }
 
+    // The same for an array ID: the driver returns the explicit ID as another array with the same content. Compared by
+    // identity (Objects.equals), it never counted as the ID the entity holds, so it was written back, replacing the entity's
+    // own array, and in a transaction the write registered an ID snapshot. The entity does not copy its array.
+    @Test
+    void anInsertWhoseKeysAreTheEntitiesOwnArrayIds_keepsTheEntitiesArraysAndTakesNoSnapshotInATransaction() throws SQLException {
+        final SqlTransaction tran = JdbcUtil.beginTransaction(dataSource);
+
+        try {
+            final byte[] singleId = { 1, 2, 3 };
+            final BinaryRecord single = binary(singleId, "a");
+            assertArrayEquals(singleId, binaryDao.insert(single));
+            assertSame(singleId, single.getId());
+
+            final byte[] namedId = { 4, 5, 6 };
+            final BinaryRecord named = binary(namedId, "b");
+            assertArrayEquals(namedId, binaryDao.insert(named, List.of("id", "name")));
+            assertSame(namedId, named.getId());
+
+            final byte[] customId = { 7, 8 };
+            final BinaryRecord custom = binary(customId, "c");
+            assertArrayEquals(customId, binaryDao.insertOneWithId(custom));
+            assertSame(customId, custom.getId());
+
+            final byte[] firstId = { 9 };
+            final byte[] secondId = { 10 };
+            final BinaryRecord first = binary(firstId, "d");
+            final BinaryRecord second = binary(secondId, "e");
+            final List<byte[]> batchIds = binaryDao.batchInsert(List.of(first, second));
+            assertEquals(2, batchIds.size());
+            assertArrayEquals(firstId, batchIds.get(0));
+            assertArrayEquals(secondId, batchIds.get(1));
+            assertSame(firstId, first.getId());
+            assertSame(secondId, second.getId());
+
+            final byte[] customBatchId = { 11 };
+            final BinaryRecord customBatch = binary(customBatchId, "f");
+            assertEquals(1, binaryDao.insertAllWithIds(List.of(customBatch)).size());
+            assertSame(customBatchId, customBatch.getId());
+
+            assertEquals(0, tran.context().rollbackActionCount(), "the returned keys are the entities' own IDs");
+            assertEquals(6, binaryDao.count(Filters.alwaysTrue()));
+        } finally {
+            tran.rollbackIfNotCommitted();
+        }
+    }
+
+    private static BinaryRecord binary(final byte[] id, final String name) {
+        final BinaryRecord record = new BinaryRecord();
+        record.setId(id);
+        record.setName(name);
+        return record;
+    }
+
     // A batch mixing entities with explicit IDs and without: a rollback puts back the generated IDs only.
     @Test
     void aMixedBatchRolledBack_keepsTheExplicitIds() throws SQLException {
@@ -1813,6 +1871,14 @@ class DaoImplTransactionIntegrationTest extends TestBase {
         List<Long> insertAll(List<GeneratedRecord> records) throws SQLException;
     }
 
+    interface BinaryDao extends CrudDao<BinaryRecord, byte[], BinaryDao> {
+        @Query("INSERT INTO binary_record (id, name) VALUES (:id, :name)")
+        byte[] insertOneWithId(BinaryRecord record) throws SQLException;
+
+        @Query(value = "INSERT INTO binary_record (id, name) VALUES (:id, :name)", batch = true)
+        List<byte[]> insertAllWithIds(List<BinaryRecord> records) throws SQLException;
+    }
+
     interface AtomicDao extends CrudDao<AtomicRecord, Long, AtomicDao> {
         @Query(value = "INSERT INTO atomic_record (id, name) VALUES (:id, :name)", batch = true)
         void insertAll(List<AtomicRecord> records) throws SQLException;
@@ -1832,6 +1898,30 @@ class DaoImplTransactionIntegrationTest extends TestBase {
         }
 
         public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    /** Hands out and stores its ID array as it is, without copying it. */
+    @Table("binary_record")
+    public static class BinaryRecord {
+        @Id
+        private byte[] id;
+        private String name;
+
+        public byte[] getId() {
+            return id;
+        }
+
+        public void setId(final byte[] id) {
             this.id = id;
         }
 

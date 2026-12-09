@@ -161,4 +161,21 @@ public class NonUpdateDaoTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> dao.prepareNamedQuery((ParsedSql) null));
         assertThrows(IllegalArgumentException.class, () -> dao.prepareNamedQueryForLargeResult((ParsedSql) null));
     }
+
+    @Test
+    public void testPrepareNamedQuery_BlankSql_ThrowsIllegalArgument() throws SQLException {
+        final TestNonUpdateDao dao = createDao();
+        final TestUncheckedNonUpdateDao uncheckedDao = createDao(TestUncheckedNonUpdateDao.class);
+
+        // Blank named SQL is an IAE (as documented, and as a full DAO's SQL parsing rejects it), not the
+        // "Only SELECT and INSERT ..." UOE of the SQL-kind gate.
+        assertThrows(IllegalArgumentException.class, () -> dao.prepareNamedQuery("   "));
+        assertThrows(IllegalArgumentException.class, () -> dao.prepareNamedQueryForLargeResult("\t"));
+        assertThrows(IllegalArgumentException.class, () -> uncheckedDao.prepareNamedQuery("   "));
+        assertThrows(IllegalArgumentException.class, () -> uncheckedDao.prepareNamedQueryForLargeResult("   "));
+
+        // Blank plain SQL keeps the gate's UOE (prepareQuery documents IAE only for null/empty SQL).
+        assertThrows(UnsupportedOperationException.class, () -> dao.prepareQuery("   "));
+        assertThrows(UnsupportedOperationException.class, () -> uncheckedDao.prepareQuery("   "));
+    }
 }

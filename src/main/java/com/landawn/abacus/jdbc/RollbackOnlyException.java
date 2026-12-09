@@ -18,7 +18,8 @@ import java.io.Serial;
 
 /**
  * Thrown by the outermost {@link SqlTransaction#commit()} of a transaction that a nested scope marked rollback-only
- * ({@link SqlTransaction.Status#MARKED_ROLLBACK}), after the transaction has been rolled back: none of its work was committed.
+ * ({@link SqlTransaction.Status#MARKED_ROLLBACK}) or in which an inner scope was left uncompleted, after the transaction has
+ * been rolled back: none of its work was committed.
  * For a transaction that participates in a Spring-managed transaction, that rollback is the rollback-only mark of the Spring
  * transaction, which rolls back the work when it completes.
  *

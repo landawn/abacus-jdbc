@@ -33,12 +33,14 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
 import com.landawn.abacus.annotation.Column;
 import com.landawn.abacus.query.ParsedSql;
@@ -1870,6 +1872,406 @@ class NamedQueryParameterBindingTest extends NamedQueryBindingTestSupport {
 
         public void setAddresses(final List<NestedAddress> addresses) {
             this.addresses = addresses;
+        }
+    }
+
+    // An erased Object-typed bean property: only an InputStream/Reader value switches to the built-in stream binding
+    // (setBinaryStream/setCharacterStream); a Map/List keeps ObjectType, i.e. setObject (a driver may map it natively,
+    // e.g. pgjdbc Map -> hstore), instead of being bound as the runtime type's JSON string.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void setParameters_beanObjectProperty_bindsOnlyStreamsByRuntimeType(final boolean selectedNames) throws Exception {
+        final java.io.InputStream input = new ByteArrayInputStream(new byte[] { 1, 2 });
+        final java.io.Reader reader = new java.io.StringReader("abc");
+        final Map<String, Object> map = new HashMap<>(Map.of("k", "v"));
+        final List<String> list = List.of("a", "b");
+
+        for (final Object value : new Object[] { input, reader, map, list }) {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            try (NamedQuery query = new NamedQuery(stmt, ParsedSql.parse("select :payload"))) {
+                final ObjectPayloadBean bean = new ObjectPayloadBean();
+                bean.setPayload(value);
+
+                if (selectedNames) {
+                    query.setParameters(bean, List.of("payload"));
+                } else {
+                    query.setParameters(bean);
+                }
+
+                if (value == input) {
+                    verify(stmt).setBinaryStream(1, input);
+                } else if (value == reader) {
+                    verify(stmt).setCharacterStream(1, reader);
+                } else {
+                    verify(stmt).setObject(1, value);
+                    verify(stmt, never()).setString(anyInt(), anyString());
+                }
+            }
+        }
+    }
+
+    public static class ObjectPayloadBean {
+        private Object payload;
+
+        public Object getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final Object payload) {
+            this.payload = payload;
+        }
+    }
+
+    public static class CloseablePayloadBean {
+        private java.io.Closeable payload;
+
+        public java.io.Closeable getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final java.io.Closeable payload) {
+            this.payload = payload;
+        }
+    }
+
+    public static class AutoCloseablePayloadBean {
+        private AutoCloseable payload;
+
+        public AutoCloseable getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final AutoCloseable payload) {
+            this.payload = payload;
+        }
+    }
+
+    public static class ReadablePayloadBean {
+        private Readable payload;
+
+        public Readable getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final Readable payload) {
+            this.payload = payload;
+        }
+    }
+
+    public static class SerializablePayloadBean {
+        private java.io.Serializable payload;
+
+        public java.io.Serializable getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final java.io.Serializable payload) {
+            this.payload = payload;
+        }
+    }
+
+    public static class GenericPayloadBean<T> {
+        private T payload;
+
+        public T getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final T payload) {
+            this.payload = payload;
+        }
+    }
+
+    public static class BoundedGenericPayloadBean<T extends java.io.Closeable> {
+        private T payload;
+
+        public T getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final T payload) {
+            this.payload = payload;
+        }
+    }
+
+    /** A stream class that a {@code Serializable}-typed property can hold. */
+    public static final class SerializableStream extends ByteArrayInputStream implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
+
+        SerializableStream(final byte[] bytes) {
+            super(bytes);
+        }
+    }
+
+    /** An application-defined stream class, which must not get a Type of its own registered by a bean binding. */
+    private static final class ApplicationStream extends java.io.InputStream {
+        @Override
+        public int read() {
+            return -1;
+        }
+    }
+
+    /** An application-defined reader class, which must not get a Type of its own registered by a bean binding. */
+    private static final class ApplicationReader extends java.io.Reader {
+        @Override
+        public int read(final char[] cbuf, final int off, final int len) {
+            return -1;
+        }
+
+        @Override
+        public void close() {
+            // nothing to close
+        }
+    }
+
+    /** Holds a value for one of the beans above, whatever its declared property type. */
+    private interface PayloadBeanFactory {
+        Object beanOf(Object payload);
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static Map<String, PayloadBeanFactory> streamSupertypeBeans() {
+        final Map<String, PayloadBeanFactory> beans = new java.util.LinkedHashMap<>();
+        beans.put("Closeable", payload -> {
+            final CloseablePayloadBean bean = new CloseablePayloadBean();
+            bean.setPayload((java.io.Closeable) payload);
+            return bean;
+        });
+        beans.put("AutoCloseable", payload -> {
+            final AutoCloseablePayloadBean bean = new AutoCloseablePayloadBean();
+            bean.setPayload((AutoCloseable) payload);
+            return bean;
+        });
+        beans.put("type variable", payload -> {
+            final GenericPayloadBean bean = new GenericPayloadBean();
+            bean.setPayload(payload);
+            return bean;
+        });
+        beans.put("bounded type variable", payload -> {
+            final BoundedGenericPayloadBean bean = new BoundedGenericPayloadBean();
+            bean.setPayload((java.io.Closeable) payload);
+            return bean;
+        });
+        return beans;
+    }
+
+    // A property declared as another supertype of a stream (Closeable, AutoCloseable, Readable, Serializable) or as a type
+    // variable has a built-in ObjectType of its own, not the instance registered for Object.class: its stream used to go
+    // to setObject, while the same value held by an Object-typed property was bound as a stream.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void setParameters_beanStreamSupertypeProperty_bindsStreamsAsStreams(final boolean selectedNames) throws Exception {
+        final Map<String, PayloadBeanFactory> beans = streamSupertypeBeans();
+        final List<Object[]> cases = new ArrayList<>();
+
+        for (final Map.Entry<String, PayloadBeanFactory> entry : beans.entrySet()) {
+            cases.add(new Object[] { entry.getKey(), entry.getValue().beanOf(new ByteArrayInputStream(new byte[] { 1, 2 })) });
+            cases.add(new Object[] { entry.getKey(), entry.getValue().beanOf(new ApplicationStream()) });
+            cases.add(new Object[] { entry.getKey(), entry.getValue().beanOf(new java.io.StringReader("abc")) });
+            cases.add(new Object[] { entry.getKey(), entry.getValue().beanOf(new ApplicationReader()) });
+        }
+
+        final ReadablePayloadBean readableBean = new ReadablePayloadBean();
+        readableBean.setPayload(new java.io.StringReader("abc"));
+        cases.add(new Object[] { "Readable", readableBean });
+
+        final SerializablePayloadBean serializableBean = new SerializablePayloadBean();
+        serializableBean.setPayload(new SerializableStream(new byte[] { 3 }));
+        cases.add(new Object[] { "Serializable", serializableBean });
+
+        for (final Object[] testCase : cases) {
+            final Object bean = testCase[1];
+            final Object value = com.landawn.abacus.util.Beans.getPropValue(bean, "payload");
+            final String description = testCase[0] + " property holding " + value.getClass().getName();
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+
+            try (NamedQuery query = new NamedQuery(stmt, ParsedSql.parse("select :payload"))) {
+                if (selectedNames) {
+                    query.setParameters(bean, List.of("payload"));
+                } else {
+                    query.setParameters(bean);
+                }
+
+                if (value instanceof java.io.InputStream) {
+                    verify(stmt, Mockito.description(description)).setBinaryStream(1, (java.io.InputStream) value);
+                } else {
+                    verify(stmt, Mockito.description(description)).setCharacterStream(1, (java.io.Reader) value);
+                }
+
+                verify(stmt, never().description(description)).setObject(anyInt(), Mockito.any());
+            }
+        }
+    }
+
+    // Only streams leave the built-in ObjectType of such a property: any other value is still passed to setObject.
+    @Test
+    void setParameters_beanStreamSupertypeProperty_bindsOtherValuesWithSetObject() throws Exception {
+        final java.io.Closeable closeable = () -> {
+        };
+        final CloseablePayloadBean closeableBean = new CloseablePayloadBean();
+        closeableBean.setPayload(closeable);
+        final SerializablePayloadBean serializableBean = new SerializablePayloadBean();
+        final java.io.Serializable serializable = new java.util.concurrent.atomic.AtomicReference<>("x");
+        serializableBean.setPayload(serializable);
+
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        try (NamedQuery query = new NamedQuery(stmt, ParsedSql.parse("select :payload"))) {
+            query.setParameters(closeableBean);
+            verify(stmt).setObject(1, closeable);
+
+            query.setParameters(serializableBean);
+            verify(stmt).setObject(1, serializable);
+        }
+    }
+
+    // A repeated name bound from a stream-supertype property is replayed: every occurrence gets a stream of its own with
+    // the whole content (setObject bound the same, already consumed, stream to every occurrence).
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void setParameters_beanStreamSupertypeProperty_replaysRepeatedName(final boolean selectedNames) throws Exception {
+        final byte[] bytes = { 1, 2, 3 };
+        final CloseablePayloadBean streamBean = new CloseablePayloadBean();
+        streamBean.setPayload(new ByteArrayInputStream(bytes));
+        final CloseablePayloadBean readerBean = new CloseablePayloadBean();
+        readerBean.setPayload(new java.io.StringReader("abc"));
+
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final org.mockito.ArgumentCaptor<java.io.InputStream> streams = org.mockito.ArgumentCaptor.forClass(java.io.InputStream.class);
+        final org.mockito.ArgumentCaptor<java.io.Reader> readers = org.mockito.ArgumentCaptor.forClass(java.io.Reader.class);
+
+        try (NamedQuery query = new NamedQuery(stmt, ParsedSql.parse("select :payload, :payload"))) {
+            if (selectedNames) {
+                query.setParameters(streamBean, List.of("payload"));
+            } else {
+                query.setParameters(streamBean);
+            }
+
+            verify(stmt, times(2)).setBinaryStream(anyInt(), streams.capture());
+            assertEquals(2, streams.getAllValues().size());
+            Assertions.assertNotSame(streams.getAllValues().get(0), streams.getAllValues().get(1));
+            for (final java.io.InputStream stream : streams.getAllValues()) {
+                Assertions.assertArrayEquals(bytes, stream.readAllBytes());
+            }
+
+            if (selectedNames) {
+                query.setParameters(readerBean, List.of("payload"));
+            } else {
+                query.setParameters(readerBean);
+            }
+
+            verify(stmt, times(2)).setCharacterStream(anyInt(), readers.capture());
+            Assertions.assertNotSame(readers.getAllValues().get(0), readers.getAllValues().get(1));
+            for (final java.io.Reader reader : readers.getAllValues()) {
+                final java.io.StringWriter text = new java.io.StringWriter();
+                reader.transferTo(text);
+                assertEquals("abc", text.toString());
+            }
+
+            verify(stmt, never()).setObject(anyInt(), Mockito.any());
+        }
+    }
+
+    // Every stream class binds through the one built-in InputStream/Reader type: resolving the type of the value's runtime
+    // class registered a Type per application stream class in the static type registry, pinning that class and its loader.
+    @Test
+    void resolveBeanPropDbType_usesTheBuiltInStreamTypesForEveryStreamClass() {
+        final com.landawn.abacus.parser.ParserUtil.PropInfo objectProp = com.landawn.abacus.parser.ParserUtil.getBeanInfo(ObjectPayloadBean.class)
+                .getPropInfo("payload");
+        final com.landawn.abacus.parser.ParserUtil.PropInfo closeableProp = com.landawn.abacus.parser.ParserUtil.getBeanInfo(CloseablePayloadBean.class)
+                .getPropInfo("payload");
+        final com.landawn.abacus.type.Type<?> streamType = N.typeOf(java.io.InputStream.class);
+        final com.landawn.abacus.type.Type<?> readerType = N.typeOf(java.io.Reader.class);
+        final ApplicationStream applicationStream = new ApplicationStream();
+        final ApplicationReader applicationReader = new ApplicationReader();
+
+        try (org.mockito.MockedStatic<com.landawn.abacus.type.Type> types = Mockito.mockStatic(com.landawn.abacus.type.Type.class,
+                Mockito.CALLS_REAL_METHODS)) {
+            for (final com.landawn.abacus.parser.ParserUtil.PropInfo propInfo : List.of(objectProp, closeableProp)) {
+                assertSame(streamType, NamedQuery.resolveBeanPropDbType(propInfo, applicationStream));
+                assertSame(streamType, NamedQuery.resolveBeanPropDbType(propInfo, new ByteArrayInputStream(new byte[0])));
+                assertSame(readerType, NamedQuery.resolveBeanPropDbType(propInfo, applicationReader));
+                assertSame(readerType, NamedQuery.resolveBeanPropDbType(propInfo, new java.io.StringReader("")));
+                // Not a stream: the property's own type.
+                assertSame(propInfo.dbType, NamedQuery.resolveBeanPropDbType(propInfo, "text"));
+                assertSame(propInfo.dbType, NamedQuery.resolveBeanPropDbType(propInfo, null));
+            }
+
+            types.verify(() -> com.landawn.abacus.type.Type.of(ApplicationStream.class), never());
+            types.verify(() -> com.landawn.abacus.type.Type.of(ApplicationReader.class), never());
+        }
+
+        // The stream replay of a repeated name and the single read of a repeated selection recognize both constants.
+        assertTrue(JdbcUtil.usesBuiltInStreamBinding(applicationStream, NamedQuery.resolveBeanPropDbType(closeableProp, applicationStream)));
+        assertTrue(JdbcUtil.usesBuiltInStreamBinding(applicationReader, NamedQuery.resolveBeanPropDbType(closeableProp, applicationReader)));
+    }
+
+    public static final class CustomTypedPayloadBean {
+        static {
+            TypeFactory.registerType(new RecordingPayloadType());
+        }
+
+        private Object payload;
+
+        @com.landawn.abacus.annotation.Type(name = "NamedQueryParameterBindingRecordingPayload")
+        public Object getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final Object payload) {
+            this.payload = payload;
+        }
+    }
+
+    /** A custom handler declared for an Object-typed property: it binds every value itself, streams included. */
+    private static final class RecordingPayloadType extends com.landawn.abacus.type.AbstractType<Object> {
+        RecordingPayloadType() {
+            super("NamedQueryParameterBindingRecordingPayload");
+        }
+
+        @Override
+        public Class<Object> javaType() {
+            return Object.class;
+        }
+
+        @Override
+        public String stringOf(final Object x) {
+            return x == null ? null : "custom:" + x.getClass().getSimpleName();
+        }
+
+        @Override
+        public Object valueOf(final String str) {
+            return str;
+        }
+
+        @Override
+        public void set(final PreparedStatement stmt, final int columnIndex, final Object x) throws SQLException {
+            stmt.setString(columnIndex, stringOf(x));
+        }
+    }
+
+    // A custom @Type handler of an Object-typed property keeps binding a stream itself: the stream rule applies to the
+    // built-in ObjectType only.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void setParameters_beanCustomTypedObjectProperty_keepsItsHandlerForStreams(final boolean selectedNames) throws Exception {
+        for (final Object value : new Object[] { new ByteArrayInputStream(new byte[] { 1 }), new java.io.StringReader("abc") }) {
+            final CustomTypedPayloadBean bean = new CustomTypedPayloadBean();
+            bean.setPayload(value);
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+
+            try (NamedQuery query = new NamedQuery(stmt, ParsedSql.parse("select :payload, :payload"))) {
+                if (selectedNames) {
+                    query.setParameters(bean, List.of("payload"));
+                } else {
+                    query.setParameters(bean);
+                }
+
+                verify(stmt).setString(1, "custom:" + value.getClass().getSimpleName());
+                verify(stmt).setString(2, "custom:" + value.getClass().getSimpleName());
+                verify(stmt, never()).setBinaryStream(anyInt(), Mockito.any(java.io.InputStream.class));
+                verify(stmt, never()).setCharacterStream(anyInt(), Mockito.any(java.io.Reader.class));
+                verify(stmt, never()).setObject(anyInt(), Mockito.any());
+            }
         }
     }
 }

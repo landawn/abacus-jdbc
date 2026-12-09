@@ -238,6 +238,23 @@ public class JdbcStatefulMapperReuseTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> mapBi(WIDE, scalarMapper));
     }
 
+    // Like BiRowMapper.to(scalarType), the builder's scalar mapper checks the column count on every call: bound to one
+    // result set, a later call with a multi-column label list used to skip the check and silently read column 1.
+    @Test
+    public void testBiRowMapperBuilderScalarChecksColumnCountOnEveryCallForSameResultSet() throws SQLException {
+        final Jdbc.BiRowMapper<Long> mapper = Jdbc.BiRowMapper.builder().to(Long.class);
+
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(WIDE)) {
+            rs.next();
+
+            assertEquals(2L, mapper.apply(rs, List.of("id")));
+            assertThrows(IllegalArgumentException.class, () -> mapper.apply(rs, List.of("id", "name")));
+            // The rejected call left the binding usable.
+            assertEquals(2L, mapper.apply(rs, List.of("id")));
+        }
+    }
+
     @Test
     public void testBiRowMapperBuilderRevalidatesConfiguredNameForNewResultSet() throws SQLException {
         final Jdbc.BiRowMapper.BiRowMapperBuilder builder = Jdbc.BiRowMapper.builder().getString("name");

@@ -28,11 +28,9 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  * It is ideal for scenarios where data should only be read, never modified.
  *
  * <p><b>Unchecked Exception Handling:</b></p>
- * <p>This is an "unchecked" DAO variant, meaning query methods redeclared by this interface or its
- * unchecked parents throw
- * {@link UncheckedSQLException} instead of checked {@link SQLException}.
- * Inherited methods that are not redeclared keep their checked-exception contract. Write operations
- * (save/update/delete/upsert/batch-write) are absent from the type (a compile error if called).</p>
+ * <p>This is an "unchecked" DAO variant: all inherited query and query-preparation methods are redeclared by
+ * its unchecked parent interfaces to throw {@link UncheckedSQLException} instead of checked {@link SQLException}.
+ * Write operations (save/update/delete/upsert/batch-write) are absent from the type (a compile error if called).</p>
  *
  * <p>This interface extends {@link UncheckedReadOps} and {@link ReadOnlyDao} to ensure complete
  * read-only access to the database. (The inherited raw-SQL {@code prepareQuery}/{@code prepareNamedQuery}
@@ -40,8 +38,8 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  * enforced centrally by the DAO proxy.)</p>
  *
  * <p>The SQL argument is validated <i>before</i> its kind is inspected, so a {@code null} or empty
- * {@code sql}/{@code namedSql} still fails with the same {@link IllegalArgumentException} a full
- * {@link UncheckedDao} throws, never with a misleading {@link UnsupportedOperationException}.</p>
+ * {@code sql}, or a {@code null}, empty or blank {@code namedSql}, still fails with the same
+ * {@link IllegalArgumentException} a full {@link UncheckedDao} throws, never with a misleading {@link UnsupportedOperationException}.</p>
  *
  * <p>Use cases include:</p>
  * <ul>

@@ -58,6 +58,40 @@ public class ResultSetProxyPolymorphicColumnTest extends TestBase {
         }
     }
 
+    @Test
+    void oracleTemporalTypesInFirstRowOfPolymorphicColumnDoNotForceLaterRowsThroughDateOrTimestampGetters() throws Exception {
+        final Date sqlDate = Date.valueOf("2026-01-02");
+        final Timestamp sqlTimestamp = Timestamp.valueOf("2026-01-03 12:34:56.123");
+
+        for (final Object firstRowOracleVal : new Object[] { new oracle.sql.TIMESTAMP(sqlTimestamp), new oracle.sql.TIMESTAMPTZ(),
+                new oracle.sql.TIMESTAMPLTZ(), new oracle.sql.DATE(sqlDate) }) {
+            for (final boolean byLabel : new boolean[] { false, true }) {
+                final ResultSet delegate = org.mockito.Mockito.mock(ResultSet.class);
+                final java.sql.ResultSetMetaData meta = org.mockito.Mockito.mock(java.sql.ResultSetMetaData.class);
+                org.mockito.Mockito.when(delegate.getMetaData()).thenReturn(meta);
+                org.mockito.Mockito.when(meta.getColumnCount()).thenReturn(1);
+                org.mockito.Mockito.when(meta.getColumnClassName(1)).thenReturn(Object.class.getName());
+                org.mockito.Mockito.when(delegate.findColumn("payload")).thenReturn(1);
+                org.mockito.Mockito.when(delegate.getObject(1)).thenReturn(firstRowOracleVal, "second-row-text");
+                org.mockito.Mockito.when(delegate.getTimestamp(1)).thenReturn(sqlTimestamp);
+                org.mockito.Mockito.when(delegate.getDate(1)).thenReturn(sqlDate);
+
+                final ResultSet result = ResultSetProxy.wrap(delegate);
+                final Object row1 = getValue(result, byLabel);
+                if (firstRowOracleVal instanceof oracle.sql.DATE) {
+                    assertEquals(sqlDate, row1);
+                } else {
+                    assertEquals(sqlTimestamp, row1);
+                }
+
+                // Row 2 holds a String in the polymorphic column; it must be read via getObject(1), not getDate/getTimestamp.
+                assertEquals("second-row-text", getValue(result, byLabel));
+                org.mockito.Mockito.verify(delegate, org.mockito.Mockito.atMostOnce()).getTimestamp(1);
+                org.mockito.Mockito.verify(delegate, org.mockito.Mockito.atMostOnce()).getDate(1);
+            }
+        }
+    }
+
     private static Object getValue(final ResultSet result, final boolean byLabel) throws Exception {
         return byLabel ? result.getObject("payload") : result.getObject(1);
     }

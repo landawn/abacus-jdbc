@@ -27,12 +27,12 @@ package com.landawn.abacus.jdbc.dao;
  *
  * <p><b>Supported Join Entity Read Operations:</b></p>
  * <ul>
- *   <li>{@code loadJoinEntities(entity, Class)} - Load associated entities for a specific join type</li>
- *   <li>{@code loadJoinEntities(entity, String)} - Load associated entities by property name</li>
- *   <li>{@code loadJoinEntities(entity, Collection)} - Load multiple join entities by property names</li>
+ *   <li>{@code findFirst(Collection, Class/Collection/boolean, Condition)} and {@code findOnlyOne(...)} - Find a single entity and load join entities</li>
+ *   <li>{@code list(Collection, Class/Collection/boolean, Condition)} and {@code stream(...)} - Query multiple entities and load join entities</li>
+ *   <li>{@code loadJoinEntities(entity, Class/String/Collection)} - Load associated entities for an entity</li>
  *   <li>{@code loadAllJoinEntities(entity)} - Load all defined join entities for an entity</li>
- *   <li>{@code loadJoinEntities(Collection, Class)} - Batch load join entities for multiple entities</li>
- *   <li>{@code loadAllJoinEntities(Collection)} - Batch load all join entities for multiple entities</li>
+ *   <li>{@code loadJoinEntities(Collection, Class/String/Collection)} and {@code loadAllJoinEntities(Collection)} - Batch load join entities for multiple entities</li>
+ *   <li>{@code loadJoinEntitiesIfAbsent(...)} and {@code loadAllJoinEntitiesIfAbsent(...)} - Lazy load join entities only when {@code null}</li>
  * </ul>
  *
  * <p><b>Usage Examples:</b></p>
@@ -55,8 +55,7 @@ package com.landawn.abacus.jdbc.dao;
  * }</pre>
  *
  * @param <T> the entity type that this helper manages
- * @param <TD> the companion {@link ReadOnlyDao} type that owns this helper (used for fluent
- *             method chaining and access to DAO operations)
+ * @param <TD> the companion {@link ReadOnlyDao} self-type that owns this helper
  *
  * @see JoinEntityReadOps
  * @see JoinEntityHelper

@@ -41,6 +41,7 @@ import java.util.Map;
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.jdbc.Jdbc.ColumnGetter;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Throwables;
 
 /**
  * A proxy wrapper for {@link ResultSet} that provides optimized column value retrieval
@@ -74,7 +75,11 @@ import com.landawn.abacus.util.N;
  * methods ({@link #unwrap(Class)} and {@link #isWrapperFor(Class)}) are the only other
  * exception: they first consider the proxy itself before consulting the delegate.</p>
  * <p>Multiple-result traversal of MySQL Connector/J streaming results instead makes {@link #close()} read the
- * unread rows and leave releasing the result to its statement (see {@link #wrap(ResultSet, boolean)}).</p>
+ * unread rows and leave releasing the result to its statement, while {@link #isClosed()} reflects the wrapper's
+ * closed state (see {@link #wrap(ResultSet, boolean)}). A wrapper with a close handler (see
+ * {@link #wrap(ResultSet, boolean, Throwables.Runnable)}) makes {@link #close()} run that handler once instead of closing
+ * the delegate, and {@link #isClosed()} likewise reports {@code true} after that first call even if the handler leaves the
+ * delegate open.</p>
  *
  * <p>This delegation pattern allows the proxy to be used as a drop-in replacement for any
  * {@link ResultSet} without requiring changes to existing JDBC code. Methods such as {@code next()},
@@ -143,7 +148,12 @@ final class ResultSetProxy implements ResultSet {
     private boolean readToEndOnClose;
 
     /**
-     * Whether {@link #close()} has been called on a wrapper that leaves its delegate open.
+     * Optional custom close action invoked at most once by {@link #close()} when statement-level draining is required.
+     */
+    private Throwables.Runnable<SQLException> closeHandler;
+
+    /**
+     * Whether {@link #close()} has been called on a wrapper that leaves its delegate open or runs {@link #closeHandler}.
      */
     private boolean closed;
 
@@ -169,10 +179,17 @@ final class ResultSetProxy implements ResultSet {
      * It provides null-safety by returning {@code null} when given a {@code null} ResultSet.</p>
      *
      * @param rs the ResultSet to wrap, may be {@code null}
-     * @return a new ResultSetProxy wrapping the ResultSet, or {@code null} if rs is {@code null}
+     * @return {@code rs} itself if it already is a plain ResultSetProxy (neither reading to the end on close nor running a
+     *         close handler), otherwise a new ResultSetProxy wrapping it; {@code null} if rs is {@code null}
      */
     static ResultSetProxy wrap(ResultSet rs) {
-        return (rs == null) ? null : new ResultSetProxy(rs);
+        if (rs == null) {
+            return null;
+        }
+        if (rs instanceof ResultSetProxy existing && !existing.readToEndOnClose && existing.closeHandler == null) {
+            return existing;
+        }
+        return new ResultSetProxy(rs);
     }
 
     /**
@@ -190,13 +207,45 @@ final class ResultSetProxy implements ResultSet {
      * @param rs the ResultSet to wrap, may be {@code null}
      * @param readToEndOnClose whether closing reads the unread rows and leaves the delegate open;
      *        {@code false} preserves the behavior of {@link #wrap(ResultSet)}
-     * @return a new ResultSetProxy wrapping the ResultSet, or {@code null} if rs is {@code null}
+     * @return {@code rs} itself if it already is a ResultSetProxy with the same {@code readToEndOnClose} setting and no close
+     *         handler, otherwise a new ResultSetProxy wrapping it; {@code null} if rs is {@code null}
      */
     static ResultSetProxy wrap(final ResultSet rs, final boolean readToEndOnClose) {
-        final ResultSetProxy result = wrap(rs);
-        if (result != null) {
-            result.readToEndOnClose = readToEndOnClose;
+        if (rs == null) {
+            return null;
         }
+        if (rs instanceof ResultSetProxy existing && existing.readToEndOnClose == readToEndOnClose && existing.closeHandler == null) {
+            return existing;
+        }
+        final ResultSetProxy result = new ResultSetProxy(rs);
+        result.readToEndOnClose = readToEndOnClose;
+        return result;
+    }
+
+    /**
+     * Wraps {@code rs} so that {@link #close()} runs {@code closeHandler} once, in place of closing or reading the delegate.
+     * The wrapper is marked closed before the handler runs, so a failing handler is not retried; the delegate is left to the
+     * handler or to its statement. {@link #reportsStatementErrorOnClose()} returns {@code true} for such a wrapper, and the
+     * other {@code wrap} overloads never reuse it.
+     *
+     * <p>With a (non-{@code null}) close handler, {@code readToEndOnClose} has no effect: the handler decides what
+     * {@link #close()} does, in place of reading the delegate to its end, and the other {@code wrap} overloads refuse any
+     * wrapper with a handler, whatever the flag. Reading the unread rows, if needed, is up to the handler.</p>
+     *
+     * @param rs the ResultSet to wrap, may be {@code null}
+     * @param readToEndOnClose ignored when {@code closeHandler} is not {@code null}; otherwise as for
+     *        {@link #wrap(ResultSet, boolean)}
+     * @param closeHandler run by the first {@link #close()} call; if {@code null}, the new wrapper behaves as one created by
+     *        {@link #wrap(ResultSet, boolean)} with the same {@code readToEndOnClose}
+     * @return a new ResultSetProxy, or {@code null} if rs is {@code null}
+     */
+    static ResultSetProxy wrap(final ResultSet rs, final boolean readToEndOnClose, final Throwables.Runnable<SQLException> closeHandler) {
+        if (rs == null) {
+            return null;
+        }
+        final ResultSetProxy result = new ResultSetProxy(rs);
+        result.readToEndOnClose = readToEndOnClose;
+        result.closeHandler = closeHandler;
         return result;
     }
 
@@ -247,13 +296,20 @@ final class ResultSetProxy implements ResultSet {
     /**
      * Releases this ResultSet object's database and JDBC resources immediately.
      * Delegates to the underlying ResultSet, except for a MySQL streaming multiple-result wrapper
-     * (see {@link #wrap(ResultSet, boolean)}), which reads the unread rows and leaves releasing the delegate to its statement.
+     * (see {@link #wrap(ResultSet, boolean)}), which reads the unread rows and leaves releasing the delegate to its statement,
+     * and a wrapper with a close handler (see {@link #wrap(ResultSet, boolean, Throwables.Runnable)}), whose first call runs
+     * the handler instead of closing the delegate; later calls of either do nothing, also after a failed first call.
      *
-     * @throws SQLException if reading unread streaming rows or closing the wrapped result set fails
+     * @throws SQLException if reading unread streaming rows, running the close handler or closing the wrapped result set fails
      */
     @Override
     public void close() throws SQLException {
-        if (!readToEndOnClose) {
+        if (closeHandler != null) {
+            if (!closed) {
+                closed = true;
+                closeHandler.run();
+            }
+        } else if (!readToEndOnClose) {
             delegate.close();
         } else if (!closed) {
             closed = true;
@@ -269,13 +325,30 @@ final class ResultSetProxy implements ResultSet {
     }
 
     /**
-     * Returns whether {@link #close()} reads the unread rows and leaves the delegate open (see {@link #wrap(ResultSet, boolean)}).
-     * Such a close can meet an error the statement raised after those rows, so callers must not close it quietly.
+     * Returns whether {@link #close()} can report an error of the statement: a MySQL streaming wrapper reads its unread rows
+     * (see {@link #wrap(ResultSet, boolean)}), and a wrapper with a close handler (see {@link #wrap(ResultSet, boolean, Throwables.Runnable)})
+     * reads the statement's remaining results. WHY: closed quietly when only the MySQL streaming flag was tested, the
+     * error a stored procedure raised after its first result (a SQL Server {@code RAISERROR} met while draining a reusable
+     * {@code CallableQuery}) failed {@code list(...)} but was only logged by {@code stream(...)}. A plain wrapper (see
+     * {@link #wrap(ResultSet)}) of such a wrapper reports it as well, since its {@code close()} closes that wrapper.
      *
-     * @return {@code true} for a MySQL streaming multiple-result wrapper
+     * @return {@code true} if closing this wrapper may throw an error raised by its statement
      */
-    boolean readsToEndOnClose() {
-        return readToEndOnClose;
+    boolean reportsStatementErrorOnClose() {
+        // WHY the delegate: wrap(rs) and wrap(rs, false) never reuse a reading or close-handler wrapper but wrap it in a plain
+        // one, whose close() runs the inner wrapper's read or handler; reporting false would make it be closed quietly.
+        return readToEndOnClose || closeHandler != null || (delegate instanceof final ResultSetProxy inner && inner.reportsStatementErrorOnClose());
+    }
+
+    /**
+     * Returns the result set this proxy wraps: the driver result set, or another {@code ResultSetProxy} when a proxy was
+     * wrapped again (for example {@code wrap(plainProxy, true)}, or any proxy wrapped with a close handler). Unwrap it
+     * repeatedly to reach the driver result set.
+     *
+     * @return the delegate, never {@code null}
+     */
+    ResultSet delegate() {
+        return delegate;
     }
 
     /**
@@ -831,7 +904,14 @@ final class ResultSetProxy implements ResultSet {
      *
      * <p>If the column index is non-positive or beyond the column count, the call is delegated to
      * the underlying {@link ResultSet}; if the value read is SQL NULL, the already-read {@code null}
-     * is returned. In both cases no getter strategy is cached.</p>
+     * is returned. In both cases no getter strategy is cached. If the driver returns {@code null} metadata, every call
+     * is delegated to the underlying {@link ResultSet} as well and no getter strategy is cached: a {@link Blob} or
+     * {@link Clob} is still materialized (and freed), while any other value is returned as the driver returns it, without
+     * the date/timestamp conversions above.</p>
+     *
+     * <p>The getter strategy cached for a column is shared with {@link #getObject(String)}: a label of that column adopts
+     * it, and once this method has read the column count (on its first call), a label read that caches a strategy for a
+     * column this method has not cached one for fills it in here as well, so this method then reuses it.</p>
      *
      * @param columnIndex the first column is 1, the second is 2, ...
      * @return the column value; if the value is SQL NULL, the value returned is {@code null}
@@ -846,6 +926,16 @@ final class ResultSetProxy implements ResultSet {
 
         if (columnGetters == null) {
             metadata = delegate.getMetaData();
+
+            if (metadata == null) {
+                // WHY: a driver returning null metadata (a JDBC violation the label form and the type checks below already
+                // tolerate) failed every read here with a NullPointerException. Without a column count no getter strategy
+                // can be cached, so every read goes to the driver. A Blob/Clob is still materialized (and freed), as the
+                // label form and the cached strategy do: the same column must not be a byte[] by label and an unfreed
+                // driver LOB by index. No date conversion: it needs the metadata.
+                return JdbcUtil.getColumnValue(delegate, columnIndex, false);
+            }
+
             columnGetters = new ColumnGetter[metadata.getColumnCount() + 1];
         }
 
@@ -872,27 +962,30 @@ final class ResultSetProxy implements ResultSet {
 
                 if ("oracle.sql.TIMESTAMP".equals(className)) {
                     ret = ((oracle.sql.Datum) ret).timestampValue();
-                    columnGetters[columnIndex] = ColumnGetter.GET_TIMESTAMP;
+                    columnGetters[columnIndex] = isPolymorphicColumn(metadata, columnIndex) ? ColumnGetter.GET_OBJECT : ColumnGetter.GET_TIMESTAMP;
                 } else if ("oracle.sql.TIMESTAMPTZ".equals(className) || "oracle.sql.TIMESTAMPLTZ".equals(className)) {
                     // Datum.timestampValue() (no-arg) throws SQLException on TIMESTAMPLTZ because
                     // LTZ requires the originating Connection's session timezone to materialize.
                     // delegate.getTimestamp lets the driver perform the timezone-aware conversion
                     // correctly for both TZ and LTZ.
                     ret = delegate.getTimestamp(columnIndex);
-                    columnGetters[columnIndex] = ColumnGetter.GET_TIMESTAMP;
+                    columnGetters[columnIndex] = isPolymorphicColumn(metadata, columnIndex) ? ColumnGetter.GET_OBJECT : ColumnGetter.GET_TIMESTAMP;
                 } else if (className.startsWith("oracle.sql.DATE")) {
-                    final String metaDataClassName = metadata.getColumnClassName(columnIndex);
+                    final String metaDataClassName = metadata == null ? null : metadata.getColumnClassName(columnIndex);
 
                     if ("java.sql.Timestamp".equals(metaDataClassName) || "oracle.sql.TIMESTAMP".equals(metaDataClassName)) {
                         ret = delegate.getTimestamp(columnIndex);
                         columnGetters[columnIndex] = ColumnGetter.GET_TIMESTAMP;
+                    } else if ("java.lang.Object".equals(metaDataClassName)) {
+                        ret = delegate.getDate(columnIndex);
+                        columnGetters[columnIndex] = ColumnGetter.GET_OBJECT;
                     } else {
                         ret = delegate.getDate(columnIndex);
                         columnGetters[columnIndex] = ColumnGetter.GET_DATE;
                     }
 
                 } else if (ret instanceof java.sql.Date) {
-                    final String metaDataClassName = metadata.getColumnClassName(columnIndex);
+                    final String metaDataClassName = metadata == null ? null : metadata.getColumnClassName(columnIndex);
 
                     // Mirror the oracle.sql.DATE branch above: oracle.sql.TIMESTAMP as the declared
                     // metadata type also indicates the column carries time-of-day info; reading via
@@ -943,7 +1036,10 @@ final class ResultSetProxy implements ResultSet {
      * {@link ResultSet#findColumn(String)} and caches that index, even when the value read is SQL NULL;
      * a failed resolution is not cached, so the next call resolves the label again. The cache is keyed
      * by the exact label string, so labels that differ only in case are resolved and cached separately.
-     * Like the index form, the getter strategy is cached only after the first non-null read for that label.</p>
+     * The getter strategy is shared with {@link #getObject(int)}: a label adopts the strategy that method already cached
+     * for its column; otherwise, as in the index form, it is cached on the first non-null read for that label, and then
+     * also for the column's index, provided {@link #getObject(int)} has been called on this result set and has not cached
+     * one for that column yet.</p>
      *
      * <p>A {@code null} {@code columnLabel} is not rejected here: the label cache tolerates a
      * {@code null} key and the label is handed to {@link ResultSet#findColumn(String)}, so the
@@ -963,13 +1059,19 @@ final class ResultSetProxy implements ResultSet {
         ResultSetMetaData metadata = null;
 
         if (columnGettersByLabel == null) {
-            columnGettersByLabel = new HashMap<>();
+            columnGettersByLabel = columnGetters != null ? N.newHashMap(columnGetters.length - 1) : new HashMap<>();
         }
 
         LabelGetter labelGetter = columnGettersByLabel.get(columnLabel);
 
         if (labelGetter == null) {
-            labelGetter = new LabelGetter(delegate.findColumn(columnLabel));
+            final int resolvedIndex = delegate.findColumn(columnLabel);
+            labelGetter = new LabelGetter(resolvedIndex);
+
+            if (columnGetters != null && resolvedIndex > 0 && resolvedIndex < columnGetters.length) {
+                labelGetter.getter = columnGetters[resolvedIndex];
+            }
+
             columnGettersByLabel.put(columnLabel, labelGetter);
         }
 
@@ -977,6 +1079,13 @@ final class ResultSetProxy implements ResultSet {
 
         if (getter == null) {
             final int columnIndex = labelGetter.columnIndex;
+
+            if (columnGetters != null && columnIndex > 0 && columnIndex < columnGetters.length && columnGetters[columnIndex] != null) {
+                getter = columnGetters[columnIndex];
+                labelGetter.getter = getter;
+                return getter.get(delegate, columnIndex);
+            }
+
             Object ret = delegate.getObject(columnIndex);
 
             if (ret == null) {
@@ -992,28 +1101,33 @@ final class ResultSetProxy implements ResultSet {
                 final String className = ret.getClass().getName();
 
                 if ("oracle.sql.TIMESTAMP".equals(className)) {
+                    metadata = delegate.getMetaData();
                     ret = ((oracle.sql.Datum) ret).timestampValue();
-                    getter = ColumnGetter.GET_TIMESTAMP;
+                    getter = isPolymorphicColumn(metadata, columnIndex) ? ColumnGetter.GET_OBJECT : ColumnGetter.GET_TIMESTAMP;
                 } else if ("oracle.sql.TIMESTAMPTZ".equals(className) || "oracle.sql.TIMESTAMPLTZ".equals(className)) {
                     // Datum.timestampValue() (no-arg) throws SQLException on TIMESTAMPLTZ because
                     // LTZ requires the originating Connection's session timezone to materialize.
                     // Delegate to driver getTimestamp for both TZ and LTZ; see index-path variant.
+                    metadata = delegate.getMetaData();
                     ret = delegate.getTimestamp(columnIndex);
-                    getter = ColumnGetter.GET_TIMESTAMP;
+                    getter = isPolymorphicColumn(metadata, columnIndex) ? ColumnGetter.GET_OBJECT : ColumnGetter.GET_TIMESTAMP;
                 } else if (className.startsWith("oracle.sql.DATE")) {
                     metadata = delegate.getMetaData();
-                    final String metaDataClassName = metadata.getColumnClassName(columnIndex);
+                    final String metaDataClassName = metadata == null ? null : metadata.getColumnClassName(columnIndex);
 
                     if ("java.sql.Timestamp".equals(metaDataClassName) || "oracle.sql.TIMESTAMP".equals(metaDataClassName)) {
                         ret = delegate.getTimestamp(columnIndex);
                         getter = ColumnGetter.GET_TIMESTAMP;
+                    } else if ("java.lang.Object".equals(metaDataClassName)) {
+                        ret = delegate.getDate(columnIndex);
+                        getter = ColumnGetter.GET_OBJECT;
                     } else {
                         ret = delegate.getDate(columnIndex);
                         getter = ColumnGetter.GET_DATE;
                     }
                 } else if (ret instanceof java.sql.Date) {
                     metadata = delegate.getMetaData();
-                    final String metaDataClassName = metadata.getColumnClassName(columnIndex);
+                    final String metaDataClassName = metadata == null ? null : metadata.getColumnClassName(columnIndex);
 
                     // Mirror the oracle.sql.DATE branch and the index-path java.sql.Date branch:
                     // an oracle.sql.TIMESTAMP declared metadata type means the column carries
@@ -1044,10 +1158,18 @@ final class ResultSetProxy implements ResultSet {
 
             labelGetter.getter = getter;
 
+            if (columnGetters != null && columnIndex > 0 && columnIndex < columnGetters.length && columnGetters[columnIndex] == null) {
+                columnGetters[columnIndex] = getter;
+            }
+
             return ret;
         } else {
             return getter.get(delegate, labelGetter.columnIndex);
         }
+    }
+
+    private static boolean isPolymorphicColumn(final ResultSetMetaData metadata, final int columnIndex) throws SQLException {
+        return metadata != null && "java.lang.Object".equals(metadata.getColumnClassName(columnIndex));
     }
 
     /**
@@ -2579,7 +2701,8 @@ final class ResultSetProxy implements ResultSet {
     /**
      * Retrieves whether this ResultSet object has been closed. Delegates to the underlying {@link ResultSet}, except
      * that a MySQL streaming multiple-result wrapper (see {@link #wrap(ResultSet, boolean)}) is closed once its
-     * {@link #close()} has been called, although its statement releases the delegate later.
+     * {@link #close()} has been called, although its statement releases the delegate later, and so is a wrapper with a
+     * close handler (see {@link #wrap(ResultSet, boolean, Throwables.Runnable)}), even if the handler leaves the delegate open.
      *
      * @return {@code true} if this ResultSet object is closed; {@code false} if it is still open
      * @throws SQLException if the driver fails while executing {@code isClosed} on the wrapped result set

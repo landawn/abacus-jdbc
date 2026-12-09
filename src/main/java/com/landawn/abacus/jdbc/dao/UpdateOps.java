@@ -17,7 +17,6 @@ package com.landawn.abacus.jdbc.dao;
 
 import java.sql.SQLException;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.Map;
 
 import com.landawn.abacus.annotation.JoinedBy;
@@ -50,17 +49,19 @@ sealed interface UpdateOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      * @param propValue the new value for the property
      * @param cond the condition to match records
      * @return the number of records updated
-     * @throws IllegalArgumentException if {@code propName} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code propName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an UPDATE statement fails
      */
     default int update(final String propName, final Object propValue, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        N.checkArgNotEmpty(propName, cs.propName);
+        N.checkArgNotBlank(propName, cs.propName);
         N.checkArgNotNull(cond, cs.cond);
 
-        final Map<String, Object> updateProps = new HashMap<>();
+        // Must stay mutable: a Jdbc.Handler (beforeInvoke) or an override of update(Map, ...) may add a column to the map (e.g. an
+        // audit timestamp), which an immutable map (such as Map.of) would reject with UnsupportedOperationException.
+        final Map<String, Object> updateProps = N.newHashMap(1);
         updateProps.put(propName, propValue);
 
         return update(updateProps, cond);
@@ -73,6 +74,10 @@ sealed interface UpdateOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      * with the property's declared type (e.g. a custom {@code @Type} such as an enum stored as its ordinal), as an entity
      * update binds it; other values are left to the query builder (bound by their runtime class, or rendered inline for a
      * {@code Condition} such as an expression value).
+     * An {@code InputStream} or {@code Reader} given for a property without a type handler of its own (declared
+     * {@code Object}, {@code Closeable}, {@code AutoCloseable}, {@code Readable}, or a type variable bounded by one) is the
+     * exception: it is bound as a stream ({@code setBinaryStream}/{@code setCharacterStream}), as an entity update binds it; a
+     * custom {@code @Type} keeps its conversion.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -85,7 +90,8 @@ sealed interface UpdateOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      * @param updateProps map of property names to new values
      * @param cond the condition to match records
      * @return the number of records updated
-     * @throws IllegalArgumentException if {@code updateProps} is {@code null} or empty, or if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code updateProps} is {@code null} or empty or contains a {@code null} or blank key,
+     *                                  or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an UPDATE statement fails
@@ -148,7 +154,11 @@ sealed interface UpdateOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      * @param entity the entity containing update values
      * @param propNamesToUpdate the property names to update; an element that is a raw SET expression, such as
      *                          {@code "score = score + 5"}, is used as the assignment itself, without a generated placeholder
-     *                          (property names in it are mapped to column names)
+     *                          (property names in it are mapped to column names).
+     *                          Each property name is resolved to a property of the DAO's entity class as leniently as a column
+     *                          label (ignoring case and underscores, or by the property's column name), and the statement is built
+     *                          and bound with that property: {@code "FIRST_NAME"} and {@code "firstname"} both name the property
+     *                          {@code firstName} and write its column.
      * @param cond the condition to match records
      * @return the number of records updated
      * @throws IllegalArgumentException if {@code entity} is {@code null}, if {@code propNamesToUpdate} is {@code null} or empty,

@@ -28,7 +28,7 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  *
  * @param <T> the entity type that this helper manages
  * @param <ID> the ID type of the entity
- * @param <TD> the concrete DAO type, bounded by {@link UncheckedCrudDao}, that owns this helper
+ * @param <TD> the self-referencing DAO interface type, bounded by {@link UncheckedCrudDao}, that owns this helper
  * @see UncheckedCrudJoinEntityReadOps
  * @see UncheckedJoinEntityHelper
  * @see CrudJoinEntityHelper

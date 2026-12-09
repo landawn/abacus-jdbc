@@ -38,13 +38,13 @@ class DaoImplHelperTest extends TestBase {
 
     @Test
     void genericReturnTypesResolveParameterizedElementClasses() throws Exception {
-        final Method second = DaoImpl.class.getDeclaredMethod("getSecondReturnEleType", Method.class);
+        final Method second = DaoImpl.class.getDeclaredMethod("getSecondReturnEleType", Method.class, Map.class);
         second.setAccessible(true);
-        final Method third = DaoImpl.class.getDeclaredMethod("getFirstReturnEleEleEleType", Method.class);
+        final Method third = DaoImpl.class.getDeclaredMethod("getFirstReturnEleEleEleType", Method.class, Map.class);
         third.setAccessible(true);
 
-        assertEquals(List.class, second.invoke(null, GenericReturns.class.getMethod("second")));
-        assertEquals(List.class, third.invoke(null, GenericReturns.class.getMethod("third")));
+        assertEquals(List.class, second.invoke(null, GenericReturns.class.getMethod("second"), Map.of()));
+        assertEquals(List.class, third.invoke(null, GenericReturns.class.getMethod("third"), Map.of()));
     }
 
     @Test

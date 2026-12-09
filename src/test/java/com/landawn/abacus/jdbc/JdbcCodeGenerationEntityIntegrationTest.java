@@ -143,6 +143,31 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         }
     }
 
+    // BUG FIX: @Table and the converters got the entity name with mixed surrounding Unicode whitespace and control characters
+    // removed, but the primary-key lookup and the derived class name only trimmed it: with an em space before U+0001, the
+    // lookup searched a table named U+0001 + "codegen_strip_users" (no @Id emitted) and the derived class name was invalid.
+    @Test
+    public void testPrimaryKeyLookupAndClassNameUseTheStrippedEntityName() throws SQLException {
+        try (Connection conn = java.sql.DriverManager.getConnection("jdbc:h2:mem:codegen_primary_key_stripped_" + System.nanoTime(), "sa", "");
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE codegen_strip_users (user_key INT PRIMARY KEY, note VARCHAR(20))");
+            final String entityName = "\u2003\u0001codegen_strip_users\u0000 ";
+
+            final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, entityName, "SELECT * FROM codegen_strip_users WHERE 1 > 2");
+
+            assertTrue(source.contains("@Table(name = \"codegen_strip_users\")"), source);
+            assertTrue(source.contains("public class CodegenStripUsers"), source);
+            assertTrue(source.contains("    @Id\n    @Column(name = \"USER_KEY\")"), source);
+
+            // With an explicit class name, the primary key is found as well.
+            final String namedSource = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, entityName, "SELECT * FROM codegen_strip_users WHERE 1 > 2",
+                    JdbcCodeGenerationUtil.EntityCodeConfig.builder().className("StrippedUser").build());
+
+            assertTrue(namedSource.contains("public class StrippedUser"), namedSource);
+            assertTrue(namedSource.contains("    @Id\n    @Column(name = \"USER_KEY\")"), namedSource);
+        }
+    }
+
     // Caller-supplied SQL can still address exact table names; primary-key lookup must retain their case.
     @Test
     public void testGenerateEntityClassPrimaryKeysOfSpecialTableNameAreNotCaseFolded() throws SQLException {
@@ -600,7 +625,14 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
                 // So did a constant initialized by a text block, whose opening line does not end with ';'.
                 "private static final String SQL = \"\"\"\n    SELECT * FROM t WHERE x = '{' -- @y\n    \"\"\";",
                 "private final String note = \"\"\"\r\n    fixed\r\n    \"\"\"; private static final long version = 1L;",
-                "private static final String SQL = \"\"\"\n    SELECT 1\n    \"\"\"; private String note;")) {
+                "private static final String SQL = \"\"\"\n    SELECT 1\n    \"\"\"; private String note;",
+                // So did a constant whose string or character literal holds an '@' or a brace, taken for an annotation or
+                // a body.
+                "public static final String ADMIN = \"admin@example.com\";", "public static final String TEMPLATE = \"{}\";",
+                "private static final String OPEN = \"{\", QUOTED = \"\\\"@{\"; private static final char AT = '@', CLOSE = '}';",
+                // An annotation or an array initializer outside a literal still keeps the constructor, which a field needs.
+                "private static final String ADMIN = \"admin@example.com\"; @Deprecated private String note;",
+                "private final String[] names = { \"a\" }; private String note;")) {
             config.setAdditionalClassBodySource(additionalFields);
             Files.writeString(source, JdbcCodeGenerationUtil.generateEntityClass("empty_entity", resultSet, config), StandardCharsets.UTF_8);
             diagnostics.reset();
@@ -609,5 +641,390 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
                             "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
             assertEquals(0, exitCode, diagnostics.toString(StandardCharsets.UTF_8));
         }
+    }
+
+    // Types sharing the simple names of the built-in types the generator emits. Requested through classNamesToImport, they
+    // own the simple name; the generator's own uses of the built-in types are then emitted fully qualified.
+    static final class SameSimpleNames {
+        public @interface ReadOnly {
+        }
+
+        public @interface NonUpdatable {
+        }
+
+        public @interface Type {
+        }
+
+        public @interface JsonXmlConfig {
+        }
+
+        public @interface Table {
+        }
+
+        public @interface Column {
+        }
+
+        public @interface Id {
+        }
+
+        public enum NamingPolicy {
+            OTHER
+        }
+
+        public enum EnumType {
+            OTHER
+        }
+
+        public static final class Data {
+        }
+
+        public static final class Accessors {
+        }
+
+        static String importOf(final String simpleName) {
+            return SameSimpleNames.class.getCanonicalName() + "." + simpleName;
+        }
+    }
+
+    private static Class<?> compileAndLoad(final Path directory, final String className, final String code) throws IOException, ClassNotFoundException {
+        final Path source = directory.resolve(className + ".java");
+        Files.writeString(source, code, StandardCharsets.UTF_8);
+        final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
+        final int exitCode = ToolProvider.getSystemJavaCompiler()
+                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
+
+        try (java.net.URLClassLoader loader = new java.net.URLClassLoader(new java.net.URL[] { directory.toUri().toURL() },
+                JdbcCodeGenerationEntityIntegrationTest.class.getClassLoader())) {
+            final Class<?> cls = loader.loadClass("com.landawn.abacus.jdbc." + className);
+            // Initialize the field metadata while the loader is open.
+            for (final java.lang.reflect.Field field : cls.getDeclaredFields()) {
+                field.getAnnotations();
+            }
+            cls.getAnnotations();
+            return cls;
+        }
+    }
+
+    // BUG FIX: a requested import of another type with the simple name of ReadOnly/NonUpdatable/Type/JsonXmlConfig/NamingPolicy/
+    // EnumType dropped the built-in import, but the generator still emitted its own uses by simple name, which then resolved
+    // to the requested type: a read-only field silently got the requested @ReadOnly instead of Abacus's, and
+    // "namingPolicy = NamingPolicy.SNAKE_CASE" did not compile. They are now emitted fully qualified.
+    @Test
+    void generatorUsesOfBuiltInTypesAreQualifiedWhenARequestedImportHasTheirSimpleName(@TempDir final Path directory) throws Exception {
+        final List<String> simpleNames = List.of("ReadOnly", "NonUpdatable", "Type", "JsonXmlConfig", "NamingPolicy", "EnumType");
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .packageName("com.landawn.abacus.jdbc")
+                .className("SameSimpleNameEntity")
+                .readOnlyFields(List.of("status"))
+                .nonUpdatableFields(List.of("createdAt"))
+                .fieldTypeAnnotationArguments(List.of(com.landawn.abacus.util.Tuple.of("id", "\"long\"")))
+                .jsonXmlConfig(JdbcCodeGenerationUtil.EntityCodeConfig.JsonXmlConfig.builder()
+                        .namingPolicy(com.landawn.abacus.util.NamingPolicy.SNAKE_CASE)
+                        .enumerated(com.landawn.abacus.util.EnumType.NAME)
+                        .build())
+                .classNamesToImport(simpleNames.stream().map(SameSimpleNames::importOf).toList())
+                // The body's simple names mean the requested types.
+                .additionalClassBodySource("@ReadOnly @NonUpdatable @Type @JsonXmlConfig private String extra;\n"
+                        + "private NamingPolicy policy = NamingPolicy.OTHER;\nprivate EnumType kind = EnumType.OTHER;")
+                .build();
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+        assertTrue(code.contains("@com.landawn.abacus.annotation.JsonXmlConfig(namingPolicy = com.landawn.abacus.util.NamingPolicy.SNAKE_CASE, "
+                + "enumerated = com.landawn.abacus.util.EnumType.NAME)\n"), code);
+        assertTrue(code.contains("    @com.landawn.abacus.annotation.Type(\"long\")\n    private Object id;"), code);
+        assertTrue(code.contains("    @com.landawn.abacus.annotation.NonUpdatable\n    @Column(name = \"created_at\")"), code);
+        assertTrue(code.contains("    @com.landawn.abacus.annotation.ReadOnly\n    @Column(name = \"status\")"), code);
+
+        for (final String simpleName : simpleNames) {
+            assertTrue(code.contains("import " + SameSimpleNames.importOf(simpleName) + ";"), code);
+            assertFalse(code.contains("import com.landawn.abacus.annotation." + simpleName + ";"), code);
+            assertFalse(code.contains("import com.landawn.abacus.util." + simpleName + ";"), code);
+        }
+
+        final Class<?> entityClass = compileAndLoad(directory, "SameSimpleNameEntity", code);
+        assertTrue(entityClass.getDeclaredField("status").isAnnotationPresent(com.landawn.abacus.annotation.ReadOnly.class));
+        assertTrue(entityClass.getDeclaredField("createdAt").isAnnotationPresent(com.landawn.abacus.annotation.NonUpdatable.class));
+        assertEquals("long", entityClass.getDeclaredField("id").getAnnotation(com.landawn.abacus.annotation.Type.class).value());
+        final com.landawn.abacus.annotation.JsonXmlConfig jsonXmlConfig = entityClass.getAnnotation(com.landawn.abacus.annotation.JsonXmlConfig.class);
+        assertEquals(com.landawn.abacus.util.NamingPolicy.SNAKE_CASE, jsonXmlConfig.namingPolicy());
+        assertEquals(com.landawn.abacus.util.EnumType.NAME, jsonXmlConfig.enumerated());
+        assertEquals(SameSimpleNames.NamingPolicy.class, entityClass.getDeclaredField("policy").getType());
+        assertEquals(SameSimpleNames.EnumType.class, entityClass.getDeclaredField("kind").getType());
+    }
+
+    // The reported case: jakarta.persistence.EnumType requested (for the body) next to jsonXmlConfig.enumerated did not compile.
+    @Test
+    void jsonXmlConfigEnumeratedCompilesNextToRequestedJakartaEnumType(@TempDir final Path directory) throws Exception {
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .packageName("com.landawn.abacus.jdbc")
+                .className("JakartaEnumTypeEntity")
+                .jsonXmlConfig(JdbcCodeGenerationUtil.EntityCodeConfig.JsonXmlConfig.builder().enumerated(com.landawn.abacus.util.EnumType.ORDINAL).build())
+                .classNamesToImport(List.of("jakarta.persistence.EnumType"))
+                .additionalClassBodySource("private EnumType kind = EnumType.STRING;")
+                .build();
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+        assertTrue(code.contains("@JsonXmlConfig(enumerated = com.landawn.abacus.util.EnumType.ORDINAL)"), code);
+        assertTrue(code.contains("import com.landawn.abacus.annotation.JsonXmlConfig;"), code);
+
+        final Class<?> entityClass = compileAndLoad(directory, "JakartaEnumTypeEntity", code);
+        assertEquals(com.landawn.abacus.util.EnumType.ORDINAL, entityClass.getAnnotation(com.landawn.abacus.annotation.JsonXmlConfig.class).enumerated());
+        assertEquals(jakarta.persistence.EnumType.class, entityClass.getDeclaredField("kind").getType());
+    }
+
+    // BUG FIX: a selected built-in Table/Column/Id annotation kept its import next to a requested import of another type of
+    // that simple name (for example org.hibernate.annotations.Table) from outside the built-in families: two single-type
+    // imports of one simple name did not compile. The selected annotation is now emitted fully qualified.
+    @ParameterizedTest
+    @ValueSource(strings = { "com.landawn.abacus.annotation", "jakarta.persistence", "javax.persistence" })
+    void selectedBuiltInAnnotationsAreQualifiedWhenARequestedImportFromElsewhereHasTheirSimpleName(final String annotationPackage,
+            @TempDir final Path directory) throws Exception {
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .packageName("com.landawn.abacus.jdbc")
+                .className("SameSimpleNameTableEntity")
+                .tableAnnotationClass(Class.forName(annotationPackage + ".Table").asSubclass(Annotation.class))
+                .columnAnnotationClass(Class.forName(annotationPackage + ".Column").asSubclass(Annotation.class))
+                .idAnnotationClass(Class.forName(annotationPackage + ".Id").asSubclass(Annotation.class))
+                .idFields(java.util.Set.of("id"))
+                .classNamesToImport(List.of(SameSimpleNames.importOf("Table"), SameSimpleNames.importOf("Column"), SameSimpleNames.importOf("Id")))
+                .additionalClassBodySource("@Table\npublic static class Nested {\n@Id\n@Column\nprivate long nestedId;\n}")
+                .build();
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+        assertTrue(code.contains("@" + annotationPackage + ".Table(name = \"order_history\")\npublic class SameSimpleNameTableEntity"), code);
+        assertTrue(code.contains("    @" + annotationPackage + ".Id\n    @" + annotationPackage + ".Column(name = \"id\")"), code);
+
+        for (final String simpleName : List.of("Table", "Column", "Id")) {
+            assertTrue(code.contains("import " + SameSimpleNames.importOf(simpleName) + ";"), code);
+
+            for (final String builtInPackage : List.of("com.landawn.abacus.annotation", "jakarta.persistence", "javax.persistence")) {
+                assertFalse(code.contains("import " + builtInPackage + "." + simpleName + ";"), code);
+            }
+        }
+
+        final Class<?> entityClass = compileAndLoad(directory, "SameSimpleNameTableEntity", code);
+        assertTrue(entityClass.isAnnotationPresent(Class.forName(annotationPackage + ".Table").asSubclass(Annotation.class)));
+        assertTrue(entityClass.getDeclaredField("id").isAnnotationPresent(Class.forName(annotationPackage + ".Id").asSubclass(Annotation.class)));
+        assertTrue(entityClass.getDeclaredField("status").isAnnotationPresent(Class.forName(annotationPackage + ".Column").asSubclass(Annotation.class)));
+    }
+
+    // BUG FIX (reported case): generateBuilder(true) with java.util.Locale.Builder in classNamesToImport emitted both
+    // `import java.util.Locale.Builder;` and `import lombok.Builder;`, which javac rejects as ambiguous. @lombok.Builder is now
+    // emitted fully qualified: the entity compiles, Lombok still generates its builder, and the body's Builder field keeps
+    // the requested type.
+    @Test
+    void lombokBuilderCompilesNextToRequestedLocaleBuilder(@TempDir final Path directory) throws Exception {
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .packageName("com.landawn.abacus.jdbc")
+                .className("LocaleBuilderEntity")
+                .generateBuilder(true)
+                .classNamesToImport(List.of("java.util.Locale.Builder"))
+                .additionalClassBodySource("private Builder localeBuilder;")
+                .build();
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+        assertTrue(code.contains("\n@lombok.Builder\n"), code);
+        assertFalse(code.contains("import lombok.Builder;"), code);
+        assertTrue(code.contains("import java.util.Locale.Builder;"), code);
+
+        final Class<?> entityClass = compileAndLoad(directory, "LocaleBuilderEntity", code);
+        assertEquals(java.util.Locale.Builder.class, entityClass.getDeclaredField("localeBuilder").getType());
+        // Lombok generated the builder (checked by its class file: compileAndLoad closes its loader, so it can't be reflected on).
+        assertTrue(Files.exists(directory.resolve("com/landawn/abacus/jdbc/LocaleBuilderEntity$LocaleBuilderEntityBuilder.class")), "Lombok builder generated");
+    }
+
+    // The fully qualified @lombok.experimental.Accessors(chain = true) emitted next to a requested Accessors type compiles,
+    // and Lombok still generates chained setters; the body's Accessors field keeps the requested type.
+    @Test
+    void qualifiedLombokAccessorsCompilesNextToRequestedAccessorsType(@TempDir final Path directory) throws Exception {
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .packageName("com.landawn.abacus.jdbc")
+                .className("SameNameAccessorsEntity")
+                .generateChainAccessors(true)
+                .classNamesToImport(List.of(SameSimpleNames.importOf("Accessors")))
+                .additionalClassBodySource("private Accessors helper;")
+                .build();
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+        assertTrue(code.contains("\n@lombok.experimental.Accessors(chain = true)\n"), code);
+        assertFalse(code.contains("import lombok.experimental.Accessors;"), code);
+
+        final Class<?> entityClass = compileAndLoad(directory, "SameNameAccessorsEntity", code);
+        assertEquals(SameSimpleNames.Accessors.class, entityClass.getDeclaredField("helper").getType());
+        assertEquals(entityClass, entityClass.getDeclaredMethod("setHelper", SameSimpleNames.Accessors.class).getReturnType(), "chained setter");
+    }
+
+    // The fully qualified @lombok.Data emitted next to a requested Data type compiles, and Lombok still generates the accessors.
+    @Test
+    void qualifiedLombokDataCompilesNextToRequestedDataType(@TempDir final Path directory) throws Exception {
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .packageName("com.landawn.abacus.jdbc")
+                .className("SameNameDataEntity")
+                .classNamesToImport(List.of(SameSimpleNames.importOf("Data")))
+                .additionalClassBodySource("private Data payload;")
+                .build();
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+        assertTrue(code.contains("\n@lombok.Data\n"), code);
+        assertFalse(code.contains("import lombok.Data;"), code);
+
+        final Class<?> entityClass = compileAndLoad(directory, "SameNameDataEntity", code);
+        assertEquals(SameSimpleNames.Data.class, entityClass.getDeclaredField("payload").getType());
+        assertEquals(SameSimpleNames.Data.class, entityClass.getDeclaredMethod("getPayload").getReturnType(), "Lombok getter generated");
+    }
+
+    // REGRESSION: an additional-body field "Class" whose getter is disabled by @Getter(AccessLevel.NONE) on the preceding line
+    // was rejected as colliding with Object.getClass() (only the same-line layout was accepted), although Lombok generates no
+    // getter for it and the source compiles. Both layouts are accepted and compile, with @Builder.
+    @ParameterizedTest
+    @ValueSource(strings = { "@lombok.Getter(lombok.AccessLevel.NONE)\nprivate Object Class;", "@lombok.Getter(lombok.AccessLevel.NONE) private Object Class;",
+            "@lombok.Getter(value = lombok.AccessLevel.NONE)\n\nprivate final Object Class = null;" })
+    void additionalBodyClassFieldWithDisabledGetterCompiles(final String body, @TempDir final Path directory) throws Exception {
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .packageName("com.landawn.abacus.jdbc")
+                .className("NoneGetterEntity")
+                .generateBuilder(true)
+                .additionalClassBodySource(body)
+                .build();
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+        assertTrue(code.contains(body), code);
+
+        compileAndLoad(directory, "NoneGetterEntity", code);
+
+        // Reflected on through an open loader: the methods reference the builder class.
+        try (java.net.URLClassLoader loader = new java.net.URLClassLoader(new java.net.URL[] { directory.toUri().toURL() },
+                JdbcCodeGenerationEntityIntegrationTest.class.getClassLoader())) {
+            final Class<?> entityClass = loader.loadClass("com.landawn.abacus.jdbc.NoneGetterEntity");
+            assertEquals(Object.class, entityClass.getDeclaredField("Class").getType());
+            assertThrows(NoSuchMethodException.class, () -> entityClass.getDeclaredMethod("getClass"));
+        }
+
+        assertTrue(Files.exists(directory.resolve("com/landawn/abacus/jdbc/NoneGetterEntity$NoneGetterEntityBuilder.class")), "Lombok builder generated");
+    }
+
+    // An initialized final field is left out of Lombok's @Builder, so "private final long wait = 1L;" generates no
+    // Builder.wait(long) and is accepted; @Data still generates its getter.
+    @Test
+    void additionalBodyInitializedFinalWaitFieldCompilesWithBuilder(@TempDir final Path directory) throws Exception {
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .packageName("com.landawn.abacus.jdbc")
+                .className("FinalWaitEntity")
+                .generateBuilder(true)
+                .additionalClassBodySource("private final long wait = 1L;")
+                .build();
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+        compileAndLoad(directory, "FinalWaitEntity", code);
+
+        // Reflected on through an open loader: the methods reference the builder class.
+        try (java.net.URLClassLoader loader = new java.net.URLClassLoader(new java.net.URL[] { directory.toUri().toURL() },
+                JdbcCodeGenerationEntityIntegrationTest.class.getClassLoader())) {
+            final Class<?> entityClass = loader.loadClass("com.landawn.abacus.jdbc.FinalWaitEntity");
+            assertEquals(long.class, entityClass.getDeclaredMethod("getWait").getReturnType(), "Lombok getter generated");
+            final Class<?> builderClass = loader.loadClass("com.landawn.abacus.jdbc.FinalWaitEntity$FinalWaitEntityBuilder");
+            assertThrows(NoSuchMethodException.class, () -> builderClass.getDeclaredMethod("wait", long.class),
+                    "initialized final field left out of the builder");
+        }
+        assertTrue(Files.exists(directory.resolve("com/landawn/abacus/jdbc/FinalWaitEntity$FinalWaitEntityBuilder.class")), "Lombok builder generated");
+    }
+
+    // BUG FIX (false rejection): a fluent getter is named after the field, so "@Accessors(fluent = true) private Object Class;"
+    // generates Class(), not getClass(), and compiles; it was rejected. With @Builder, the builder method is Class(Object).
+    @Test
+    void additionalBodyFluentClassFieldCompilesWithBuilder(@TempDir final Path directory) throws Exception {
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                        .packageName("com.landawn.abacus.jdbc")
+                        .className("FluentClassEntity")
+                        .generateBuilder(true)
+                        .additionalClassBodySource("@lombok.experimental.Accessors(fluent = true)\nprivate Object Class;")
+                        .build());
+
+        compileAndLoad(directory, "FluentClassEntity", code);
+
+        // Reflected on through an open loader: the methods reference the builder class.
+        try (java.net.URLClassLoader loader = new java.net.URLClassLoader(new java.net.URL[] { directory.toUri().toURL() },
+                JdbcCodeGenerationEntityIntegrationTest.class.getClassLoader())) {
+            final Class<?> entityClass = loader.loadClass("com.landawn.abacus.jdbc.FluentClassEntity");
+            assertEquals(Object.class, entityClass.getDeclaredMethod("Class").getReturnType(), "fluent getter");
+            assertEquals(entityClass, entityClass.getDeclaredMethod("Class", Object.class).getReturnType(), "fluent chained setter");
+            assertThrows(NoSuchMethodException.class, () -> entityClass.getDeclaredMethod("getClass"));
+            final Class<?> builderClass = loader.loadClass("com.landawn.abacus.jdbc.FluentClassEntity$FluentClassEntityBuilder");
+            assertEquals(builderClass, builderClass.getDeclaredMethod("Class", Object.class).getReturnType(), "builder method");
+        }
+    }
+
+    // BUG FIX (false rejection): "long wait[]" declares a long[] field, so @Builder generates Builder.wait(long[]), a legal
+    // overload of Object.wait(long); it was rejected as a long field.
+    @Test
+    void additionalBodyWaitFieldWithArrayDimensionsAfterTheNameCompilesWithBuilder(@TempDir final Path directory) throws Exception {
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                        .packageName("com.landawn.abacus.jdbc")
+                        .className("WaitArrayEntity")
+                        .generateBuilder(true)
+                        .additionalClassBodySource("@Deprecated private long wait[];")
+                        .build());
+
+        compileAndLoad(directory, "WaitArrayEntity", code);
+
+        try (java.net.URLClassLoader loader = new java.net.URLClassLoader(new java.net.URL[] { directory.toUri().toURL() },
+                JdbcCodeGenerationEntityIntegrationTest.class.getClassLoader())) {
+            final Class<?> entityClass = loader.loadClass("com.landawn.abacus.jdbc.WaitArrayEntity");
+            assertEquals(long[].class, entityClass.getDeclaredMethod("getWait").getReturnType(), "Lombok getter generated");
+            final Class<?> builderClass = loader.loadClass("com.landawn.abacus.jdbc.WaitArrayEntity$WaitArrayEntityBuilder");
+            assertEquals(builderClass, builderClass.getDeclaredMethod("wait", long[].class).getReturnType(), "builder method");
+        }
+    }
+
+    // Additional-body fields the Lombok collision check accepts compile with @Data and @Builder: fluent and prefixed
+    // accessors not named like an Object method (or compatible with it), array dimensions after the name, and a getter
+    // disabled by an access level of NONE next to other arguments or after an annotation spanning lines (a field carrying a
+    // Lombok annotation is not checked at all).
+    @ParameterizedTest
+    @ValueSource(strings = { "@lombok.experimental.Accessors(fluent = true, chain = false) private Object Class;", "private Object equals[];",
+            "private long a, wait[][];", "@lombok.experimental.Accessors(prefix = \"f\") private long fwait;",
+            "@lombok.experimental.Accessors(prefix = {\"m\", \"f\"}) private Object mValue;",
+            "@lombok.experimental.Accessors(fluent = true) private Object clone;", "@lombok.experimental.Accessors(fluent = true) private String toString;",
+            "@lombok.Getter(lazy = false, value = lombok.AccessLevel.NONE)\nprivate Object Class;",
+            "@SuppressWarnings({\n        \"unused\" })\n@lombok.Getter(\n        lombok.AccessLevel.NONE)\nprivate Object Class;",
+            "private int other; @Deprecated @lombok.Getter(lombok.AccessLevel.NONE) private Object Class;" })
+    void additionalBodyFieldsAcceptedByTheLombokCollisionCheckCompile(final String body, @TempDir final Path directory) throws Exception {
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                        .packageName("com.landawn.abacus.jdbc")
+                        .className("AcceptedLombokFieldEntity")
+                        .generateBuilder(true)
+                        .additionalClassBodySource(body)
+                        .build());
+
+        assertTrue(code.contains(body), code);
+        compileAndLoad(directory, "AcceptedLombokFieldEntity", code);
+        assertTrue(Files.exists(directory.resolve("com/landawn/abacus/jdbc/AcceptedLombokFieldEntity$AcceptedLombokFieldEntityBuilder.class")),
+                "Lombok builder generated");
+    }
+
+    // NARROWED (false rejections): the latest review cases compile and are accepted. A fluent getter toString() is not
+    // generated when the class declares toString() (Lombok skips an existing method), and with a nested type named Object,
+    // Builder.equals(Object) overloads equals(java.lang.Object) instead of colliding with it.
+    @ParameterizedTest
+    @ValueSource(strings = { "@lombok.experimental.Accessors(fluent = true) private Object toString;\npublic String toString() { return \"x\"; }",
+            "public static class Object {}\nprivate Object equals;" })
+    void additionalBodyFieldsTheNarrowedLombokCollisionCheckAcceptsCompile(final String body, @TempDir final Path directory) throws Exception {
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                        .packageName("com.landawn.abacus.jdbc")
+                        .className("NarrowedLombokCheckEntity")
+                        .generateBuilder(true)
+                        .additionalClassBodySource(body)
+                        .build());
+
+        assertTrue(code.contains(body), code);
+        compileAndLoad(directory, "NarrowedLombokCheckEntity", code);
+        assertTrue(Files.exists(directory.resolve("com/landawn/abacus/jdbc/NarrowedLombokCheckEntity$NarrowedLombokCheckEntityBuilder.class")),
+                "Lombok builder generated");
     }
 }

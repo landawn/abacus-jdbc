@@ -519,8 +519,10 @@ class DaoPerformanceRegressionTest {
         assertSame(read, DaoImpl.getApplicableDaoForJoinEntity(String.class, source, read));
         final int firstScan = metadataCalls.get();
         assertTrue(firstScan > 0);
+        // CountingReadDao overrides targetEntityClass(), which may start returning String later without a registration,
+        // so the miss is not remembered (only its warning is): the second lookup scans again.
         assertSame(read, DaoImpl.getApplicableDaoForJoinEntity(String.class, source, read));
-        assertEquals(firstScan, metadataCalls.get());
+        assertEquals(2 * firstScan, metadataCalls.get());
 
         final Method resolve = DaoImpl.class.getDeclaredMethod("getApplicableDaoForJoinEntity", Class.class, DataSource.class, DaoBase.class, boolean.class);
         resolve.setAccessible(true);

@@ -98,8 +98,8 @@ sealed interface CrudDeleteOps<T, ID, TD extends DaoBase<T, TD>> extends DeleteO
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails, or starting or completing an internally required transaction fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing a DELETE statement fails
-     * @throws IllegalArgumentException if a {@code null} entity is encountered while reading or binding its ID properties,
-     *         or an entity lacks a property required by the generated DELETE statement
+     * @throws IllegalArgumentException if an element of {@code entities} is {@code null} (checked for every element before any statement runs or a
+     *         transaction scope begins), or an entity lacks a property required by the generated DELETE statement
      * @throws ArithmeticException if the total affected-row count overflows an {@code int}
      */
     default int batchDelete(final Collection<? extends T> entities)
@@ -125,8 +125,8 @@ sealed interface CrudDeleteOps<T, ID, TD extends DaoBase<T, TD>> extends DeleteO
      * @return the total number of rows deleted (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null} or empty
      * @throws IllegalArgumentException if {@code batchSize} is not positive,
-     *         if a {@code null} entity is encountered while reading or binding its ID properties,
-     *         or an entity lacks a property required by the generated DELETE statement
+     *         if an element of {@code entities} is {@code null} (checked for every element before any statement runs or a
+     *         transaction scope begins), or an entity lacks a property required by the generated DELETE statement
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
      *         (required when more than one element opens a transaction scope), the ownership of the Spring connection holder bound to the data source
@@ -163,7 +163,9 @@ sealed interface CrudDeleteOps<T, ID, TD extends DaoBase<T, TD>> extends DeleteO
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails, or starting or completing an internally required transaction fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing a DELETE statement fails
-     * @throws IllegalArgumentException if an ID is {@code null} and the entity uses a composite ID whose properties must be read
+     * @throws IllegalArgumentException if an element of {@code ids} is {@code null} and the entity uses a composite ID (checked for every element
+     *         before any statement runs or a transaction scope begins; a {@code null} single-property ID is bound as
+     *         {@code id = NULL} and deletes no row)
      * @throws ArithmeticException if the total affected-row count overflows an {@code int}
      */
     default int batchDeleteByIds(final Collection<? extends ID> ids)
@@ -189,7 +191,9 @@ sealed interface CrudDeleteOps<T, ID, TD extends DaoBase<T, TD>> extends DeleteO
      * @return the total number of rows deleted (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code ids} is {@code null} or empty
      * @throws IllegalArgumentException if {@code batchSize} is not positive,
-     *         or if an ID is {@code null} and the entity uses a composite ID whose properties must be read
+     *         or if an element of {@code ids} is {@code null} and the entity uses a composite ID (checked for every element
+     *         before any statement runs or a transaction scope begins; a {@code null} single-property ID is bound as
+     *         {@code id = NULL} and deletes no row)
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
      *         (required when more than one element opens a transaction scope), the ownership of the Spring connection holder bound to the data source

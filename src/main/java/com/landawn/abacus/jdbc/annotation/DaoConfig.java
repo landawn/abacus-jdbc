@@ -89,7 +89,7 @@ public @interface DaoConfig {
      *
      * <p>When {@code true}, the framework appends:</p>
      * <ul>
-     *   <li>{@code LIMIT 1} for {@code exists(Condition)}, {@code findFirst(...)}, the typed single-value
+     *   <li>{@code LIMIT 1} for {@code exists(Condition)}, {@code notExists(Condition)}, {@code findFirst(...)}, the typed single-value
      *       {@code queryForBoolean(...)} through {@code queryForBytes(...)} methods, and the
      *       {@code queryForSingleValue(...)}/{@code queryForSingleNonNull(...)} variants</li>
      *   <li>{@code LIMIT 2} for {@code findOnlyOne(...)} and the {@code queryForUniqueValue(...)}/{@code queryForUniqueNonNull(...)}
@@ -158,7 +158,7 @@ public @interface DaoConfig {
      * when the ID field is not set or has a default value.
      *
      * <p>This applies to {@code CrudDao.insert(String sql, T entity)} and
-     * {@code CrudDao.batchInsert(String sql, Collection<T> entities)} methods.
+     * {@code CrudDao.batchInsert(String sql, Collection<T> entities)} methods (including the {@code batchSize} overload).
      * Similar to {@link #callGenerateIdForInsertIfIdNotSet()} but for custom SQL inserts; the DAO must
      * likewise override {@code generateId()}, whose inherited default implementation throws
      * {@code UnsupportedOperationException}.</p>
@@ -215,10 +215,11 @@ public @interface DaoConfig {
     boolean allowNullOrDefaultJoinKeys() default false;
 
     /**
-     * Controls the default column-value typing of built-in {@code Dataset}-returning
-     * methods (e.g., {@code query(Condition)}, {@code query(Collection<String>, Condition)})
-     * provided by {@code Dao}/{@code CrudDao}, when the method itself does not override it
-     * with {@link FetchColumnByEntityClass @FetchColumnByEntityClass}.
+     * Controls the default column-value typing of built-in and {@link Query @Query}-based
+     * {@code Dataset}-returning methods (e.g., {@code query(Condition)},
+     * {@code query(Collection<String>, Condition)}, and custom {@code @Query} methods returning {@code Dataset})
+     * when the method itself does not override it with {@link FetchColumnByEntityClass @FetchColumnByEntityClass},
+     * as well as the built-in {@code Dataset}-page {@code paginate(...)} overloads.
      *
      * <p>When {@code true} (default), columns whose labels match properties of the DAO's target entity class
      * are read with those properties' types. When {@code false}, every column is read with the default
@@ -228,7 +229,8 @@ public @interface DaoConfig {
      *
      * <p>This setting applies to every built-in <em>and</em> {@link Query @Query}-based method that returns a
      * {@code Dataset} and does not carry a method-level {@link FetchColumnByEntityClass @FetchColumnByEntityClass}
-     * (which always wins over this default). The SQL text declared by {@code @Query} is never rewritten.</p>
+     * (which always wins over this default), and to the built-in {@code paginate(...)} overloads that stream
+     * {@code Dataset} pages. The SQL text declared by {@code @Query} is never rewritten.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

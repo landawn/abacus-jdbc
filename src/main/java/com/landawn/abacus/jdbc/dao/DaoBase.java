@@ -207,11 +207,13 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * }
      * }</pre>
      *
-     * @param selectPropNames the property names to select, or {@code null} to select all
+     * @param selectPropNames the property names to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
      * @return a PreparedQuery instance for the SELECT statement
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -223,7 +225,13 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
 
     /**
      * Creates a PreparedQuery optimized for queries that return large result sets.
-     * Sets forward-fetch and fetch-size hints; actual buffering and cursor use depend on the JDBC driver.
+     * Sets forward-fetch and fetch-size hints.
+     *
+     * <p>The fetch direction is set to forward, and the fetch size is raised to
+     * {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET} only if the statement's current fetch size is smaller and not
+     * negative: a larger preset fetch size, or a negative one (MySQL Connector/J's {@code Integer.MIN_VALUE}, which streams
+     * rows one at a time), is kept. The fetch direction and fetch size set here are restored when the query closes.
+     * Actual buffering and cursor use depend on the JDBC driver.</p>
      *
      * @param sql the SQL query string
      * @return a PreparedQuery configured for large results
@@ -246,6 +254,12 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * Creates a SELECT query optimized for large result sets based on the specified condition.
      * All columns will be selected with forward-fetch and fetch-size hints.
      *
+     * <p>The fetch direction is set to forward, and the fetch size is raised to
+     * {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET} only if the statement's current fetch size is smaller and not
+     * negative: a larger preset fetch size, or a negative one (MySQL Connector/J's {@code Integer.MIN_VALUE}, which streams
+     * rows one at a time), is kept. The fetch direction and fetch size set here are restored when the query closes.
+     * Actual buffering and cursor use depend on the JDBC driver.</p>
+     *
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
      * @return a PreparedQuery configured for large results
@@ -265,11 +279,19 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * Creates a SELECT query for specific columns optimized for large result sets.
      * Combines column selection with forward-fetch and fetch-size hints.
      *
-     * @param selectPropNames the property names to select, or {@code null} to select all
+     * <p>The fetch direction is set to forward, and the fetch size is raised to
+     * {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET} only if the statement's current fetch size is smaller and not
+     * negative: a larger preset fetch size, or a negative one (MySQL Connector/J's {@code Integer.MIN_VALUE}, which streams
+     * rows one at a time), is kept. The fetch direction and fetch size set here are restored when the query closes.
+     * Actual buffering and cursor use depend on the JDBC driver.</p>
+     *
+     * @param selectPropNames the property names to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
      * @return a PreparedQuery configured for large results
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null},
+     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -278,7 +300,7 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
     @NonDBOperation
     default PreparedQuery prepareQueryForLargeResult(final Collection<String> selectPropNames, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        return prepareQuery(selectPropNames, cond).configureStatement(DaoUtil.stmtSetterForBigQueryResult);
+        return DaoUtil.configureForLargeResult(prepareQuery(selectPropNames, cond));
     }
 
     /**
@@ -297,8 +319,9 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      *
      * @param namedSql the named SQL query string with :paramName placeholders
      * @return a NamedQuery instance
-     * @throws IllegalArgumentException if {@code namedSql} is {@code null} or empty,
-     *                                  or if {@code namedSql} contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank,
+     *                                  mixes parameter styles, contains a malformed parameter placeholder,
+     *                                  or contains positional (unnamed) parameters
      * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
      *                                       or on a non-update DAO with SQL other than SELECT/INSERT
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
@@ -340,7 +363,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
      * @return a NamedQuery instance for the SELECT statement
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, or if the generated SQL mixes parameter styles,
+     *                                  contains a malformed parameter placeholder, or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -355,11 +379,14 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * Creates a named SELECT query for specific columns based on the specified condition.
      * Generates a named-parameter query with the selected columns and the supplied condition appended.
      *
-     * @param selectPropNames the property names to select, or {@code null} to select all
+     * @param selectPropNames the property names to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
      * @return a NamedQuery instance for the SELECT statement
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, if {@code selectPropNames} contains a {@code null}, empty
+     *                                  or blank element, or if the generated SQL mixes parameter styles, contains a malformed
+     *                                  parameter placeholder, or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -371,12 +398,19 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
 
     /**
      * Creates a NamedQuery optimized for large result sets.
-     * Sets forward-fetch and fetch-size hints; actual buffering and cursor use depend on the JDBC driver.
+     * Sets forward-fetch and fetch-size hints.
+     *
+     * <p>The fetch direction is set to forward, and the fetch size is raised to
+     * {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET} only if the statement's current fetch size is smaller and not
+     * negative: a larger preset fetch size, or a negative one (MySQL Connector/J's {@code Integer.MIN_VALUE}, which streams
+     * rows one at a time), is kept. The fetch direction and fetch size set here are restored when the query closes.
+     * Actual buffering and cursor use depend on the JDBC driver.</p>
      *
      * @param namedSql the named SQL query string
      * @return a NamedQuery configured for large results
-     * @throws IllegalArgumentException if {@code namedSql} is {@code null} or empty,
-     *                                  or if {@code namedSql} contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank,
+     *                                  mixes parameter styles, contains a malformed parameter placeholder,
+     *                                  or contains positional (unnamed) parameters
      * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
      *                                       or on a non-update DAO with SQL other than SELECT/INSERT
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
@@ -392,6 +426,13 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
 
     /**
      * Creates a NamedQuery from pre-parsed SQL optimized for large result sets.
+     * Sets forward-fetch and fetch-size hints.
+     *
+     * <p>The fetch direction is set to forward, and the fetch size is raised to
+     * {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET} only if the statement's current fetch size is smaller and not
+     * negative: a larger preset fetch size, or a negative one (MySQL Connector/J's {@code Integer.MIN_VALUE}, which streams
+     * rows one at a time), is kept. The fetch direction and fetch size set here are restored when the query closes.
+     * Actual buffering and cursor use depend on the JDBC driver.</p>
      *
      * @param namedSql the pre-parsed named query
      * @return a NamedQuery configured for large results
@@ -414,10 +455,17 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * Creates a named SELECT query optimized for large result sets based on condition.
      * All columns will be selected with forward-fetch and fetch-size hints.
      *
+     * <p>The fetch direction is set to forward, and the fetch size is raised to
+     * {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET} only if the statement's current fetch size is smaller and not
+     * negative: a larger preset fetch size, or a negative one (MySQL Connector/J's {@code Integer.MIN_VALUE}, which streams
+     * rows one at a time), is kept. The fetch direction and fetch size set here are restored when the query closes.
+     * Actual buffering and cursor use depend on the JDBC driver.</p>
+     *
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
      * @return a NamedQuery configured for large results
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, or if the generated SQL mixes parameter styles,
+     *                                  contains a malformed parameter placeholder, or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -432,11 +480,20 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * Creates a named SELECT query for specific columns optimized for large result sets.
      * Combines column selection with forward-fetch and fetch-size hints and named parameters.
      *
-     * @param selectPropNames the property names to select, or {@code null} to select all
+     * <p>The fetch direction is set to forward, and the fetch size is raised to
+     * {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET} only if the statement's current fetch size is smaller and not
+     * negative: a larger preset fetch size, or a negative one (MySQL Connector/J's {@code Integer.MIN_VALUE}, which streams
+     * rows one at a time), is kept. The fetch direction and fetch size set here are restored when the query closes.
+     * Actual buffering and cursor use depend on the JDBC driver.</p>
+     *
+     * @param selectPropNames the property names to select, or {@code null} or empty to select all non-joining entity properties
+     *                        (must not contain {@code null} or blank elements)
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
      * @return a NamedQuery configured for large results
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, if {@code selectPropNames} contains a {@code null}, empty
+     *                                  or blank element, or if the generated SQL mixes parameter styles, contains a malformed
+     *                                  parameter placeholder, or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -445,7 +502,7 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
     @NonDBOperation
     default NamedQuery prepareNamedQueryForLargeResult(final Collection<String> selectPropNames, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        return prepareNamedQuery(selectPropNames, cond).configureStatement(DaoUtil.stmtSetterForBigQueryResult);
+        return DaoUtil.configureForLargeResult(prepareNamedQuery(selectPropNames, cond));
     }
 
     /**
