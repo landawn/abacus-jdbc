@@ -322,7 +322,7 @@ class CallableQueryResultExtractionTest {
     @Test
     void registerOutParameterByNameRejectsEmptyNameAndCloses() throws Exception {
         for (int overload = 0; overload < 6; overload++) {
-            for (final String name : new String[] { "", null }) {
+            for (final String name : new String[] { "", "   ", null }) {
                 final CallableStatement statement = mock(CallableStatement.class);
                 final CallableQuery query = new CallableQuery(statement);
                 final int o = overload;
@@ -338,7 +338,7 @@ class CallableQueryResultExtractionTest {
                     }
                 });
 
-                assertTrue(thrown.getMessage().contains("'parameterName' can't be null or empty"), thrown.getMessage());
+                assertTrue(thrown.getMessage().contains("'parameterName' can't be null or blank"), thrown.getMessage());
                 assertTrue(query.isClosed, "overload " + overload);
                 verify(statement).close();
                 assertTrue(org.mockito.Mockito.mockingDetails(statement)

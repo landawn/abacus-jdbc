@@ -36,7 +36,7 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * @see Dao
  * @see CrudInsertOps
  */
-@SuppressWarnings({ "RedundantThrows", "resource" })
+@SuppressWarnings("RedundantThrows")
 sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> permits Dao, NonUpdateDao, CrudInsertOps, UncheckedInsertOps {
     /**
      * Saves (inserts) the specified entity to the database.
@@ -84,7 +84,7 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
 
     /**
      * Saves (inserts) the entity using a custom named INSERT SQL statement.
-     * The SQL should use named parameters that match the entity properties.
+     * The SQL should use named parameters (for example, {@code :propName}) that match the entity properties.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -119,6 +119,7 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      * }</pre>
      *
      * @param entities the collection of entities to insert
+     * @throws IllegalArgumentException if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
      *         Spring transaction. A batch with multiple rows
      *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
@@ -126,11 +127,9 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      * @throws UncheckedSQLException if acquiring a required database connection outside Spring fails, or starting or completing an internally required
      *         transaction fails; on the Spring path, acquisition failures propagate as {@code CannotGetJdbcConnectionException}
      * @throws SQLException if preparing, binding, or executing an INSERT statement fails
-     * @throws IllegalArgumentException if an element of {@code entities} is {@code null} (checked for every element before any row is written),
-     *         or a batch entity lacks a property required by the named SQL parameters
      * @see #batchSave(Collection, int)
      */
-    default void batchSave(final Collection<? extends T> entities) throws IllegalStateException, UncheckedSQLException, SQLException, IllegalArgumentException {
+    default void batchSave(final Collection<? extends T> entities) throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, SQLException {
         batchSave(entities, JdbcUtil.DEFAULT_BATCH_SIZE);
     }
 
@@ -149,9 +148,8 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      * @param entities the collection of entities to insert
      * @param batchSize maximum number of entities per JDBC batch. All batches share one transaction
      *         when the input contains more than one element.
-     * @throws IllegalArgumentException if {@code batchSize} is not positive,
-     *         if an element of {@code entities} is {@code null} (checked for every element before any row is written),
-     *         or a batch entity lacks a property required by the named SQL parameters
+     * @throws IllegalArgumentException if {@code batchSize} is not positive (checked even when {@code entities} is {@code null} or empty),
+     *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
      *         Spring transaction. A batch with multiple rows
      *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
@@ -168,6 +166,7 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      * Only the listed properties will be included in the INSERT statements.
      * Writes nothing if {@code entities} is {@code null} or empty (the other arguments are still validated).
      *
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * dao.batchSave(users, List.of("name", "email"));
      * }</pre>
@@ -179,8 +178,7 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      * @throws IllegalArgumentException if {@code propNamesToSave} is null or empty, names a property twice,
      *         or contains a null, blank or unknown property of the DAO's declared entity class
      *         (checked even when {@code entities} is null or empty),
-     *         if an element of {@code entities} is {@code null} (checked for every element before any row is written),
-     *         or a batch entity lacks a property required by the named SQL parameters
+     *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
      *         Spring transaction. A batch with multiple rows
      *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
@@ -199,6 +197,7 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      * Combines property selection with batch processing for optimal performance.
      * Writes nothing if {@code entities} is {@code null} or empty (the other arguments are still validated).
      *
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * dao.batchSave(users, List.of("name", "email"), 250);
      * }</pre>
@@ -210,10 +209,9 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      * @param batchSize maximum number of entities per JDBC batch. All batches share one transaction
      *         when the input contains more than one element.
      * @throws IllegalArgumentException if {@code propNamesToSave} is null or empty, names a property twice,
-     *         or contains a null, blank or unknown property of the DAO's declared entity class
-     *         (checked even when {@code entities} is null or empty), if {@code batchSize} is not positive,
-     *         if an element of {@code entities} is {@code null} (checked for every element before any row is written),
-     *         or a batch entity lacks a property required by the named SQL parameters
+     *         or contains a null, blank or unknown property of the DAO's declared entity class,
+     *         or if {@code batchSize} is not positive (all checked even when {@code entities} is {@code null} or empty),
+     *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
      *         Spring transaction. A batch with multiple rows
      *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
@@ -227,19 +225,20 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
 
     /**
      * Batch saves entities using a custom named INSERT SQL with default batch size.
-     * The SQL should use named parameters matching entity properties.
-     * Writes nothing if {@code entities} is {@code null} or empty; only {@code namedInsertSql} and, on a non-update DAO,
-     * the statement kind are still validated then (the parameters of {@code namedInsertSql} are not parsed).
+     * The SQL should use named parameters (for example, {@code :propName}) matching entity properties.
+     * Writes nothing if {@code entities} is {@code null} or empty; {@code namedInsertSql} (including its
+     * named-parameter syntax) and, on a non-update DAO, the statement kind are still validated then.
      *
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * dao.batchSave("INSERT INTO users (name, email) VALUES (:name, :email)", users);
      * }</pre>
      *
      * @param namedInsertSql the named INSERT SQL statement
      * @param entities the entities providing parameter values
-     * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null}, empty or blank,
-     *                                  or, for a non-empty {@code entities}, if {@code namedInsertSql} contains positional (unnamed) parameters,
-     *                                  or if an element of {@code entities} has no property for a named parameter in
+     * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null}, empty, blank,
+     *                                  or contains positional (unnamed) parameters (checked even when {@code entities} is {@code null} or empty),
+     *                                  or, for a non-empty {@code entities}, if an element of {@code entities} has no property for a named parameter in
      *                                  {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
      *                                  or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if this is a non-update DAO (such as a {@link NonUpdateDao}) and {@code namedInsertSql}
@@ -260,10 +259,11 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
 
     /**
      * Batch saves entities using a custom named INSERT SQL with specified batch size.
-     * Provides maximum control over batch insert operations.
-     * Writes nothing if {@code entities} is {@code null} or empty; only {@code namedInsertSql}, {@code batchSize} and, on a non-update DAO,
-     * the statement kind are still validated then (the parameters of {@code namedInsertSql} are not parsed).
+     * The SQL should use named parameters (for example, {@code :propName}) matching entity properties.
+     * Writes nothing if {@code entities} is {@code null} or empty; {@code namedInsertSql} (including its
+     * named-parameter syntax), {@code batchSize} and, on a non-update DAO, the statement kind are still validated then.
      *
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * dao.batchSave("INSERT INTO users (name, email) VALUES (:name, :email)", users, 250);
      * }</pre>
@@ -272,9 +272,10 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      * @param entities the entities providing parameter values
      * @param batchSize maximum number of entities per JDBC batch. All batches share one transaction
      *         when the input contains more than one element.
-     * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null}, empty or blank, or if {@code batchSize} is not positive,
-     *                                  or, for a non-empty {@code entities}, if {@code namedInsertSql} contains positional (unnamed) parameters,
-     *                                  or if an element of {@code entities} has no property for a named parameter in
+     * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null}, empty, blank,
+     *                                  or contains positional (unnamed) parameters, or if {@code batchSize} is not positive
+     *                                  (all checked even when {@code entities} is {@code null} or empty),
+     *                                  or, for a non-empty {@code entities}, if an element of {@code entities} has no property for a named parameter in
      *                                  {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
      *                                  or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if this is a non-update DAO (such as a {@link NonUpdateDao}) and {@code namedInsertSql}

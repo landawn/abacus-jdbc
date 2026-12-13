@@ -30,7 +30,7 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * @param <TD> self DAO type
  * @see CrudDao
  */
-@SuppressWarnings({ "RedundantThrows", "resource" })
+@SuppressWarnings("RedundantThrows")
 sealed interface CrudDeleteOps<T, ID, TD extends DaoBase<T, TD>> extends DeleteOps<T, TD> permits CrudDao, UncheckedCrudDeleteOps {
     /**
      * Deletes an entity from the database, using the values of its ID properties.
@@ -89,18 +89,18 @@ sealed interface CrudDeleteOps<T, ID, TD extends DaoBase<T, TD>> extends DeleteO
      * @param entities the collection of entities to delete
      * @return the total number of rows deleted (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null} or empty
+     * @throws IllegalArgumentException if an element of {@code entities} is {@code null} (checked for every element before any statement runs or a
+     *         transaction scope begins)
      * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
      *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
      * @throws UncheckedSQLException if direct connection acquisition fails or a transaction cannot start or finish
      *         due to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing a DELETE statement fails
-     * @throws IllegalArgumentException if an element of {@code entities} is {@code null} (checked for every element before any statement runs or a
-     *         transaction scope begins), or an entity lacks a property required by the generated DELETE statement
      * @throws ArithmeticException if the total affected-row count overflows an {@code int}
      */
     default int batchDelete(final Collection<? extends T> entities)
-            throws IllegalStateException, UncheckedSQLException, SQLException, IllegalArgumentException, ArithmeticException {
+            throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, SQLException, ArithmeticException {
         return batchDelete(entities, JdbcUtil.DEFAULT_BATCH_SIZE);
     }
 
@@ -119,9 +119,9 @@ sealed interface CrudDeleteOps<T, ID, TD extends DaoBase<T, TD>> extends DeleteO
      *                  when the input contains more than one element.
      * @return the total number of rows deleted (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null} or empty
-     * @throws IllegalArgumentException if {@code batchSize} is not positive,
-     *         if an element of {@code entities} is {@code null} (checked for every element before any statement runs or a
-     *         transaction scope begins), or an entity lacks a property required by the generated DELETE statement
+     * @throws IllegalArgumentException if {@code batchSize} is not positive (checked even when {@code entities} is {@code null} or empty),
+     *         or if an element of {@code entities} is {@code null} (checked for every element before any statement runs or a
+     *         transaction scope begins)
      * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
      *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
@@ -147,19 +147,19 @@ sealed interface CrudDeleteOps<T, ID, TD extends DaoBase<T, TD>> extends DeleteO
      * @param ids the collection of IDs to delete
      * @return the total number of rows deleted (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code ids} is {@code null} or empty
+     * @throws IllegalArgumentException if an element of {@code ids} is {@code null} and the entity uses a composite ID (checked for every element
+     *         before any statement runs or a transaction scope begins; a {@code null} single-property ID is bound as
+     *         {@code id = NULL} and deletes no row)
      * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
      *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
      * @throws UncheckedSQLException if direct connection acquisition fails or a transaction cannot start or finish
      *         due to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing a DELETE statement fails
-     * @throws IllegalArgumentException if an element of {@code ids} is {@code null} and the entity uses a composite ID (checked for every element
-     *         before any statement runs or a transaction scope begins; a {@code null} single-property ID is bound as
-     *         {@code id = NULL} and deletes no row)
      * @throws ArithmeticException if the total affected-row count overflows an {@code int}
      */
     default int batchDeleteByIds(final Collection<? extends ID> ids)
-            throws IllegalStateException, UncheckedSQLException, SQLException, IllegalArgumentException, ArithmeticException {
+            throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, SQLException, ArithmeticException {
         return batchDeleteByIds(ids, JdbcUtil.DEFAULT_BATCH_SIZE);
     }
 
@@ -179,7 +179,7 @@ sealed interface CrudDeleteOps<T, ID, TD extends DaoBase<T, TD>> extends DeleteO
      *                  when the input contains more than one element.
      * @return the total number of rows deleted (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code ids} is {@code null} or empty
-     * @throws IllegalArgumentException if {@code batchSize} is not positive,
+     * @throws IllegalArgumentException if {@code batchSize} is not positive (checked even when {@code ids} is {@code null} or empty),
      *         or if an element of {@code ids} is {@code null} and the entity uses a composite ID (checked for every element
      *         before any statement runs or a transaction scope begins; a {@code null} single-property ID is bound as
      *         {@code id = NULL} and deletes no row)

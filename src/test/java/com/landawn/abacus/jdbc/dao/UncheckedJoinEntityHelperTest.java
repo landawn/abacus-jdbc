@@ -797,6 +797,7 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
             doNothing().when(dao).loadJoinEntitiesIfAbsent(ArgumentMatchers.same(entities), ArgumentMatchers.anyString());
 
             try (MockedStatic<DaoUtil> daoUtil = Mockito.mockStatic(DaoUtil.class)) {
+                daoUtil.when(() -> DaoUtil.checkEntitiesNotNullAndGetFirst(ArgumentMatchers.any())).thenCallRealMethod();
                 dao.loadJoinEntitiesIfAbsent(entities, List.of("orders", "addresses"), Runnable::run);
 
                 verify(dao).loadJoinEntitiesIfAbsent(entities, "orders");
@@ -1107,8 +1108,9 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
                     () -> DaoUtil.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
                     .thenReturn(List.of("orders", "addresses"));
             daoUtil.when(() -> DaoUtil.getReadOps(dao)).thenReturn(dao);
-            // The scope is ended through DaoUtil, which is mocked here.
+            // The scope is ended and dataSource is pinned through DaoUtil, which is mocked here.
             daoUtil.when(() -> DaoUtil.rollbackIfNotCommitted(ArgumentMatchers.any(), ArgumentMatchers.any())).thenCallRealMethod();
+            daoUtil.when(() -> DaoUtil.withPinnedDataSource(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any())).thenCallRealMethod();
             jdbcUtil.when(() -> JdbcUtil.beginTransaction(dataSource)).thenReturn(tran);
             doReturn(Integer.MAX_VALUE).when(dao).deleteJoinEntities(entity, "orders");
             doReturn(1).when(dao).deleteJoinEntities(entity, "addresses");
@@ -1250,8 +1252,9 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
                     () -> DaoUtil.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
                     .thenReturn(List.of("orders", "addresses"));
             daoUtil.when(() -> DaoUtil.getReadOps(dao)).thenReturn(dao);
-            // The scope is ended through DaoUtil, which is mocked here.
+            // The scope is ended and dataSource is pinned through DaoUtil, which is mocked here.
             daoUtil.when(() -> DaoUtil.rollbackIfNotCommitted(ArgumentMatchers.any(), ArgumentMatchers.any())).thenCallRealMethod();
+            daoUtil.when(() -> DaoUtil.withPinnedDataSource(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any())).thenCallRealMethod();
             jdbcUtil.when(() -> JdbcUtil.beginTransaction(dataSource)).thenReturn(tran);
             doReturn(3).when(dao).deleteJoinEntities(entity, "orders");
             doReturn(4).when(dao).deleteJoinEntities(entity, "addresses");
@@ -1285,8 +1288,9 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
                     () -> DaoUtil.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
                     .thenReturn(List.of("orders", "addresses"));
             daoUtil.when(() -> DaoUtil.getReadOps(dao)).thenReturn(dao);
-            // The scope is ended through DaoUtil, which is mocked here.
+            // The scope is ended and dataSource is pinned through DaoUtil, which is mocked here.
             daoUtil.when(() -> DaoUtil.rollbackIfNotCommitted(ArgumentMatchers.any(), ArgumentMatchers.any())).thenCallRealMethod();
+            daoUtil.when(() -> DaoUtil.withPinnedDataSource(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any())).thenCallRealMethod();
             jdbcUtil.when(() -> JdbcUtil.beginTransaction(dataSource)).thenReturn(tran);
             doReturn(2).when(dao).deleteJoinEntities(entities, "orders");
             doReturn(3).when(dao).deleteJoinEntities(entities, "addresses");
@@ -1319,8 +1323,9 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
                     () -> DaoUtil.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
                     .thenReturn(List.of("orders", "addresses"));
             daoUtil.when(() -> DaoUtil.getReadOps(dao)).thenReturn(dao);
-            // The scope is ended through DaoUtil, which is mocked here.
+            // The scope is ended and dataSource is pinned through DaoUtil, which is mocked here.
             daoUtil.when(() -> DaoUtil.rollbackIfNotCommitted(ArgumentMatchers.any(), ArgumentMatchers.any())).thenCallRealMethod();
+            daoUtil.when(() -> DaoUtil.withPinnedDataSource(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any())).thenCallRealMethod();
             jdbcUtil.when(() -> JdbcUtil.beginTransaction(dataSource)).thenReturn(tran);
             doReturn(Integer.MAX_VALUE).when(dao).deleteJoinEntities(entities, "orders");
             doReturn(1).when(dao).deleteJoinEntities(entities, "addresses");

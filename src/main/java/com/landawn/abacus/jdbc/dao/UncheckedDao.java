@@ -262,7 +262,9 @@ public non-sealed interface UncheckedDao<T, TD extends UncheckedDao<T, TD>>
      * @param matchPropNames {@inheritDoc}
      * @return {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws UncheckedSQLException if a SQL error occurs during lookup, writing or transaction management
+     * @throws UncheckedSQLException if a SQL error occurs during lookup, writing or transaction management. Spring
+     *         acquisition failures when opening a transaction (or during insertion on an {@link UncheckedCrudDao})
+     *         propagate as {@code CannotGetJdbcConnectionException}.
      * @throws DuplicateResultException {@inheritDoc}
      * @throws IllegalStateException {@inheritDoc}
      * @throws UnsupportedOperationException {@inheritDoc}
@@ -285,7 +287,9 @@ public non-sealed interface UncheckedDao<T, TD extends UncheckedDao<T, TD>>
      * @param cond {@inheritDoc}
      * @return {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws UncheckedSQLException if a SQL error occurs during lookup, writing or transaction management
+     * @throws UncheckedSQLException if a SQL error occurs during lookup, writing or transaction management. Spring
+     *         acquisition failures when opening a transaction (or during insertion on an {@link UncheckedCrudDao})
+     *         propagate as {@code CannotGetJdbcConnectionException}.
      * @throws DuplicateResultException {@inheritDoc}
      * @throws IllegalStateException {@inheritDoc}
      * @throws UnsupportedOperationException {@inheritDoc}

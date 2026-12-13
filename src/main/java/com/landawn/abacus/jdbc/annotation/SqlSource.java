@@ -77,7 +77,7 @@ import java.lang.annotation.Target;
  */
 @Documented
 @Retention(RetentionPolicy.RUNTIME)
-@Target(value = { ElementType.TYPE })
+@Target(ElementType.TYPE)
 public @interface SqlSource {
 
     /**

@@ -3664,9 +3664,11 @@ public class DaoImplIntegrationTest extends TestBase {
         @com.landawn.abacus.jdbc.annotation.CacheResult(enabled = true)
         @Query("SELECT * FROM user_account WHERE last_name = :ln ORDER BY id")
         List<UserAccount> findCachedByLastName(@com.landawn.abacus.jdbc.annotation.Bind("ln") String ln) throws SQLException;
+    }
 
-        // A NonUpdateDao can execute a custom INSERT; @CacheResult is documented for query methods only and must not
-        // serve or store this write's result.
+    @com.landawn.abacus.jdbc.annotation.Cache(capacity = 100, evictDelayMillis = 60000)
+    public interface CachedInsertProbeDao extends NonUpdateCrudDao<UserAccount, Long, CachedInsertProbeDao> {
+        // Explicit @CacheResult(enabled = true) on a write method is rejected at DAO creation.
         @com.landawn.abacus.jdbc.annotation.CacheResult(enabled = true)
         @Query("INSERT INTO cache_insert_probe (note) VALUES (:note)")
         int addProbe(@com.landawn.abacus.jdbc.annotation.Bind("note") String note) throws SQLException;
@@ -3711,29 +3713,9 @@ public class DaoImplIntegrationTest extends TestBase {
 
     @Test
     public void testCacheResult_onCustomInsertIsNotServedFromTheCache() throws SQLException {
-        try (Connection conn = ds.getConnection();
-             Statement st = conn.createStatement()) {
-            st.execute("CREATE TABLE cache_insert_probe (id INT AUTO_INCREMENT PRIMARY KEY, note VARCHAR(64))");
-        }
-
-        try {
-            final CachedUserDao cachedDao = JdbcUtil.createDao(CachedUserDao.class, ds);
-
-            assertEquals(1, cachedDao.addProbe("a"));
-            assertEquals(2, cachedDao.addProbe("a"));
-
-            try (Connection conn = ds.getConnection();
-                 Statement st = conn.createStatement();
-                 java.sql.ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM cache_insert_probe")) {
-                assertTrue(rs.next());
-                assertEquals(2, rs.getInt(1));
-            }
-        } finally {
-            try (Connection conn = ds.getConnection();
-                 Statement st = conn.createStatement()) {
-                st.execute("DROP TABLE cache_insert_probe");
-            }
-        }
+        // Explicit method-level @CacheResult(enabled = true) on a custom INSERT write fails fast at DAO creation.
+        final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(CachedInsertProbeDao.class, ds));
+        assertTrue(ex.getMessage().contains("@CacheResult(enabled = true) is not supported on write method"), ex.getMessage());
     }
 
     @Test
@@ -4167,13 +4149,14 @@ public class DaoImplIntegrationTest extends TestBase {
         assertEquals(firstId, mergedDao.queryForUniqueMergedFirst().get().getId());
     }
 
-    public interface PrefixMappedObjectListDao extends CrudDao<UserAccount, Long, PrefixMappedObjectListDao> {
-        // Object is a supertype of the entity, so DAO creation accepts it, but the prefix-mapping row mapper requires a bean class
-        // and fails with IllegalArgumentException when it is built, i.e. after the query was prepared but before it executes.
+    public interface InvalidPrefixObjectListDao extends CrudDao<UserAccount, Long, InvalidPrefixObjectListDao> {
+        // Object is not a concrete bean class: rejected eagerly at DAO creation instead of failing on every call.
         @Query("SELECT id, first_name FROM user_account ORDER BY id")
         @com.landawn.abacus.jdbc.annotation.PrefixFieldMapping("u=user")
         List<Object> listWithPrefixMapping() throws SQLException;
+    }
 
+    public interface PrefixMappedObjectListDao extends CrudDao<UserAccount, Long, PrefixMappedObjectListDao> {
         // An abstract collection type has no result collection supplier: the lazy row stream is already created when
         // the supplier lookup fails with IllegalArgumentException, and that stream is never consumed or closed.
         @Query("SELECT id, first_name FROM user_account ORDER BY id")
@@ -4196,13 +4179,12 @@ public class DaoImplIntegrationTest extends TestBase {
                         + "last_name VARCHAR(64), age INT, active BOOLEAN)");
             }
 
+            assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(InvalidPrefixObjectListDao.class, scratchDs));
+
             final PrefixMappedObjectListDao prefixDao = JdbcUtil.createDao(PrefixMappedObjectListDao.class, scratchDs);
             final com.zaxxer.hikari.HikariPoolMXBean pool = ((com.zaxxer.hikari.HikariDataSource) scratchDs).getHikariPoolMXBean();
 
             for (int i = 0; i < 3; i++) {
-                assertThrows(IllegalArgumentException.class, prefixDao::listWithPrefixMapping);
-                assertEquals(0, pool.getActiveConnections(), "the prepared query's connection must be released after the failure");
-
                 assertThrows(IllegalArgumentException.class, prefixDao::listIntoAbstractCollection);
                 assertEquals(0, pool.getActiveConnections(), "the prepared query's connection must be released after the failure");
             }

@@ -79,7 +79,7 @@ public class FunctionalInterfaceNullValidationTest extends TestBase {
                 method -> true);
 
         // Guard against accidental silent filter/skip regressions if methods are skipped.
-        assertEquals(259, validationCount);
+        assertEquals(263, validationCount);
     }
 
     private static int assertNullFunctionalArgumentsRejected(final Class<?> declaringClass, final ThrowingSupplier<?> targetSupplier,

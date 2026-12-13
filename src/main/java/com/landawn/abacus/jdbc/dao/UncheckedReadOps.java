@@ -113,6 +113,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @throws IllegalArgumentException if {@code cond} is {@code null}
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
      *         or reading the result
+     * @throws ArithmeticException if the matching row count exceeds the range of an {@code int}
      * @see <a href="Dao.html#count(com.landawn.abacus.query.condition.Condition)">Example for Dao.count</a>
      */
     @Override
@@ -1075,7 +1076,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
         N.checkArgNotNull(cond, cs.cond);
         N.checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return list(N.asList(singleSelectPropName), cond, rowMapper);
+        return list(List.of(singleSelectPropName), cond, rowMapper);
     }
 
     /**
@@ -1102,7 +1103,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
         N.checkArgNotNull(rowFilter, cs.rowFilter);
         N.checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return list(N.asList(singleSelectPropName), cond, rowFilter, rowMapper);
+        return list(List.of(singleSelectPropName), cond, rowFilter, rowMapper);
     }
 
     /**
@@ -1257,7 +1258,6 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      *         or reading the result
      * @see <a href="Dao.html#foreach(java.util.Collection,com.landawn.abacus.query.condition.Condition,java.util.function.Consumer)">Example for Dao.foreach</a>
      */
-    @SuppressWarnings("deprecation")
     @Beta
     @Override
     default void foreach(final Collection<String> selectPropNames, final Condition cond, final Consumer<DisposableObjArray> rowConsumer)
@@ -1265,7 +1265,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
         N.checkArgNotNull(cond, cs.cond);
         N.checkArgNotNull(rowConsumer, cs.rowConsumer);
 
-        forEach(selectPropNames, cond, Jdbc.RowConsumer.forDisposableObjArray(targetEntityClass(), rowConsumer));
+        forEach(selectPropNames, cond, DaoUtil.disposableRowConsumer(this, rowConsumer));
     }
 
     /**
@@ -1285,14 +1285,13 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      *         or reading the result
      * @see <a href="Dao.html#foreach(com.landawn.abacus.query.condition.Condition,java.util.function.Consumer)">Example for Dao.foreach</a>
      */
-    @SuppressWarnings("deprecation")
     @Beta
     @Override
     default void foreach(final Condition cond, final Consumer<DisposableObjArray> rowConsumer) throws IllegalArgumentException, UncheckedSQLException {
         N.checkArgNotNull(cond, cs.cond);
         N.checkArgNotNull(rowConsumer, cs.rowConsumer);
 
-        forEach(cond, Jdbc.RowConsumer.forDisposableObjArray(targetEntityClass(), rowConsumer));
+        forEach(cond, DaoUtil.disposableRowConsumer(this, rowConsumer));
     }
 
 }

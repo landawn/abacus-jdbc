@@ -30,10 +30,13 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * logger's DEBUG level are enabled.
  *
  * <p>The DAO proxy reads this annotation at proxy-build time ({@code DaoImpl}). A method-level
- * {@code @SqlLogEnabled} wins over a type-level one entirely: elements it omits take their defaults,
+ * {@code @SqlLogEnabled} wins over any type-level one entirely: elements it omits take their defaults,
  * not the type-level values, so a method-level {@code @SqlLogEnabled(maxSqlLogLength = 500)} also
- * enables logging under a type-level {@code @SqlLogEnabled(false)}. When neither is present, logging
- * follows the current thread's setting configured on {@link JdbcUtil}. The proxy restores that
+ * enables logging under a type-level {@code @SqlLogEnabled(false)}. When no method-level annotation is
+ * present, type-level {@code @SqlLogEnabled} annotations are searched starting at the DAO interface
+ * itself and continuing through its super-interfaces; the first annotation whose {@link #filter()}
+ * matches the method name wins (annotations on multiple interfaces are not merged). When none matches,
+ * logging follows the current thread's setting configured on {@link JdbcUtil}. The proxy restores that
  * setting on exit. An exception while logging the temporary setting change does not interrupt
  * the DAO operation or affect the outcome of a completed transaction.</p>
  *
@@ -73,7 +76,7 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  */
 @Documented
 @Retention(RetentionPolicy.RUNTIME)
-@Target(value = { ElementType.METHOD, ElementType.TYPE })
+@Target({ ElementType.METHOD, ElementType.TYPE })
 public @interface SqlLogEnabled {
 
     /**

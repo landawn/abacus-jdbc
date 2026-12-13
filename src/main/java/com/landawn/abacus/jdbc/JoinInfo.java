@@ -18,7 +18,6 @@ package com.landawn.abacus.jdbc;
 import java.math.BigDecimal;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -31,7 +30,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.annotation.JoinedBy;
@@ -139,10 +138,6 @@ public final class JoinInfo {
      * The source entity class that declares the {@code @JoinedBy} join property.
      */
     final Class<?> entityClass;
-    /**
-     * The database table name of the source entity.
-     */
-    final String tableName;
     /**
      * Parsed bean metadata of {@link #entityClass}.
      */
@@ -276,7 +271,6 @@ public final class JoinInfo {
 
         this.allowNullOrDefaultJoinKeys = allowNullOrDefaultJoinKeys;
         this.entityClass = entityClass;
-        this.tableName = tableName;
         entityInfo = ParserUtil.getBeanInfo(entityClass);
         joinPropInfo = entityInfo.getPropInfo(joinEntityPropName);
 
@@ -291,10 +285,16 @@ public final class JoinInfo {
                     "Property '" + joinPropInfo.name + "' in class: " + ClassUtil.getCanonicalClassName(entityClass) + " cannot be annotated with @Column");
         }
 
-        referencedEntityType = joinPropInfo.type.isMap() ? joinPropInfo.type.parameterTypes().get(1)
-                : (joinPropInfo.type.isCollection() ? joinPropInfo.type.elementType() : joinPropInfo.type);
+        if (joinPropInfo.type.isMap()) {
+            final var paramTypes = joinPropInfo.type.parameterTypes();
+            referencedEntityType = paramTypes != null && paramTypes.size() >= 2 ? paramTypes.get(1) : null;
+        } else if (joinPropInfo.type.isCollection()) {
+            referencedEntityType = joinPropInfo.type.elementType();
+        } else {
+            referencedEntityType = joinPropInfo.type;
+        }
 
-        if (!referencedEntityType.isBean()) {
+        if (referencedEntityType == null || !referencedEntityType.isBean()) {
             throw new IllegalArgumentException(
                     "Property '" + joinPropInfo.name + "' in class: " + ClassUtil.getCanonicalClassName(entityClass) + " is not an entity type");
         }
@@ -311,28 +311,48 @@ public final class JoinInfo {
         }
 
         final String[] joinColumnPairs = Strings.splitPreserveAllTokens(joinByVal, ',', true);
+        final String[][] splitJoinPairs = new String[joinColumnPairs.length][];
 
         // Preserve empty tokens for validation: omitting them would silently reinterpret "id="
         // as the shorthand "id", or accept "id==userId" as a valid equality.
-        for (final String joinColumnPair : joinColumnPairs) {
-            final String[] columns = Strings.splitPreserveAllTokens(joinColumnPair, '=', true);
+        for (int i = 0; i < joinColumnPairs.length; i++) {
+            final String[] columns = Strings.splitPreserveAllTokens(joinColumnPairs[i], '=', true);
 
             if (columns.length == 0 || columns.length > 2 || N.anyMatch(columns, it -> Strings.isBlank(it) || it.startsWith(".") || it.endsWith("."))) {
                 throw new IllegalArgumentException("Invalid value: " + joinByVal + " for annotation @JoinedBy on property '" + joinPropInfo.name
                         + "' in class: " + ClassUtil.getCanonicalClassName(entityClass)
                         + ". Each join must be a property name or two nonempty property names separated by one '='");
             }
+
+            // WHY: normalize optional whitespace around a single '.' uniformly so both direct
+            // joins (e.g. "User . id = Order . userId") and many-to-many joins behave consistently,
+            // while leaving multi-dot tokens (e.g. "Link..id") uncollapsed so validation rejects them.
+            for (int j = 0; j < columns.length; j++) {
+                final String token = columns[j];
+                final int dotIdx = token.indexOf('.');
+
+                if (dotIdx > 0 && token.indexOf('.', dotIdx + 1) < 0) {
+                    final String prefix = token.substring(0, dotIdx).trim();
+                    final String suffix = token.substring(dotIdx + 1).trim();
+
+                    if (!prefix.isEmpty() && !suffix.isEmpty()) {
+                        columns[j] = prefix + "." + suffix;
+                    }
+                }
+            }
+
+            splitJoinPairs[i] = columns;
         }
 
-        isManyToManyJoin = Stream.of(joinColumnPairs)
-                .flatMapArray(it -> Strings.split(it, '=', true))
+        isManyToManyJoin = Stream.of(splitJoinPairs)
+                .flatMapArray(it -> it)
                 .filter(it -> it.indexOf('.') > 0) //NOSONAR
                 .map(it -> it.substring(0, it.indexOf('.')).trim())
                 .anyMatch(it -> !(it.equalsIgnoreCase(entityInfo.simpleClassName) || it.equalsIgnoreCase(referencedBeanInfo.simpleClassName)));
 
         // Many to many joined by third table
         if (isManyToManyJoin) {
-            if (joinColumnPairs.length != 2) {
+            if (splitJoinPairs.length != 2) {
                 throw new IllegalArgumentException("Invalid value: " + joinByVal + " for annotation @JoinedBy on property '" + joinPropInfo.name
                         + "' in class: " + ClassUtil.getCanonicalClassName(entityClass)
                         + ". The format for many-many join should be: employeeId = EmployeeProject.employeeId, EmployeeProject.projectId=projectId");
@@ -341,8 +361,8 @@ public final class JoinInfo {
             srcPropInfos = new PropInfo[1];
             referencedPropInfos = new PropInfo[1];
 
-            final String[] left = Strings.split(joinColumnPairs[0], '=', true);
-            final String[] right = Strings.split(joinColumnPairs[1], '=', true);
+            final String[] left = splitJoinPairs[0];
+            final String[] right = splitJoinPairs[1];
 
             if (left.length != 2 || right.length != 2) {
                 throw new IllegalArgumentException("Invalid value: " + joinByVal + " for annotation @JoinedBy on property '" + joinPropInfo.name
@@ -369,18 +389,18 @@ public final class JoinInfo {
                         + "' in class: " + ClassUtil.getCanonicalClassName(entityClass) + ". Expected dot notation format in: '" + left[1] + "'");
             }
 
-            final String middleEntity = left[1].substring(0, dotIndexInLeft1).trim();
-            final String leftMiddlePropName = left[1].substring(dotIndexInLeft1 + 1).trim();
+            final String middleEntity = left[1].substring(0, dotIndexInLeft1);
+            final String leftMiddlePropName = left[1].substring(dotIndexInLeft1 + 1);
             final int dotIndexInRight0 = right[0].indexOf('.');
-            final String rightMiddlePropName = dotIndexInRight0 < 0 ? "" : right[0].substring(dotIndexInRight0 + 1).trim();
 
-            if (Strings.isEmpty(middleEntity) || Strings.isEmpty(leftMiddlePropName) || Strings.isEmpty(rightMiddlePropName)
-                    || left[1].indexOf('.', dotIndexInLeft1 + 1) >= 0 || right[0].indexOf('.', dotIndexInRight0 + 1) >= 0
-                    || !middleEntity.equals(right[0].substring(0, dotIndexInRight0).trim())) {
+            if (dotIndexInRight0 < 0 || left[1].indexOf('.', dotIndexInLeft1 + 1) >= 0 || right[0].indexOf('.', dotIndexInRight0 + 1) >= 0
+                    || !middleEntity.equals(right[0].substring(0, dotIndexInRight0))) {
                 throw new IllegalArgumentException("Invalid value: " + joinByVal + " for annotation @JoinedBy on property '" + joinPropInfo.name
                         + "' in class: " + ClassUtil.getCanonicalClassName(entityClass)
                         + ". The format for many-many join should be: employeeId = EmployeeProject.employeeId, EmployeeProject.projectId=projectId");
             }
+
+            final String rightMiddlePropName = right[0].substring(dotIndexInRight0 + 1);
 
             final String entityPackageName = ClassUtil.getPackageName(entityClass);
             final String middleEntityClassName = Strings.isEmpty(entityPackageName) ? middleEntity : entityPackageName + "." + middleEntity;
@@ -452,7 +472,10 @@ public final class JoinInfo {
 
                 final int whereIndex = leftSelectSql.lastIndexOf(" WHERE ");
                 N.checkState(whereIndex >= 0, "SQL query does not contain ' WHERE ' clause: %s", leftSelectSql);
-                final String middleSelectSqlWhereIn = leftSelectSql.substring(whereIndex).replace(inCondToReplace, middleSelectSql);
+                final String wherePart = leftSelectSql.substring(whereIndex);
+                N.checkState(wherePart.contains(inCondToReplace), "SQL WHERE clause does not contain expected IN placeholders '%s': %s", inCondToReplace,
+                        leftSelectSql);
+                final String middleSelectSqlWhereIn = wherePart.replace(inCondToReplace, middleSelectSql);
                 final String selectSql = leftSelectSql.substring(0, whereIndex) + middleSelectSqlWhereIn;
 
                 final Function<Collection<String>, String> sqlBuilder = selectPropNames -> {
@@ -510,17 +533,20 @@ public final class JoinInfo {
                 final String batchJoinOn;
                 final Class<?> targetType = ClassUtil.wrap(referencedPropInfos[0].clazz);
 
-                if (CharSequence.class.isAssignableFrom(targetType) || targetType == Character.class) {
-                    // Different junction values can select the same text key, e.g. VARCHAR links 'abc'
-                    // and 'ABC' to a case-insensitive column. Deduplicate (owner, stored target key)
-                    // after comparing the columns. The innermost SELECT keeps table aliases independent.
+                if (DaoUtil.mayHaveKeyAliases(targetType) || CharSequence.class.isAssignableFrom(targetType)) {
+                    // WHY: any target key type where distinct junction values can compare equal in SQL
+                    // (e.g. case-insensitive text, BigDecimal scales, temporal offsets/precision, byte[]
+                    // padding, or custom scalars) must deduplicate (owner, stored target key) after
+                    // comparing the columns rather than relying on DISTINCT over raw junction values.
+                    // The innermost SELECT keeps table aliases independent.
                     final String matches = links + "_keys";
                     final String targetAlias = ownerColumn.toLowerCase(Locale.ROOT).contains("target_key") ? "item_key" : "target_key";
                     batchJoin = ", " + matches + ownerColumn + joinPairs + linkOwner + ", " + leftCondPropName + " AS " + targetAlias + " FROM "
                             + leftTableReference + " INNER JOIN (SELECT " + filteredPairs;
                     batchJoinOn = pairCondition + ") " + matches + " ON " + leftCondPropName + " = " + matches + "." + targetAlias;
                 } else {
-                    // With a numeric target the junction pairs suffice and the target table is read only once.
+                    // With an exact non-aliasable target key (e.g. integer, UUID, LocalDate),
+                    // distinct junction pairs suffice and the target table is read only once.
                     batchJoin = ", " + linkOwner + joinPairs + filteredPairs;
                     batchJoinOn = pairCondition;
                 }
@@ -554,8 +580,14 @@ public final class JoinInfo {
                 // middleSelectSqlWhereIn inherits the SELECT's table alias (e.g. "ar.role_id") when the referenced
                 // entity declares @Table(alias = ...); that alias is unbound in a DELETE statement, so the delete
                 // uses an unqualified WHERE fragment built from DELETE ... WHERE.
-                final String deleteSql = dsl.deleteFrom(referencedEntityClass).where(cond).build().query().replace(inCondToReplace, middleSelectSql);
-                final String batchDeleteSqlHeader = deleteSql.replace(" = ?)", " IN (");
+                final String rawDeleteSql = dsl.deleteFrom(referencedEntityClass).where(cond).build().query();
+                N.checkState(rawDeleteSql.contains(inCondToReplace), "SQL DELETE statement does not contain expected IN placeholders '%s': %s", inCondToReplace,
+                        rawDeleteSql);
+                final String deleteSql = rawDeleteSql.replace(inCondToReplace, middleSelectSql);
+                final int eqIdx = deleteSql.lastIndexOf(" = ?)");
+                N.checkState(eqIdx >= 0, "SQL DELETE statement does not contain expected ' = ?)' predicate: %s", deleteSql);
+                final String batchDeleteSqlHeader = deleteSql.substring(0, eqIdx) + " IN (";
+                final String batchDeleteSqlFooter = "))" + deleteSql.substring(eqIdx + 5);
 
                 final IntFunction<String> batchDeleteSqlBuilder = batchSize -> {
                     N.checkArgPositive(batchSize, cs.batchSize);
@@ -563,7 +595,7 @@ public final class JoinInfo {
                     if (batchSize == 1) {
                         return deleteSql;
                     } else {
-                        return Strings.repeat("?", batchSize, ", ", batchDeleteSqlHeader, "))");
+                        return Strings.repeat("?", batchSize, ", ", batchDeleteSqlHeader, batchDeleteSqlFooter);
                     }
                 };
 
@@ -575,18 +607,13 @@ public final class JoinInfo {
             srcEntityKeyExtractor = entity -> getJoinPropValue(srcPropInfos[0], entity);
             referencedEntityKeyExtractor = referencedPropInfos[0]::getPropValue;
         } else {
-            srcPropInfos = new PropInfo[joinColumnPairs.length];
-            referencedPropInfos = new PropInfo[joinColumnPairs.length];
+            srcPropInfos = new PropInfo[splitJoinPairs.length];
+            referencedPropInfos = new PropInfo[splitJoinPairs.length];
 
-            final List<Condition> conds = new ArrayList<>(joinColumnPairs.length);
+            final List<Condition> conds = new ArrayList<>(splitJoinPairs.length);
 
-            for (int i = 0, len = joinColumnPairs.length; i < len; i++) {
-                final String[] columnPair = Strings.split(joinColumnPairs[i], '=', true);
-
-                if (columnPair.length > 2) {
-                    throw new IllegalArgumentException("Invalid value: " + joinByVal + " for annotation @JoinedBy on property '" + joinPropInfo.name
-                            + "' in class: " + ClassUtil.getCanonicalClassName(entityClass));
-                }
+            for (int i = 0, len = splitJoinPairs.length; i < len; i++) {
+                final String[] columnPair = splitJoinPairs[i];
 
                 if ((srcPropInfos[i] = entityInfo.getPropInfo(columnPair[0])) == null) {
                     throw new IllegalArgumentException("Invalid JoinedBy value: " + joinByVal + " for annotation @JoinedBy on property '" + joinPropInfo.name
@@ -610,7 +637,7 @@ public final class JoinInfo {
                 conds.add(Filters.eq(referencedPropInfos[i].name));
             }
 
-            final Condition cond = joinColumnPairs.length == 1 ? conds.get(0) : Filters.and(conds);
+            final Condition cond = splitJoinPairs.length == 1 ? conds.get(0) : Filters.and(conds);
 
             final Jdbc.BiParametersSetter<PreparedStatement, Object> paramSetter = srcPropInfos.length == 1
                     ? (stmt, entity) -> Jdbc.setTypedParameter(stmt, 1, srcPropInfos[0].dbType, getJoinPropValue(srcPropInfos[0], entity))
@@ -801,11 +828,32 @@ public final class JoinInfo {
                     type.isInstance(rows) || type == ImmutableList.class || type == ImmutableCollection.class ? Jdbc.finishCollectionRow(type, rows)
                             : copyJoinCollection(rows));
         } else if (joinPropInfo.type.isMap()) {
-            final List<?> rows = query.list(referencedEntityClass);
+            final List<?> rows = loadAtMostTwoRows(query);
             setJoinMap(entity, rows.size() == 1 ? srcEntityKeyExtractor.apply(entity) : null, rows);
         } else {
             joinPropInfo.setPropValue(entity, query.findFirst(referencedEntityClass).orElseNull());
         }
+    }
+
+    // WHY: a map-valued join allows at most one referenced entity per owner key, so capping the
+    // read at two rows detects duplicates without materializing an arbitrarily large result set.
+    private List<Object> loadAtMostTwoRows(final PreparedQuery query) throws SQLException {
+        query.setFetchSizeHint(2);
+
+        return query.query((rs, labels) -> {
+            final List<Object> rows = new ArrayList<>(2);
+            final Jdbc.BiRowMapper<?> mapper = Jdbc.BiRowMapper.to(referencedEntityClass);
+
+            while (rs.next()) {
+                rows.add(mapper.apply(rs, labels));
+
+                if (rows.size() > 1) {
+                    break;
+                }
+            }
+
+            return rows;
+        });
     }
 
     private Object copyJoinCollection(final List<?> rows) {
@@ -912,7 +960,10 @@ public final class JoinInfo {
             }
         }
 
-        if (!verifyAll && ambiguous.isEmpty() && (!checkUnmatchedKeys || groups.size() == ownerKeys.length)) {
+        // WHY: when !verifyAll and ambiguous.isEmpty(), every surviving group matched a single
+        // owner key (never MULTIPLE_OWNERS) and maps injectively into owners, so groups.size() == owners.size()
+        // holds iff every distinct complete owner key is already matched (even with duplicate or null keys).
+        if (!verifyAll && ambiguous.isEmpty() && (!checkUnmatchedKeys || groups.size() == owners.size())) {
             return ownerKeys;
         }
 
@@ -957,8 +1008,10 @@ public final class JoinInfo {
             final Throwables.Function<List<?>, PreparedQuery, SQLException> queryForOwners) throws SQLException {
         groups.remove(key);
         JdbcFailures.useAndClose(queryForOwners.apply(List.of(owner)), single -> {
-            if (joinPropInfo.type.isCollection() || joinPropInfo.type.isMap()) {
+            if (joinPropInfo.type.isCollection()) {
                 groups.put(key, single.list(referencedEntityClass));
+            } else if (joinPropInfo.type.isMap()) {
+                groups.put(key, loadAtMostTwoRows(single));
             } else {
                 final Object first = single.findFirst(referencedEntityClass).orElseNull();
                 if (first != null) {
@@ -1019,7 +1072,7 @@ public final class JoinInfo {
      * @param dsl the SQL builder DSL to use; must render parameterized SQL ({@link SqlPolicy#PARAMETERIZED_SQL}), such as
      *            {@link Dsl#PSC}, {@link Dsl#PAC}, or {@link Dsl#PLC}. Plans for any other such DSL (for example that of a
      *            DAO created with a custom {@link SqlDialect}) are built on first use. Each join caches up to
-     *            {@value #MAX_CACHED_DIALECTS} dialects and evicts the oldest when full.
+     *            64 dialects and evicts the oldest when full.
      * @return a non-{@code null} tuple whose {@code _1} is a function that builds the SELECT SQL from a collection
      *         of selected property names (a {@code null} or empty collection yields the default all-columns SELECT;
      *         otherwise only the referenced join-key properties that no selected name covers, under any spelling such as
@@ -1041,8 +1094,9 @@ public final class JoinInfo {
 
     /**
      * Builds SQL and binds join keys for a batch of source entities. Many-to-many joins select
-     * distinct owner and target key pairs. For text targets, the query compares the junction and
-     * target columns before removing repeated links. Separate rows with equal projections are preserved.
+     * distinct owner and target key pairs. For aliasable target key types (such as text, decimal, temporal,
+     * binary, or custom scalar keys), the query compares the junction and target columns before removing
+     * repeated links. Separate rows with equal projections are preserved.
      * Recognized property and column spellings retain their result labels, even when the junction table uses the same column name.
      *
      * <p>The parameter setter does nothing for an empty collection. It throws {@link IllegalArgumentException}
@@ -1064,7 +1118,7 @@ public final class JoinInfo {
      * @param dsl the SQL builder DSL to use; must render parameterized SQL ({@link SqlPolicy#PARAMETERIZED_SQL}), such as
      *            {@link Dsl#PSC}, {@link Dsl#PAC}, or {@link Dsl#PLC}. Plans for any other such DSL (for example that of a
      *            DAO created with a custom {@link SqlDialect}) are built on first use. Each join caches up to
-     *            {@value #MAX_CACHED_DIALECTS} dialects and evicts the oldest when full.
+     *            64 dialects and evicts the oldest when full.
      * @return a tuple containing the SQL builder ({@code _1}) and the {@link PreparedStatement} parameter setter
      *         ({@code _2}). The builder accepts the selected property names and a positive batch size. Null or empty
      *         selections load all default properties. The builder prepends missing join keys while retaining the
@@ -1112,7 +1166,7 @@ public final class JoinInfo {
      * @param dsl the SQL builder DSL to use; must render parameterized SQL ({@link SqlPolicy#PARAMETERIZED_SQL}), such as
      *            {@link Dsl#PSC}, {@link Dsl#PAC}, or {@link Dsl#PLC}. Plans for any other such DSL (for example that of a
      *            DAO created with a custom {@link SqlDialect}) are built on first use. Each join caches up to
-     *            {@value #MAX_CACHED_DIALECTS} dialects and evicts the oldest when full.
+     *            64 dialects and evicts the oldest when full.
      * @return a non-{@code null} tuple containing the delete SQL ({@code _1}), the middle (join) table delete SQL
      *         ({@code _2}, always {@code null} in the current implementation — reserved for future
      *         use when per-entity cascade-delete control is supported), and the parameter setter ({@code _3}) that
@@ -1157,7 +1211,7 @@ public final class JoinInfo {
      * @param dsl the SQL builder DSL to use; must render parameterized SQL ({@link SqlPolicy#PARAMETERIZED_SQL}), such as
      *            {@link Dsl#PSC}, {@link Dsl#PAC}, or {@link Dsl#PLC}. Plans for any other such DSL (for example that of a
      *            DAO created with a custom {@link SqlDialect}) are built on first use. Each join caches up to
-     *            {@value #MAX_CACHED_DIALECTS} dialects and evicts the oldest when full.
+     *            64 dialects and evicts the oldest when full.
      * @return a non-{@code null} tuple of (main delete SQL builder ({@code _1}), middle/join table delete SQL builder
      *         ({@code _2}, always {@code null} in the current implementation — reserved for future use when per-entity
      *         cascade-delete control is supported), and parameter setter ({@code _3}) that binds the join key(s) of every
@@ -1569,20 +1623,16 @@ public final class JoinInfo {
         }
     }
 
-    // DAO proxies held by the DAO pool keep the join map captured at creation, so that metadata is retained anyway.
-    // Registering it here lets the per-call lookups of those DAOs reuse it instead of rebuilding duplicates (and their
-    // SQL plans) after the bounded cache below has evicted it. It is released when the last such proxy leaves the pool.
-    private static final Map<Tuple3<Class<?>, Class<?>, String>, JoinMetadata> daoJoinMetadataPool = new ConcurrentHashMap<>();
-
-    // Other lookups (e.g. through this public API with rotating tenant or partition table names) share a bounded
-    // cache. Hits are lock-free and mark the entry as recently used; a full cache gives each recently used entry
-    // one second chance before evicting in insertion order. Both public lookup views are owned by the same
-    // entry, so an independently retained type index cannot defeat eviction.
-    private static final int JOIN_METADATA_CACHE_CAPACITY = 1024;
-    private static final Map<Tuple3<Class<?>, Class<?>, String>, JoinMetadata> joinMetadataPool = new ConcurrentHashMap<>();
-    // Insertion order of joinMetadataPool's keys. Its monitor guards this queue and every change to joinMetadataPool,
-    // so both always hold the same keys; reading joinMetadataPool needs no lock.
-    private static final ArrayDeque<Tuple3<Class<?>, Class<?>, String>> joinMetadataKeys = new ArrayDeque<>();
+    // WHY: ClassValue attaches cached join metadata directly to entityClass so application classes
+    // and their ClassLoaders can be garbage-collected on redeploy instead of being pinned by strong
+    // static map keys. Slot 0 holds strict metadata (allowNullOrDefaultJoinKeys = false) and slot 1
+    // holds lenient metadata (allowNullOrDefaultJoinKeys = true).
+    private static final ClassValue<AtomicReferenceArray<JoinMetadata>> joinMetadataByEntity = new ClassValue<>() {
+        @Override
+        protected AtomicReferenceArray<JoinMetadata> computeValue(final Class<?> entityClass) {
+            return new AtomicReferenceArray<>(2);
+        }
+    };
     private static final JoinMetadata EMPTY_JOIN_METADATA = new JoinMetadata(Collections.emptyMap(), Collections.emptyMap());
 
     // Values contain only names/booleans, not other classes or their loaders.
@@ -1615,23 +1665,10 @@ public final class JoinInfo {
     };
 
     /**
-     * The join metadata of one DAO class, entity class and table name: the {@code JoinInfo} of every join property
-     * and, derived from it, the join property names grouped by referenced entity class. Both views are immutable, so
-     * callers that keep them stay valid after the entry is evicted.
+     * The join metadata of one entity class and {@code allowNullOrDefaultJoinKeys} setting: the {@code JoinInfo}
+     * of every join property and, derived from it, the join property names grouped by referenced entity class.
      */
-    private static final class JoinMetadata {
-        final Map<String, JoinInfo> byProperty;
-        final Map<Class<?>, List<String>> propertiesByType;
-        // Set by cache hits and cleared by eviction scans; a lost update only changes which entry is evicted.
-        volatile boolean recentlyUsed;
-        // Number of pooled DAO proxies retaining this entry in daoJoinMetadataPool; only changed inside that map's
-        // compute functions for its key, which serialize the updates.
-        int daoReferences;
-
-        JoinMetadata(final Map<String, JoinInfo> byProperty, final Map<Class<?>, List<String>> propertiesByType) {
-            this.byProperty = byProperty;
-            this.propertiesByType = propertiesByType;
-        }
+    private record JoinMetadata(Map<String, JoinInfo> byProperty, Map<Class<?>, List<String>> propertiesByType) {
 
         /**
          * Creates the metadata of {@code byProperty}, indexing its property names by referenced entity class.
@@ -1653,13 +1690,13 @@ public final class JoinInfo {
     }
 
     /**
-     * Returns the join metadata for the given key: the metadata retained for a registered DAO if there is one,
-     * otherwise the entry of the bounded cache, building and caching it on a miss. An entity class without join
-     * properties always yields shared empty metadata and adds no cache entry.
+     * Returns the join metadata for the given entity class and {@code @DaoConfig(allowNullOrDefaultJoinKeys = ...)}
+     * setting, building and caching it on a miss via {@link ClassValue}. An entity class without join properties
+     * always yields shared empty metadata without populating a cache slot.
      *
      * @param daoClass the DAO class, whose {@code @DaoConfig} decides whether null/default join keys are allowed
      * @param entityClass the source entity class
-     * @param tableName the table name of the source entity
+     * @param tableName the table name of the source entity (validated non-null by callers)
      * @return the join metadata, never {@code null}
      */
     private static JoinMetadata joinMetadata(final Class<?> daoClass, final Class<?> entityClass, final String tableName) {
@@ -1669,26 +1706,20 @@ public final class JoinInfo {
             return EMPTY_JOIN_METADATA;
         }
 
-        final Tuple3<Class<?>, Class<?>, String> key = Tuple.of(daoClass, entityClass, tableName);
-        final JoinMetadata daoMetadata = daoJoinMetadataPool.get(key);
-
-        if (daoMetadata != null) {
-            return daoMetadata;
-        }
-
-        final JoinMetadata cached = joinMetadataPool.get(key);
+        final boolean allowNullOrDefaultJoinKeys = allowDefaultJoinKeys.get(daoClass);
+        final int slot = allowNullOrDefaultJoinKeys ? 1 : 0;
+        final AtomicReferenceArray<JoinMetadata> slots = joinMetadataByEntity.get(entityClass);
+        final JoinMetadata cached = slots.get(slot);
 
         if (cached != null) {
-            markRecentlyUsed(cached);
             return cached;
         }
 
-        // Built without holding a lock or a map bin. Parsing the bean metadata of a referenced or link entity
-        // instantiates it, which runs its initializers, and those may look up join metadata themselves (e.g. an entity
-        // that creates its own DAO in a static field). Concurrent misses of one key may each build it; the first one
-        // published is shared and the others are discarded.
-        final boolean allowNullOrDefaultJoinKeys = allowDefaultJoinKeys.get(daoClass);
-        final Map<String, JoinInfo> byProperty = new LinkedHashMap<>();
+        // WHY: build outside ClassValue.computeValue and without holding any lock. Parsing the bean metadata
+        // of a referenced or link entity may run its static initializer, which can re-entrantly look up join
+        // metadata for the same entity (e.g. an entity creating its own DAO in a static field). Concurrent or
+        // re-entrant misses each build locally; the first CAS wins and is shared by all callers.
+        final Map<String, JoinInfo> byProperty = N.newLinkedHashMap(propNames.size());
 
         for (final String propName : propNames) {
             byProperty.put(propName, new JoinInfo(entityClass, tableName, propName, allowNullOrDefaultJoinKeys));
@@ -1696,127 +1727,37 @@ public final class JoinInfo {
 
         final JoinMetadata built = JoinMetadata.of(Collections.unmodifiableMap(byProperty));
 
-        synchronized (joinMetadataKeys) {
-            // retainDaoJoinInfo removes a key from the bounded cache under this monitor after registering it, so
-            // checking again here keeps a lookup that missed before the registration from caching the key again.
-            final JoinMetadata registered = daoJoinMetadataPool.get(key);
-
-            if (registered != null) {
-                return registered;
-            }
-
-            final JoinMetadata existing = joinMetadataPool.putIfAbsent(key, built);
-
-            if (existing != null) {
-                markRecentlyUsed(existing);
-                return existing;
-            }
-
-            // Evict before queueing the new key so the entry this caller is about to use is not the one evicted.
-            evictJoinMetadataOverCapacity();
-            joinMetadataKeys.addLast(key);
-        }
-
-        return built;
+        return slots.compareAndSet(slot, null, built) ? built : slots.get(slot);
     }
 
     /**
-     * Marks a bounded-cache entry as used since the previous eviction scan, giving it a second chance.
-     *
-     * @param metadata the entry that was just looked up
-     */
-    private static void markRecentlyUsed(final JoinMetadata metadata) {
-        // Read first so a hot entry's cache line is not rewritten by every hit.
-        if (!metadata.recentlyUsed) {
-            metadata.recentlyUsed = true;
-        }
-    }
-
-    /**
-     * Evicts queued entries until the bounded cache is within capacity. Must be called while holding the
-     * {@code joinMetadataKeys} monitor. A recently used entry is requeued once instead of evicted; the number of
-     * second chances is limited to one pass over the queue so that concurrent hits cannot prolong the scan.
-     */
-    private static void evictJoinMetadataOverCapacity() {
-        int secondChances = joinMetadataKeys.size();
-
-        while (joinMetadataPool.size() > JOIN_METADATA_CACHE_CAPACITY && !joinMetadataKeys.isEmpty()) {
-            final Tuple3<Class<?>, Class<?>, String> eldest = joinMetadataKeys.removeFirst();
-            final JoinMetadata metadata = joinMetadataPool.get(eldest);
-
-            if (metadata == null) {
-                continue;
-            }
-
-            if (metadata.recentlyUsed && secondChances-- > 0) {
-                metadata.recentlyUsed = false;
-                joinMetadataKeys.addLast(eldest);
-            } else {
-                joinMetadataPool.remove(eldest, metadata);
-            }
-        }
-    }
-
-    /**
-     * Retains the join map captured by a DAO proxy that is being registered in the DAO pool, so later lookups for the
-     * same DAO class, entity class and table name return it regardless of the bounded cache, until every proxy that
-     * retained it has released it with {@link #releaseDaoJoinInfo(Class, Class, String, Map)}. The bounded-cache entry of
-     * that combination and its queued key are removed, since those lookups no longer reach them.
+     * Retained for package-internal compatibility with DAO proxy lifecycle hooks.
+     * Join metadata is attached directly to {@code entityClass} via {@link ClassValue}, so no
+     * explicit retention or eviction tracking is required.
      *
      * @param daoClass the DAO interface of the registered proxy
      * @param entityClass the target entity class of the proxy
      * @param tableName the target table name of the proxy
-     * @param entityJoinInfo the unmodifiable map the proxy obtained from {@link #getEntityJoinInfo(Class, Class, String)}
+     * @param entityJoinInfo the unmodifiable map obtained from {@link #getEntityJoinInfo(Class, Class, String)}
      */
+    @SuppressWarnings("unused")
     static void retainDaoJoinInfo(final Class<?> daoClass, final Class<?> entityClass, final String tableName, final Map<String, JoinInfo> entityJoinInfo) {
-        if (entityJoinInfo.isEmpty()) {
-            return;
-        }
-
-        final Tuple3<Class<?>, Class<?>, String> key = Tuple.of(daoClass, entityClass, tableName);
-
-        // Proxies of one DAO class, entity class and table (e.g. for different data sources) share the entry: the first
-        // map registered is kept, and each proxy counts as one reference.
-        daoJoinMetadataPool.compute(key, (k, registered) -> {
-            JoinMetadata metadata = registered;
-
-            if (metadata == null) {
-                final JoinMetadata cached = joinMetadataPool.get(k);
-                metadata = cached != null && cached.byProperty == entityJoinInfo ? cached : JoinMetadata.of(entityJoinInfo);
-            }
-
-            metadata.daoReferences++;
-
-            return metadata;
-        });
-
-        // Lookups of this key no longer reach the bounded cache, so an entry there would only take a slot from other keys.
-        // Removing it under the monitor that guards publishing keeps the queue in step, and a lookup that missed before the
-        // registration finds the registered metadata when it publishes, instead of caching the key again.
-        synchronized (joinMetadataKeys) {
-            if (joinMetadataPool.remove(key) != null) {
-                joinMetadataKeys.remove(key);
-            }
-        }
+        // No-op: metadata lifetime is bound to entityClass via ClassValue.
     }
 
     /**
-     * Releases the join metadata retained by {@link #retainDaoJoinInfo(Class, Class, String, Map)} for a DAO proxy
-     * that is no longer pooled (evicted from the DAO pool, or discarded after losing a concurrent registration). When
-     * no pooled proxy of the same DAO class, entity class and table name retains it any more, later lookups use the
-     * bounded cache again. The released proxy keeps its own map, which stays valid.
+     * Retained for package-internal compatibility with DAO proxy lifecycle hooks.
+     * Join metadata is attached directly to {@code entityClass} via {@link ClassValue}, so no
+     * explicit release is required when a DAO proxy is evicted or discarded.
      *
      * @param daoClass the DAO interface of the proxy
      * @param entityClass the target entity class of the proxy
      * @param tableName the target table name of the proxy
-     * @param entityJoinInfo the map passed to {@link #retainDaoJoinInfo(Class, Class, String, Map)} for the proxy
+     * @param entityJoinInfo the map previously obtained for the proxy
      */
+    @SuppressWarnings("unused")
     static void releaseDaoJoinInfo(final Class<?> daoClass, final Class<?> entityClass, final String tableName, final Map<String, JoinInfo> entityJoinInfo) {
-        if (entityJoinInfo.isEmpty()) {
-            return;
-        }
-
-        daoJoinMetadataPool.computeIfPresent(Tuple.of(daoClass, entityClass, tableName), (k, metadata) -> --metadata.daoReferences > 0 ? metadata : null);
+        // No-op: metadata lifetime is bound to entityClass via ClassValue.
     }
 
     /**
@@ -1824,11 +1765,10 @@ public final class JoinInfo {
      * This method returns a map of property names to their corresponding JoinInfo objects
      * for all properties annotated with {@code @JoinedBy} in the entity class.
      *
-     * <p>The map of a combination served by a registered DAO proxy is retained with that proxy and reused by
-     * every call with the same parameters. Other combinations share a cache of at most 1,024 entries: when it
-     * fills, entries are evicted in insertion order, except that an entry used since the previous scan is kept
-     * once more. Entities without joins share an empty result without retaining table names. Eviction does not affect
-     * previously returned maps.</p>
+     * <p>The resulting map is cached per {@code entityClass} and effective
+     * {@code @DaoConfig(allowNullOrDefaultJoinKeys = ...)} flag using {@link ClassValue}, so it is reused
+     * across DAOs and rotating table names without pinning application classes or their class loaders.
+     * Entities without joins share an empty result.</p>
      *
      * <p>Building the map validates the {@code @JoinedBy} configuration, but not the SQL generated for it: the SQL plans
      * of each dialect are built on first use, so an error in generating them is raised by {@link #selectSqlPlan(Dsl)} and
@@ -1879,7 +1819,7 @@ public final class JoinInfo {
         N.checkArgNotNull(entityClass, cs.entityClass);
         N.checkArgNotNull(tableName, cs.tableName);
 
-        return joinMetadata(daoClass, entityClass, tableName).byProperty;
+        return joinMetadata(daoClass, entityClass, tableName).byProperty();
     }
 
     /**
@@ -1951,8 +1891,8 @@ public final class JoinInfo {
      * <p>This is useful when you need to discover all relationships between two entity types,
      * especially when there might be multiple join properties pointing to the same entity class.</p>
      *
-     * <p>The result shares the metadata retention described by {@link #getEntityJoinInfo(Class, Class, String)}.
-     * Both views are retained or evicted together, and previously returned lists remain valid.</p>
+     * <p>The result shares the {@link ClassValue}-backed metadata cache described by
+     * {@link #getEntityJoinInfo(Class, Class, String)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1999,7 +1939,7 @@ public final class JoinInfo {
         N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(joinPropEntityClass, cs.joinPropEntityClass);
 
-        return joinMetadata(daoClass, entityClass, tableName).propertiesByType.getOrDefault(joinPropEntityClass, N.emptyList());
+        return joinMetadata(daoClass, entityClass, tableName).propertiesByType().getOrDefault(joinPropEntityClass, N.emptyList());
     }
 
     /**

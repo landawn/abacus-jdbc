@@ -36,9 +36,12 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  *
  * <p>Only {@code NonUpdateDao} and {@code ReadOnlyDao} subtypes and their {@code Unchecked} variants
  * support DAO caches. Use {@link Cache} to configure the shared pool and {@link RefreshCache} to
- * invalidate reads affected by a write. Writes never use a cached result. For a custom {@link Query},
- * the execution operation determines whether the method writes. A SELECT named {@code executeLookup}
- * or {@code updateCount} can still be cached.</p>
+ * invalidate reads affected by a write. Writes never use a cached result: type-level
+ * {@code @CacheResult} skips write methods and {@code refresh}/{@code batchRefresh}, whereas an
+ * explicit method-level {@code @CacheResult(enabled = true)} on a write method or on
+ * {@code refresh}/{@code batchRefresh} fails DAO creation with {@link UnsupportedOperationException}.
+ * For a custom {@link Query}, the execution operation determines whether the method writes. A SELECT
+ * named {@code executeLookup} or {@code updateCount} can still be cached.</p>
  *
  * <p>An eligible result is reused until expiration or invalidation. A {@code null} result is never
  * stored. To cache an empty result, return a non-null empty optional or collection. Choose a
@@ -124,7 +127,9 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  *
  * <h2>Validation at DAO creation</h2>
  * <p>An unsupported DAO rejects any type-level {@code @CacheResult}, even when disabled.
- * Enabling caching on a method of such a DAO or for a return type of {@code void}, {@code Void},
+ * Enabling caching on a method of such a DAO, declaring explicit method-level
+ * {@code @CacheResult(enabled = true)} on a write method or {@code refresh}/{@code batchRefresh},
+ * or enabling caching for a return type of {@code void}, {@code Void},
  * {@link com.landawn.abacus.jdbc.AbstractQuery}, {@code Iterator}, {@code Seq},
  * {@link java.util.stream.BaseStream} or an Abacus stream fails with {@link UnsupportedOperationException}.
  * If a broader return type or a value holder hides a live result, the caller receives that result and
@@ -173,10 +178,17 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * </ul>
  *
  * <p>Note: while a thread-local DAO cache scope opened by {@code JdbcUtil.openDaoCacheScope()}
- * is active, it takes precedence on that thread for query-named methods (names starting with
- * {@code query}/{@code list}/{@code get}/{@code find}/{@code exists}/{@code count}/...) — for those
- * methods this annotation's DAO-level cache is neither read from nor written to until the
- * scope is closed.</p>
+ * is active, it takes precedence on that thread for query-named methods whose names start with any
+ * of the framework's query prefixes ({@code query}, {@code list}, {@code get}, {@code batchGet},
+ * {@code find}, {@code load}, {@code exist}, {@code notExist}, {@code count} — which also cover
+ * names such as {@code queryFor*}, {@code findFirst*}, {@code findOnlyOne*}, {@code exists*}, and
+ * {@code notExists*}) — for those methods this annotation's DAO-level cache is neither read from nor
+ * written to until the scope is closed. Declaring {@code @CacheResult(enabled = false)} does
+ * <em>not</em> opt a query-named method out of an active thread-local cache scope. In addition, an
+ * enabled {@code @CacheResult(enabled = true)} that keeps the default
+ * {@code serialization = CacheSerialization.NONE} also skips deep copying inside a thread-local cache
+ * scope (whereas unannotated methods or methods with {@code @CacheResult(enabled = false)} select Kryo
+ * when available and JSON otherwise).</p>
  *
  * @see Cache
  * @see RefreshCache
@@ -185,7 +197,7 @@ import com.landawn.abacus.jdbc.JdbcUtil;
 @Documented
 @Beta
 @Retention(RetentionPolicy.RUNTIME)
-@Target(value = { ElementType.METHOD, ElementType.TYPE })
+@Target({ ElementType.METHOD, ElementType.TYPE })
 public @interface CacheResult {
 
     /**
@@ -193,7 +205,9 @@ public @interface CacheResult {
      *
      * <p>The default is {@code false}; set this element explicitly when the annotation should
      * activate cache result handling. At the method level, {@code enabled = false} can also opt
-     * a method back out of a type-level {@code @CacheResult(enabled = true)} declaration.</p>
+     * a method back out of a type-level {@code @CacheResult(enabled = true)} declaration for the
+     * DAO-level cache; it does <em>not</em> opt a query-named method out of an active thread-local
+     * cache scope opened by {@code JdbcUtil.openDaoCacheScope()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -331,8 +345,11 @@ public @interface CacheResult {
      * also requires Kryo's Unsafe support and permission for its memory-access operations under the JVM's
      * runtime policy. See {@link CacheSerialization#KRYO} for the supported copying contracts.</p>
      *
-     * <p>The default of this annotation is {@link CacheSerialization#NONE}. Unannotated methods used with
-     * the thread-local DAO cache select Kryo when its parser is available and JSON otherwise.</p>
+     * <p>The default of this annotation is {@link CacheSerialization#NONE}. Unannotated methods (and
+     * methods with {@code @CacheResult(enabled = false)}) used with the thread-local DAO cache select
+     * Kryo when its parser is available and JSON otherwise, whereas an enabled
+     * {@code @CacheResult(enabled = true)} with the default {@link CacheSerialization#NONE} also skips
+     * deep copying inside a thread-local cache scope.</p>
      *
      * <p>JSON copying preserves comparator instances for supported standard and library sorted containers
      * reached through array, collection, map and optional/nullable container paths, while copying their contents.
@@ -426,8 +443,8 @@ public @interface CacheResult {
      * }</pre>
      *
      * @return array of method name patterns to cache; the default targets common read methods:
-     *         {@code query}, {@code queryFor}, {@code list}, {@code get}, {@code batchGet},
-     *         {@code find}, {@code findFirst}, {@code findOnlyOne}, {@code exists}, {@code notExists}, and {@code count}
+     *         {@code query}, {@code list}, {@code get}, {@code batchGet}, {@code find}, {@code exists},
+     *         {@code notExists}, and {@code count}
      */
-    String[] filter() default { "query", "queryFor", "list", "get", "batchGet", "find", "findFirst", "findOnlyOne", "exists", "notExists", "count" };
+    String[] filter() default { "query", "list", "get", "batchGet", "find", "exists", "notExists", "count" };
 }

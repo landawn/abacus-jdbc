@@ -4,7 +4,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
 
 import java.io.ByteArrayInputStream;
 import java.io.Closeable;
@@ -56,15 +55,9 @@ class JdbcFieldParameterSetterTest {
     }
 
     @Test
-    void invalidFieldsFailBeforeBindingOnEveryAttempt() {
-        final PreparedStatement stmt = mock(PreparedStatement.class);
+    void invalidFieldsFailEagerlyAtFactoryCreation() {
         final List<String> names = Arrays.asList("content", null);
-        final Jdbc.BiParametersSetter<PreparedStatement, Object[]> array = Jdbc.BiParametersSetter.forArray(names, Payload.class);
-        final Jdbc.BiParametersSetter<PreparedStatement, List<Object>> list = Jdbc.BiParametersSetter.forList(names, Payload.class);
-        for (int i = 0; i < 2; i++) {
-            assertThrows(IllegalArgumentException.class, () -> array.accept(stmt, new Object[] { "value", null }));
-            assertThrows(IllegalArgumentException.class, () -> list.accept(stmt, Arrays.asList("value", null)));
-        }
-        verifyNoInteractions(stmt);
+        assertThrows(IllegalArgumentException.class, () -> Jdbc.BiParametersSetter.forArray(names, Payload.class));
+        assertThrows(IllegalArgumentException.class, () -> Jdbc.BiParametersSetter.forList(names, Payload.class));
     }
 }

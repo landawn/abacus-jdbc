@@ -196,9 +196,11 @@ class JdbcUtilSqlLogToggleLoggerFailureTest extends TestBase {
             assertEquals(2048, JdbcUtil.sqlLogConfig().maxSqlLogLength);
 
             JdbcUtil.disableSqlLog();
+            assertNull(JdbcUtil.isSQLLogEnabled_TL.get());
             JdbcUtil.runWithSqlLogDisabled(() -> JdbcUtil.enableSqlLog(8));
             assertFalse(JdbcUtil.isSqlLogEnabled());
-            assertEquals(2048, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+            assertEquals(JdbcUtil.DEFAULT_MAX_SQL_LOG_LENGTH, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+            assertNull(JdbcUtil.isSQLLogEnabled_TL.get());
         });
 
         assertEquals(0, failures.get());
@@ -234,8 +236,9 @@ class JdbcUtilSqlLogToggleLoggerFailureTest extends TestBase {
         withLoggerFailingOn("Disabled SQL logging", failures, () -> {
             assertThrows(RuntimeException.class, JdbcUtil::disableSqlLog);
             assertFalse(JdbcUtil.isSqlLogEnabled());
-            assertEquals(2048, JdbcUtil.sqlLogConfig().maxSqlLogLength, "disableSqlLog() keeps the configured length");
-            assertNotNull(JdbcUtil.isSQLLogEnabled_TL.get());
+            assertEquals(JdbcUtil.DEFAULT_MAX_SQL_LOG_LENGTH, JdbcUtil.sqlLogConfig().maxSqlLogLength,
+                    "disableSqlLog() resets the length to default so the ThreadLocal entry is removed");
+            assertNull(JdbcUtil.isSQLLogEnabled_TL.get());
         });
 
         assertEquals(1, failures.get());

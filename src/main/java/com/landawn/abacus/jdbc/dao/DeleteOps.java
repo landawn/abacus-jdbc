@@ -27,7 +27,7 @@ import com.landawn.abacus.query.condition.Condition;
  * @param <TD> the self-referencing DAO type
  * @see Dao
  */
-@SuppressWarnings({ "RedundantThrows", "resource" })
+@SuppressWarnings("RedundantThrows")
 sealed interface DeleteOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> permits Dao, CrudDeleteOps, UncheckedDeleteOps {
     /**
      * Deletes all records matching the specified condition.

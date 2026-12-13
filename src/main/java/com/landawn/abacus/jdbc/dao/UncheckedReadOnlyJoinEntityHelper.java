@@ -22,9 +22,8 @@ import com.landawn.abacus.exception.UncheckedSQLException;
 /**
  * A read-only interface for managing join entity relationships without checked exceptions.
  *
- * <p>This interface mixes in only the read side of unchecked join-entity support
- * ({@link UncheckedJoinEntityReadOps}) together with {@link ReadOnlyJoinEntityHelper};
- * it does <b>not</b> extend {@link UncheckedJoinEntityDeleteOps}, so the
+ * <p>This interface mixes in only the read side of unchecked join-entity support together with
+ * {@link ReadOnlyJoinEntityHelper}; it does <b>not</b> expose join-entity delete operations, so the
  * {@code deleteJoinEntities} and {@code deleteAllJoinEntities} families are simply absent from the
  * type. Attempting to call them fails at <b>compile time</b> rather than throwing
  * {@link UnsupportedOperationException} at runtime.</p>
@@ -52,8 +51,9 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  * @param <T> the entity type that this helper manages
  * @param <TD> the DAO type that hosts this helper, bound to {@link UncheckedReadOnlyDao}
  *
- * @see UncheckedJoinEntityReadOps
  * @see ReadOnlyJoinEntityHelper
+ * @see UncheckedJoinEntityHelper
+ * @see UncheckedReadOnlyCrudJoinEntityHelper
  * @see UncheckedSQLException
  */
 public non-sealed interface UncheckedReadOnlyJoinEntityHelper<T, TD extends UncheckedReadOnlyDao<T, TD>>

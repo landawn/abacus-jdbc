@@ -15,9 +15,9 @@
  */
 package com.landawn.abacus.jdbc.dao;
 
-import com.landawn.abacus.exception.UncheckedSQLException;
-
 import java.sql.SQLException;
+
+import com.landawn.abacus.exception.UncheckedSQLException;
 
 /**
  * A specialized interface that combines read-only operations with join entity support for CRUD DAOs with unchecked exceptions.
@@ -29,11 +29,10 @@ import java.sql.SQLException;
  * cannot be deleted through this DAO. It maintains data integrity by not exposing join-entity delete
  * operations while avoiding checked exception handling.</p>
  *
- * <p>Read/load operations inherited from {@link UncheckedCrudJoinEntityReadOps} and
- * {@link UncheckedReadOnlyJoinEntityHelper} throw {@link UncheckedSQLException}
- * instead of the checked {@link SQLException}. The {@code deleteJoinEntities}/{@code deleteAllJoinEntities}
- * operations are <b>absent from the type</b> — calling them is a compile error rather than a runtime
- * {@link UnsupportedOperationException}.</p>
+ * <p>Read/load operations (including {@code get}, {@code getOrNull}, and {@code batchGet} with join
+ * loading) throw {@link UncheckedSQLException} instead of the checked {@link SQLException}. The
+ * {@code deleteJoinEntities}/{@code deleteAllJoinEntities} operations are <b>absent from the type</b>
+ * — calling them is a compile error rather than a runtime {@link UnsupportedOperationException}.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -62,15 +61,16 @@ import java.sql.SQLException;
  * }
  * }</pre>
  *
- * <p>This interface extends {@link UncheckedReadOnlyJoinEntityHelper}, {@link ReadOnlyCrudJoinEntityHelper} and
- * {@link UncheckedCrudJoinEntityReadOps}, inheriting read operations from all of them; modification operations
- * are absent from the type (a compile error if called).</p>
+ * <p>This interface extends {@link UncheckedReadOnlyJoinEntityHelper} and
+ * {@link ReadOnlyCrudJoinEntityHelper}, inheriting read operations with unchecked exception
+ * translation; modification operations are absent from the type (a compile error if called).</p>
  *
  * @param <T> the entity type that this helper manages
  * @param <ID> the ID type of the entity
  * @param <TD> the DAO type that hosts this helper, bound to {@link UncheckedReadOnlyCrudDao}
  * @see UncheckedReadOnlyJoinEntityHelper
- * @see UncheckedCrudJoinEntityReadOps
+ * @see ReadOnlyCrudJoinEntityHelper
+ * @see UncheckedCrudJoinEntityHelper
  * @see UncheckedReadOnlyCrudDao
  */
 public non-sealed interface UncheckedReadOnlyCrudJoinEntityHelper<T, ID, TD extends UncheckedReadOnlyCrudDao<T, ID, TD>>

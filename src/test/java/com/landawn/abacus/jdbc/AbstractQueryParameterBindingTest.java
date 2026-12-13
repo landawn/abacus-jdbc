@@ -150,14 +150,14 @@ class AbstractQueryParameterBindingTest extends AbstractQueryTestSupport {
         verify(preparedStatement).setLong(1, 99L);
     }
 
-    // setLong(int, BigInteger) when stmt.setLong throws → close() is called (L795)
+    // setLong(int, BigInteger) when stmt.setLong throws leaves the query open (consistent with null and setTimestamp)
     @Test
-    public void testSetLong_BigInteger_WhenSetLongThrows_ClosesQuery() throws SQLException {
+    public void testSetLong_BigInteger_WhenSetLongThrows_LeavesQueryOpen() throws SQLException {
         doThrow(new SQLException("setLong failed")).when(preparedStatement).setLong(anyInt(), anyLong());
 
         assertThrows(SQLException.class, () -> query.setLong(1, BigInteger.valueOf(42L)));
-        // after exception, query should be closed
-        verify(preparedStatement).close();
+        assertFalse(query.isClosed);
+        verify(preparedStatement, never()).close();
     }
 
     @Test
@@ -174,25 +174,29 @@ class AbstractQueryParameterBindingTest extends AbstractQueryTestSupport {
         assertSame(closeFailure, thrown.getSuppressed()[0]);
     }
 
-    // A driver (or a proxy written in Kotlin, a sneaky throw) can throw a checked exception setLong does not declare. It
-    // escaped the SQLException | RuntimeException | Error cleanup of setLong(int, BigInteger), leaving the statement (and a
-    // data-source query's connection, released by a close handler) open. It must close the query and stay primary.
+    // A BigInteger subclass overriding longValueExact() (e.g., Kotlin or sneaky throw) can throw an undeclared checked
+    // exception during conversion. Conversion failures must close the query and stay primary over close handler failures.
     @Test
-    public void testSetLongBigInteger_DriverThrowsUndeclaredCheckedException_ClosesQueryAndPropagatesIt() throws SQLException {
+    public void testSetLongBigInteger_ConversionThrowsUndeclaredCheckedException_ClosesQueryAndPropagatesIt() throws SQLException {
         final Exception checkedFailure = new Exception("undeclared checked failure");
         final RuntimeException closeFailure = new RuntimeException("close handler failed");
-        org.mockito.Mockito.doAnswer(invocation -> {
-            throw checkedFailure;
-        }).when(preparedStatement).setLong(anyInt(), anyLong());
+        final BigInteger failingBigInt = new BigInteger("42") {
+            @Override
+            public long longValueExact() {
+                JdbcFailures.rethrow(checkedFailure);
+                return 0L;
+            }
+        };
         query.onClose(() -> {
             throw closeFailure;
         });
 
-        final Throwable thrown = assertThrows(Throwable.class, () -> query.setLong(1, BigInteger.valueOf(42L)));
+        final Throwable thrown = assertThrows(Throwable.class, () -> query.setLong(1, failingBigInt));
 
         assertSame(checkedFailure, thrown);
         assertTrue(query.isClosed);
         verify(preparedStatement).close();
+        verify(preparedStatement, never()).setLong(anyInt(), anyLong());
         assertEquals(1, thrown.getSuppressed().length);
         assertSame(closeFailure, thrown.getSuppressed()[0]);
     }

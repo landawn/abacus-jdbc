@@ -25,7 +25,6 @@ import java.lang.annotation.Target;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.jdbc.EmptyHandler;
 import com.landawn.abacus.jdbc.Jdbc;
-import com.landawn.abacus.jdbc.dao.DaoBase;
 
 /**
  * Defines an interceptor handler for DAO methods or entire DAO interfaces.
@@ -87,7 +86,7 @@ import com.landawn.abacus.jdbc.dao.DaoBase;
  *
  * // Multiple handlers with filtering
  * @Handler(impl = LoggingHandler.class, filter = {"find.*", "query.*"})
- * @Handler(impl = CacheHandler.class, filter = {"get.*", "find.*"})
+ * @Handler(impl = MetricsHandler.class, filter = {"get.*", "find.*"})
  * public interface ProductDao extends CrudDao<Product, Long, ProductDao> {
  *     // Methods matching filters will be intercepted
  * }
@@ -100,14 +99,14 @@ import com.landawn.abacus.jdbc.dao.DaoBase;
 @Documented
 @Beta
 @Retention(RetentionPolicy.RUNTIME)
-@Target(value = { ElementType.METHOD, ElementType.TYPE })
+@Target({ ElementType.METHOD, ElementType.TYPE })
 @Repeatable(Handlers.class)
 public @interface Handler {
 
     /**
      * Specifies a qualifier used to look up a pre-registered handler instance: the name of a
      * {@code static final} {@link Jdbc.Handler} field declared in the DAO interface, one of its
-     * super-interfaces, or their nested classes, or the qualifier of a handler registered with
+     * super-interfaces, or their directly nested classes, or the qualifier of a handler registered with
      * {@code Jdbc.HandlerFactory} (which, when Spring is available, also finds a {@code Jdbc.Handler}
      * Spring bean of that name). When non-empty, the qualifier takes precedence over {@link #impl()};
      * the framework resolves the handler by this name instead of instantiating one from the
@@ -127,7 +126,7 @@ public @interface Handler {
      * }</pre>
      *
      * <p>The qualifier must resolve to a handler instance at DAO initialization time: a
-     * {@code static final} field of that name on the DAO, its super-interfaces or their nested classes
+     * {@code static final} field of that name on the DAO, its super-interfaces or their directly nested classes
      * is looked up first, then {@code Jdbc.HandlerFactory}. If neither yields a handler, DAO
      * initialization fails with {@code IllegalArgumentException}.</p>
      *
@@ -140,7 +139,7 @@ public @interface Handler {
      * <p>Those {@link Jdbc.Handler}-typed fields are collected whether or not any qualifier references
      * them, and each must be non-null and {@code static final} (automatic for an interface field, but not for one
      * declared in a nested class) with a name unique across the DAO, its super-interfaces and their
-     * nested classes. Violating any of these rules fails DAO initialization with
+     * directly nested classes. Violating any of these rules fails DAO initialization with
      * {@code IllegalArgumentException}.</p>
      *
      * @return the handler qualifier name; empty (default) means resolve a handler by {@link #impl()} instead
@@ -153,7 +152,7 @@ public @interface Handler {
      * When the handler class exposes a concrete proxy type, initialization rejects an incompatible
      * DAO with {@link IllegalArgumentException}. If neither the implementation nor a selected
      * field exposes the proxy type, an incompatible callback can still fail at invocation time. Use a common
-     * supertype such as {@code DaoBase<?, ?>} for a handler shared by multiple DAO types.
+     * supertype such as {@code DaoBase<?, ?>} or {@code Object} for a handler shared by multiple DAO types.
      * It is resolved through {@code Jdbc.HandlerFactory} at DAO initialization time and shared by
      * declarations referencing the same class. If no instance is already registered, the class
      * must be concrete and have a usable no-argument constructor; invalid construction requirements
@@ -201,11 +200,10 @@ public @interface Handler {
      *
      * @return the handler class, defaults to {@link EmptyHandler} (no-op)
      */
-    @SuppressWarnings("rawtypes")
-    Class<? extends Jdbc.Handler<? extends DaoBase>> impl() default EmptyHandler.class; //NOSONAR
+    Class<? extends Jdbc.Handler<?>> impl() default EmptyHandler.class;
 
     /**
-     * Specifies filter patterns for methods when the annotation is applied at the class level.
+     * Specifies filter patterns for methods when the annotation is applied at the type level.
      * Only methods whose names match at least one of these patterns will be intercepted by this handler.
      *
      * <p>Each entry matches when the method name starts with that entry (case-insensitive) or when the
@@ -243,19 +241,19 @@ public @interface Handler {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * @Handler(impl = TransactionHandler.class, externalCallsOnly = true)
+     * @Handler(impl = TracingHandler.class, externalCallsOnly = true)
      * public interface UserDao extends CrudDao<User, Long, UserDao> {
      *     @Query("SELECT * FROM users WHERE id = :id")
      *     User findById(@Bind("id") Long id) throws SQLException;
      *
      *     default User findActiveById(Long id) throws SQLException {
-     *         User user = findById(id);   // TransactionHandler NOT applied here
+     *         User user = findById(id);   // TracingHandler NOT applied here
      *         return user != null && user.isActive() ? user : null;
      *     }
      * }
      *
      * // External call
-     * User user = userDao.findById(123L);   // TransactionHandler IS applied here
+     * User user = userDao.findById(123L);   // TracingHandler IS applied here
      * }</pre>
      *
      * @return {@code true} if handler only applies to external calls, {@code false} (default) otherwise

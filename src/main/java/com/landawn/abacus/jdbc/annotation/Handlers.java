@@ -21,10 +21,14 @@ import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
+import com.landawn.abacus.annotation.Beta;
+
 /**
  * Container annotation for multiple {@link Handler} declarations on the same DAO method or type.
  * Synthesized automatically by the Java compiler from the {@link java.lang.annotation.Repeatable}
  * declaration on {@link Handler}; direct use is rarely necessary.
+ *
+ * <p><strong>Note:</strong> This feature is marked as {@link Beta} and may change in future versions.</p>
  *
  * <p>The DAO proxy ({@code DaoImpl}) reads the {@code @Handlers} (whether explicit or
  * compiler-synthesized), resolves each {@link Handler#qualifier() qualifier} or
@@ -36,7 +40,7 @@ import java.lang.annotation.Target;
  * <pre>{@code
  * @Handler(impl = LoggingHandler.class)
  * @Handler(impl = SecurityHandler.class)
- * @Handler(impl = CacheHandler.class, filter = {"find.*", "get.*"})
+ * @Handler(impl = MetricsHandler.class, filter = {"find.*", "get.*"})
  * public interface UserDao extends CrudDao<User, Long, UserDao> {
  *     // All three handlers will be applied according to their configurations
  * }
@@ -67,8 +71,9 @@ import java.lang.annotation.Target;
  * @see Handler
  */
 @Documented
+@Beta
 @Retention(RetentionPolicy.RUNTIME)
-@Target(value = { ElementType.METHOD, ElementType.TYPE })
+@Target({ ElementType.METHOD, ElementType.TYPE })
 public @interface Handlers {
 
     /**
@@ -97,7 +102,7 @@ public @interface Handlers {
      * // Multiple handlers are automatically wrapped in Handlers
      * @Handler(impl = LoggingHandler.class)
      * @Handler(impl = SecurityHandler.class)
-     * @Handler(impl = CacheHandler.class)
+     * @Handler(impl = AuditHandler.class)
      * public interface UserDao extends CrudDao<User, Long, UserDao> {
      *     // The compiler wraps these in a Handlers annotation
      * }

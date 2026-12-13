@@ -47,13 +47,16 @@ import com.landawn.abacus.annotation.Beta;
  * {@code @Query} one, whose {@code @Transactional} propagation, if any, is {@code REQUIRED}, {@code SUPPORTS} or
  * {@code MANDATORY}) invalidates then only, as it is not visible to other threads before; a {@code RuntimeException} from a
  * custom cache's {@code update} is then logged instead of thrown from the write (an {@code Error} propagates from the
- * commit). Every other write invalidates right away as well: one in a Spring-managed
- * transaction, whose commit is observed through Spring's transaction synchronization, which reports the completion of the
- * innermost transaction only (while such a transaction runs, the results of a table it wrote are kept out of the caches,
- * see {@link CacheResult}), and one that may commit on its own (a {@code default} method of the
- * application, or one whose propagation leaves the transaction: {@code REQUIRES_NEW}, {@code NOT_SUPPORTED} or
- * {@code NEVER}). Even if an immediate invalidation fails, the proxy still registers the after-commit
- * invalidation because the caller can catch that failure and commit the write.</p>
+ * commit). A {@link Transactional @Transactional} method whose propagation leaves any enclosing transaction
+ * ({@code REQUIRES_NEW}, {@code NOT_SUPPORTED} or {@code NEVER}) runs independently of the enclosing transaction and
+ * invalidates immediately upon completion without registering a spurious post-commit invalidation on the enclosing
+ * transaction. Every other write inside a transaction invalidates right away and also registers the after-commit
+ * invalidation — specifically, a write in a Spring-managed transaction (whose commit is observed through Spring's
+ * transaction synchronization, which reports the completion of the innermost transaction only; while such a transaction
+ * runs, the results of a table it wrote are kept out of the caches, see {@link CacheResult}) and an application
+ * {@code default} method that may both write through the transaction and commit independently. For those writes, even
+ * if an immediate invalidation fails, the proxy still registers the after-commit invalidation because the caller can
+ * catch that failure and commit the write.</p>
  *
  * <p>Database work in Spring's {@code afterCommit} and {@code afterCompletion} callbacks must use an independent
  * transaction, such as Spring's {@code PROPAGATION_REQUIRES_NEW} or DAO {@code REQUIRES_NEW}. Statement execution does not
@@ -64,7 +67,9 @@ import com.landawn.abacus.annotation.Beta;
  * <p><b>Filter semantics (type-level only):</b> each {@link #filter()} entry matches when the
  * method name starts with that entry (case-insensitive), or when the entry matches the full method name
  * as a regular expression. The filter is ignored entirely for method-level usage. The default value
- * already covers the common write-method names emitted by the Abacus DAO base interfaces. When several
+ * already covers the common write-method names emitted by the Abacus DAO base interfaces. Type-level
+ * {@code @RefreshCache} skips custom read-only {@link Query @Query} methods even when their names match
+ * the filter (for example {@code executeLookup} or {@code updateCount}). When several
  * interfaces of the DAO (the DAO interface itself first, then its super-interfaces) declare a type-level
  * {@code @RefreshCache}, a method uses the first one whose filter matches its name, as for
  * {@link CacheResult @CacheResult} and {@link PerfLog @PerfLog}; if that one is disabled, the method does not
@@ -110,7 +115,7 @@ import com.landawn.abacus.annotation.Beta;
 @Documented
 @Beta
 @Retention(RetentionPolicy.RUNTIME)
-@Target(value = { ElementType.METHOD, ElementType.TYPE })
+@Target({ ElementType.METHOD, ElementType.TYPE })
 public @interface RefreshCache {
 
     /**
@@ -156,9 +161,9 @@ public @interface RefreshCache {
      *
      * @return array of filter patterns for method names that should trigger cache refresh;
      *         the default targets common write methods such as {@code update}, {@code delete},
-     *         {@code deleteById}, {@code insert}, {@code save}, {@code add}, {@code remove},
-     *         {@code upsert}, {@code execute} and their {@code batch*} variants
+     *         {@code insert}, {@code save}, {@code add}, {@code remove}, {@code upsert},
+     *         {@code execute} and their {@code batch*} variants
      */
-    String[] filter() default { "update", "delete", "deleteById", "insert", "save", "add", "remove", "upsert", "batchUpdate", "batchDelete", "batchDeleteByIds",
-            "batchInsert", "batchSave", "batchAdd", "batchRemove", "batchUpsert", "execute" };
+    String[] filter() default { "update", "delete", "insert", "save", "add", "remove", "upsert", "batchUpdate", "batchDelete", "batchInsert", "batchSave",
+            "batchAdd", "batchRemove", "batchUpsert", "execute" };
 }

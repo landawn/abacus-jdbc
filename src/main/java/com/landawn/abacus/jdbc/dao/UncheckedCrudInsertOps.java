@@ -39,7 +39,7 @@ import com.landawn.abacus.jdbc.annotation.NonDBOperation;
  * @see CrudInsertOps
  * @see UncheckedCrudDao
  */
-@SuppressWarnings({ "RedundantThrows", "resource" })
+@SuppressWarnings("RedundantThrows")
 @Beta
 sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD>> extends CrudInsertOps<T, ID, TD>, UncheckedInsertOps<T, TD>
         permits UncheckedCrudDao, UncheckedNonUpdateCrudDao {
@@ -79,9 +79,9 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         and the entity's ID is not set, but {@link #generateId()} has not been overridden
      * @throws IllegalStateException if the ownership of a Spring connection holder bound to the data source cannot be determined (the
      *         insert registers the put-back of the entity's ID with a transaction enclosing it)
-     * @throws UncheckedSQLException if a SQL error occurs while obtaining a connection directly, managing a transaction,
-     *         executing the insert, or reading the keys. Spring acquisition failures propagate as
-     *         {@code CannotGetJdbcConnectionException}.
+     * @throws UncheckedSQLException if a SQL error occurs while obtaining a connection directly, reading auto-commit
+     *         on the connection bound to the data source, preparing, binding, or executing the insert, or reading its
+     *         generated keys. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @see <a href="CrudDao.html#insert(java.lang.Object)">Example for CrudDao.insert</a>
      */
     @Override
@@ -102,9 +102,9 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         {@code propNamesToInsert} includes an ID property and the entity's ID is not set, but {@link #generateId()} has not been overridden
      * @throws IllegalStateException if the ownership of a Spring connection holder bound to the data source cannot be determined (the
      *         insert registers the put-back of the entity's ID with a transaction enclosing it)
-     * @throws UncheckedSQLException if a SQL error occurs while obtaining a connection directly, managing a transaction,
-     *         executing the insert, or reading the keys. Spring acquisition failures propagate as
-     *         {@code CannotGetJdbcConnectionException}.
+     * @throws UncheckedSQLException if a SQL error occurs while obtaining a connection directly, reading auto-commit
+     *         on the connection bound to the data source, preparing, binding, or executing the insert, or reading its
+     *         generated keys. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @see <a href="CrudDao.html#insert(java.lang.Object,java.util.Collection)">Example for CrudDao.insert</a>
      */
     @Override
@@ -113,7 +113,7 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
 
     /**
      * Inserts an entity using a custom named SQL insert statement.
-     * The SQL should use named parameters that match the entity's property names.
+     * The SQL should use named parameters (for example, {@code :propName}) that match the entity's property names.
      *
      * @param namedInsertSql the named parameter SQL insert statement
      * @param entity the entity whose properties will be bound to the named parameters
@@ -123,13 +123,13 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         or if {@code entity} has no property for a named parameter in {@code namedInsertSql}
      *         other than the reserved {@code now}, {@code sysTime} and {@code sysDate}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertWithSqlIfIdNotSet()} is
-     *         enabled and the entity's ID is not set, but {@link #generateId()} has not been overridden; or if this is a non-update DAO (such as a
-     *         {@link NonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement
+     *         enabled and the entity's ID is not set, but {@link #generateId()} has not been overridden; or if this is a non-update DAO (such as an
+     *         {@link UncheckedNonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement
      * @throws IllegalStateException if the ownership of a Spring connection holder bound to the data source cannot be determined (the
      *         insert registers the put-back of the entity's ID with a transaction enclosing it)
-     * @throws UncheckedSQLException if a SQL error occurs while obtaining a connection directly, managing a transaction,
-     *         executing the insert, or reading the keys. Spring acquisition failures propagate as
-     *         {@code CannotGetJdbcConnectionException}.
+     * @throws UncheckedSQLException if a SQL error occurs while obtaining a connection directly, reading auto-commit
+     *         on the connection bound to the data source, preparing, binding, or executing the insert, or reading its
+     *         generated keys. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @see <a href="CrudDao.html#insert(java.lang.String,java.lang.Object)">Example for CrudDao.insert</a>
      */
     @Override
@@ -188,7 +188,7 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
      * @return the entities' IDs in input order after writing back generated keys, or an empty list if
      *         {@code entities} is {@code null} or empty. For a composite ID, the full ID is returned even
      *         when the driver supplies only the generated component.
-     * @throws IllegalArgumentException if {@code batchSize} is not positive,
+     * @throws IllegalArgumentException if {@code batchSize} is not positive (checked even when {@code entities} is {@code null} or empty),
      *         or if an element of {@code entities} is {@code null}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled
      *         and an entity's ID is not set, but {@link #generateId()} has not been overridden
@@ -256,8 +256,8 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         in input order. For a composite ID, the entities' full IDs are returned after the generated keys are written back
      *         (a driver may return only the database-generated column)
      * @throws IllegalArgumentException if {@code propNamesToInsert} is null or empty, names a property twice,
-     *         or contains a null, blank or unknown property of the DAO's declared entity class
-     *         (checked even when {@code entities} is null or empty), if {@code batchSize} is not positive,
+     *         or contains a null, blank or unknown property of the DAO's declared entity class,
+     *         or if {@code batchSize} is not positive (all checked even when {@code entities} is {@code null} or empty),
      *         or if an element of {@code entities} is {@code null}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled,
      *         {@code propNamesToInsert} includes an ID property and an entity's ID is not set, but {@link #generateId()} has not been overridden
@@ -277,9 +277,9 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
     /**
      * Performs batch insert using a custom named SQL statement with the default batch size
      * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}).
-     * This is useful for complex insert scenarios that require custom SQL.
-     * Inserts nothing if {@code entities} is {@code null} or empty; only {@code namedInsertSql} and, on a non-update DAO,
-     * the statement kind are still validated then (the parameters of {@code namedInsertSql} are not parsed).
+     * The SQL should use named parameters (for example, {@code :propName}) matching entity properties.
+     * Inserts nothing if {@code entities} is {@code null} or empty; {@code namedInsertSql} (including its
+     * named-parameter syntax) and, on a non-update DAO, the statement kind are still validated then.
      *
      * @param namedInsertSql the named parameter SQL insert statement
      * @param entities the collection of entities whose properties will be bound to the named parameters
@@ -289,14 +289,14 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         from the number of entities, a warning is logged, no key is written back and the entities' current IDs are returned,
      *         in input order. For a composite ID, the entities' full IDs are returned after the generated keys are written back
      *         (a driver may return only the database-generated column)
-     * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null}, empty or blank,
-     *         or, for a non-empty {@code entities}, if {@code namedInsertSql} contains positional (unnamed) parameters,
-     *         or if an element of {@code entities} has no property for a named parameter in
+     * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null}, empty, blank,
+     *         or contains positional (unnamed) parameters (checked even when {@code entities} is {@code null} or empty),
+     *         or, for a non-empty {@code entities}, if an element of {@code entities} has no property for a named parameter in
      *         {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
      *         or if an element of {@code entities} is {@code null}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertWithSqlIfIdNotSet()} is
-     *         enabled and an entity's ID is not set, but {@link #generateId()} has not been overridden; or if this is a non-update DAO (such as a
-     *         {@link NonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities}
+     *         enabled and an entity's ID is not set, but {@link #generateId()} has not been overridden; or if this is a non-update DAO (such as an
+     *         {@link UncheckedNonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities}
      *         is {@code null} or empty)
      * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
      *         Spring transaction. A batch with multiple rows
@@ -316,8 +316,9 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
 
     /**
      * Performs batch insert using a custom named SQL statement with specified batch size.
-     * Inserts nothing if {@code entities} is {@code null} or empty; only {@code namedInsertSql}, {@code batchSize} and, on a
-     * non-update DAO, the statement kind are still validated then (the parameters of {@code namedInsertSql} are not parsed).
+     * The SQL should use named parameters (for example, {@code :propName}) matching entity properties.
+     * Inserts nothing if {@code entities} is {@code null} or empty; {@code namedInsertSql} (including its
+     * named-parameter syntax), {@code batchSize} and, on a non-update DAO, the statement kind are still validated then.
      *
      * @param namedInsertSql the named parameter SQL insert statement
      * @param entities the collection of entities whose properties will be bound to the named parameters
@@ -329,14 +330,15 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         from the number of entities, a warning is logged, no key is written back and the entities' current IDs are returned,
      *         in input order. For a composite ID, the entities' full IDs are returned after the generated keys are written back
      *         (a driver may return only the database-generated column)
-     * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null}, empty or blank, or if {@code batchSize} is not positive,
-     *         or, for a non-empty {@code entities}, if {@code namedInsertSql} contains positional (unnamed) parameters,
-     *         or if an element of {@code entities} has no property for a named parameter in
+     * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null}, empty, blank,
+     *         or contains positional (unnamed) parameters, or if {@code batchSize} is not positive
+     *         (all checked even when {@code entities} is {@code null} or empty),
+     *         or, for a non-empty {@code entities}, if an element of {@code entities} has no property for a named parameter in
      *         {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
      *         or if an element of {@code entities} is {@code null}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertWithSqlIfIdNotSet()} is
-     *         enabled and an entity's ID is not set, but {@link #generateId()} has not been overridden; or if this is a non-update DAO (such as a
-     *         {@link NonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities}
+     *         enabled and an entity's ID is not set, but {@link #generateId()} has not been overridden; or if this is a non-update DAO (such as an
+     *         {@link UncheckedNonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities}
      *         is {@code null} or empty)
      * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
      *         Spring transaction. A batch with multiple rows

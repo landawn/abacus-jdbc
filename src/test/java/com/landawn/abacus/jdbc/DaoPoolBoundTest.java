@@ -40,7 +40,6 @@ import com.landawn.abacus.query.Dsl;
 import com.landawn.abacus.query.SqlDialect;
 import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.Throwables;
-import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple3;
 
 /**
@@ -356,40 +355,38 @@ class DaoPoolBoundTest extends TestBase {
     }
 
     @Test
-    void evictedJoinDaoReleasesItsRetainedJoinMetadata() throws Exception {
+    void evictedJoinDaoKeepsWorkingAndSharesClassValueJoinMetadata() throws Exception {
         withIsolatedDaoPool(2, () -> {
             final PooledJoinUserDao dao1 = JdbcUtil.createDao(PooledJoinUserDao.class, h2DataSource());
             final PooledJoinUserDao dao2 = JdbcUtil.createDao(PooledJoinUserDao.class, h2DataSource());
-            final Object key = Tuple.of(PooledJoinUserDao.class, dao1.targetEntityClass(), dao1.targetTableName());
+            final Map<String, JoinInfo> initialJoinInfo = JoinInfo.getEntityJoinInfo(dao1.targetDaoInterface(), dao1.targetEntityClass(),
+                    dao1.targetTableName());
 
-            assertTrue(daoJoinMetadataPool().containsKey(key));
+            assertFalse(initialJoinInfo.isEmpty());
 
-            JdbcUtil.createDao(PooledEntityDao.class, mockDataSource()); // evicts dao1; dao2 still retains the metadata
+            JdbcUtil.createDao(PooledEntityDao.class, mockDataSource()); // evicts dao1
             assertFalse(pooledDaos().contains(dao1));
-            assertTrue(daoJoinMetadataPool().containsKey(key));
 
             JdbcUtil.createDao(PooledEntityDao.class, mockDataSource()); // evicts dao2
             assertFalse(pooledDaos().contains(dao2));
-            assertFalse(daoJoinMetadataPool().containsKey(key), "the last evicted proxy must release the retained join metadata");
 
-            // Both evicted proxies keep their own join metadata.
-            assertFalse(JoinInfo.getEntityJoinInfo(dao1.targetDaoInterface(), dao1.targetEntityClass(), dao1.targetTableName()).isEmpty());
+            // Join metadata is attached to the entity class via ClassValue (no per-DAO static pool) and both evicted proxies keep working.
+            assertSame(initialJoinInfo, JoinInfo.getEntityJoinInfo(dao1.targetDaoInterface(), dao1.targetEntityClass(), dao1.targetTableName()));
             assertEquals(dao2.targetTableName(), dao1.targetTableName());
         });
     }
 
     @Test
-    void failingCapacityWarningCannotStrandAProxyOrSkipJoinMetadataRelease() throws Exception {
+    void failingCapacityWarningCannotStrandAProxy() throws Exception {
         withIsolatedDaoPool(1, () -> {
             final PooledJoinUserDao first = JdbcUtil.createDao(PooledJoinUserDao.class, h2DataSource());
-            final Object key = Tuple.of(PooledJoinUserDao.class, first.targetEntityClass(), first.targetTableName());
             final DataSource second = mockDataSource();
             final AtomicInteger failures = new AtomicInteger();
 
             withLoggerFailingOn("DAO proxy pool reached", failures, () -> createDao(PooledEntityDao.class, second));
 
             assertEquals(1, failures.get());
-            assertFalse(daoJoinMetadataPool().containsKey(key));
+            assertFalse(pooledDaos().contains(first));
             assertSame(second, ((PooledEntityDao) pooledDaos().getFirst()).dataSource());
             final PooledEntityDao third = createDao(PooledEntityDao.class, mockDataSource());
             assertEquals(List.of(third), pooledDaos());
@@ -453,10 +450,6 @@ class DaoPoolBoundTest extends TestBase {
 
     private static Map<?, ?> joinEntityDaoPool() throws Exception {
         return (Map<?, ?>) staticField(DaoImpl.class, "joinEntityDaoPool");
-    }
-
-    private static Map<?, ?> daoJoinMetadataPool() throws Exception {
-        return (Map<?, ?>) staticField(JoinInfo.class, "daoJoinMetadataPool");
     }
 
     private static Object staticField(final Class<?> cls, final String name) throws Exception {

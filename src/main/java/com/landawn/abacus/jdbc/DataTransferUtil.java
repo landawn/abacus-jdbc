@@ -72,7 +72,9 @@ import com.landawn.abacus.util.Throwables;
  *
  * <p>This class provides static methods for moving data between different sources and targets,
  * including Dataset objects, CSV files, Readers/Writers, Iterators, and database tables.
- * Many import methods offer configurable batch sizes and batch intervals.</p>
+ * Many import and copy methods offer configurable batch sizes and batch intervals; any positive
+ * inter-batch pause is uninterruptible (an interruption during the pause does not abort the transfer,
+ * and the thread's interrupt status is restored once the pause completes).</p>
  *
  * <p>Exports and copies that open their own source statement request forward fetching. Automatic fetch sizes
  * respect a positive statement row limit and retain larger sizes. Drivers can decline these optional hints,
@@ -291,6 +293,8 @@ public final class DataTransferUtil {
     // the full-row contract of any user-supplied filter, including an always-true filter.
     private static final Predicate<Object[]> ACCEPT_ALL_DATASET_ROWS = row -> true;
 
+    private static final Predicate<String[]> ACCEPT_ALL_CSV_ROWS = row -> true;
+
     /**
      * Whether Spring JDBC ({@code org.springframework.jdbc}) is present on the classpath, so that a connection may be a Spring
      * {@code ConnectionProxy}: decided once, during class initialization, by loading that interface through this class's class
@@ -368,8 +372,11 @@ public final class DataTransferUtil {
 
             try {
                 target = proxy.getTargetConnection();
-            } catch (final RuntimeException e) {
-                // e.g. a closed transaction-aware handle: the statement prepared on it reports the failure as an SQLException.
+            } catch (final Exception e) {
+                // WHY Exception (not only RuntimeException): a proxy/InvocationHandler or Kotlin/sneaky-throwing wrapper
+                // can throw an undeclared checked exception (e.g. SQLException or InterruptedException); fall back to the
+                // proxy handle (the statement prepared on it reports the failure) and preserve interrupt status, while
+                // still letting Error (such as LinkageError) propagate.
                 JdbcFailures.restoreInterruptIfInterrupted(e);
                 JdbcUtil.logSafely(() -> logger.debug("Cannot unwrap a Spring connection proxy: {}", e.toString()));
                 break;
@@ -468,9 +475,6 @@ public final class DataTransferUtil {
      * @see #importData(Dataset, Collection, Connection, String)
      */
     public static int importData(final Dataset dataset, final Connection conn, final String insertSql) throws IllegalArgumentException, SQLException {
-        N.checkArgNotNull(dataset, cs.dataset);
-        N.checkArgNotNull(conn, cs.conn);
-
         return importData(dataset, N.emptyList(), conn, insertSql);
     }
 
@@ -531,7 +535,7 @@ public final class DataTransferUtil {
      * @param conn the Connection to the database
      * @param insertSql the SQL insert statement with placeholders; placeholder order must match {@code columnNames}
      * @param batchSize the number of rows to be inserted in each batch (must be greater than 0)
-     * @param batchIntervalInMillis the interval in milliseconds between each batch execution (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible interval in milliseconds between each batch execution (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @return the number of source rows submitted; not the sum of JDBC update counts
      * @throws IllegalArgumentException if {@code dataset} or {@code columnNames} is {@code null}, or {@code batchSize <= 0} or
      *         {@code batchIntervalInMillis < 0}, or a selected name is not a dataset column, or {@code conn} is {@code null},
@@ -573,7 +577,7 @@ public final class DataTransferUtil {
      * @param conn the Connection to the database
      * @param insertSql the SQL insert statement with placeholders; placeholder order must match {@code columnNames}
      * @param batchSize the number of rows to be inserted in each batch (must be greater than 0)
-     * @param batchIntervalInMillis the interval in milliseconds between each batch execution (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible interval in milliseconds between each batch execution (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @return the number of source rows submitted after filtering; not the sum of JDBC update counts
      * @throws IllegalArgumentException if any of {@code dataset}, {@code columnNames}, or {@code filter} is {@code null}, or {@code batchSize <= 0}
      *         or {@code batchIntervalInMillis < 0}, or a selected name is not a dataset column, or {@code conn} is {@code null},
@@ -586,15 +590,19 @@ public final class DataTransferUtil {
             final String insertSql, final int batchSize, final long batchIntervalInMillis) throws IllegalArgumentException, SQLException {
         N.checkArgNotNull(dataset, cs.dataset);
         N.checkArgNotNull(columnNames, cs.columnNames);
-        final int[] selectedColumnIndices = resolveImportColumnIndices(dataset, columnNames);
+        // WHY defer empty columnNames: an empty selection cannot name an unknown column, so deferring avoids touching
+        // dataset.columnNames() before validating filter/conn/insertSql/batchSize (including calls from importData(dataset, conn, sql)).
+        final int[] selectedColumnIndices = columnNames.isEmpty() ? null : resolveImportColumnIndices(dataset, columnNames);
         N.checkArgNotNull(filter, cs.filter);
         N.checkArgNotNull(conn, cs.conn);
         N.checkArgNotBlank(insertSql, cs.insertSql);
         N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0, "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative",
                 batchSize, batchIntervalInMillis);
 
+        final int[] resolvedColumnIndices = selectedColumnIndices != null ? selectedColumnIndices : resolveImportColumnIndices(dataset, columnNames);
+
         return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql),
-                stmt -> importSelectedColumns(dataset, selectedColumnIndices, filter, stmt, batchSize, batchIntervalInMillis));
+                stmt -> importSelectedColumns(dataset, resolvedColumnIndices, filter, stmt, batchSize, batchIntervalInMillis));
     }
 
     /**
@@ -659,7 +667,7 @@ public final class DataTransferUtil {
      * @param conn the Connection to the database
      * @param insertSql the SQL insert statement with placeholders; column order must match the Dataset
      * @param batchSize the number of rows to be inserted in each batch (must be greater than 0)
-     * @param batchIntervalInMillis the interval in milliseconds between each batch execution (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible interval in milliseconds between each batch execution (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param columnTypeMap a map of column names to JDBC type handlers; values must already be compatible with their handlers. A column
      *        that is not in the map (or every column, if the map is {@code null} or empty) is bound by its value's runtime type
      * @return the number of source rows submitted; not the sum of JDBC update counts
@@ -705,7 +713,7 @@ public final class DataTransferUtil {
      * @param conn the Connection to the database
      * @param insertSql the SQL insert statement with placeholders; column order must match the Dataset
      * @param batchSize the number of rows to be inserted in each batch (must be greater than 0)
-     * @param batchIntervalInMillis the interval in milliseconds between each batch execution (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible interval in milliseconds between each batch execution (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param columnTypeMap a map of column names to JDBC type handlers; values must already be compatible with their handlers. A column
      *        that is not in the map (or every column, if the map is {@code null} or empty) is bound by its value's runtime type
      * @return the number of source rows submitted after filtering; not the sum of JDBC update counts
@@ -784,7 +792,7 @@ public final class DataTransferUtil {
      * @param conn the Connection to the database
      * @param insertSql the SQL insert statement with placeholders
      * @param batchSize the number of rows to be inserted in each batch (must be greater than 0)
-     * @param batchIntervalInMillis the interval in milliseconds between each batch execution (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible interval in milliseconds between each batch execution (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param parameterSetter a BiConsumer to set the parameters of the {@link PreparedQuery} for each row; must not be {@code null}
      * @return the number of source rows submitted; not the sum of JDBC update counts
      * @throws IllegalArgumentException if {@code dataset} or {@code parameterSetter} is {@code null}, or {@code batchSize <= 0} or
@@ -823,7 +831,7 @@ public final class DataTransferUtil {
      * @param conn the Connection to the database
      * @param insertSql the SQL insert statement with placeholders
      * @param batchSize the number of rows to be inserted in each batch (must be greater than 0)
-     * @param batchIntervalInMillis the interval in milliseconds between each batch execution (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible interval in milliseconds between each batch execution (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param parameterSetter a BiConsumer to set the parameters of the {@link PreparedQuery} for each row; must not be {@code null}
      * @return the number of source rows submitted after filtering; not the sum of JDBC update counts
      * @throws IllegalArgumentException if any of {@code dataset}, {@code filter}, or {@code parameterSetter} is {@code null}, or
@@ -867,9 +875,6 @@ public final class DataTransferUtil {
      * @throws SQLException if binding a row or adding or executing a batch fails
      */
     public static int importData(final Dataset dataset, final PreparedStatement stmt) throws IllegalArgumentException, SQLException {
-        N.checkArgNotNull(dataset, cs.dataset);
-        N.checkArgNotNull(stmt, cs.stmt);
-
         return importData(dataset, N.emptyList(), stmt);
     }
 
@@ -930,7 +935,7 @@ public final class DataTransferUtil {
      *        order, as {@code importFrom(dataset).columns(emptyList)} does
      * @param stmt the PreparedStatement to be used for the import (will not be closed by this method)
      * @param batchSize the number of rows to be inserted in each batch (must be greater than 0)
-     * @param batchIntervalInMillis the interval in milliseconds between each batch execution (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible interval in milliseconds between each batch execution (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @return the number of source rows submitted; not the sum of JDBC update counts
      * @throws IllegalArgumentException if any of {@code dataset}, {@code columnNames}, or {@code stmt} is {@code null}, or {@code batchSize <= 0} or
      *         {@code batchIntervalInMillis < 0}, or a selected name is not a dataset column
@@ -972,7 +977,7 @@ public final class DataTransferUtil {
      *        receives every column of the row in dataset column order, not only the selected {@code columnNames}
      * @param stmt the PreparedStatement to be used for the import (will not be closed by this method)
      * @param batchSize the number of rows to be inserted in each batch (must be greater than 0)
-     * @param batchIntervalInMillis the interval in milliseconds between each batch execution (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible interval in milliseconds between each batch execution (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @return the number of source rows submitted after filtering; not the sum of JDBC update counts
      * @throws IllegalArgumentException if any of {@code dataset}, {@code columnNames}, {@code filter}, or {@code stmt} is {@code null}, or
      *         {@code batchSize <= 0} or {@code batchIntervalInMillis < 0}, or a selected name is not a dataset column
@@ -984,13 +989,17 @@ public final class DataTransferUtil {
             final PreparedStatement stmt, final int batchSize, final long batchIntervalInMillis) throws IllegalArgumentException, SQLException {
         N.checkArgNotNull(dataset, cs.dataset);
         N.checkArgNotNull(columnNames, cs.columnNames);
-        final int[] selectedColumnIndices = resolveImportColumnIndices(dataset, columnNames);
+        // WHY defer empty columnNames: an empty selection cannot name an unknown column, so deferring avoids touching
+        // dataset.columnNames() before validating filter/stmt/batchSize (including calls from importData(dataset, stmt)).
+        final int[] selectedColumnIndices = columnNames.isEmpty() ? null : resolveImportColumnIndices(dataset, columnNames);
         N.checkArgNotNull(filter, cs.filter);
         N.checkArgNotNull(stmt, cs.stmt);
         N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0, "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative",
                 batchSize, batchIntervalInMillis);
 
-        return importSelectedColumns(dataset, selectedColumnIndices, filter, stmt, batchSize, batchIntervalInMillis);
+        final int[] resolvedColumnIndices = selectedColumnIndices != null ? selectedColumnIndices : resolveImportColumnIndices(dataset, columnNames);
+
+        return importSelectedColumns(dataset, resolvedColumnIndices, filter, stmt, batchSize, batchIntervalInMillis);
     }
 
     /**
@@ -1035,8 +1044,24 @@ public final class DataTransferUtil {
         if (N.notEmpty(columnTypeMap)) {
             final List<String> columnNameList = dataset.columnNames();
 
+            if (columnTypeMap.size() == 1) {
+                final Map.Entry<String, ? extends Type> entry = columnTypeMap.entrySet().iterator().next();
+                final String key = entry.getKey();
+
+                // WHY: Guard null before contains() because Dataset.columnNames() may be a null-hostile list (e.g. List.of).
+                if (key == null || !columnNameList.contains(key)) {
+                    throw new IllegalArgumentException("[" + key + "] are not columns of the dataset: " + N.toString(columnNameList));
+                }
+
+                if (entry.getValue() == null) {
+                    throw new IllegalArgumentException("No Type is specified for dataset column '" + key + "'");
+                }
+
+                return;
+            }
+
             // Avoid a full scan of a wide dataset for each mapped column.
-            final Collection<String> knownColumns = columnTypeMap.size() > 1 ? N.newHashSet(columnNameList) : columnNameList;
+            final Collection<String> knownColumns = N.newHashSet(columnNameList);
 
             if (!knownColumns.containsAll(columnTypeMap.keySet())) {
                 final List<String> keys = new ArrayList<>(columnTypeMap.keySet());
@@ -1079,7 +1104,8 @@ public final class DataTransferUtil {
 
         if (selectedColumnIndices.length == 1) {
             final String columnName = columnNames.iterator().next();
-            final int columnIndex = allColumnNames.indexOf(columnName);
+            // WHY: Guard null before indexOf() because Dataset.columnNames() may be a null-hostile list (e.g. List.of).
+            final int columnIndex = columnName == null ? -1 : allColumnNames.indexOf(columnName);
             if (columnIndex < 0) {
                 throw new IllegalArgumentException("Column '" + columnName + "' is not found in dataset columns: " + allColumnNames);
             }
@@ -1156,7 +1182,7 @@ public final class DataTransferUtil {
      * @param dataset the Dataset containing the data to be imported
      * @param stmt the PreparedStatement to be used for the import (will not be closed by this method)
      * @param batchSize the number of rows to be inserted in each batch (must be greater than 0)
-     * @param batchIntervalInMillis the interval in milliseconds between each batch execution (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible interval in milliseconds between each batch execution (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param columnTypeMap a map of column names to JDBC type handlers; values must already be compatible with their handlers. A column
      *        that is not in the map (or every column, if the map is {@code null} or empty) is bound by its value's runtime type
      * @return the number of source rows submitted; not the sum of JDBC update counts
@@ -1201,7 +1227,7 @@ public final class DataTransferUtil {
      * @param filter a predicate to filter the rows; only rows returning {@code true} will be imported; must not be {@code null}
      * @param stmt the PreparedStatement to be used for the import (will not be closed by this method)
      * @param batchSize the number of rows to be inserted in each batch (must be greater than 0)
-     * @param batchIntervalInMillis the interval in milliseconds between each batch execution (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible interval in milliseconds between each batch execution (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param columnTypeMap a map of column names to JDBC type handlers; values must already be compatible with their handlers. A column
      *        that is not in the map (or every column, if the map is {@code null} or empty) is bound by its value's runtime type
      * @return the number of source rows submitted after filtering; not the sum of JDBC update counts
@@ -1226,31 +1252,30 @@ public final class DataTransferUtil {
         return importDataWithValidatedColumnTypes(dataset, filter, stmt, batchSize, batchIntervalInMillis, columnTypeMap);
     }
 
-    @SuppressWarnings({ "rawtypes", "null" })
+    @SuppressWarnings("rawtypes")
     private static int importDataWithValidatedColumnTypes(final Dataset dataset, final Predicate<? super Object[]> filter, final PreparedStatement stmt,
             final int batchSize, final long batchIntervalInMillis, final Map<String, ? extends Type> columnTypeMap) throws SQLException {
-        final boolean hasColumnTypeMap = N.notEmpty(columnTypeMap);
-        final Throwables.BiConsumer<PreparedQuery, Object[], SQLException> parameterSetter = new Throwables.BiConsumer<>() {
-            private int columnCount = 0;
-            private Type<?>[] columnTypes;
+        final Throwables.BiConsumer<PreparedQuery, Object[], SQLException> parameterSetter;
 
-            @Override
-            public void accept(final PreparedQuery t, final Object[] u) throws SQLException {
-                if (columnTypes == null) {
-                    final List<String> columnNameList = dataset.columnNames();
-                    columnCount = columnNameList.size();
-
-                    columnTypes = new Type<?>[columnCount];
-
-                    for (int i = 0; i < columnCount; i++) {
-                        final String columnName = columnNameList.get(i);
-
-                        if (hasColumnTypeMap && columnTypeMap.containsKey(columnName)) {
-                            columnTypes[i] = N.requireNonNull(columnTypeMap.get(columnName));
-                        }
-                    }
+        if (N.isEmpty(columnTypeMap)) {
+            parameterSetter = (t, u) -> {
+                for (int i = 0; i < u.length; i++) {
+                    // Bind through the passed query (not the captured outer stmt) so the setter stays
+                    // correct if it is ever reused against a different statement.
+                    t.setObject(i + 1, u[i]);
                 }
+            };
+        } else {
+            final List<String> columnNameList = dataset.columnNames();
+            final int columnCount = columnNameList.size();
+            final Type<?>[] columnTypes = new Type<?>[columnCount];
 
+            for (int i = 0; i < columnCount; i++) {
+                // checkImportColumnTypes already rejected null mapped values, so a null result here simply means unmapped.
+                columnTypes[i] = columnTypeMap.get(columnNameList.get(i));
+            }
+
+            parameterSetter = (t, u) -> {
                 for (int i = 0; i < columnCount; i++) {
                     // Bind through the passed query (not the captured outer stmt) so the setter stays
                     // correct if it is ever reused against a different statement.
@@ -1267,10 +1292,11 @@ public final class DataTransferUtil {
                         t.setObject(i + 1, u[i], type);
                     }
                 }
-            }
-        };
+            };
+        }
 
-        return importData(dataset, filter, stmt, batchSize, batchIntervalInMillis, parameterSetter);
+        // WHY importDatasetRows directly: callers already validated dataset, filter, stmt, batchSize, and batchIntervalInMillis.
+        return importDatasetRows(dataset, filter, stmt, batchSize, batchIntervalInMillis, parameterSetter, null);
     }
 
     /**
@@ -1322,7 +1348,7 @@ public final class DataTransferUtil {
      * @param dataset the Dataset containing the data to be imported
      * @param stmt the PreparedStatement to be used for the import (will not be closed by this method)
      * @param batchSize the number of rows to be inserted in each batch (must be greater than 0)
-     * @param batchIntervalInMillis the interval in milliseconds between each batch execution (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible interval in milliseconds between each batch execution (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param parameterSetter a BiConsumer to set the parameters of the {@link PreparedQuery} for each row; must not be {@code null}
      * @return the number of source rows submitted; not the sum of JDBC update counts
      * @throws IllegalArgumentException if any of {@code dataset}, {@code stmt}, or {@code parameterSetter} is {@code null}, or {@code batchSize <= 0}
@@ -1360,7 +1386,7 @@ public final class DataTransferUtil {
      * @param filter a predicate to filter the rows; only rows returning {@code true} will be imported; must not be {@code null}
      * @param stmt the PreparedStatement to be used for the import (will not be closed by this method)
      * @param batchSize the number of rows to be inserted in each batch (must be greater than 0)
-     * @param batchIntervalInMillis the interval in milliseconds between each batch execution (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible interval in milliseconds between each batch execution (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param parameterSetter a BiConsumer to set the parameters of the {@link PreparedQuery} for each row; must not be {@code null}
      * @return the number of source rows submitted after filtering; not the sum of JDBC update counts
      * @throws IllegalArgumentException if any of {@code dataset}, {@code filter}, {@code stmt}, or {@code parameterSetter} is {@code null}, or
@@ -1534,7 +1560,7 @@ public final class DataTransferUtil {
      * @param conn the Connection to the database (will not be closed by this method)
      * @param insertSql the SQL insert statement with parameter placeholders ({@code ?})
      * @param batchSize the number of rows to accumulate before executing a batch insert (must be greater than 0)
-     * @param batchIntervalInMillis the pause duration in milliseconds between batch executions (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible pause duration in milliseconds between batch executions (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param parameterSetter a BiConsumer to map iterator elements to {@link PreparedQuery} parameters; must not be {@code null}
      * @return the number of source rows submitted; not the sum of JDBC update counts
      * @throws IllegalArgumentException if {@code iter} or {@code parameterSetter} is {@code null}, or {@code batchSize <= 0} or
@@ -1619,7 +1645,7 @@ public final class DataTransferUtil {
      * @param iter the Iterator containing the data to be imported
      * @param stmt the PreparedStatement to be used for the import (will not be closed)
      * @param batchSize the number of rows to accumulate before executing a batch insert (must be greater than 0)
-     * @param batchIntervalInMillis the pause duration in milliseconds between batch executions (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible pause duration in milliseconds between batch executions (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param parameterSetter a BiConsumer to map iterator elements to {@link PreparedQuery} parameters; must not be {@code null}
      * @return the number of source rows submitted; not the sum of JDBC update counts
      * @throws IllegalArgumentException if any of {@code iter}, {@code stmt}, or {@code parameterSetter} is {@code null}, or {@code batchSize <= 0} or
@@ -1632,7 +1658,7 @@ public final class DataTransferUtil {
     @Deprecated
     public static <T> long importData(final Iterator<? extends T> iter, final PreparedStatement stmt, final int batchSize, final long batchIntervalInMillis,
             final Throwables.BiConsumer<? super PreparedQuery, ? super T, SQLException> parameterSetter) throws IllegalArgumentException, SQLException {
-        return importData(iter, row -> true, stmt, batchSize, batchIntervalInMillis, parameterSetter);
+        return importData(iter, null, stmt, batchSize, batchIntervalInMillis, parameterSetter);
     }
 
     /**
@@ -1778,7 +1804,7 @@ public final class DataTransferUtil {
      * @param conn the Connection to the database (will not be closed by this method)
      * @param insertSql the SQL insert statement with parameter placeholders ({@code ?})
      * @param batchSize the number of rows to accumulate before executing a batch insert (must be greater than 0)
-     * @param batchIntervalInMillis the pause duration in milliseconds between batch executions (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible pause duration in milliseconds between batch executions (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param parameterSetter a BiConsumer to set {@link PreparedQuery} parameters from each CSV row's values; must not be {@code null}
      * @return the number of source rows submitted; not the sum of JDBC update counts
      * @throws IllegalArgumentException if {@code file} or {@code parameterSetter} is {@code null}, or {@code batchSize <= 0} or
@@ -1891,7 +1917,7 @@ public final class DataTransferUtil {
      * @param file the CSV file containing the data to be imported
      * @param stmt the PreparedStatement to be used for the import (will not be closed)
      * @param batchSize the number of rows to accumulate before executing a batch insert (must be greater than 0)
-     * @param batchIntervalInMillis the pause duration in milliseconds between batch executions (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible pause duration in milliseconds between batch executions (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param parameterSetter a BiConsumer to set {@link PreparedQuery} parameters from CSV row values; must not be {@code null}
      * @return the number of source rows submitted; not the sum of JDBC update counts
      * @throws IllegalArgumentException if any of {@code file}, {@code stmt}, or {@code parameterSetter} is {@code null}, or {@code batchSize <= 0} or
@@ -1941,7 +1967,7 @@ public final class DataTransferUtil {
      * @param filter a predicate to filter rows; only rows returning {@code true} will be imported; must not be {@code null}
      * @param stmt the PreparedStatement to be used for the import (will not be closed)
      * @param batchSize the number of rows to accumulate before executing a batch insert (must be greater than 0)
-     * @param batchIntervalInMillis the pause duration in milliseconds between batch executions (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible pause duration in milliseconds between batch executions (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param parameterSetter a BiConsumer to set {@link PreparedQuery} parameters from CSV row values; must not be {@code null}
      * @return the number of source rows submitted after filtering; not the sum of JDBC update counts
      * @throws IllegalArgumentException if any of {@code file}, {@code filter}, {@code stmt}, or {@code parameterSetter} is {@code null}, or
@@ -2101,7 +2127,7 @@ public final class DataTransferUtil {
      * @param reader the Reader to read the CSV data from
      * @param stmt the PreparedStatement to be used for the import (will not be closed)
      * @param batchSize the number of rows to accumulate before executing a batch insert (must be greater than 0)
-     * @param batchIntervalInMillis the pause duration in milliseconds between batch executions (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible pause duration in milliseconds between batch executions (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param parameterSetter a BiConsumer to set {@link PreparedQuery} parameters from CSV row values; must not be {@code null}
      * @return the number of source rows submitted; not the sum of JDBC update counts
      * @throws IllegalArgumentException if any of {@code reader}, {@code stmt}, or {@code parameterSetter} is {@code null}, or {@code batchSize <= 0}
@@ -2171,7 +2197,7 @@ public final class DataTransferUtil {
      * @param filter a predicate to filter rows; only rows returning {@code true} will be imported; must not be {@code null}
      * @param stmt the PreparedStatement to be used for the import (will not be closed)
      * @param batchSize the number of rows to accumulate before executing a batch insert (must be greater than 0)
-     * @param batchIntervalInMillis the pause duration in milliseconds between batch executions (must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible pause duration in milliseconds between batch executions (must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param parameterSetter a BiConsumer to set {@link PreparedQuery} parameters from CSV row values; must not be {@code null}
      * @return the number of source rows submitted after filtering; not the sum of JDBC update counts
      * @throws IllegalArgumentException if any of {@code reader}, {@code filter}, {@code stmt}, or {@code parameterSetter} is {@code null}, or
@@ -2438,9 +2464,9 @@ public final class DataTransferUtil {
      *        literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
-     * @throws IllegalArgumentException if {@code sourceDataSource} is {@code null}, or if {@code selectSql} is {@code null} or empty, or is blank,
-     *         contains bind parameters, or cannot be parsed (for example it mixes parameter styles), or if {@code output} is {@code null}, or if
-     *         database metadata reports a null or blank product name
+     * @throws IllegalArgumentException if {@code sourceDataSource} is {@code null}, or if {@code selectSql} is {@code null} or blank,
+     *         contains bind parameters, or cannot be parsed (for example it mixes parameter styles), or if {@code output} is {@code null} or a
+     *         directory, or if database metadata reports a null or blank product name
      * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata fails; connection acquisition follows
      *         {@link JdbcUtil#getConnection(javax.sql.DataSource)}.
      * @throws SQLException if preparing or executing the SELECT, reading result-set metadata or rows, configuring fetch settings, or closing owned
@@ -2452,9 +2478,10 @@ public final class DataTransferUtil {
     public static long exportCsv(final javax.sql.DataSource sourceDataSource, final String selectSql, final File output)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UncheckedIOException {
         N.checkArgNotNull(sourceDataSource, cs.sourceDataSource);
-        N.checkArgNotEmpty(selectSql, cs.selectSql);
+        N.checkArgNotBlank(selectSql, cs.selectSql);
         N.checkArgNotNull(output, cs.output);
-        // Reject blank, parameterized, or unparsable SQL before acquiring a connection; the delegate reuses the cached parse.
+        N.checkArgument(!output.isDirectory(), "'output' must not be a directory: %s", output);
+        // Reject parameterized or unparsable SQL before acquiring a connection; the delegate reuses the cached parse.
         final ParsedSql sql = ParsedSql.parse(selectSql);
         N.checkArgument(sql.parameterCount() == 0, "'selectSql' must not contain parameter placeholders: %s", selectSql);
 
@@ -2502,9 +2529,9 @@ public final class DataTransferUtil {
      *        literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
-     * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or empty, or is blank, contains bind
-     *         parameters, or cannot be parsed (for example it mixes parameter styles), or if {@code output} is {@code null}, or if database metadata
-     *         reports a {@code null} or blank product name
+     * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or blank, contains bind
+     *         parameters, or cannot be parsed (for example it mixes parameter styles), or if {@code output} is {@code null} or a directory, or if
+     *         database metadata reports a {@code null} or blank product name
      * @throws SQLException if preparing or executing the SELECT, reading result-set metadata or rows, configuring fetch settings, or closing owned
      *         JDBC resources fails
      * @throws UncheckedSQLException if the database product metadata lookup fails.
@@ -2551,9 +2578,10 @@ public final class DataTransferUtil {
      *        A {@code null} or empty selection exports all columns, including duplicate labels
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
-     * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or empty, or is blank, contains bind
-     *         parameters, or cannot be parsed (for example it mixes parameter styles), or if {@code output} is {@code null}, or if any specified
-     *         column name is {@code null} or not found in the query result, or if database metadata reports a {@code null} or blank product name
+     * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or blank, contains bind
+     *         parameters, or cannot be parsed (for example it mixes parameter styles), or if {@code output} is {@code null} or a directory, or if
+     *         any specified column name is {@code null} or not found in the query result, or if database metadata reports a {@code null} or blank
+     *         product name
      * @throws SQLException if preparing or executing the SELECT, reading result-set metadata or rows, configuring fetch settings, or closing owned
      *         JDBC resources fails
      * @throws UncheckedSQLException if the database product metadata lookup fails.
@@ -2566,8 +2594,9 @@ public final class DataTransferUtil {
     public static long exportCsv(final Connection conn, final String selectSql, final Collection<String> columnNames, final File output)
             throws IllegalArgumentException, SQLException, UncheckedSQLException, UncheckedIOException {
         N.checkArgNotNull(conn, cs.conn);
-        N.checkArgNotEmpty(selectSql, cs.selectSql);
+        N.checkArgNotBlank(selectSql, cs.selectSql);
         N.checkArgNotNull(output, cs.output);
+        N.checkArgument(!output.isDirectory(), "'output' must not be a directory: %s", output);
 
         final ParsedSql sql = ParsedSql.parse(selectSql);
         N.checkArgument(sql.parameterCount() == 0, "'selectSql' must not contain parameter placeholders: %s", selectSql);
@@ -2603,7 +2632,7 @@ public final class DataTransferUtil {
      * @param stmt the PreparedStatement to execute (will not be closed by this method)
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
-     * @throws IllegalArgumentException if {@code stmt} is {@code null}, or {@code output} is {@code null}
+     * @throws IllegalArgumentException if {@code stmt} is {@code null}, or {@code output} is {@code null} or a directory
      * @throws SQLException if executing the supplied statement, reading result-set metadata, advancing the cursor, extracting a column value, or
      *         closing the result set it opens fails
      * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails;
@@ -2644,8 +2673,8 @@ public final class DataTransferUtil {
      *        A {@code null} or empty selection exports all columns, including duplicate labels
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
-     * @throws IllegalArgumentException if {@code stmt} is {@code null}, or {@code output} is {@code null}, or if any specified column name is
-     *         {@code null} (checked before the statement is executed) or not found in the query result
+     * @throws IllegalArgumentException if {@code stmt} is {@code null}, or {@code output} is {@code null} or a directory, or if any specified
+     *         column name is {@code null} (checked before the statement is executed) or not found in the query result
      * @throws SQLException if executing the supplied statement, reading result-set metadata, advancing the cursor, extracting a column value, or
      *         closing the result set it opens fails
      * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails;
@@ -2658,6 +2687,7 @@ public final class DataTransferUtil {
             throws IllegalArgumentException, SQLException, UncheckedIOException {
         N.checkArgNotNull(stmt, cs.stmt);
         N.checkArgNotNull(output, cs.output);
+        N.checkArgument(!output.isDirectory(), "'output' must not be a directory: %s", output);
         // WHY: reject a null column name before executing the caller's statement, not after.
         checkNoNullColumnNames(columnNames);
 
@@ -2690,7 +2720,7 @@ public final class DataTransferUtil {
      * @param rs the ResultSet containing the data to export (will not be closed by this method)
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
-     * @throws IllegalArgumentException if {@code rs} or {@code output} is {@code null}
+     * @throws IllegalArgumentException if {@code rs} is {@code null}, or {@code output} is {@code null} or a directory
      * @throws SQLException if reading result-set metadata, advancing the cursor, or extracting a column value fails
      * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails;
      *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
@@ -2730,8 +2760,8 @@ public final class DataTransferUtil {
      *        A {@code null} or empty selection exports all columns, including duplicate labels
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
-     * @throws IllegalArgumentException if {@code rs} or {@code output} is {@code null}, or if any specified column name is {@code null} or not found
-     *         in the ResultSet
+     * @throws IllegalArgumentException if {@code rs} is {@code null}, or {@code output} is {@code null} or a directory, or if any specified
+     *         column name is {@code null} or not found in the ResultSet
      * @throws SQLException if reading result-set metadata, advancing the cursor, or extracting a column value fails
      * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer fails;
      *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
@@ -2745,6 +2775,7 @@ public final class DataTransferUtil {
         // before opening the writer, which truncates an existing file.
         N.checkArgNotNull(rs, cs.rs);
         N.checkArgNotNull(output, cs.output);
+        N.checkArgument(!output.isDirectory(), "'output' must not be a directory: %s", output);
         final ExportColumns columns = resolveExportColumns(rs, columnNames);
 
         // Opening the writer creates a missing file atomically. A separate exists/createNewFile
@@ -2776,7 +2807,6 @@ public final class DataTransferUtil {
      * String query = "SELECT * FROM monthly_report WHERE month = CURRENT_MONTH()";
      *
      * long rowsExported = DataTransferUtil.exportCsv(dataSource, query, writer);
-     * writer.flush();
      *
      * logger.info("Streamed " + rowsExported + " rows to client");
      * }</pre>
@@ -2788,7 +2818,7 @@ public final class DataTransferUtil {
      *        literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param output the Writer to write the CSV data to (will be flushed but not closed by this method)
      * @return the total number of rows exported
-     * @throws IllegalArgumentException if {@code sourceDataSource} is {@code null}, or if {@code selectSql} is {@code null} or empty, or is blank,
+     * @throws IllegalArgumentException if {@code sourceDataSource} is {@code null}, or if {@code selectSql} is {@code null} or blank,
      *         contains bind parameters, or cannot be parsed (for example it mixes parameter styles), or if {@code output} is {@code null}, or if
      *         database metadata reports a null or blank product name
      * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata fails; connection acquisition follows
@@ -2802,9 +2832,9 @@ public final class DataTransferUtil {
     public static long exportCsv(final javax.sql.DataSource sourceDataSource, final String selectSql, final Writer output)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UncheckedIOException {
         N.checkArgNotNull(sourceDataSource, cs.sourceDataSource);
-        N.checkArgNotEmpty(selectSql, cs.selectSql);
+        N.checkArgNotBlank(selectSql, cs.selectSql);
         N.checkArgNotNull(output, cs.output);
-        // Reject blank, parameterized, or unparsable SQL before acquiring a connection; the delegate reuses the cached parse.
+        // Reject parameterized or unparsable SQL before acquiring a connection; the delegate reuses the cached parse.
         final ParsedSql sql = ParsedSql.parse(selectSql);
         N.checkArgument(sql.parameterCount() == 0, "'selectSql' must not contain parameter placeholders: %s", selectSql);
 
@@ -2854,7 +2884,7 @@ public final class DataTransferUtil {
      *        literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param output the Writer to write the CSV data to (will be flushed but not closed by this method)
      * @return the total number of rows exported
-     * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or empty, or is blank, contains bind
+     * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or blank, contains bind
      *         parameters, or cannot be parsed (for example it mixes parameter styles), or if {@code output} is {@code null}, or if database metadata
      *         reports a {@code null} or blank product name
      * @throws SQLException if preparing or executing the SELECT, reading result-set metadata or rows, configuring fetch settings, or closing owned
@@ -2867,7 +2897,7 @@ public final class DataTransferUtil {
     public static long exportCsv(final Connection conn, final String selectSql, final Writer output)
             throws IllegalArgumentException, SQLException, UncheckedSQLException, UncheckedIOException {
         N.checkArgNotNull(conn, cs.conn);
-        N.checkArgNotEmpty(selectSql, cs.selectSql);
+        N.checkArgNotBlank(selectSql, cs.selectSql);
         N.checkArgNotNull(output, cs.output);
 
         final ParsedSql sql = ParsedSql.parse(selectSql);
@@ -2975,7 +3005,8 @@ public final class DataTransferUtil {
         JdbcUtil.logSafely(() -> logger.debug("Exporting ResultSet to CSV(columns={})", columnCount));
 
         try {
-            final boolean checkDateType = JdbcUtil.checkDateType(rs);
+            // A ResultSetProxy already normalizes date/time types itself, so getColumnValue ignores checkDateType for proxies.
+            final boolean checkDateType = !(rs instanceof ResultSetProxy) && JdbcUtil.checkDateType(rs);
 
             final char separator = SK._COMMA;
 
@@ -3044,25 +3075,28 @@ public final class DataTransferUtil {
                 try {
                     Objectory.recycle(bw);
                 } catch (final Throwable recycleFailure) { //NOSONAR
-                    // Recycling flushes any output still buffered. Normalize abacus-common's UncheckedIOException to
-                    // java.io.UncheckedIOException so a flush failure on an otherwise successful export matches the
-                    // declared exception type, and never let a recycle failure mask primaryFailure.
-                    final Throwable normalized = recycleFailure instanceof com.landawn.abacus.exception.UncheckedIOException uioe
+                    // Recycling flushes any output still buffered. Normalize both abacus-common's UncheckedIOException
+                    // and raw IOException to java.io.UncheckedIOException so flush failures match the declared type
+                    // consistently, and never let a recycle failure mask primaryFailure.
+                    final Throwable normalized = recycleFailure instanceof final com.landawn.abacus.exception.UncheckedIOException uioe
                             ? toJavaIoUncheckedIOException(uioe)
-                            : recycleFailure;
+                            : recycleFailure instanceof final IOException ioe ? new UncheckedIOException(ioe) : recycleFailure;
 
                     if (primaryFailure == null) {
-                        if (normalized instanceof IOException ioe) {
-                            throw new UncheckedIOException(ioe);
-                        }
-
-                        // Any other failure propagates as itself, as in the connection-release helpers: also an undeclared
+                        // Any non-IO failure propagates as itself, as in the connection-release helpers: also an undeclared
                         // checked exception (e.g. from a custom Writer), which is not wrapped.
                         throw JdbcFailures.rethrow(normalized);
                     }
 
+                    // WHY: Flushing during recycle against an already-failed Writer often rethrows the exact same
+                    // IOException wrapped in a fresh UncheckedIOException (or raw IOException); skip attaching a redundant
+                    // duplicate wrapper or self-cause when it carries no additional suppressed exceptions of its own.
+                    final boolean duplicatePrimaryIOFailure = primaryFailure instanceof final UncheckedIOException primaryUioe
+                            && normalized instanceof final UncheckedIOException recycleUioe && primaryUioe.getCause() != null
+                            && primaryUioe.getCause() == recycleUioe.getCause() && recycleUioe.getSuppressed().length == 0;
+
                     // Attached as suppressed: an undeclared InterruptedException must not take the interrupt request with it.
-                    if (normalized != primaryFailure && recycleFailure != primaryFailure) {
+                    if (!duplicatePrimaryIOFailure && normalized != primaryFailure && recycleFailure != primaryFailure) {
                         JdbcFailures.restoreInterruptIfInterrupted(recycleFailure);
                         primaryFailure.addSuppressed(normalized);
                     }
@@ -3280,29 +3314,7 @@ public final class DataTransferUtil {
     @Deprecated
     public static long copy(final javax.sql.DataSource sourceDataSource, final javax.sql.DataSource targetDataSource, final String sourceTableName,
             final String targetTableName, final int batchSize) throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        N.checkArgNotNull(sourceDataSource, cs.sourceDataSource);
-        N.checkArgNotNull(targetDataSource, cs.targetDataSource);
-        checkCopyTableName(sourceTableName, cs.sourceTableName);
-        checkCopyTableName(targetTableName, cs.targetTableName);
-        N.checkArgPositive(batchSize, cs.batchSize);
-
-        Connection sourceConn = null;
-        Connection targetConn = null;
-        Throwable primaryFailure = null;
-
-        try {
-            sourceConn = JdbcUtil.getConnection(sourceDataSource);
-            targetConn = JdbcUtil.getConnection(targetDataSource);
-
-            final String[] copySql = generateTableCopySql(sourceConn, sourceTableName, targetConn, targetTableName);
-
-            return copyTableRows(sourceConn, copySql[0], targetConn, copySql[1], batchSize);
-        } catch (final Throwable e) {
-            primaryFailure = e;
-            throw e;
-        } finally {
-            releaseConnectionsAfter(sourceConn, sourceDataSource, targetConn, targetDataSource, primaryFailure);
-        }
+        return copyTable(sourceDataSource, targetDataSource, sourceTableName, targetTableName, null, false, null, batchSize, 0);
     }
 
     /**
@@ -3383,18 +3395,29 @@ public final class DataTransferUtil {
     public static long copy(final javax.sql.DataSource sourceDataSource, final javax.sql.DataSource targetDataSource, final String sourceTableName,
             final String targetTableName, final Collection<String> columnNames, final int batchSize)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
+        return copyTable(sourceDataSource, targetDataSource, sourceTableName, targetTableName, columnNames, true, null, batchSize, 0);
+    }
+
+    private static long copyTable(final javax.sql.DataSource sourceDataSource, final javax.sql.DataSource targetDataSource, final String sourceTableName,
+            final String targetTableName, final Collection<String> columnNames, final boolean copyColumnNames, final SourceFetch fetchSize, final int batchSize,
+            final long batchIntervalInMillis) throws IllegalArgumentException, UncheckedSQLException, SQLException {
         N.checkArgNotNull(sourceDataSource, cs.sourceDataSource);
         N.checkArgNotNull(targetDataSource, cs.targetDataSource);
         checkCopyTableName(sourceTableName, cs.sourceTableName);
         checkCopyTableName(targetTableName, cs.targetTableName);
-        // Snapshot once so SELECT and INSERT use exactly the same validated column order.
-        final List<String> copiedColumnNames = N.isEmpty(columnNames) ? N.emptyList() : new ArrayList<>(columnNames);
-        checkCopyColumnNames(copiedColumnNames);
-        N.checkArgPositive(batchSize, cs.batchSize);
+        // Snapshot once so SELECT and INSERT use exactly the same validated column order; builders already own a snapshot.
+        final List<String> copiedColumnNames = N.isEmpty(columnNames) ? null : copyColumnNames ? new ArrayList<>(columnNames) : (List<String>) columnNames;
 
-        if (copiedColumnNames.isEmpty()) {
-            return copy(sourceDataSource, targetDataSource, sourceTableName, targetTableName, batchSize);
+        if (copiedColumnNames != null) {
+            checkCopyColumnNames(copiedColumnNames);
         }
+
+        if (fetchSize != null) {
+            N.checkArgNotNegative(fetchSize.size(), cs.fetchSize);
+        }
+
+        N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0, "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative",
+                batchSize, batchIntervalInMillis);
 
         Connection sourceConn = null;
         Connection targetConn = null;
@@ -3404,10 +3427,8 @@ public final class DataTransferUtil {
             sourceConn = JdbcUtil.getConnection(sourceDataSource);
             targetConn = JdbcUtil.getConnection(targetDataSource);
 
-            final String selectSql = generateSelectSql(sourceConn, sourceTableName, copiedColumnNames);
-            final String insertSql = generateInsertSql(targetConn, targetTableName, copiedColumnNames);
-
-            return copyTableRows(sourceConn, selectSql, targetConn, insertSql, batchSize);
+            return copyTableOnConnections(sourceConn, targetConn, sourceTableName, targetTableName, copiedColumnNames, fetchSize, batchSize,
+                    batchIntervalInMillis);
         } catch (final Throwable e) {
             primaryFailure = e;
             throw e;
@@ -3437,14 +3458,16 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the data source from which to copy data
-     * @param selectSql the SQL query to select data from the source data source; it must not contain parameter placeholders, because no
-     *        parameters are bound
+     * @param selectSql the SQL query to select data from the source data source; it must not contain bind parameters (named or positional), because no
+     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
+     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
+     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param targetDataSource the data source to which to copy data
      * @param insertSql the SQL query to insert data into the target data source (must have matching parameter placeholders)
      * @return the number of rows copied
-     * @throws IllegalArgumentException if {@code selectSql} or {@code insertSql} is {@code null} or blank, or
-     *         {@code sourceDataSource} or {@code targetDataSource} is {@code null}, or if database metadata reports a
-     *         {@code null} or blank product name
+     * @throws IllegalArgumentException if {@code selectSql} is {@code null} or blank, contains bind parameters, or cannot be parsed (for example it
+     *         mixes parameter styles), or {@code insertSql} is {@code null} or blank, or {@code sourceDataSource} or {@code targetDataSource} is
+     *         {@code null}, or if database metadata reports a {@code null} or blank product name
      * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata fails; connection acquisition follows
      *         {@link JdbcUtil#getConnection(javax.sql.DataSource)}.
      * @throws SQLException if preparing or executing the SELECT or INSERT, reading or binding a row, or closing owned JDBC resources fails, or SQL
@@ -3473,17 +3496,19 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the data source from which to copy data
-     * @param selectSql the SQL query to select data from the source data source; it must not contain parameter placeholders, because no
-     *        parameters are bound
+     * @param selectSql the SQL query to select data from the source data source; it must not contain bind parameters (named or positional), because no
+     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
+     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
+     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param fetchSize the nonnegative JDBC fetch-size hint, passed unchanged even for zero. When MySQL or MariaDB
      *        uses separate connections, the source uses {@link Integer#MIN_VALUE} for streaming instead
      * @param targetDataSource the data source to which to copy data
      * @param insertSql the SQL query to insert data into the target data source
      * @param batchSize the number of rows to copy in each batch (must be greater than 0)
      * @return the number of rows copied
-     * @throws IllegalArgumentException if {@code selectSql} or {@code insertSql} is {@code null} or blank, or
-     *         {@code sourceDataSource} or {@code targetDataSource} is {@code null}, or {@code batchSize <= 0}, or
-     *         {@code fetchSize < 0}, or if database metadata reports a {@code null} or blank product name
+     * @throws IllegalArgumentException if {@code selectSql} is {@code null} or blank, contains bind parameters, or cannot be parsed (for example it
+     *         mixes parameter styles), or {@code insertSql} is {@code null} or blank, or {@code sourceDataSource} or {@code targetDataSource} is
+     *         {@code null}, or {@code batchSize <= 0}, or {@code fetchSize < 0}, or if database metadata reports a {@code null} or blank product name
      * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata fails; connection acquisition follows
      *         {@link JdbcUtil#getConnection(javax.sql.DataSource)}.
      * @throws SQLException if preparing or executing the SELECT or INSERT, reading or binding a row, or closing owned JDBC resources fails
@@ -3516,15 +3541,17 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the data source from which to copy data
-     * @param selectSql the SQL query to select data from the source data source; it must not contain parameter placeholders, because no
-     *        parameters are bound
+     * @param selectSql the SQL query to select data from the source data source; it must not contain bind parameters (named or positional), because no
+     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
+     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
+     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param targetDataSource the data source to which to copy data
      * @param insertSql the SQL query to insert data into the target data source
      * @param parameterSetter a bi-consumer to set parameters on the prepared statement from the result set; must not be {@code null}
      * @return the number of rows copied
-     * @throws IllegalArgumentException if {@code selectSql} or {@code insertSql} is {@code null} or blank, or
-     *         any of {@code sourceDataSource}, {@code targetDataSource}, or {@code parameterSetter} is {@code null}, or
-     *         if database metadata reports a {@code null} or blank product name
+     * @throws IllegalArgumentException if {@code selectSql} is {@code null} or blank, contains bind parameters, or cannot be parsed (for example it
+     *         mixes parameter styles), or {@code insertSql} is {@code null} or blank, or any of {@code sourceDataSource}, {@code targetDataSource},
+     *         or {@code parameterSetter} is {@code null}, or if database metadata reports a {@code null} or blank product name
      * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata fails; connection acquisition follows
      *         {@link JdbcUtil#getConnection(javax.sql.DataSource)}.
      * @throws SQLException if preparing or executing the SELECT or INSERT, reading or binding a row, or closing owned JDBC resources fails
@@ -3568,20 +3595,22 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the data source from which to copy data
-     * @param selectSql the SQL query to select data from the source data source; it must not contain parameter placeholders, because no
-     *        parameters are bound
+     * @param selectSql the SQL query to select data from the source data source; it must not contain bind parameters (named or positional), because no
+     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
+     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
+     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param fetchSize the nonnegative JDBC fetch-size hint, passed unchanged even for zero. When MySQL or MariaDB
      *        uses separate connections, the source uses {@link Integer#MIN_VALUE} for streaming instead
      * @param targetDataSource the data source to which to copy data
      * @param insertSql the SQL query to insert data into the target data source
      * @param batchSize the number of rows to copy in each batch (must be greater than 0)
-     * @param batchIntervalInMillis the interval in milliseconds between each batch (0 for no delay; must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible interval in milliseconds between each batch (0 for no delay; must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param parameterSetter a bi-consumer to set parameters on the prepared statement; must not be {@code null}
      * @return the number of rows copied
-     * @throws IllegalArgumentException if {@code selectSql} or {@code insertSql} is {@code null} or blank, or
-     *         any of {@code sourceDataSource}, {@code targetDataSource}, or {@code parameterSetter} is {@code null}, or
-     *         {@code batchSize <= 0}, or {@code batchIntervalInMillis < 0}, or {@code fetchSize < 0}, or if database metadata reports a {@code null} or blank
-     *         product name
+     * @throws IllegalArgumentException if {@code selectSql} is {@code null} or blank, contains bind parameters, or cannot be parsed (for example it
+     *         mixes parameter styles), or {@code insertSql} is {@code null} or blank, or any of {@code sourceDataSource}, {@code targetDataSource},
+     *         or {@code parameterSetter} is {@code null}, or {@code batchSize <= 0}, or {@code batchIntervalInMillis < 0}, or {@code fetchSize < 0},
+     *         or if database metadata reports a {@code null} or blank product name
      * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata fails; connection acquisition follows
      *         {@link JdbcUtil#getConnection(javax.sql.DataSource)}.
      * @throws SQLException if preparing or executing the SELECT or INSERT, reading or binding a row, or closing owned JDBC resources fails
@@ -3599,6 +3628,7 @@ public final class DataTransferUtil {
     private static long copy(final javax.sql.DataSource sourceDataSource, final String selectSql, final SourceFetch fetchSize,
             final javax.sql.DataSource targetDataSource, final String insertSql, final int batchSize, final long batchIntervalInMillis,
             final Throwables.BiConsumer<? super PreparedQuery, ? super ResultSet, SQLException> parameterSetter) throws SQLException {
+        // Validate all arguments and reject parameterized or unparsable SQL before acquiring either connection.
         N.checkArgNotNull(sourceDataSource, cs.sourceDataSource);
         N.checkArgNotBlank(selectSql, cs.selectSql);
         N.checkArgNotNegative(fetchSize.size(), cs.fetchSize);
@@ -3607,8 +3637,8 @@ public final class DataTransferUtil {
         N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0, "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative",
                 batchSize, batchIntervalInMillis);
         N.checkArgNotNull(parameterSetter, cs.parameterSetter);
-
-        // Fail fast before acquiring either connection (matches the positional overloads' up-front validation).
+        final ParsedSql parsedSelectSql = ParsedSql.parse(selectSql);
+        N.checkArgument(parsedSelectSql.parameterCount() == 0, "'selectSql' must not contain parameter placeholders: %s", selectSql);
 
         Connection sourceConn = null;
         Connection targetConn = null;
@@ -3744,15 +3774,7 @@ public final class DataTransferUtil {
     @Deprecated
     public static long copy(final Connection sourceConn, final Connection targetConn, final String sourceTableName, final String targetTableName,
             final int batchSize) throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        N.checkArgNotNull(sourceConn, cs.sourceConn);
-        N.checkArgNotNull(targetConn, cs.targetConn);
-        checkCopyTableName(sourceTableName, cs.sourceTableName);
-        checkCopyTableName(targetTableName, cs.targetTableName);
-        N.checkArgPositive(batchSize, cs.batchSize);
-
-        final String[] copySql = generateTableCopySql(sourceConn, sourceTableName, targetConn, targetTableName);
-
-        return copyTableRows(sourceConn, copySql[0], targetConn, copySql[1], batchSize);
+        return copyTable(sourceConn, targetConn, sourceTableName, targetTableName, null, false, null, batchSize, 0);
     }
 
     /**
@@ -3768,8 +3790,11 @@ public final class DataTransferUtil {
         final String probeSql = "SELECT * FROM " + renderedSourceTable + " WHERE 1 > 2";
 
         try {
-            final List<String> columnLabels = JdbcFailures.useAndClose(JdbcUtil.prepareStatement(sourceConn, probeSql),
-                    stmt -> JdbcFailures.useAndClose(stmt.executeQuery(), JdbcUtil::getColumnLabels));
+            // WHY savepoint: on PostgreSQL-compatible databases inside an open transaction, a failed probe
+            // (e.g. missing source table) would otherwise abort the caller's enclosing transaction.
+            final List<String> columnLabels = JdbcUtil.runWithTableProbeSavepoint(sourceConn,
+                    () -> JdbcFailures.useAndClose(JdbcUtil.prepareStatement(sourceConn, probeSql),
+                            stmt -> JdbcFailures.useAndClose(stmt.executeQuery(), JdbcUtil::getColumnLabels)));
 
             if (columnLabels.isEmpty()) {
                 throw new IllegalArgumentException("No column found in table: " + sourceTableName);
@@ -3777,6 +3802,8 @@ public final class DataTransferUtil {
 
             final int sourceIdentifierCase = JdbcCodeGenerationUtil.getUnquotedIdentifierCase(sourceConn);
             final int targetIdentifierCase = JdbcCodeGenerationUtil.getUnquotedIdentifierCase(targetConn);
+            final String targetQuote = identifierQuotingEnabled ? SqlIdentifierUtil.quoteString(targetConn, JdbcUtil.getDBProductInfo(targetConn)) : null;
+            final String renderedTargetTable = SqlIdentifierUtil.renderTableNameWithQuote(targetTableName, targetQuote);
             final List<String> selectColumns = new ArrayList<>(columnLabels.size());
             final List<String> insertColumns = new ArrayList<>(columnLabels.size());
 
@@ -3792,14 +3819,12 @@ public final class DataTransferUtil {
                                 ? columnLabel
                                 : targetIdentifierCase > 0 ? columnLabel.toUpperCase(Locale.ROOT)
                                         : targetIdentifierCase < 0 ? columnLabel.toLowerCase(Locale.ROOT) : columnLabel;
-                // When quoting is enabled, delimiters mark literal names for the internal renderer. With quoting
-                // disabled, pass validated ordinary names: public rendering deliberately rejects explicit delimiters.
-                insertColumns.add(identifierQuotingEnabled ? SqlIdentifierUtil.quoteIdentifier(targetColumn, "\"")
-                        : SqlIdentifierUtil.renderStoredIdentifier(targetColumn, null, targetIdentifierCase));
+                // Render each target column once with the target delimiter/case policy and build the INSERT directly.
+                insertColumns.add(SqlIdentifierUtil.renderStoredIdentifier(targetColumn, targetQuote, targetIdentifierCase));
             }
 
             final String selectSql = Strings.join(selectColumns, ", ", "SELECT ", " FROM " + renderedSourceTable);
-            final String insertSql = generateInsertSql(targetConn, targetTableName, insertColumns);
+            final String insertSql = buildInsertSql(renderedTargetTable, insertColumns);
 
             return new String[] { selectSql, insertSql };
         } catch (final SQLException e) {
@@ -3891,29 +3916,55 @@ public final class DataTransferUtil {
     @Deprecated
     public static long copy(final Connection sourceConn, final Connection targetConn, final String sourceTableName, final String targetTableName,
             final Collection<String> columnNames, final int batchSize) throws IllegalArgumentException, UncheckedSQLException, SQLException {
+        return copyTable(sourceConn, targetConn, sourceTableName, targetTableName, columnNames, true, null, batchSize, 0);
+    }
+
+    private static long copyTable(final Connection sourceConn, final Connection targetConn, final String sourceTableName, final String targetTableName,
+            final Collection<String> columnNames, final boolean copyColumnNames, final SourceFetch fetchSize, final int batchSize,
+            final long batchIntervalInMillis) throws IllegalArgumentException, UncheckedSQLException, SQLException {
         N.checkArgNotNull(sourceConn, cs.sourceConn);
         N.checkArgNotNull(targetConn, cs.targetConn);
         checkCopyTableName(sourceTableName, cs.sourceTableName);
         checkCopyTableName(targetTableName, cs.targetTableName);
-        // Snapshot once so SELECT and INSERT use exactly the same validated column order.
-        final List<String> copiedColumnNames = N.isEmpty(columnNames) ? N.emptyList() : new ArrayList<>(columnNames);
-        checkCopyColumnNames(copiedColumnNames);
-        N.checkArgPositive(batchSize, cs.batchSize);
+        // Snapshot once so SELECT and INSERT use exactly the same validated column order; builders already own a snapshot.
+        final List<String> copiedColumnNames = N.isEmpty(columnNames) ? null : copyColumnNames ? new ArrayList<>(columnNames) : (List<String>) columnNames;
 
-        if (copiedColumnNames.isEmpty()) {
-            return copy(sourceConn, targetConn, sourceTableName, targetTableName, batchSize);
+        if (copiedColumnNames != null) {
+            checkCopyColumnNames(copiedColumnNames);
         }
 
-        final String selectSql = generateSelectSql(sourceConn, sourceTableName, copiedColumnNames);
-        final String insertSql = generateInsertSql(targetConn, targetTableName, copiedColumnNames);
+        if (fetchSize != null) {
+            N.checkArgNotNegative(fetchSize.size(), cs.fetchSize);
+        }
 
-        return copyTableRows(sourceConn, selectSql, targetConn, insertSql, batchSize);
+        N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0, "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative",
+                batchSize, batchIntervalInMillis);
+
+        return copyTableOnConnections(sourceConn, targetConn, sourceTableName, targetTableName, copiedColumnNames, fetchSize, batchSize, batchIntervalInMillis);
+    }
+
+    private static long copyTableOnConnections(final Connection sourceConn, final Connection targetConn, final String sourceTableName,
+            final String targetTableName, final List<String> copiedColumnNames, final SourceFetch fetchSize, final int batchSize,
+            final long batchIntervalInMillis) throws IllegalArgumentException, UncheckedSQLException, SQLException {
+        final String selectSql;
+        final String insertSql;
+
+        if (N.isEmpty(copiedColumnNames)) {
+            final String[] copySql = generateTableCopySql(sourceConn, sourceTableName, targetConn, targetTableName);
+            selectSql = copySql[0];
+            insertSql = copySql[1];
+        } else {
+            selectSql = generateSelectSql(sourceConn, sourceTableName, copiedColumnNames);
+            insertSql = generateInsertSql(targetConn, targetTableName, copiedColumnNames);
+        }
+
+        return copyTableRows(sourceConn, selectSql, targetConn, insertSql, fetchSize, batchSize, batchIntervalInMillis);
     }
 
     private static long copyTableRows(final Connection sourceConn, final String selectSql, final Connection targetConn, final String insertSql,
-            final int batchSize) throws SQLException {
-        final SourceFetch fetch = new SourceFetch(Math.max(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, batchSize), false);
-        return copy(sourceConn, selectSql, fetch, targetConn, insertSql, batchSize, 0, supplierOfStmtSetterByRS.get());
+            final SourceFetch fetchSize, final int batchSize, final long batchIntervalInMillis) throws SQLException {
+        final SourceFetch fetch = fetchSize != null ? fetchSize : new SourceFetch(Math.max(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, batchSize), false);
+        return copy(sourceConn, selectSql, fetch, targetConn, insertSql, batchSize, batchIntervalInMillis, supplierOfStmtSetterByRS.get());
     }
 
     /**
@@ -3951,91 +4002,111 @@ public final class DataTransferUtil {
     }
 
     /**
-     * Builds the {@code SELECT} statement reading {@code columnNames} (or all columns when empty) from
-     * {@code tableName}. Identifier quoting is disabled, so only validated undelimited names are emitted.
+     * Builds the {@code SELECT} statement reading {@code columnNames} from {@code tableName}.
+     * Identifier quoting is disabled, so only validated undelimited names are emitted.
      *
-     * @param conn the connection used to read table metadata when columns are omitted, and quote metadata only when quoting is enabled
+     * @param conn the connection used to read quote metadata only when quoting is enabled
      * @param tableName the source table name
-     * @param columnNames the columns to select; {@code null} or empty selects all columns of the table
+     * @param columnNames the non-empty columns to select
      * @return the SELECT SQL statement
-     * @throws IllegalArgumentException if a connection is {@code null}, or a table/column name is {@code null}, blank, malformed,
-     *         or cannot be rendered under the disabled identifier-quoting policy.
-     * @throws UncheckedSQLException if database product or table metadata lookup fails.
+     * @throws IllegalArgumentException if a table/column name is {@code null}, blank, malformed,
+     *         or cannot be rendered under the disabled identifier-quoting policy, or {@code columnNames} is {@code null} or empty.
+     * @throws UncheckedSQLException if database product metadata lookup fails.
      */
     private static String generateSelectSql(final Connection conn, final String tableName, final Collection<String> columnNames)
             throws IllegalArgumentException, UncheckedSQLException {
-        if (N.isEmpty(columnNames)) {
-            return JdbcCodeGenerationUtil.generateSelectSql(conn, tableName);
-        }
-
         final String identifierQuote = SqlIdentifierUtil.isIdentifierQuotingEnabled() ? SqlIdentifierUtil.quoteString(conn, JdbcUtil.getDBProductInfo(conn))
                 : null;
         // Rendered first: it validates tableName (IllegalArgumentException for null) before its length sizes the buffer.
         final String renderedTableName = SqlIdentifierUtil.renderTableNameWithQuote(tableName, identifierQuote);
+        N.checkArgNotEmpty(columnNames, cs.columnNames);
         final StringBuilder sb = new StringBuilder(16 + renderedTableName.length() + columnNames.size() * 16);
 
         sb.append(SK.SELECT).append(SK._SPACE);
 
-        final Iterator<String> iter = columnNames.iterator();
-        final int lastIdx = columnNames.size() - 1;
-        int cnt = 0;
+        int i = 0;
 
-        while (iter.hasNext() && cnt++ < lastIdx) {
-            sb.append(SqlIdentifierUtil.renderColumnNameWithQuote(iter.next(), identifierQuote)).append(SK.COMMA_SPACE);
+        for (final String columnName : columnNames) {
+            if (i++ > 0) {
+                sb.append(SK.COMMA_SPACE);
+            }
+
+            sb.append(SqlIdentifierUtil.renderColumnNameWithQuote(columnName, identifierQuote));
         }
 
-        sb.append(SqlIdentifierUtil.renderColumnNameWithQuote(iter.next(), identifierQuote))
-                .append(SK._SPACE)
-                .append(SK.FROM)
-                .append(SK._SPACE)
-                .append(renderedTableName);
+        sb.append(SK._SPACE).append(SK.FROM).append(SK._SPACE).append(renderedTableName);
 
         return sb.toString();
     }
 
     /**
-     * Builds the {@code INSERT} statement writing {@code columnNames} (or all columns when empty) into
-     * {@code tableName}, emitting one {@code ?} placeholder per column. Identifier quoting is disabled,
+     * Builds the {@code INSERT} statement writing {@code columnNames} into {@code tableName},
+     * emitting one {@code ?} placeholder per column. Identifier quoting is disabled,
      * so only validated undelimited names are emitted.
      *
-     * @param conn the connection used to read table metadata when columns are omitted, and quote metadata only when quoting is enabled
+     * @param conn the connection used to read quote metadata only when quoting is enabled
      * @param tableName the target table name
-     * @param columnNames the columns to insert; {@code null} or empty inserts all columns of the table
+     * @param columnNames the non-empty columns to insert
      * @return the INSERT SQL statement
-     * @throws IllegalArgumentException if a connection is {@code null}, or a table/column name is {@code null}, blank, malformed,
-     *         or cannot be rendered under the disabled identifier-quoting policy.
-     * @throws UncheckedSQLException if database product or table metadata lookup fails.
+     * @throws IllegalArgumentException if a table/column name is {@code null}, blank, malformed,
+     *         or cannot be rendered under the disabled identifier-quoting policy, or {@code columnNames} is {@code null} or empty.
+     * @throws UncheckedSQLException if database product metadata lookup fails.
      */
     private static String generateInsertSql(final Connection conn, final String tableName, final Collection<String> columnNames)
             throws IllegalArgumentException, UncheckedSQLException {
-        if (N.isEmpty(columnNames)) {
-            return JdbcCodeGenerationUtil.generateInsertSql(conn, tableName);
-        }
-
         final String identifierQuote = SqlIdentifierUtil.isIdentifierQuotingEnabled() ? SqlIdentifierUtil.quoteString(conn, JdbcUtil.getDBProductInfo(conn))
                 : null;
         // Rendered first: it validates tableName (IllegalArgumentException for null) before its length sizes the buffer.
         final String renderedTableName = SqlIdentifierUtil.renderTableNameWithQuote(tableName, identifierQuote);
-        final StringBuilder sb = new StringBuilder(24 + renderedTableName.length() + columnNames.size() * 19);
+        N.checkArgNotEmpty(columnNames, cs.columnNames);
+        final int columnCount = columnNames.size();
+        final StringBuilder sb = new StringBuilder(24 + renderedTableName.length() + columnCount * 19);
 
         sb.append(SK.INSERT).append(SK._SPACE).append(SK.INTO).append(SK._SPACE).append(renderedTableName).append(SK._PARENTHESIS_L);
 
-        final Iterator<String> iter = columnNames.iterator();
-        final int lastIdx = columnNames.size() - 1;
-        int cnt = 0;
+        int i = 0;
 
-        while (iter.hasNext() && cnt++ < lastIdx) {
-            sb.append(SqlIdentifierUtil.renderColumnNameWithQuote(iter.next(), identifierQuote)).append(SK.COMMA_SPACE);
+        for (final String columnName : columnNames) {
+            if (i++ > 0) {
+                sb.append(SK.COMMA_SPACE);
+            }
+
+            sb.append(SqlIdentifierUtil.renderColumnNameWithQuote(columnName, identifierQuote));
         }
 
-        sb.append(SqlIdentifierUtil.renderColumnNameWithQuote(iter.next(), identifierQuote))
-                .append(SK._PARENTHESIS_R)
-                .append(SK._SPACE)
-                .append(SK.VALUES)
-                .append(SK._SPACE)
-                .append(SK._PARENTHESIS_L);
+        sb.append(SK._PARENTHESIS_R).append(SK._SPACE).append(SK.VALUES).append(SK._SPACE).append(SK._PARENTHESIS_L);
 
-        for (int i = 0, len = columnNames.size(); i < len; i++) {
+        for (int j = 0; j < columnCount; j++) {
+            if (j > 0) {
+                sb.append(SK.COMMA_SPACE);
+            }
+
+            sb.append(SK._QUESTION_MARK);
+        }
+
+        sb.append(SK._PARENTHESIS_R);
+
+        return sb.toString();
+    }
+
+    /** Assembles an {@code INSERT INTO <table>(<cols>) VALUES (?, ...)} statement from already-rendered identifiers. */
+    private static String buildInsertSql(final String renderedTableName, final List<String> renderedColumns) {
+        final int columnCount = renderedColumns.size();
+        final StringBuilder sb = new StringBuilder(24 + renderedTableName.length() + columnCount * 19);
+
+        sb.append(SK.INSERT).append(SK._SPACE).append(SK.INTO).append(SK._SPACE).append(renderedTableName).append(SK._PARENTHESIS_L);
+
+        for (int i = 0; i < columnCount; i++) {
+            if (i > 0) {
+                sb.append(SK.COMMA_SPACE);
+            }
+
+            sb.append(renderedColumns.get(i));
+        }
+
+        sb.append(SK._PARENTHESIS_R).append(SK._SPACE).append(SK.VALUES).append(SK._SPACE).append(SK._PARENTHESIS_L);
+
+        for (int i = 0; i < columnCount; i++) {
             if (i > 0) {
                 sb.append(SK.COMMA_SPACE);
             }
@@ -4074,14 +4145,16 @@ public final class DataTransferUtil {
      * memory.</p>
      *
      * @param sourceConn the connection to the source database
-     * @param selectSql the SQL query to select data from the source database; it must not contain parameter placeholders, because no
-     *        parameters are bound
+     * @param selectSql the SQL query to select data from the source database; it must not contain bind parameters (named or positional), because no
+     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
+     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
+     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param targetConn the connection to the target database
      * @param insertSql the SQL query to insert data into the target database
      * @return the number of rows copied
-     * @throws IllegalArgumentException if {@code selectSql} or {@code insertSql} is {@code null} or blank, or
-     *         {@code sourceConn} or {@code targetConn} is {@code null}, or database metadata reports a {@code null} or blank
-     *         product name
+     * @throws IllegalArgumentException if {@code selectSql} is {@code null} or blank, contains bind parameters, or cannot be parsed (for example it
+     *         mixes parameter styles), or {@code insertSql} is {@code null} or blank, or {@code sourceConn} or {@code targetConn} is {@code null},
+     *         or database metadata reports a {@code null} or blank product name
      * @throws SQLException if preparing or executing the SELECT or INSERT, reading or binding a row, or closing owned JDBC resources fails
      * @throws UncheckedSQLException if the database product metadata lookup fails.
      */
@@ -4113,17 +4186,19 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceConn the connection to the source database
-     * @param selectSql the SQL query to select data from the source database; it must not contain parameter placeholders, because no
-     *        parameters are bound
+     * @param selectSql the SQL query to select data from the source database; it must not contain bind parameters (named or positional), because no
+     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
+     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
+     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param fetchSize the nonnegative JDBC fetch-size hint, passed unchanged even for zero. When MySQL or MariaDB
      *        uses separate connections, the source uses {@link Integer#MIN_VALUE} for streaming instead
      * @param targetConn the connection to the target database
      * @param insertSql the SQL query to insert data into the target database
      * @param batchSize the number of rows to be copied in each batch (must be greater than 0)
      * @return the number of rows copied
-     * @throws IllegalArgumentException if {@code selectSql} or {@code insertSql} is {@code null} or blank, or
-     *         {@code sourceConn} or {@code targetConn} is {@code null}, or {@code batchSize <= 0}, or
-     *         {@code fetchSize < 0}, or if database metadata reports a {@code null} or blank product name
+     * @throws IllegalArgumentException if {@code selectSql} is {@code null} or blank, contains bind parameters, or cannot be parsed (for example it
+     *         mixes parameter styles), or {@code insertSql} is {@code null} or blank, or {@code sourceConn} or {@code targetConn} is {@code null},
+     *         or {@code batchSize <= 0}, or {@code fetchSize < 0}, or if database metadata reports a {@code null} or blank product name
      * @throws SQLException if preparing or executing the SELECT or INSERT, reading or binding a row, or closing owned JDBC resources fails
      * @throws UncheckedSQLException if the database product metadata lookup fails.
      * @deprecated use {@link #copyFrom(Connection, String)} instead: {@code copyFrom(sourceConn, selectSql).fetchSize(fetchSize).batchSize(batchSize).to(targetConn, insertSql)}.
@@ -4155,15 +4230,17 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceConn the connection to the source database
-     * @param selectSql the SQL query to select data from the source database; it must not contain parameter placeholders, because no
-     *        parameters are bound
+     * @param selectSql the SQL query to select data from the source database; it must not contain bind parameters (named or positional), because no
+     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
+     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
+     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param targetConn the connection to the target database
      * @param insertSql the SQL query to insert data into the target database
      * @param parameterSetter the custom statement setter to set the parameters of the prepared statement; must not be {@code null}
      * @return the number of rows copied
-     * @throws IllegalArgumentException if {@code selectSql} or {@code insertSql} is {@code null} or blank, or
-     *         {@code sourceConn} or {@code targetConn} is {@code null}, or {@code parameterSetter} is {@code null}, or if
-     *         database metadata reports a {@code null} or blank product name
+     * @throws IllegalArgumentException if {@code selectSql} is {@code null} or blank, contains bind parameters, or cannot be parsed (for example it
+     *         mixes parameter styles), or {@code insertSql} is {@code null} or blank, or {@code sourceConn} or {@code targetConn} is {@code null},
+     *         or {@code parameterSetter} is {@code null}, or if database metadata reports a {@code null} or blank product name
      * @throws SQLException if preparing or executing the SELECT or INSERT, reading or binding a row, or closing owned JDBC resources fails
      * @throws UncheckedSQLException if the database product metadata lookup fails.
      * @deprecated use {@link #copyFrom(Connection, String)} instead: {@code copyFrom(sourceConn, selectSql).parameterSetter(parameterSetter).to(targetConn, insertSql)}.
@@ -4210,20 +4287,22 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceConn the connection to the source database
-     * @param selectSql the SQL query to select data from the source database; it must not contain parameter placeholders, because no
-     *        parameters are bound
+     * @param selectSql the SQL query to select data from the source database; it must not contain bind parameters (named or positional), because no
+     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
+     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
+     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
      * @param fetchSize the nonnegative JDBC fetch-size hint, passed unchanged even for zero. When MySQL or MariaDB
      *        uses separate connections, the source uses {@link Integer#MIN_VALUE} for streaming instead
      * @param targetConn the connection to the target database
      * @param insertSql the SQL query to insert data into the target database
      * @param batchSize the number of rows to be copied in each batch (must be greater than 0)
-     * @param batchIntervalInMillis the interval in milliseconds between each batch (0 for no delay; must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible interval in milliseconds between each batch (0 for no delay; must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param parameterSetter the custom statement setter to set the parameters of the prepared statement; must not be {@code null}
      * @return the number of rows copied
-     * @throws IllegalArgumentException if {@code selectSql} or {@code insertSql} is {@code null} or blank, or
-     *         {@code sourceConn} or {@code targetConn} is {@code null}, or {@code parameterSetter} is {@code null}, or
-     *         {@code batchSize <= 0}, or {@code batchIntervalInMillis < 0}, or {@code fetchSize < 0}, or if database metadata reports a {@code null} or blank
-     *         product name
+     * @throws IllegalArgumentException if {@code selectSql} is {@code null} or blank, contains bind parameters, or cannot be parsed (for example it
+     *         mixes parameter styles), or {@code insertSql} is {@code null} or blank, or {@code sourceConn} or {@code targetConn} is {@code null},
+     *         or {@code parameterSetter} is {@code null}, or {@code batchSize <= 0}, or {@code batchIntervalInMillis < 0}, or {@code fetchSize < 0},
+     *         or if database metadata reports a {@code null} or blank product name
      * @throws SQLException if preparing or executing the SELECT or INSERT, reading or binding a row, or closing owned JDBC resources fails
      * @throws UncheckedSQLException if the database product metadata lookup fails.
      * @deprecated use {@link #copyFrom(Connection, String)} instead: {@code copyFrom(sourceConn, selectSql).fetchSize(fetchSize).batchSize(batchSize).batchInterval(...).parameterSetter(parameterSetter).to(targetConn, insertSql)}.
@@ -4247,6 +4326,8 @@ public final class DataTransferUtil {
         N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0, "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative",
                 batchSize, batchIntervalInMillis);
         N.checkArgNotNull(parameterSetter, cs.parameterSetter);
+        final ParsedSql parsedSelectSql = ParsedSql.parse(selectSql);
+        N.checkArgument(parsedSelectSql.parameterCount() == 0, "'selectSql' must not contain parameter placeholders: %s", selectSql);
 
         final PreparedStatement source = JdbcUtil.prepareStatement(sourceConn, selectSql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
         return JdbcFailures.useAndClose(source, selectStmt -> {
@@ -4296,7 +4377,7 @@ public final class DataTransferUtil {
      * @param selectStmt the PreparedStatement used to select data from the source
      * @param insertStmt the PreparedStatement used to insert data into the target
      * @param batchSize the number of rows to process in each batch (must be greater than 0)
-     * @param batchIntervalInMillis the interval in milliseconds between each batch (0 for no delay; must be {@code >= 0})
+     * @param batchIntervalInMillis the uninterruptible interval in milliseconds between each batch (0 for no delay; must be {@code >= 0}; if interrupted, the delay completes and interrupt status is restored)
      * @param parameterSetter a BiConsumer that sets the parameters for the {@link PreparedQuery} from the ResultSet; must not be {@code null}
      * @return the number of rows copied
      * @throws IllegalArgumentException if either statement or the setter is {@code null}, the same statement is supplied twice,
@@ -4612,9 +4693,11 @@ public final class DataTransferUtil {
      * <p>The three value-mapping strategies &mdash; {@link #columns(Collection)},
      * {@link #columnTypes(Map)} and {@link #parameterSetter(Throwables.BiConsumer)} &mdash; are mutually
      * exclusive; configuring more than one causes the terminal {@code to(...)} call to throw
-     * {@link IllegalArgumentException}. When none of them is configured, all columns of the dataset are
-     * imported in order. The {@link #filter(Predicate)} is independent and may be combined with
-     * any of them.</p>
+     * {@link IllegalArgumentException}. Passing {@code null} or an empty collection/map to
+     * {@link #columns(Collection)} or {@link #columnTypes(Map)} clears that strategy, whereas
+     * {@link #parameterSetter(Throwables.BiConsumer)} rejects {@code null} and cannot be cleared once set.
+     * When none of them is configured, all columns of the dataset are imported in order. The
+     * {@link #filter(Predicate)} is independent and may be combined with any of them.</p>
      *
      * @see DataTransferUtil#importFrom(Dataset)
      */
@@ -4703,7 +4786,8 @@ public final class DataTransferUtil {
         }
 
         /**
-         * Sets the pause between consecutive batch executions.
+         * Sets the pause between consecutive batch executions. The pause is uninterruptible: if the current thread is
+         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored.
          *
          * @param delay the delay between completed batches; must not be {@code null}, negative, or too large to represent in milliseconds
          * @return this builder
@@ -4721,7 +4805,8 @@ public final class DataTransferUtil {
          * compatible with their handlers; no conversion is performed before binding.
          * Mutually exclusive with {@link #columns(Collection)} and {@link #parameterSetter(Throwables.BiConsumer)}.
          *
-         * @param columnTypes a map of column name to {@link Type}; keys must be columns of the dataset. The supplied map is copied.
+         * @param columnTypes a map of column name to {@link Type}; keys must be columns of the dataset. {@code null} or empty clears any previously
+         *        configured type map and binds every column by its value's runtime type. The supplied map is copied.
          * @return this builder
          */
         @SuppressWarnings("rawtypes")
@@ -5000,9 +5085,9 @@ public final class DataTransferUtil {
          */
         private final File file;
         /**
-         * The filter applied to each element before binding; accepts every element by default.
+         * The filter applied to each element before binding, or {@code null} to accept every element.
          */
-        private Predicate<? super T> filter = row -> true;
+        private Predicate<? super T> filter;
         /**
          * The number of rows inserted per batch; must be greater than 0 when the import runs.
          */
@@ -5058,7 +5143,8 @@ public final class DataTransferUtil {
         }
 
         /**
-         * Sets the pause between consecutive batch executions.
+         * Sets the pause between consecutive batch executions. The pause is uninterruptible: if the current thread is
+         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored.
          *
          * @param delay the delay between completed batches; must not be {@code null}, negative, or too large to represent in milliseconds
          * @return this builder
@@ -5101,46 +5187,24 @@ public final class DataTransferUtil {
          * @throws UncheckedSQLException if connection acquisition fails; connection acquisition follows
          *         {@link JdbcUtil#getConnection(javax.sql.DataSource)}.
          * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
-         * @throws UncheckedIOException if the CSV file source cannot be opened for reading, or an I/O error occurs reading the file/reader
+         * @throws UncheckedIOException if the CSV file source cannot be opened for reading, or reading the file/reader or closing the opened file
+         *         reader fails
          * @throws ParsingException if, for a CSV source, the current {@link CsvUtil} parser cannot parse the header or a data row, for example
          *         because it contains an unterminated quoted field
          */
         public long to(final javax.sql.DataSource targetDataSource, final String insertSql)
                 throws IllegalStateException, IllegalArgumentException, UncheckedSQLException, SQLException, UncheckedIOException, ParsingException {
-            validateConfiguration();
+            final Throwables.BiConsumer<? super PreparedQuery, ? super T, SQLException> setter = validateConfiguration();
 
             N.checkArgNotNull(targetDataSource, cs.targetDataSource);
             N.checkArgNotBlank(insertSql, cs.insertSql);
 
             if (file != null) {
-                final Throwables.BiConsumer<? super PreparedQuery, ? super T, SQLException> setter = resolveSetter();
-
-                return importCsvFile(file, r -> {
-                    final Connection conn = JdbcUtil.getConnection(targetDataSource);
-                    Throwable primaryFailure = null;
-
-                    try {
-                        return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql), stmt -> importFromCsv(r, stmt, setter));
-                    } catch (final Throwable e) {
-                        primaryFailure = e;
-                        throw e;
-                    } finally {
-                        JdbcUtil.releaseConnectionAfter(conn, targetDataSource, primaryFailure);
-                    }
-                });
+                // WHY open the file before acquiring a connection: a missing/unreadable file fails fast without borrowing a connection.
+                return importCsvFile(file, r -> importWithDataSource(targetDataSource, insertSql, stmt -> importFromCsv(r, stmt, setter)));
             }
 
-            final Connection conn = JdbcUtil.getConnection(targetDataSource);
-            Throwable primaryFailure = null;
-
-            try {
-                return to(conn, insertSql);
-            } catch (final Throwable e) {
-                primaryFailure = e;
-                throw e;
-            } finally {
-                JdbcUtil.releaseConnectionAfter(conn, targetDataSource, primaryFailure);
-            }
+            return importWithDataSource(targetDataSource, insertSql, stmt -> importToStatement(stmt, setter));
         }
 
         /**
@@ -5155,23 +5219,18 @@ public final class DataTransferUtil {
          *         directory, or a CSV row contains more fields than the header, or {@code conn} is {@code null},
          *         or {@code insertSql} is {@code null} or blank
          * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
-         * @throws UncheckedIOException if the CSV file source cannot be opened for reading, or an I/O error occurs reading the file/reader
+         * @throws UncheckedIOException if the CSV file source cannot be opened for reading, or reading the file/reader or closing the opened file
+         *         reader fails
          * @throws ParsingException if, for a CSV source, the current {@link CsvUtil} parser cannot parse the header or a data row, for example
          *         because it contains an unterminated quoted field
          */
         public long to(final Connection conn, final String insertSql)
                 throws IllegalStateException, IllegalArgumentException, SQLException, UncheckedIOException, ParsingException {
-            validateConfiguration();
+            final Throwables.BiConsumer<? super PreparedQuery, ? super T, SQLException> setter = validateConfiguration();
             N.checkArgNotNull(conn, cs.conn);
             N.checkArgNotBlank(insertSql, cs.insertSql);
 
-            if (file != null) {
-                final Throwables.BiConsumer<? super PreparedQuery, ? super T, SQLException> setter = resolveSetter();
-
-                return importCsvFile(file, r -> JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql), stmt -> importFromCsv(r, stmt, setter)));
-            }
-
-            return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql), this::to);
+            return importToConnection(conn, insertSql, setter);
         }
 
         /**
@@ -5188,17 +5247,47 @@ public final class DataTransferUtil {
          * @throws IllegalArgumentException if {@code parameterSetter} is not configured or {@code batchSize <= 0}, or if {@code stmt} is
          *         {@code null}, or the CSV file source is a directory, or a CSV row contains more fields than the header
          * @throws SQLException if executing the configured transfer, or reading or binding rows fails
-         * @throws UncheckedIOException if the CSV file source cannot be opened for reading, or an I/O error occurs reading the file/reader
+         * @throws UncheckedIOException if the CSV file source cannot be opened for reading, or reading the file/reader or closing the opened file
+         *         reader fails
          * @throws ParsingException if, for a CSV source, the current {@link CsvUtil} parser cannot parse the header or a data row, for example
          *         because it contains an unterminated quoted field
          */
         public long to(final PreparedStatement stmt)
                 throws IllegalStateException, IllegalArgumentException, SQLException, UncheckedIOException, ParsingException {
-            validateConfiguration();
+            final Throwables.BiConsumer<? super PreparedQuery, ? super T, SQLException> setter = validateConfiguration();
             N.checkArgNotNull(stmt, cs.stmt);
 
-            final Throwables.BiConsumer<? super PreparedQuery, ? super T, SQLException> setter = resolveSetter();
+            return importToStatement(stmt, setter);
+        }
 
+        private long importWithDataSource(final javax.sql.DataSource targetDataSource, final String insertSql,
+                final Throwables.Function<? super PreparedStatement, Long, SQLException> importer) throws SQLException {
+            final Connection conn = JdbcUtil.getConnection(targetDataSource);
+            Throwable primaryFailure = null;
+
+            try {
+                return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql), importer);
+            } catch (final Throwable e) {
+                primaryFailure = e;
+                throw e;
+            } finally {
+                JdbcUtil.releaseConnectionAfter(conn, targetDataSource, primaryFailure);
+            }
+        }
+
+        private long importToConnection(final Connection conn, final String insertSql,
+                final Throwables.BiConsumer<? super PreparedQuery, ? super T, SQLException> setter)
+                throws SQLException, UncheckedIOException, ParsingException {
+            if (file != null) {
+                // WHY open the file before preparing the statement: a missing/unreadable file fails fast without touching the database.
+                return importCsvFile(file, r -> JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql), stmt -> importFromCsv(r, stmt, setter)));
+            }
+
+            return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql), stmt -> importToStatement(stmt, setter));
+        }
+
+        private long importToStatement(final PreparedStatement stmt, final Throwables.BiConsumer<? super PreparedQuery, ? super T, SQLException> setter)
+                throws SQLException, UncheckedIOException, ParsingException {
             if (iter != null) {
                 return importData(iter, filter, stmt, batchSize, batchIntervalInMillis, setter);
             } else if (file != null) {
@@ -5209,13 +5298,15 @@ public final class DataTransferUtil {
         }
 
         /**
-         * Validates the builder configuration before a terminal {@code to(...)} runs.
+         * Validates the builder configuration once before a terminal {@code to(...)} runs.
          *
+         * @return the configured parameter setter
          * @throws IllegalStateException if not exactly one row source ({@code iter}, {@code reader} or {@code file}) is set
          * @throws IllegalArgumentException if {@code parameterSetter} is not configured, {@code batchSize <= 0}, {@code batchIntervalInMillis} is
          *         negative, or the CSV file source is a directory
          */
-        private void validateConfiguration() throws IllegalStateException, IllegalArgumentException {
+        private Throwables.BiConsumer<? super PreparedQuery, ? super T, SQLException> validateConfiguration()
+                throws IllegalStateException, IllegalArgumentException {
             int configuredSources = 0;
 
             if (iter != null) {
@@ -5234,10 +5325,12 @@ public final class DataTransferUtil {
                 throw new IllegalStateException("Exactly one of 'iter', 'reader' or 'file' must be configured for a single import");
             }
 
-            resolveSetter();
+            final Throwables.BiConsumer<? super PreparedQuery, ? super T, SQLException> setter = resolveSetter();
             N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0,
                     "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative", batchSize, batchIntervalInMillis);
             N.checkArgument(file == null || !file.isDirectory(), "'file' must not be a directory: %s", file);
+
+            return setter;
         }
 
         /**
@@ -5258,8 +5351,8 @@ public final class DataTransferUtil {
                 final Throwables.BiConsumer<? super PreparedQuery, ? super T, SQLException> setter)
                 throws IllegalArgumentException, SQLException, UncheckedIOException, ParsingException {
             // A Reader/File source is always CSV; T is String[] for the importCsvFrom(...) entry points.
-            return importCsv(r, (Predicate) filter, stmt, batchSize, batchIntervalInMillis,
-                    (Throwables.BiConsumer<? super PreparedQuery, ? super String[], SQLException>) (Throwables.BiConsumer) setter);
+            return importCsv(r, filter != null ? (Predicate) filter : ACCEPT_ALL_CSV_ROWS, stmt, batchSize, batchIntervalInMillis,
+                    (Throwables.BiConsumer) setter);
         }
 
         /**
@@ -5294,18 +5387,18 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the DataSource to obtain a connection from (must not be {@code null})
-     * @param selectSql the SQL query to execute (must not be {@code null}); it must not contain bind parameters (named or positional), because no
+     * @param selectSql the SQL query to execute (must not be {@code null} or blank); it must not contain bind parameters (named or positional), because no
      *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted
      *        literal at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for
      *        a bind parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
      * @return a {@link CsvExportBuilder}
-     * @throws IllegalArgumentException if {@code sourceDataSource} or {@code selectSql} is {@code null}
+     * @throws IllegalArgumentException if {@code sourceDataSource} is {@code null}, or {@code selectSql} is {@code null} or blank
      * @see #exportCsvFrom(Connection, String)
      */
     @Beta
     public static CsvExportBuilder exportCsvFrom(final javax.sql.DataSource sourceDataSource, final String selectSql) throws IllegalArgumentException {
         N.checkArgNotNull(sourceDataSource, cs.sourceDataSource);
-        N.checkArgNotNull(selectSql, cs.selectSql);
+        N.checkArgNotBlank(selectSql, cs.selectSql);
 
         return new CsvExportBuilder(sourceDataSource, null, null, null, selectSql);
     }
@@ -5315,18 +5408,18 @@ public final class DataTransferUtil {
      * CSV. The connection is NOT closed by the builder.
      *
      * @param conn the Connection to run the query against (must not be {@code null}; not closed by the builder)
-     * @param selectSql the SQL query to execute (must not be {@code null}); it must not contain bind parameters (named or positional), because no
+     * @param selectSql the SQL query to execute (must not be {@code null} or blank); it must not contain bind parameters (named or positional), because no
      *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted
      *        literal at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for
      *        a bind parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
      * @return a {@link CsvExportBuilder}
-     * @throws IllegalArgumentException if {@code conn} or {@code selectSql} is {@code null}
+     * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or blank
      * @see #exportCsvFrom(javax.sql.DataSource, String)
      */
     @Beta
     public static CsvExportBuilder exportCsvFrom(final Connection conn, final String selectSql) throws IllegalArgumentException {
         N.checkArgNotNull(conn, cs.conn);
-        N.checkArgNotNull(selectSql, cs.selectSql);
+        N.checkArgNotBlank(selectSql, cs.selectSql);
 
         return new CsvExportBuilder(null, conn, null, null, selectSql);
     }
@@ -5450,20 +5543,21 @@ public final class DataTransferUtil {
          * @return the number of rows exported
          * @throws IllegalStateException if the builder does not have exactly one query source (a DataSource, Connection, PreparedStatement or
          *         ResultSet) configured; normally guaranteed by the factory methods
-         * @throws IllegalArgumentException if {@code output} is {@code null}, the configured SQL is empty, blank, contains parameter placeholders,
-         *         or cannot be parsed (for example it mixes parameter styles), or a configured column name is not present in the query
+         * @throws IllegalArgumentException if {@code output} is {@code null} or a directory, the configured SQL is blank, contains parameter
+         *         placeholders, or cannot be parsed (for example it mixes parameter styles), or a configured column name is not present in the query
          *         result, or if database metadata reports a {@code null} or blank product name
          * @throws UncheckedSQLException if acquiring the source connection or reading database metadata fails when using a DataSource or Connection;
          *         connection acquisition follows {@link JdbcUtil#getConnection(javax.sql.DataSource)}.
-         * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
+         * @throws SQLException if preparing or executing the SELECT, reading result-set metadata or rows, configuring fetch settings, or closing owned
+         *         JDBC resources fails
          * @throws UncheckedIOException if {@code output} cannot be created or opened for writing, or writing, flushing, or closing its file writer
          *         fails;
          *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
          *         (for example in a custom {@code Type} or row source), rethrown as this exception
          */
         public long to(final File output) throws IllegalStateException, IllegalArgumentException, UncheckedSQLException, SQLException, UncheckedIOException {
-            assertSingleSource();
             N.checkArgNotNull(output, cs.output);
+            N.checkArgument(!output.isDirectory(), "'output' must not be a directory: %s", output);
 
             return export(r -> exportCsv(r, columnNames, output));
         }
@@ -5475,18 +5569,18 @@ public final class DataTransferUtil {
          * @return the number of rows exported
          * @throws IllegalStateException if the builder does not have exactly one query source (a DataSource, Connection, PreparedStatement or
          *         ResultSet) configured; normally guaranteed by the factory methods
-         * @throws IllegalArgumentException if {@code output} is {@code null}, the configured SQL is empty, blank, contains parameter placeholders,
+         * @throws IllegalArgumentException if {@code output} is {@code null}, the configured SQL is blank, contains parameter placeholders,
          *         or cannot be parsed (for example it mixes parameter styles), or a configured column name is not present in the query
          *         result, or if database metadata reports a {@code null} or blank product name
          * @throws UncheckedSQLException if acquiring the source connection or reading database metadata fails when using a DataSource or Connection;
          *         connection acquisition follows {@link JdbcUtil#getConnection(javax.sql.DataSource)}.
-         * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
+         * @throws SQLException if preparing or executing the SELECT, reading result-set metadata or rows, configuring fetch settings, or closing owned
+         *         JDBC resources fails
          * @throws UncheckedIOException if writing or flushing CSV data to {@code output} fails;
          *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
          *         (for example in a custom {@code Type} or row source), rethrown as this exception
          */
         public long to(final Writer output) throws IllegalStateException, IllegalArgumentException, UncheckedSQLException, SQLException, UncheckedIOException {
-            assertSingleSource();
             N.checkArgNotNull(output, cs.output);
 
             return export(r -> exportCsv(r, columnNames, output));
@@ -5499,11 +5593,12 @@ public final class DataTransferUtil {
          * @param exporter writes the result set rows to the CSV target
          * @return the number of rows exported
          * @throws IllegalStateException if not exactly one query source ({@code dataSource}, {@code conn}, {@code stmt} or {@code rs}) is configured
-         * @throws IllegalArgumentException if the configured SQL is empty, blank, contains parameter placeholders, or cannot be parsed, or the exporter
+         * @throws IllegalArgumentException if the configured SQL is blank, contains parameter placeholders, or cannot be parsed, or the exporter
          *         requests a {@code null} or missing column, or if database metadata reports a {@code null} or blank product name
          * @throws UncheckedSQLException if acquiring the source connection or reading database metadata fails when using a DataSource or Connection;
          *         connection acquisition follows {@link JdbcUtil#getConnection(javax.sql.DataSource)}.
-         * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
+         * @throws SQLException if preparing or executing the SELECT, reading result-set metadata or rows, configuring fetch settings, or closing owned
+         *         JDBC resources fails
          * @throws UncheckedIOException if the exporter cannot write the CSV output.
          */
         private long export(final Jdbc.ResultExtractor<Long> exporter)
@@ -5513,8 +5608,8 @@ public final class DataTransferUtil {
             ParsedSql sql = null;
 
             if (dataSource != null || conn != null) {
-                N.checkArgNotEmpty(selectSql, cs.selectSql);
-                // Reject blank, unparsable, or parameterized SQL before a connection is acquired.
+                N.checkArgNotBlank(selectSql, cs.selectSql);
+                // Reject unparsable or parameterized SQL before a connection is acquired.
                 sql = ParsedSql.parse(selectSql);
                 N.checkArgument(sql.parameterCount() == 0, "'selectSql' must not contain parameter placeholders: %s", selectSql);
             }
@@ -5541,7 +5636,7 @@ public final class DataTransferUtil {
         }
 
         /**
-         * Checks that the builder has exactly one query source before validating an export target.
+         * Checks that the builder has exactly one query source before running the export.
          *
          * @throws IllegalStateException if no source or more than one source is configured
          */
@@ -5589,8 +5684,10 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the data source to read from (must not be {@code null})
-     * @param selectSql the SQL query selecting the rows to copy (must not be {@code null} or blank); it must not contain parameter placeholders,
-     *        because no parameters are bound
+     * @param selectSql the SQL query selecting the rows to copy (must not be {@code null} or blank); it must not contain bind parameters (named or
+     *        positional), because no parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends
+     *        an Oracle q-quoted literal at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in
+     *        {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
      * @return a {@link CopyFromDataSource} for configuring and running the copy
      * @throws IllegalArgumentException if {@code sourceDataSource} is {@code null}, or {@code selectSql} is {@code null} or blank
      * @see CopyFromDataSource
@@ -5617,8 +5714,10 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceConn the connection to read from (must not be {@code null})
-     * @param selectSql the SQL query selecting the rows to copy (must not be {@code null} or blank); it must not contain parameter placeholders,
-     *        because no parameters are bound
+     * @param selectSql the SQL query selecting the rows to copy (must not be {@code null} or blank); it must not contain bind parameters (named or
+     *        positional), because no parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends
+     *        an Oracle q-quoted literal at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in
+     *        {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
      * @return a {@link CopyFromConnection} for configuring and running the copy
      * @throws IllegalArgumentException if {@code sourceConn} is {@code null}, or {@code selectSql} is {@code null} or blank
      * @see CopyFromConnection
@@ -5665,8 +5764,10 @@ public final class DataTransferUtil {
      * Creates a fluent builder for copying a whole table (or selected columns) from a source
      * {@link javax.sql.DataSource} to a target table, generating the SELECT and INSERT SQL from the table schema.
      *
-     * <p>The returned {@link CopyTableFromDataSource} lets you configure {@code columnNames} and
-     * {@code batchSize}, then run the copy with {@link CopyTableFromDataSource#to(javax.sql.DataSource, String)}.</p>
+     * <p>The returned {@link CopyTableFromDataSource} lets you configure {@link CopyTableFromDataSource#columns(Collection)},
+     * {@link CopyTableFromDataSource#fetchSize(int)}, {@link CopyTableFromDataSource#batchSize(int)}, and
+     * {@link CopyTableFromDataSource#batchInterval(Duration)}, then run the copy with
+     * {@link CopyTableFromDataSource#to(javax.sql.DataSource, String)}.</p>
      *
      * <p>When copying all columns, their source order is preserved in the target INSERT. Identifier quoting is
      * disabled; the terminal {@code to(...)} call rejects explicit delimiters, non-simple/common reserved names,
@@ -5702,6 +5803,11 @@ public final class DataTransferUtil {
     /**
      * Creates a fluent builder for copying a whole table (or selected columns) from a source {@link Connection}
      * to a target table on another {@link Connection}, generating the SELECT and INSERT SQL from the table schema.
+     *
+     * <p>The returned {@link CopyTableFromConnection} lets you configure {@link CopyTableFromConnection#columns(Collection)},
+     * {@link CopyTableFromConnection#fetchSize(int)}, {@link CopyTableFromConnection#batchSize(int)}, and
+     * {@link CopyTableFromConnection#batchInterval(Duration)}, then run the copy with
+     * {@link CopyTableFromConnection#to(Connection, String)}.</p>
      *
      * <p>When copying all columns, their source order is preserved in the target INSERT. Identifier quoting is
      * disabled; the terminal {@code to(...)} call rejects explicit delimiters, non-simple/common reserved names,
@@ -5808,7 +5914,8 @@ public final class DataTransferUtil {
         }
 
         /**
-         * Sets the pause between consecutive batch executions.
+         * Sets the pause between consecutive batch executions. The pause is uninterruptible: if the current thread is
+         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored.
          *
          * @param delay the delay between completed batches; must not be {@code null}, negative, or too large to represent in milliseconds
          * @return this builder
@@ -5843,7 +5950,8 @@ public final class DataTransferUtil {
          * @param targetDataSource the data source to write to
          * @param insertSql the SQL insert statement with placeholders matching the selected columns
          * @return the number of rows copied
-         * @throws IllegalArgumentException if {@code targetDataSource} is {@code null}, {@code insertSql} is {@code null} or blank, {@code fetchSize < 0},
+         * @throws IllegalArgumentException if {@code targetDataSource} is {@code null}, {@code insertSql} is {@code null} or blank, the configured
+         *         {@code selectSql} contains bind parameters or cannot be parsed (for example it mixes parameter styles), {@code fetchSize < 0},
          *         or {@code batchSize <= 0}, or if database metadata reports a {@code null} or blank product name
          * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata fails; connection acquisition follows
          *         {@link JdbcUtil#getConnection(javax.sql.DataSource)}.
@@ -5932,7 +6040,8 @@ public final class DataTransferUtil {
         }
 
         /**
-         * Sets the pause between consecutive batch executions.
+         * Sets the pause between consecutive batch executions. The pause is uninterruptible: if the current thread is
+         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored.
          *
          * @param delay the delay between completed batches; must not be {@code null}, negative, or too large to represent in milliseconds
          * @return this builder
@@ -5967,7 +6076,8 @@ public final class DataTransferUtil {
          * @param targetConn the connection to write to
          * @param insertSql the SQL insert statement with placeholders matching the selected columns
          * @return the number of rows copied
-         * @throws IllegalArgumentException if {@code fetchSize < 0} or {@code batchSize <= 0}, or if database metadata reports a {@code null} or blank
+         * @throws IllegalArgumentException if {@code fetchSize < 0} or {@code batchSize <= 0}, or the configured {@code selectSql} contains bind
+         *         parameters or cannot be parsed (for example it mixes parameter styles), or if database metadata reports a {@code null} or blank
          *         product name, or {@code targetConn} is {@code null}, or {@code insertSql} is {@code null} or blank
          * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
          * @throws UncheckedSQLException if the database product metadata lookup fails.
@@ -6033,7 +6143,8 @@ public final class DataTransferUtil {
         }
 
         /**
-         * Sets the pause between consecutive batch executions.
+         * Sets the pause between consecutive batch executions. The pause is uninterruptible: if the current thread is
+         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored.
          *
          * @param delay the delay between completed batches; must not be {@code null}, negative, or too large to represent in milliseconds
          * @return this builder
@@ -6083,9 +6194,9 @@ public final class DataTransferUtil {
     /**
      * A fluent builder that copies a table (or selected columns) between two {@link javax.sql.DataSource}s,
      * generating the SELECT and INSERT SQL from the table schema. Obtain an instance via
-     * {@link DataTransferUtil#copyTable(javax.sql.DataSource, String)}, optionally chain {@link #columns(Collection)}
-     * and {@link #batchSize(int)}, then call the terminal {@link #to(javax.sql.DataSource, String)} to run the copy.
-     * Each configuration method returns {@code this}.
+     * {@link DataTransferUtil#copyTable(javax.sql.DataSource, String)}, optionally chain {@link #columns(Collection)},
+     * {@link #fetchSize(int)}, {@link #batchSize(int)}, and {@link #batchInterval(Duration)}, then call the terminal
+     * {@link #to(javax.sql.DataSource, String)} to run the copy. Each configuration method returns {@code this}.
      *
      * <p>Connections are obtained from the source and target data sources and released back to them when the
      * copy completes. If both data sources yield the same connection, directly or through Spring {@code ConnectionProxy}
@@ -6104,13 +6215,21 @@ public final class DataTransferUtil {
          */
         private final String sourceTableName;
         /**
-         * The columns to copy, or {@code null} to copy all columns of the source table.
+         * The snapshot of columns to copy, or {@code null} to copy all columns of the source table.
          */
-        private Collection<String> columnNames;
+        private List<String> columnNames;
+        /**
+         * The explicit JDBC fetch-size hint for reading the source, or {@code null} to use the automatic table-copy fetch size.
+         */
+        private SourceFetch fetchSize;
         /**
          * The number of rows copied per batch; must be greater than 0 when the copy runs.
          */
         private int batchSize = JdbcUtil.DEFAULT_BATCH_SIZE;
+        /**
+         * The pause in milliseconds between consecutive batch executions; 0 means no pause.
+         */
+        private long batchIntervalInMillis = 0;
 
         /**
          * Creates a builder for copying the given source table from the given DataSource.
@@ -6137,6 +6256,20 @@ public final class DataTransferUtil {
         }
 
         /**
+         * Sets the JDBC fetch-size hint for the source query. The driver may ignore this hint or reject it.
+         * An explicit size, including zero, bypasses automatic adjustment for a row limit. On MySQL or MariaDB,
+         * separate connections use {@link Integer#MIN_VALUE} for streaming instead.
+         *
+         * @param fetchSize the JDBC fetch-size hint; must be {@code >= 0} when {@code to(...)} is called
+         * @return this builder
+         */
+        public CopyTableFromDataSource fetchSize(final int fetchSize) {
+            this.fetchSize = new SourceFetch(fetchSize, true);
+
+            return this;
+        }
+
+        /**
          * Sets the number of rows copied per batch.
          *
          * @param batchSize the batch size (must be greater than 0 when {@code to(...)} is called)
@@ -6149,14 +6282,28 @@ public final class DataTransferUtil {
         }
 
         /**
+         * Sets the pause between consecutive batch executions. The pause is uninterruptible: if the current thread is
+         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored.
+         *
+         * @param delay the delay between completed batches; must not be {@code null}, negative, or too large to represent in milliseconds
+         * @return this builder
+         * @throws IllegalArgumentException if {@code delay} is {@code null}, negative, or too large to represent in milliseconds
+         */
+        public CopyTableFromDataSource batchInterval(final Duration delay) throws IllegalArgumentException {
+            batchIntervalInMillis = toBatchIntervalMillis(delay);
+
+            return this;
+        }
+
+        /**
          * Runs the copy into the given target DataSource and table.
          *
          * @param targetDataSource the data source to write to
          * @param targetTableName the name of the target table
          * @return the number of rows copied
-         * @throws IllegalArgumentException if {@code targetDataSource} is {@code null}, {@code batchSize <= 0}, or a table/selected column name is
-         *         {@code null}, blank, or malformed, or if database metadata reports a {@code null} or blank product name,
-         *         or, when no columns are configured, if the source table has no columns.
+         * @throws IllegalArgumentException if {@code targetDataSource} is {@code null}, {@code fetchSize < 0}, {@code batchSize <= 0}, or a
+         *         table/selected column name is {@code null}, blank, or malformed, or if database metadata reports a {@code null} or blank product
+         *         name, or, when no columns are configured, if the source table has no columns.
          *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
          *         metadata labels whose exact case would be folded are rejected.
          * @throws UncheckedSQLException if connection acquisition fails, or if reading database metadata fails, or, when no columns are configured,
@@ -6166,17 +6313,17 @@ public final class DataTransferUtil {
          */
         public long to(final javax.sql.DataSource targetDataSource, final String targetTableName)
                 throws IllegalArgumentException, UncheckedSQLException, SQLException {
-            return N.isEmpty(columnNames) ? copy(sourceDataSource, targetDataSource, sourceTableName, targetTableName, batchSize)
-                    : copy(sourceDataSource, targetDataSource, sourceTableName, targetTableName, columnNames, batchSize);
+            return copyTable(sourceDataSource, targetDataSource, sourceTableName, targetTableName, columnNames, false, fetchSize, batchSize,
+                    batchIntervalInMillis);
         }
     }
 
     /**
      * A fluent builder that copies a table (or selected columns) between two {@link Connection}s, generating the
      * SELECT and INSERT SQL from the table schema. Obtain an instance via
-     * {@link DataTransferUtil#copyTable(Connection, String)}, optionally chain {@link #columns(Collection)}
-     * and {@link #batchSize(int)}, then call the terminal {@link #to(Connection, String)} to run the copy. Each
-     * configuration method returns {@code this}.
+     * {@link DataTransferUtil#copyTable(Connection, String)}, optionally chain {@link #columns(Collection)},
+     * {@link #fetchSize(int)}, {@link #batchSize(int)}, and {@link #batchInterval(Duration)}, then call the terminal
+     * {@link #to(Connection, String)} to run the copy. Each configuration method returns {@code this}.
      *
      * <p>Neither the source nor the target connection is closed by the copy; the caller retains ownership.</p>
      *
@@ -6192,13 +6339,21 @@ public final class DataTransferUtil {
          */
         private final String sourceTableName;
         /**
-         * The columns to copy, or {@code null} to copy all columns of the source table.
+         * The snapshot of columns to copy, or {@code null} to copy all columns of the source table.
          */
-        private Collection<String> columnNames;
+        private List<String> columnNames;
+        /**
+         * The explicit JDBC fetch-size hint for reading the source, or {@code null} to use the automatic table-copy fetch size.
+         */
+        private SourceFetch fetchSize;
         /**
          * The number of rows copied per batch; must be greater than 0 when the copy runs.
          */
         private int batchSize = JdbcUtil.DEFAULT_BATCH_SIZE;
+        /**
+         * The pause in milliseconds between consecutive batch executions; 0 means no pause.
+         */
+        private long batchIntervalInMillis = 0;
 
         /**
          * Creates a builder for copying the given source table from the given Connection.
@@ -6225,6 +6380,20 @@ public final class DataTransferUtil {
         }
 
         /**
+         * Sets the JDBC fetch-size hint for the source query. The driver may ignore this hint or reject it.
+         * An explicit size, including zero, bypasses automatic adjustment for a row limit. On MySQL or MariaDB,
+         * separate connections use {@link Integer#MIN_VALUE} for streaming instead.
+         *
+         * @param fetchSize the JDBC fetch-size hint; must be {@code >= 0} when {@code to(...)} is called
+         * @return this builder
+         */
+        public CopyTableFromConnection fetchSize(final int fetchSize) {
+            this.fetchSize = new SourceFetch(fetchSize, true);
+
+            return this;
+        }
+
+        /**
          * Sets the number of rows copied per batch.
          *
          * @param batchSize the batch size (must be greater than 0 when {@code to(...)} is called)
@@ -6237,14 +6406,28 @@ public final class DataTransferUtil {
         }
 
         /**
+         * Sets the pause between consecutive batch executions. The pause is uninterruptible: if the current thread is
+         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored.
+         *
+         * @param delay the delay between completed batches; must not be {@code null}, negative, or too large to represent in milliseconds
+         * @return this builder
+         * @throws IllegalArgumentException if {@code delay} is {@code null}, negative, or too large to represent in milliseconds
+         */
+        public CopyTableFromConnection batchInterval(final Duration delay) throws IllegalArgumentException {
+            batchIntervalInMillis = toBatchIntervalMillis(delay);
+
+            return this;
+        }
+
+        /**
          * Runs the copy into the given target Connection and table.
          *
          * @param targetConn the connection to write to
          * @param targetTableName the name of the target table
          * @return the number of rows copied
-         * @throws IllegalArgumentException if {@code targetConn} is {@code null}, {@code batchSize <= 0}, or a table/selected column name is
-         *         {@code null}, blank, or malformed, or if database metadata reports a {@code null} or blank product name,
-         *         or, when no columns are configured, if the source table has no columns.
+         * @throws IllegalArgumentException if {@code targetConn} is {@code null}, {@code fetchSize < 0}, {@code batchSize <= 0}, or a
+         *         table/selected column name is {@code null}, blank, or malformed, or if database metadata reports a {@code null} or blank product
+         *         name, or, when no columns are configured, if the source table has no columns.
          *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
          *         metadata labels whose exact case would be folded are rejected.
          * @throws UncheckedSQLException if reading database metadata fails, or, when no columns are configured, if reading the source table's
@@ -6252,8 +6435,7 @@ public final class DataTransferUtil {
          * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
          */
         public long to(final Connection targetConn, final String targetTableName) throws IllegalArgumentException, UncheckedSQLException, SQLException {
-            return N.isEmpty(columnNames) ? copy(sourceConn, targetConn, sourceTableName, targetTableName, batchSize)
-                    : copy(sourceConn, targetConn, sourceTableName, targetTableName, columnNames, batchSize);
+            return copyTable(sourceConn, targetConn, sourceTableName, targetTableName, columnNames, false, fetchSize, batchSize, batchIntervalInMillis);
         }
     }
 }

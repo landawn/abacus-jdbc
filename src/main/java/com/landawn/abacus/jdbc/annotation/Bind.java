@@ -29,11 +29,12 @@ import java.lang.annotation.Target;
  *
  * <p>It is applied to a parameter of a DAO interface method (per its
  * {@link java.lang.annotation.ElementType#PARAMETER PARAMETER} target), typically one whose SQL is
- * declared with {@link Query @Query} using named placeholders. The {@link #value() value} names the
- * {@code :token} that this argument supplies.</p>
+ * declared with {@link Query @Query} using named placeholders. The resolved name ({@link #value() value},
+ * or the compiled Java method parameter name when {@code value} is empty) names the {@code :token}
+ * that this argument supplies.</p>
  *
  * <p>The annotation binds a single value (any type with a registered Abacus {@code Type}) to the
- * named parameter whose token matches {@link #value()} <i>verbatim</i>. It does not traverse or
+ * named parameter whose token matches the resolved name <i>verbatim</i>. It does not traverse or
  * prefix-bind properties of the annotated argument: {@code @Bind("a.b")} supplies the value for
  * that entire token, while {@code @Bind("a")} does not expand a bean into {@code :a.b}.
  * Properties, including nested property paths such as {@code :address.street}, can instead be read
@@ -111,7 +112,8 @@ public @interface Bind {
      * should be bound to in the SQL.
      *
      * <p>When a named-query method has more than one statement parameter, each one must carry
-     * an {@code @Bind} with a nonblank {@code value} that matches a named parameter in the SQL verbatim.
+     * an {@code @Bind} whose resolved name (the explicit {@code value}, or the compiled Java parameter
+     * name when {@code value} is empty) is nonblank and matches a named parameter in the SQL verbatim.
      * (A single bean/record/{@code Map}/{@code EntityId} parameter is auto-bound by property or key names without any {@code @Bind}.)</p>
      *
      * <p>The parameter is referenced in SQL using colon notation: {@code :paramName}</p>
@@ -122,24 +124,31 @@ public @interface Bind {
      * @Query("SELECT * FROM users WHERE id = :userId")
      * User findById(@Bind("userId") Long id) throws SQLException;
      *
+     * // Falls back to the compiled Java parameter name (requires compiling with '-parameters')
+     * @Query("SELECT * FROM users WHERE email = :email")
+     * User findByEmail(@Bind String email) throws SQLException;
+     *
      * // Multiple scalar parameters, each bound by an explicit name
      * @Query("SELECT * FROM orders WHERE customer_id = :customerId AND status = :orderStatus")
      * List<Order> findOrders(@Bind("customerId") Long customerId, @Bind("orderStatus") String status) throws SQLException;
      * }</pre>
      *
-     * <p><b>Blank names.</b> An empty (default) or whitespace-only name fails DAO creation, except for
-     * the batch case below. A name absent from static named SQL fails with {@code IllegalArgumentException}.
-     * If {@link Query#fragmentsContainNamedParameters()} defers the SQL check, a blank name still fails
-     * with {@code UnsupportedOperationException}. Only {@link SqlFragment}, {@link SqlFragmentList} and
-     * {@link BindList} can fall back to the Java parameter name when compiled with {@code -parameters}.
-     * Positional queries other than stored procedures reject any {@code @Bind} with
-     * {@code UnsupportedOperationException}.</p>
+     * <p><b>Empty and blank names.</b> When {@code value} is empty ({@code ""}, the default), the
+     * compiled Java method parameter name is used — matching {@link BindList}, {@link SqlFragment}, and
+     * {@link SqlFragmentList}. This requires compiling with the {@code -parameters} {@code javac} flag;
+     * if compiled parameter names are unavailable, DAO creation fails with
+     * {@code UnsupportedOperationException}. A whitespace-only {@code value} (for example {@code " "})
+     * does not fall back to the parameter name and is always rejected at DAO creation with
+     * {@code UnsupportedOperationException} (except for the batch case below). A resolved name absent
+     * from static named SQL fails with {@code IllegalArgumentException}. Positional queries other than
+     * stored procedures reject any {@code @Bind} with {@code UnsupportedOperationException}.</p>
      *
      * <p><b>Named queries.</b> Duplicate bindings and unbound named markers fail with
      * {@code UnsupportedOperationException}. The proxy supplies the reserved system-time parameters
      * when {@link Query#injectCurrentTimeParameters()} is enabled.</p>
      *
-     * <p><b>Stored procedures.</b> Give every input a distinct, nonblank name or omit {@code @Bind}
+     * <p><b>Stored procedures.</b> Give every input a distinct, nonblank resolved name (explicit or
+     * derived from the Java parameter name via {@code -parameters}) or omit {@code @Bind}
      * from all inputs. Mixing the two forms fails DAO creation with {@code UnsupportedOperationException}.
      * With {@code ?} placeholders the JDBC driver resolves the names. With {@code :name} markers, each
      * binding must match a marker in the SQL. A marker can be left unbound for an {@code OUT} parameter
@@ -150,7 +159,8 @@ public @interface Bind {
      * used for binding. It is still checked against the static SQL of a named query and still rejected on a
      * non-procedure positional query, but the binding-setup checks above do not run.</p>
      *
-     * @return the named-parameter token to bind to (without the leading colon); empty by default
+     * @return the named-parameter token to bind to (without the leading colon); empty means use the
+     *         method parameter name (requires {@code -parameters})
      */
     String value() default "";
 }

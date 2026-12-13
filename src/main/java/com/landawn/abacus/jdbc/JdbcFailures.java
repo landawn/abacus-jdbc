@@ -15,6 +15,8 @@
  */
 package com.landawn.abacus.jdbc;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.UndeclaredThrowableException;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 
@@ -38,10 +40,22 @@ final class JdbcFailures {
 
     /** Restore the request only when the interruption is swallowed, wrapped or suppressed on this thread. */
     static void restoreInterruptIfInterrupted(final Throwable failure) {
-        // Stream close handlers and logging callbacks can surface either form. A diagnostic
+        // Stream close handlers, logging callbacks, and JDK dynamic proxies can surface either form
+        // directly or wrapped in InvocationTargetException / UndeclaredThrowableException. A diagnostic
         // discarded after success must preserve the interrupt just as a suppressed one does.
-        if (failure instanceof InterruptedException || failure instanceof UncheckedInterruptedException) {
-            Thread.currentThread().interrupt();
+        Throwable current = failure;
+        for (int depth = 0; current != null && depth < 16; depth++) {
+            if (current instanceof InterruptedException || current instanceof UncheckedInterruptedException) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (current instanceof final InvocationTargetException ite) {
+                current = ite.getTargetException();
+            } else if (current instanceof final UndeclaredThrowableException ute) {
+                current = ute.getUndeclaredThrowable();
+            } else {
+                return;
+            }
         }
     }
 
@@ -58,6 +72,12 @@ final class JdbcFailures {
      * and propagates on success. Some drivers rethrow a stored failure while closing a statement
      * or draining its cursor. Ordinary try-with-resources would suppress it on itself and lose
      * the original failure.
+     *
+     * <p><b>Checked-exception contract on {@code resource.close()}:</b> Because {@link AutoCloseable#close()}
+     * declares {@link Exception}, callers must supply a resource whose {@code close()} throws only
+     * {@link SQLException}, {@code E}, or unchecked throwables. If {@code action} completes normally and
+     * {@code resource.close()} throws any other checked exception, it is propagated undeclared via
+     * {@link #rethrow(Throwable)}.</p>
      *
      * @param <T> the JDBC resource type
      * @param <R> the operation's result type

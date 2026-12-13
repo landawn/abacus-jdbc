@@ -450,13 +450,12 @@ class AbstractQueryResultTest extends AbstractQueryTestSupport {
     }
 
     @Test
-    public void testQueryThenApplyChecksEntityTypeBeforeNullFunction() throws SQLException {
+    public void testQueryThenApplyChecksNullFunctionBeforeEntityType() throws SQLException {
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                 () -> query.queryThenApply(String.class, (Throwables.Function<? super com.landawn.abacus.util.Dataset, Object, RuntimeException>) null));
 
-        assertTrue(failure.getMessage().contains("not a valid entity class"));
+        assertTrue(failure.getMessage().contains("func"));
         verify(preparedStatement, never()).executeQuery();
-        // A non-bean class closes the query like every other invalid argument does (the statement used to stay open).
         verify(preparedStatement).close();
     }
 
@@ -479,13 +478,12 @@ class AbstractQueryResultTest extends AbstractQueryTestSupport {
     }
 
     @Test
-    public void testQueryThenAcceptChecksEntityTypeBeforeNullConsumer() throws SQLException {
+    public void testQueryThenAcceptChecksNullConsumerBeforeEntityType() throws SQLException {
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                 () -> query.queryThenAccept(String.class, (Throwables.Consumer<? super com.landawn.abacus.util.Dataset, RuntimeException>) null));
 
-        assertTrue(failure.getMessage().contains("not a valid entity class"));
+        assertTrue(failure.getMessage().contains("consumer"));
         verify(preparedStatement, never()).executeQuery();
-        // A non-bean class closes the query like every other invalid argument does (the statement used to stay open).
         verify(preparedStatement).close();
     }
 

@@ -46,8 +46,11 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * <p>A result-cache hit bypasses the method execution and its performance-logging scope; no
  * whole-method timing is added for that cached return.</p>
  *
- * <p><b>Lookup precedence:</b> a method-level {@code @PerfLog} overrides a type-level one entirely:
- * elements it omits take their defaults, not the type-level values. When neither is present, SQL
+ * <p><b>Lookup precedence:</b> a method-level {@code @PerfLog} overrides any type-level one entirely:
+ * elements it omits take their defaults, not the type-level values. When no method-level annotation is
+ * present, type-level {@code @PerfLog} annotations are searched starting at the DAO interface itself and
+ * continuing through its super-interfaces; the first annotation whose {@link #filter()} matches the
+ * method name wins (annotations on multiple interfaces are not merged). When none matches, SQL
  * execution follows the current global/thread-local performance-logging settings on {@link JdbcUtil};
  * the DAO proxy does not add whole-method timing for that invocation.</p>
  *
@@ -84,7 +87,7 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  */
 @Documented
 @Retention(RetentionPolicy.RUNTIME)
-@Target(value = { ElementType.METHOD, ElementType.TYPE })
+@Target({ ElementType.METHOD, ElementType.TYPE })
 public @interface PerfLog {
 
     /**

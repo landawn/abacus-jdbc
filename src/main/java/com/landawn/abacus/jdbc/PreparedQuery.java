@@ -75,8 +75,9 @@ public final class PreparedQuery extends AbstractQuery<PreparedStatement, Prepar
     /**
      * Wraps the target statement for a transfer's parameter setter.
      *
-     * @param stmt the statement managed by the transfer or its caller
+     * @param stmt the statement managed by the transfer or its caller; must not be {@code null}
      * @return a binding query that can be closed independently of the statement
+     * @throws IllegalArgumentException if {@code stmt} is {@code null}
      */
     static PreparedQuery borrow(final PreparedStatement stmt) {
         return new PreparedQuery(stmt, false);

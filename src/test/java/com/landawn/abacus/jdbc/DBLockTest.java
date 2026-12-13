@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -40,6 +41,7 @@ import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Field;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -1717,6 +1719,101 @@ public class DBLockTest extends TestBase {
 
         verify(fixture.scheduledFuture).cancel(true);
         verify(fixture.scheduledFuture).get();
+    }
+
+    @Test
+    public void testDatetimeColumnTypeDialectSelectionAndFallback() throws SQLException {
+        assertEquals("DATETIME2", DBLock.datetimeColumnType("Microsoft SQL Server"));
+        assertEquals("DATETIME2", DBLock.datetimeColumnType("sql server"));
+        assertEquals("DATETIME(3)", DBLock.datetimeColumnType("MySQL"));
+        assertEquals("DATETIME(3)", DBLock.datetimeColumnType("MariaDB"));
+        assertEquals("DATETIME(3)", DBLock.datetimeColumnType("Adaptive Server Enterprise"));
+        assertEquals("DATETIME(3)", DBLock.datetimeColumnType("SAP ASE"));
+        assertEquals("DATETIME(3)", DBLock.datetimeColumnType("ASE"));
+        assertEquals("TIMESTAMP", DBLock.datetimeColumnType("PostgreSQL"));
+        assertEquals("TIMESTAMP", DBLock.datetimeColumnType("H2"));
+        assertEquals("TIMESTAMP", DBLock.datetimeColumnType("Oracle"));
+        assertEquals("TIMESTAMP", DBLock.datetimeColumnType((String) null));
+        assertEquals("TIMESTAMP", DBLock.datetimeColumnType(""));
+
+        final Connection sqlServerConn = mock(Connection.class);
+        final DatabaseMetaData sqlServerMeta = mock(DatabaseMetaData.class);
+        when(sqlServerConn.getMetaData()).thenReturn(sqlServerMeta);
+        when(sqlServerMeta.getDatabaseProductName()).thenReturn("Microsoft SQL Server");
+        assertEquals("DATETIME2", DBLock.datetimeColumnType(sqlServerConn));
+
+        final Connection failingConn = mock(Connection.class);
+        when(failingConn.getMetaData()).thenThrow(new SQLException("metadata unavailable"));
+        assertEquals("TIMESTAMP", DBLock.datetimeColumnType(failingConn));
+    }
+
+    @Test
+    public void testInitializeTableUsesDialectDatetimeTypeAndWidenedHostNameColumn() throws Exception {
+        for (final String[] dialect : new String[][] { { "Microsoft SQL Server", "DATETIME2" }, { "MySQL", "DATETIME(3)" }, { "PostgreSQL", "TIMESTAMP" } }) {
+            final String productName = dialect[0];
+            final String expectedDateType = dialect[1];
+            final DataSource dataSource = mock(DataSource.class);
+            final java.util.List<String> capturedDdl = new java.util.ArrayList<>();
+
+            try (Connection real = DriverManager.getConnection("jdbc:h2:mem:")) {
+                final DatabaseMetaData realMeta = real.getMetaData();
+                final DatabaseMetaData overriddenMeta = (DatabaseMetaData) java.lang.reflect.Proxy.newProxyInstance(DatabaseMetaData.class.getClassLoader(),
+                        new Class<?>[] { DatabaseMetaData.class }, (proxy, method, args) -> {
+                            if ("getDatabaseProductName".equals(method.getName())) {
+                                return productName;
+                            }
+                            try {
+                                return method.invoke(realMeta, args);
+                            } catch (final java.lang.reflect.InvocationTargetException e) {
+                                throw e.getTargetException();
+                            }
+                        });
+                final Connection connection = spy(real);
+                org.mockito.Mockito.doReturn(overriddenMeta).when(connection).getMetaData();
+                final PreparedStatement createStmt = mock(PreparedStatement.class);
+                org.mockito.Mockito.doAnswer(invocation -> {
+                    capturedDdl.add(invocation.getArgument(0));
+                    return createStmt;
+                }).when(connection).prepareStatement(startsWith("CREATE TABLE"));
+                when(dataSource.getConnection()).thenReturn(connection);
+
+                assertThrows(IllegalStateException.class, () -> new DBLock(dataSource, "lock_table"));
+            }
+
+            assertEquals(1, capturedDdl.size(), productName);
+            final String ddl = capturedDdl.get(0);
+            assertTrue(ddl.contains("host_name VARCHAR(255)"), ddl);
+            assertTrue(ddl.contains("expiry_time " + expectedDateType + " NOT NULL"), ddl);
+            assertTrue(ddl.contains("update_time " + expectedDateType + " NOT NULL"), ddl);
+            assertTrue(ddl.contains("create_time " + expectedDateType + " NOT NULL"), ddl);
+        }
+    }
+
+    @Test
+    public void testBoundHostNamePreservesShortAndDeterministicallyBoundsLongNames() {
+        assertNull(DBLock.boundHostName(null));
+        assertEquals("short-host", DBLock.boundHostName("short-host"));
+
+        final String exact64 = "a".repeat(64);
+        assertSame(exact64, DBLock.boundHostName(exact64));
+
+        final String longHost1 = "pod-name-with-very-long-kubernetes-namespace-and-cluster-domain-node-01.internal";
+        final String longHost2 = "pod-name-with-very-long-kubernetes-namespace-and-cluster-domain-node-02.internal";
+        final String bounded1 = DBLock.boundHostName(longHost1);
+        final String bounded2 = DBLock.boundHostName(longHost2);
+
+        assertEquals(64, bounded1.length());
+        assertEquals(64, bounded2.length());
+        assertEquals(bounded1, DBLock.boundHostName(longHost1));
+        assertNotEquals(bounded1, bounded2);
+        assertTrue(bounded1.startsWith("pod-name-with-very-long-kubernetes-namespace-an-"));
+
+        // Surrogate pair sitting across the 47-char prefix boundary must not be split into a lone high surrogate.
+        final String withSurrogateAtBoundary = "a".repeat(46) + "\uD83D\uDE00" + "b".repeat(30);
+        final String boundedSurrogate = DBLock.boundHostName(withSurrogateAtBoundary);
+        assertTrue(boundedSurrogate.length() <= 64);
+        final int dashIndex = boundedSurrogate.lastIndexOf('-');
+        assertFalse(Character.isHighSurrogate(boundedSurrogate.charAt(dashIndex - 1)));
     }
 
     /** A pool whose iteration sees the mappings as of its start, as a weakly consistent ConcurrentHashMap iteration can. */

@@ -29,12 +29,21 @@ import java.lang.annotation.Target;
  *
  * <p>Methods annotated with {@code @NonDBOperation} will have the following behaviors disabled:</p>
  * <ul>
- *   <li>No {@code Handler} interceptors will be applied</li>
- *   <li>No DAO-scoped SQL logging configuration or whole-method performance logging is added</li>
- *   <li>No {@code @Transactional} annotations will be processed: declaring one on the method is rejected at DAO
- *       creation with {@link UnsupportedOperationException}, while one it would inherit from an overridden method is ignored</li>
- *   <li>No result-cache lookup or invalidation will be performed</li>
+ *   <li>No {@link Handler @Handler} interceptors will be applied</li>
+ *   <li>No DAO-scoped SQL logging ({@link SqlLogEnabled @SqlLogEnabled}) or whole-method performance logging
+ *       ({@link PerfLog @PerfLog}) is added</li>
+ *   <li>No {@link Transactional @Transactional} annotations will be processed</li>
+ *   <li>No result-cache lookup ({@link CacheResult @CacheResult}) or invalidation
+ *       ({@link RefreshCache @RefreshCache}) will be performed</li>
  * </ul>
+ *
+ * <p><strong>Validation at DAO initialization:</strong> directly declaring method-level
+ * {@link Transactional @Transactional}, {@link CacheResult @CacheResult(enabled = true)},
+ * {@link RefreshCache @RefreshCache(enabled = true)}, {@link Handler @Handler}/{@link Handlers @Handlers},
+ * {@link SqlLogEnabled @SqlLogEnabled}, or {@link PerfLog @PerfLog} on a {@code @NonDBOperation} method
+ * fails DAO initialization with {@link UnsupportedOperationException}, because those annotations would have
+ * no effect on a non-DB operation. Type-level annotations (and an inherited {@code @Transactional} from an
+ * overridden super-interface method) are simply ignored for the method.</p>
  *
  * <p>The framework's built-in DAO base interfaces ({@code Dao}, {@code CrudDao},
  * {@code NonUpdateDao}, etc.) already carry {@code @NonDBOperation} on the utility/accessor
@@ -54,10 +63,11 @@ import java.lang.annotation.Target;
  * transaction handling, and caching). Interface {@code static} methods are invoked on the interface itself and
  * never pass through a DAO proxy, so annotating them has no proxy effect.</p>
  *
- * <p>A method that overrides one annotated with {@code @NonDBOperation} in a super-interface is a non-DB operation too,
- * annotated or not (as {@link Transactional @Transactional} is found on the method an override overrides): a
- * {@code default} override of {@code dataSource()}, for one, used to be processed as a database operation, so that the
- * type-level handlers, logging and caching whose filters matched it applied to it.</p>
+ * <p>A method that overrides a method annotated with {@code @NonDBOperation} in a super-interface is
+ * treated as a non-DB operation as well, whether or not the override repeats the annotation (just as
+ * {@link Transactional @Transactional} is discovered on overridden super-interface methods). For example,
+ * a {@code default} override of {@code dataSource()} automatically bypasses type-level handlers, logging,
+ * transactions, and caching.</p>
  *
  * <p>This is a marker annotation: it declares no elements and carries no configuration. Its mere
  * presence on a method (per {@code @Target(METHOD)}, retained at runtime) is what signals the DAO
@@ -89,7 +99,7 @@ import java.lang.annotation.Target;
  */
 @Documented
 @Retention(RetentionPolicy.RUNTIME)
-@Target(value = { ElementType.METHOD })
+@Target(ElementType.METHOD)
 public @interface NonDBOperation {
 
 }

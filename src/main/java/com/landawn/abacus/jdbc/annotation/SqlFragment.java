@@ -80,7 +80,7 @@ import java.lang.annotation.Target;
  */
 @Documented
 @Retention(RetentionPolicy.RUNTIME)
-@Target(value = { ElementType.PARAMETER })
+@Target(ElementType.PARAMETER)
 public @interface SqlFragment {
 
     /**
@@ -89,7 +89,11 @@ public @interface SqlFragment {
      * with the {@code -parameters} javac flag, otherwise initialization fails with
      * {@code UnsupportedOperationException}.
      *
-     * <p>Template variables are referenced in the SQL using curly braces: {@code {variableName}}.</p>
+     * <p>Template variables are referenced in the SQL using curly braces: {@code {variableName}}.
+     * Enclosing curly braces in this attribute are accepted and normalized (for example,
+     * {@code @SqlFragment("{schema}")} is equivalent to {@code @SqlFragment("schema")}). A blank or
+     * empty-braces value (such as {@code " "}, {@code "{}"}, or {@code "{ }"}) does not fall back to the
+     * method parameter name and fails DAO initialization with {@code UnsupportedOperationException}.</p>
      *
      * <p>Example:</p>
      * <pre>{@code

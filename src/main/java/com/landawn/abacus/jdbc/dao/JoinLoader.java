@@ -16,6 +16,7 @@
 package com.landawn.abacus.jdbc.dao;
 
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -99,10 +100,17 @@ final class JoinLoader {
                 join.checkAllJoinKeys(parents);
             }
         } else {
+            // WHY: validate every requested class maps to at least one @JoinedBy property before
+            // validating entity join keys so an unmapped later class is not masked by a key failure.
+            final List<List<String>> propNameGroups = new ArrayList<>(classes.size());
+
             for (final Class<?> type : classes) {
                 final List<String> names = JoinInfo.getJoinEntityPropNamesByType(daoInterface, entityClass, table, type);
                 N.checkArgument(!names.isEmpty(), "No joined property of type {} found in class {}", type, entityClass);
+                propNameGroups.add(names);
+            }
 
+            for (final List<String> names : propNameGroups) {
                 for (final String name : names) {
                     joins.get(name).checkAllJoinKeys(parents);
                 }

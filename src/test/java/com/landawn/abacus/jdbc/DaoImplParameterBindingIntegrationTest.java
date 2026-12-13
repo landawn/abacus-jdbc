@@ -37,9 +37,13 @@ import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.jdbc.annotation.SqlFragment;
 import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.jdbc.dao.Dao;
+import com.landawn.abacus.jdbc.dao.DaoUtil;
 import com.landawn.abacus.jdbc.dao.ReadOnlyCrudDao;
 import com.landawn.abacus.jdbc.dao.UncheckedCrudDao;
 import com.landawn.abacus.jdbc.dao.UncheckedDao;
+import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.Seid;
 import com.landawn.abacus.util.Throwables;
@@ -320,19 +324,32 @@ class DaoImplParameterBindingIntegrationTest extends TestBase {
             final CachedCompositeDao cached = JdbcUtil.createDao(CachedCompositeDao.class, source,
                     JdbcUtil.DaoCreationOptions.builder().cache(Jdbc.DaoCache.createByMap()).build());
 
-            // The record binds HIGH by name. A batch refresh extracts an EntityId and binds HIGH as
-            // the entity's ordinal instead. Those nested list calls have identical projections and values.
+            // The record binds HIGH by name. A list query using the entity's ordinal property type binds HIGH
+            // as an ordinal instead; those list calls have identical projections and values but distinct binding types.
             final var selection = new LinkedHashSet<>(List.of("name", "tenantId", "level"));
             assertTrue(cached.batchGet(List.of(new NameBoundId(1L, Level.HIGH)), selection, 10).isEmpty());
+            final var ordinalProp = ParserUtil.getBeanInfo(CompositeOrdinalRow.class).getPropInfo("level");
+            final Condition ordinalCondition = Filters.and(Filters.eq("tenantId", 1L), Filters.eq("level", DaoUtil.TypedParameter.of(Level.HIGH, ordinalProp)));
+            final List<CompositeOrdinalRow> ordinalRows = cached.list(selection, ordinalCondition);
+            assertEquals(1, ordinalRows.size());
+            assertEquals("stored as ordinal", ordinalRows.get(0).getName());
+
             final CompositeOrdinalRow stale = compositeOrdinalRow(1L, Level.HIGH, "stale");
             assertEquals(1, cached.batchRefresh(List.of(stale), List.of("name"), 10));
             assertEquals("stored as ordinal", stale.getName());
 
-            // A fresh predicate with the same binding still uses the stored result.
+            // A fresh predicate with the same typed binding still uses the cached list result, whereas
+            // batchRefresh always bypasses caches so it never populates entities from deleted/stale cached rows.
             statement.executeUpdate("DELETE FROM composite_ordinal_row");
+            final Condition sameOrdinalCondition = Filters.and(Filters.eq("tenantId", 1L),
+                    Filters.eq("level", DaoUtil.TypedParameter.of(Level.HIGH, ordinalProp)));
+            final List<CompositeOrdinalRow> cachedRows = cached.list(selection, sameOrdinalCondition);
+            assertEquals(1, cachedRows.size());
+            assertEquals("stored as ordinal", cachedRows.get(0).getName());
+
             final CompositeOrdinalRow another = compositeOrdinalRow(1L, Level.HIGH, "other");
-            assertEquals(1, cached.batchRefresh(List.of(another), List.of("name"), 10));
-            assertEquals("stored as ordinal", another.getName());
+            assertEquals(0, cached.batchRefresh(List.of(another), List.of("name"), 10));
+            assertEquals("other", another.getName());
         }
     }
 

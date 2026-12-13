@@ -18,6 +18,7 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -224,14 +225,63 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
         verify(raw, Mockito.times(1)).getMetaData();
 
         assertSame(ts1, wrapped.getObject("col"));
-        verify(raw, Mockito.times(2)).getMetaData();
+        verify(raw, Mockito.times(1)).getMetaData();
 
         assertSame(ts2, wrapped.getObject(1));
 
-        verify(raw, Mockito.times(2)).getMetaData();
+        verify(raw, Mockito.times(1)).getMetaData();
         verify(raw, Mockito.times(2)).getObject(1);
         verify(raw, Mockito.times(2)).getTimestamp(1);
         verify(raw, Mockito.times(1)).findColumn("col");
+    }
+
+    @Test
+    void wrapStreamingRejectsNullArguments() {
+        final ResultSet raw = mock(ResultSet.class);
+        assertThrows(IllegalArgumentException.class, () -> ResultSetProxy.wrapStreaming(null, proxy -> {
+        }));
+        assertThrows(IllegalArgumentException.class, () -> ResultSetProxy.wrapStreaming(raw, null));
+    }
+
+    @Test
+    void threeArgWrapWithNullCloseHandlerReusesExistingProxy() {
+        final ResultSet raw = mock(ResultSet.class);
+        final ResultSetProxy first = ResultSetProxy.wrap(raw, false);
+        assertSame(first, ResultSetProxy.wrap(first, false, null));
+        assertNotSame(first, ResultSetProxy.wrap(first, true, null));
+
+        final ResultSetProxy readToEnd = ResultSetProxy.wrap(raw, true);
+        assertSame(readToEnd, ResultSetProxy.wrap(readToEnd, true, null));
+        assertNotSame(readToEnd, ResultSetProxy.wrap(readToEnd, false, null));
+        assertNull(ResultSetProxy.wrap(null, true, null));
+    }
+
+    @Test
+    void cachedMetaDataIsReusedAcrossColumnsAndClearedOnClose() throws SQLException {
+        final ResultSet raw = mock(ResultSet.class);
+        final ResultSetMetaData meta = mock(ResultSetMetaData.class);
+        final java.sql.Timestamp ts1 = new java.sql.Timestamp(1_000L);
+        final java.sql.Timestamp ts2 = new java.sql.Timestamp(2_000L);
+        when(raw.getMetaData()).thenReturn(meta);
+        when(meta.getColumnCount()).thenReturn(2);
+        when(meta.getColumnClassName(1)).thenReturn("java.sql.Timestamp");
+        when(meta.getColumnClassName(2)).thenReturn("java.sql.Timestamp");
+        when(raw.getObject(1)).thenReturn(new java.sql.Date(1_000L));
+        when(raw.getObject(2)).thenReturn(new java.sql.Date(2_000L));
+        when(raw.getTimestamp(1)).thenReturn(ts1);
+        when(raw.getTimestamp(2)).thenReturn(ts2);
+
+        final ResultSetProxy wrapped = ResultSetProxy.wrap(raw);
+        assertSame(ts1, wrapped.getObject(1));
+        assertSame(ts2, wrapped.getObject(2));
+        verify(raw, Mockito.times(1)).getMetaData();
+
+        wrapped.close();
+        verify(raw, Mockito.times(1)).close();
+
+        // After close() clears the cached metadata reference, a direct getMetaData() still delegates to raw.
+        assertSame(meta, wrapped.getMetaData());
+        verify(raw, Mockito.times(2)).getMetaData();
     }
 
     private interface VendorResultSet extends ResultSet {

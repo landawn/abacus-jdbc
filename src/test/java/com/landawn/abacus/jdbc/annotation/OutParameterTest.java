@@ -11,6 +11,7 @@ import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 import java.lang.reflect.Method;
+import java.sql.Types;
 
 import org.junit.jupiter.api.Test;
 
@@ -74,6 +75,39 @@ public class OutParameterTest extends TestBase {
     }
 
     @Test
+    public void testOutParameter_ScaleDefault() throws Exception {
+        Method scaleMethod = OutParameter.class.getDeclaredMethod("scale");
+        assertEquals(int.class, scaleMethod.getReturnType());
+        assertEquals(-1, scaleMethod.getDefaultValue());
+    }
+
+    @Test
+    public void testOutParameter_TypeNameDefault() throws Exception {
+        Method typeNameMethod = OutParameter.class.getDeclaredMethod("typeName");
+        assertEquals(String.class, typeNameMethod.getReturnType());
+        assertEquals("", typeNameMethod.getDefaultValue());
+    }
+
+    @Test
+    public void testOutParameter_ScaleAndTypeNameOnAnnotatedMethod() throws Exception {
+        OutParameter decimalParam = SampleProcedures.class.getDeclaredMethod("withScale").getAnnotation(OutParameter.class);
+        assertNotNull(decimalParam);
+        assertEquals("discount", decimalParam.name());
+        assertEquals(-1, decimalParam.position());
+        assertEquals(Types.DECIMAL, decimalParam.sqlType());
+        assertEquals(2, decimalParam.scale());
+        assertEquals("", decimalParam.typeName());
+
+        OutParameter udtParam = SampleProcedures.class.getDeclaredMethod("withTypeName").getAnnotation(OutParameter.class);
+        assertNotNull(udtParam);
+        assertEquals("", udtParam.name());
+        assertEquals(2, udtParam.position());
+        assertEquals(Types.STRUCT, udtParam.sqlType());
+        assertEquals(-1, udtParam.scale());
+        assertEquals("SCHEMA.ADDRESS_TYPE", udtParam.typeName());
+    }
+
+    @Test
     public void testOutParameter_DiscoverableViaReflection() {
         assertNotNull(OutParameter.class.getAnnotation(Retention.class));
         assertNotNull(OutParameter.class.getAnnotation(Target.class));
@@ -83,6 +117,14 @@ public class OutParameterTest extends TestBase {
     @Test
     public void testOutParameter_ElementCount() {
         Method[] methods = OutParameter.class.getDeclaredMethods();
-        assertEquals(3, methods.length, "OutParameter should have exactly 3 elements: name, position, sqlType");
+        assertEquals(5, methods.length, "OutParameter should have exactly 5 elements: name, position, sqlType, scale, typeName");
+    }
+
+    private interface SampleProcedures {
+        @OutParameter(name = "discount", sqlType = Types.DECIMAL, scale = 2)
+        void withScale();
+
+        @OutParameter(position = 2, sqlType = Types.STRUCT, typeName = "SCHEMA.ADDRESS_TYPE")
+        void withTypeName();
     }
 }

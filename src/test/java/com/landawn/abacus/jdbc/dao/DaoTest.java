@@ -716,7 +716,7 @@ public class DaoTest extends TestBase {
         Mockito.doReturn(1).when(dao).update(ArgumentMatchers.same(stored), any(Condition.class));
 
         assertSame(stored, matchByProperties ? dao.upsert(input, List.of("name")) : dao.upsert(input, Mockito.mock(Condition.class)));
-        assertEquals(nullName ? "retained" : "updated", stored.getName());
+        assertEquals(matchByProperties || nullName ? "retained" : "updated", stored.getName());
         verify(dao).update(ArgumentMatchers.same(stored), any(Condition.class));
     }
 
@@ -917,7 +917,8 @@ public class DaoTest extends TestBase {
         Mockito.doReturn(1).when(dao).update(ArgumentMatchers.same(stored), anyCollection(), any(Condition.class));
 
         assertSame(stored, dao.upsert(entity, List.of("name")));
-        assertEquals("new", stored.getName());
+        // Stored match property values are preserved during merge (consistent with CrudDao.batchUpsert).
+        assertEquals("old", stored.getName());
         final org.mockito.ArgumentCaptor<Collection<String>> propNames = org.mockito.ArgumentCaptor.forClass(Collection.class);
         final org.mockito.ArgumentCaptor<Condition> updateCond = org.mockito.ArgumentCaptor.forClass(Condition.class);
         verify(dao).update(ArgumentMatchers.same(stored), propNames.capture(), updateCond.capture());

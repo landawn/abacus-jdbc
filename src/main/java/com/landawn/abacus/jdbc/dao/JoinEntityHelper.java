@@ -19,20 +19,25 @@ package com.landawn.abacus.jdbc.dao;
  * Helper mix-in for loading and deleting join entities (related entities mapped with
  * {@code @JoinedBy}) on a {@link Dao}'s entity type.
  *
- * <p>This is the full join-entity capability, composed of the read side
- * ({@link JoinEntityReadOps}) and the delete side ({@link JoinEntityDeleteOps}).
- * See those interfaces for the individual operations; read-only DAOs mix in only
- * {@link JoinEntityReadOps} (via {@link ReadOnlyJoinEntityHelper}).</p>
+ * <p>This is the full join-entity capability providing both read and delete operations.
+ * Read-only DAOs mix in only the read side via {@link ReadOnlyJoinEntityHelper}.</p>
  *
  * <p>Many-to-many reads count each owner and target key pair in the junction table once.
  * Distinct target rows remain separate even when their selected properties are identical.
  * Batch reads may check ambiguous keys with additional single-owner queries.</p>
  *
+ * <p><b>Warning (Deprecated Parallel Deletes):</b> When invoked outside an active transaction,
+ * the deprecated parallel {@code deleteJoinEntities}/{@code deleteAllJoinEntities} overloads
+ * execute each property delete independently without wrapping them in a single transaction, so
+ * a later failure does not roll back earlier deletes. Prefer the sequential overloads, which run
+ * multi-property deletes inside a single transaction when not already in one.</p>
+ *
  * @param <T> the entity type that this helper manages
  * @param <TD> the companion {@link Dao} type that owns this helper
  *
- * @see JoinEntityReadOps
- * @see JoinEntityDeleteOps
+ * @see ReadOnlyJoinEntityHelper
+ * @see CrudJoinEntityHelper
+ * @see UncheckedJoinEntityHelper
  * @see com.landawn.abacus.annotation.JoinedBy
  * @see com.landawn.abacus.query.Filters
  */

@@ -654,8 +654,29 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
     @Beta
     @Override
     default int count(final Collection<? extends ID> ids) throws IllegalArgumentException, UncheckedSQLException, ArithmeticException {
+        return count(ids, JdbcUtil.DEFAULT_BATCH_SIZE);
+    }
+
+    /**
+     * Counts matching rows in batches of distinct IDs with a specified batch size.
+     * Uses the ID matching rules of {@link #batchGet(Collection, Collection, int)}.
+     * A row matched by different IDs in separate batches, for example under a case-insensitive collation,
+     * contributes once per matching batch.
+     *
+     * @param ids IDs to count, or {@code null} to return zero
+     * @param batchSize maximum number of distinct, matchable IDs per query; must be positive
+     * @return the sum of the matching row counts across all batches
+     * @throws IllegalArgumentException if {@code batchSize} is not positive, or for invalid IDs as described in {@link #batchGet(Collection, Collection, int)}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
+     * @throws ArithmeticException if the total count across all ID batches exceeds the range of an {@code int}
+     * @see <a href="CrudDao.html#count(java.util.Collection,int)">Example for CrudDao.count</a>
+     */
+    @Beta
+    @Override
+    default int count(final Collection<? extends ID> ids, final int batchSize) throws IllegalArgumentException, UncheckedSQLException, ArithmeticException {
         try {
-            return CrudReadOps.super.count(ids);
+            return CrudReadOps.super.count(ids, batchSize);
         } catch (final SQLException e) {
             throw new UncheckedSQLException(e);
         }
@@ -663,8 +684,10 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
 
     /**
      * Refreshes the given entity by reloading the (non-join) properties of the DAO's entity class from the database
-     * and copying them into the entity in place. The ID property of {@code entity} is used to
-     * locate the database record.
+     * and copying them into the entity in place. The ID properties of {@code entity} locate the
+     * database record, including when the DAO declares a separate bean or record type for a composite ID;
+     * an entity whose composite ID holds {@code null} for any declared ID property matches no row (see
+     * {@link #refresh(Object, Collection)}).
      * This is useful when you want to ensure an entity has the latest values from the database.
      *
      * @param entity the entity to refresh (must not be {@code null} and must have its ID populated)
@@ -730,8 +753,8 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}). The (non-join) properties of the DAO's entity class are reloaded.
      * Returns the count of entities that were successfully refreshed.
      *
-     * @param entities the collection of entities to refresh
-     * @return the number of entities (input elements) that were updated from a matching database row.
+     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}
+     * @return the number of entities (input elements) that were updated from a matching database row, or {@code 0} if {@code entities} is {@code null} or empty.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
@@ -754,9 +777,9 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * The (non-join) properties of the DAO's entity class are reloaded.
      * Large collections will be processed in batches of the specified size.
      *
-     * @param entities the collection of entities to refresh
+     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}
      * @param batchSize maximum number of distinct, matchable IDs per query, including follow-up queries
-     * @return the number of entities (input elements) that were updated from a matching database row.
+     * @return the number of entities (input elements) that were updated from a matching database row, or {@code 0} if {@code entities} is {@code null} or empty.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element, or {@code batchSize} is not positive
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
@@ -783,10 +806,10 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}).
      * Only the specified properties will be reloaded and copied into the input entities in place.
      *
-     * @param entities the collection of entities to refresh
+     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}
      * @param propNamesToRefresh mapped property or column names to reload, excluding joins. Equivalent spellings
      *         are merged once in encounter order. Must be nonempty.
-     * @return the number of entities (input elements) that were updated from a matching database row.
+     * @return the number of entities (input elements) that were updated from a matching database row, or {@code 0} if {@code entities} is {@code null} or empty.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element,
      *         {@code propNamesToRefresh} is {@code null} or empty,
@@ -821,11 +844,11 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * including repeated IDs across batches. Only requested properties are changed, so
      * selecting just non-ID properties preserves the original spelling of each ID.</p>
      *
-     * @param entities the collection of entities to refresh
+     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}
      * @param propNamesToRefresh mapped property or column names to reload, excluding joins. Equivalent spellings
      *         are merged once in encounter order. Must be nonempty.
      * @param batchSize maximum number of distinct, matchable IDs per query, including follow-up queries
-     * @return the number of entities (input elements) that were updated from a matching database row.
+     * @return the number of entities (input elements) that were updated from a matching database row, or {@code 0} if {@code entities} is {@code null} or empty.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element,
      *         {@code propNamesToRefresh} is {@code null} or empty,

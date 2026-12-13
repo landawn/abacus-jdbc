@@ -571,9 +571,9 @@ class JdbcCodeGenerationSqlTest extends JdbcCodeGenerationUtilTestSupport {
         assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", "id"));
     }
 
-    // resolveKeyColumnNames exact-match ambiguity branch: two metadata labels that are case variants of
-    // each other ("USER_ID" / "user_id") both equalsIgnoreCase-match the requested key column, so the key
-    // cannot be resolved to a single column and must be rejected instead of silently picking one.
+    // resolveKeyColumnNames exact-match preference & case-insensitive ambiguity: when two metadata labels are case
+    // variants ("USER_ID" / "user_id"), an exact-case key resolves unambiguously, while a different-case key ("User_Id")
+    // matches both case-insensitively and must be rejected as ambiguous.
     @Test
     @Tag("2025")
     public void testGenerateUpdateSql_KeyColumnMatchesTwoCaseVariantLabels_AmbiguousThrows() throws SQLException {
@@ -582,11 +582,14 @@ class JdbcCodeGenerationSqlTest extends JdbcCodeGenerationUtilTestSupport {
         when(resultSetMetaData.getColumnLabel(2)).thenReturn("user_id");
         when(resultSetMetaData.getColumnLabel(3)).thenReturn("status");
 
+        final String exactSql = JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", "user_id");
+        assertTrue(exactSql.endsWith(" WHERE user_id = ?"), () -> "unexpected SQL: " + exactSql);
+
         final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
-                () -> JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", "user_id"));
+                () -> JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", "User_Id"));
 
         assertTrue(thrown.getMessage().contains("Ambiguous key column"), () -> "unexpected message: " + thrown.getMessage());
-        assertTrue(thrown.getMessage().contains("user_id"), () -> "unexpected message: " + thrown.getMessage());
+        assertTrue(thrown.getMessage().contains("User_Id"), () -> "unexpected message: " + thrown.getMessage());
     }
 
     // generateNamedUpdateSql(DataSource, tableName) - line 1507

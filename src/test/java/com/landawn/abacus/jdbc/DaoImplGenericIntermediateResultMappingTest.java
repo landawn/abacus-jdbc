@@ -207,11 +207,11 @@ public class DaoImplGenericIntermediateResultMappingTest extends TestBase {
 
         // A custom INSERT of the entity: the bound return type is not the ID type.
         final String insertReturn = creationFailure(UnsupportedOperationException.class, StringInsertReturnDao.class);
-        assertTrue(insertReturn.contains("only can be: void, the 'ID' type (or a supertype), or Optional<ID>"), insertReturn);
+        assertTrue(insertReturn.contains("only can be: void/Void, the 'ID' type (or a supertype), or Optional<ID>"), insertReturn);
         assertTrue(insertReturn.endsWith("It can't be: class java.lang.String"), insertReturn);
 
         final String batchInsertReturn = creationFailure(UnsupportedOperationException.class, StringBatchInsertReturnDao.class);
-        assertTrue(batchInsertReturn.contains("only can be: void/List<ID>"), batchInsertReturn);
+        assertTrue(batchInsertReturn.contains("only can be: void/Void/List<ID>"), batchInsertReturn);
         assertTrue(batchInsertReturn.endsWith("It can't be: java.util.List<java.lang.String>"), batchInsertReturn);
 
         // A procedure returning results and OUT parameters: the second type argument of the bound Tuple2 is not OutParamResult.

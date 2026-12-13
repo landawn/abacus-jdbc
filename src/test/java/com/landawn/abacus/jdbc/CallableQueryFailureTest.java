@@ -106,14 +106,37 @@ class CallableQueryFailureTest extends CallableQueryTestSupport {
         }).when(callableStatement).setString(Mockito.anyString(), Mockito.anyString());
         Mockito.doAnswer(invocation -> {
             throw bindingFailure;
-        }).when(callableStatement).setLong(Mockito.anyString(), Mockito.anyLong());
-        Mockito.doAnswer(invocation -> {
-            throw bindingFailure;
         }).when(callableStatement).registerOutParameter(Mockito.anyString(), Mockito.anyInt());
 
         assertSame(bindingFailure, assertThrows(Throwable.class, () -> operation.accept(callableQuery)));
         assertEquals(true, callableQuery.isClosed);
         verify(callableStatement).close();
+    }
+
+    @Test
+    void setLongBigInteger_conversionUndeclaredCheckedFailure_closesQuery() throws SQLException {
+        final IOException conversionFailure = new IOException("conversion failed");
+        final BigInteger failingValue = new BigInteger("1") {
+            @Override
+            public long longValueExact() {
+                throw JdbcFailures.rethrow(conversionFailure);
+            }
+        };
+
+        assertSame(conversionFailure, assertThrows(Throwable.class, () -> callableQuery.setLong("p", failingValue)));
+        assertEquals(true, callableQuery.isClosed);
+        verify(callableStatement).close();
+        verify(callableStatement, never()).setLong(Mockito.anyString(), Mockito.anyLong());
+    }
+
+    @Test
+    void setLongBigInteger_driverFailure_leavesQueryOpen() throws SQLException {
+        final SQLException driverFailure = new SQLException("rejected");
+        doThrow(driverFailure).when(callableStatement).setLong("p", 1L);
+
+        assertSame(driverFailure, assertThrows(SQLException.class, () -> callableQuery.setLong("p", BigInteger.ONE)));
+        assertEquals(false, callableQuery.isClosed);
+        verify(callableStatement, never()).close();
     }
 
     @ParameterizedTest
@@ -185,8 +208,7 @@ class CallableQueryFailureTest extends CallableQueryTestSupport {
 
     private static Stream<Arguments> bindingOperations() {
         return Stream
-                .of(operation("setLong(String, BigInteger)", q -> q.setLong("p", BigInteger.ONE)),
-                        operation("setParameters(Map)", q -> q.setParameters(Map.of("p", "v"))),
+                .of(operation("setParameters(Map)", q -> q.setParameters(Map.of("p", "v"))),
                         operation("setParameters(entity, names)", q -> q.setParameters(new NameBean("v"), List.of("name"))),
                         operation("registerOutParameters(registrar)", q -> q.registerOutParameters(cq -> cq.registerOutParameter("p", Types.INTEGER))),
                         operation("registerOutParameters(parameter, registrar)",

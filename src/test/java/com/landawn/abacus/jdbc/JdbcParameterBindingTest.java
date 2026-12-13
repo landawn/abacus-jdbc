@@ -63,9 +63,7 @@ class JdbcParameterBindingTest extends JdbcTestSupport {
     @Test
     public void testBiParametersSetterCreateForArray_InvalidField() {
         List<String> fields = Arrays.asList("nonexistentField");
-        Jdbc.BiParametersSetter<PreparedStatement, Object[]> setter = Jdbc.BiParametersSetter.forArray(fields, TestEntity.class);
-        assertNotNull(setter);
-        assertThrows(IllegalArgumentException.class, () -> setter.accept(mockPreparedStatement, new Object[] { "value" }));
+        assertThrows(IllegalArgumentException.class, () -> Jdbc.BiParametersSetter.forArray(fields, TestEntity.class));
     }
 
     @Test
@@ -94,9 +92,7 @@ class JdbcParameterBindingTest extends JdbcTestSupport {
     @Test
     public void testBiParametersSetterCreateForList_InvalidField() {
         List<String> fields = Arrays.asList("nonexistentField");
-        Jdbc.BiParametersSetter<PreparedStatement, List<Object>> setter = Jdbc.BiParametersSetter.forList(fields, TestEntity.class);
-        assertNotNull(setter);
-        assertThrows(IllegalArgumentException.class, () -> setter.accept(mockPreparedStatement, Arrays.asList("value")));
+        assertThrows(IllegalArgumentException.class, () -> Jdbc.BiParametersSetter.forList(fields, TestEntity.class));
     }
 
     @Test

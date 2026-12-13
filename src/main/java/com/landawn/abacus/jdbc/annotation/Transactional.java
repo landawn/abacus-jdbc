@@ -200,11 +200,10 @@ public @interface Transactional {
      * This controls how the transaction interacts with other concurrent transactions.
      *
      * <p>Isolation levels (from least to most restrictive). The deprecated {@link IsolationLevel#NONE} is not a usable
-     * transaction isolation level: DAO creation accepts it, but every call of a method whose propagation opens a transaction
-     * scope ({@link Propagation#REQUIRED}, {@link Propagation#MANDATORY} or {@link Propagation#REQUIRES_NEW}) fails with an
-     * {@code IllegalArgumentException} from {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource, IsolationLevel)}
-     * before the method body runs (for {@code MANDATORY}, only once the required enclosing transaction was found), while
-     * {@link Propagation#SUPPORTS}, {@link Propagation#NOT_SUPPORTED} and {@link Propagation#NEVER} ignore the isolation level.</p>
+     * transaction isolation level: combining {@link IsolationLevel#NONE} with a propagation that opens or joins a
+     * transaction scope ({@link Propagation#REQUIRED}, {@link Propagation#MANDATORY} or {@link Propagation#REQUIRES_NEW})
+     * fails fast at DAO creation, while {@link Propagation#SUPPORTS}, {@link Propagation#NOT_SUPPORTED} and
+     * {@link Propagation#NEVER} ignore the isolation level.</p>
      * <ul>
      *   <li>{@link IsolationLevel#DEFAULT} - Leave the connection at its configured/default isolation</li>
      *   <li>{@link IsolationLevel#READ_UNCOMMITTED} - Allows dirty, non-repeatable, and phantom reads</li>

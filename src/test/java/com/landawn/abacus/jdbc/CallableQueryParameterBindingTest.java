@@ -1457,7 +1457,7 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
 
     @ParameterizedTest
     @NullSource
-    @ValueSource(strings = { "" })
+    @ValueSource(strings = { "", " ", "\t" })
     public void testRegisterOutParameter_EmptyOrNullParameterName_ThrowsIAEAndClosesQuery(final String badName) throws SQLException {
         for (int overload = 0; overload < 6; overload++) {
             final CallableStatement cs = Mockito.mock(CallableStatement.class);

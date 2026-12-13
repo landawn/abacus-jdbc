@@ -9,7 +9,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -17,26 +16,30 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 import org.h2.jdbcx.JdbcDataSource;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.JoinedBy;
+import com.landawn.abacus.jdbc.annotation.DaoConfig;
 import com.landawn.abacus.jdbc.dao.JoinEntityHelperIntegrationTest;
 import com.landawn.abacus.jdbc.dao.UncheckedCrudDao;
 import com.landawn.abacus.jdbc.dao.UncheckedCrudJoinEntityHelper;
 import com.landawn.abacus.query.Dsl;
 import com.landawn.abacus.query.SqlDialect;
-import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.function.Function;
 
 @Tag("2025")
 class JoinInfoMemoryTest {
+    @DaoConfig(allowNullOrDefaultJoinKeys = false)
+    interface StrictUserDao {
+    }
+
     @Test
     void entitiesWithoutJoinsDoNotRetainTableKeys() throws Exception {
-        final Map<?, ?> pool = metadataPool();
-        final int sizeBefore = pool.size();
         final Map<String, JoinInfo> first = JoinInfo.getEntityJoinInfo(getClass(), JoinInfoTest.OrderEntity.class, "empty_0");
 
         for (int i = 1; i <= 10_000; i++) {
@@ -44,11 +47,13 @@ class JoinInfoMemoryTest {
             assertTrue(JoinInfo.getJoinEntityPropNamesByType(getClass(), JoinInfoTest.OrderEntity.class, "empty_" + i, getClass()).isEmpty());
         }
 
-        assertEquals(sizeBefore, pool.size());
+        final AtomicReferenceArray<?> slots = metadataSlots(JoinInfoTest.OrderEntity.class);
+        assertEquals(null, slots.get(0));
+        assertEquals(null, slots.get(1));
     }
 
     @Test
-    void tableChurnIsBoundedAndEvictedMetadataRemainsUsable() throws Exception {
+    void tableChurnReusesEntityMetadataWithoutGrowingCache() throws Exception {
         final String table = "bounded_first";
         final Map<String, JoinInfo> first = JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table);
         final List<String> names = JoinInfo.getJoinEntityPropNamesByType(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table,
@@ -57,21 +62,21 @@ class JoinInfoMemoryTest {
 
         for (int i = 0; i < 2_048; i++) {
             final String rotatingTable = "bounded_partition_" + i;
-            JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, rotatingTable);
+            assertSame(first, JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, rotatingTable));
             assertEquals(List.of("orders"), JoinInfo.getJoinEntityPropNamesByType(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, rotatingTable,
                     JoinInfoTest.OrderEntity.class));
         }
 
-        assertTrue(metadataPool().size() <= 1_024);
         assertEquals(List.of("orders"), names);
         assertThrows(UnsupportedOperationException.class, () -> names.add("other"));
         assertThrows(UnsupportedOperationException.class, () -> first.remove("orders"));
         assertEquals(sql, first.get("orders").selectSqlPlan(Dsl.PSC)._1.apply(null));
-        final Map<String, JoinInfo> rebuilt = JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table);
-        assertNotSame(first, rebuilt);
-        assertEquals(table, rebuilt.get("orders").tableName);
-        assertEquals(sql, rebuilt.get("orders").selectSqlPlan(Dsl.PSC)._1.apply(null));
-        assertTrue(rebuilt.get("orders").allowNullOrDefaultJoinKeys);
+        assertTrue(first.get("orders").allowNullOrDefaultJoinKeys);
+
+        // Strict vs lenient @DaoConfig settings occupy separate ClassValue slots on the entity class.
+        final Map<String, JoinInfo> strict = JoinInfo.getEntityJoinInfo(StrictUserDao.class, JoinInfoTest.UserEntity.class, table);
+        assertNotSame(first, strict);
+        assertFalse(strict.get("orders").allowNullOrDefaultJoinKeys);
     }
 
     @Test
@@ -82,80 +87,26 @@ class JoinInfoMemoryTest {
             JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, "cold_partition_" + i);
             assertSame(hot, JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, "hot_table"));
         }
-
-        assertTrue(metadataPool().size() <= 1_024);
     }
 
     @Test
-    void retainedDaoMetadataIsNotEvicted() throws Exception {
-        final Map<String, JoinInfo> retained = JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, "dao_owned");
-        JoinInfo.retainDaoJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, "dao_owned", retained);
+    void retainAndReleaseHooksAreSafeNoOpsAndPreserveCachedMetadata() throws Exception {
+        final String table = "dao_owned";
+        final Map<String, JoinInfo> metadata = JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table);
+        JoinInfo.retainDaoJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table, metadata);
 
         for (int i = 0; i < 2_048; i++) {
             JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, "dao_churn_" + i);
         }
 
-        assertSame(retained, JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, "dao_owned"));
+        assertSame(metadata, JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table));
         assertEquals(List.of("orders"),
-                JoinInfo.getJoinEntityPropNamesByType(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, "dao_owned", JoinInfoTest.OrderEntity.class));
-    }
+                JoinInfo.getJoinEntityPropNamesByType(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table, JoinInfoTest.OrderEntity.class));
 
-    @Test
-    void retainedDaoMetadataFreesItsBoundedCacheSlotAndQueuedKey() throws Exception {
-        final Object key = Tuple.of(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, "dao_slot");
-        final Map<String, JoinInfo> retained = JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, "dao_slot");
-        assertTrue(metadataPool().containsKey(key));
-        assertTrue(metadataQueue().contains(key));
+        JoinInfo.releaseDaoJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table, metadata);
+        JoinInfo.releaseDaoJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table, metadata);
 
-        JoinInfo.retainDaoJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, "dao_slot", retained);
-
-        assertFalse(metadataPool().containsKey(key), "a registered DAO's metadata must not also occupy a bounded-cache slot");
-        assertFalse(metadataQueue().contains(key), "nor leave its key in the eviction queue");
-        assertSame(retained, JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, "dao_slot"));
-        assertFalse(metadataPool().containsKey(key), "lookups of retained metadata must not add it to the bounded cache again");
-
-        // Registering many DAO combinations, as an application with a DAO per table name does, leaves no queued keys
-        // behind, including while the cache stays below capacity, when no eviction scan would drop them.
-        for (int i = 0; i < 100; i++) {
-            final String table = "dao_slot_" + i;
-            JoinInfo.retainDaoJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table,
-                    JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table));
-        }
-
-        assertEquals(metadataPool().size(), metadataQueue().size(), "the eviction queue holds exactly the cached keys");
-    }
-
-    // Each pooled DAO proxy retains its combination once; the metadata is released when the last one leaves the DAO pool
-    // (e.g. evicted DAOs created per tenant table), so retained metadata cannot accumulate either.
-    @Test
-    void retainedDaoMetadataIsReleasedByItsLastDao() throws Exception {
-        final String table = "dao_released";
-        final Object key = Tuple.of(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table);
-        final Map<String, JoinInfo> first = JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table);
-        final Map<String, JoinInfo> second = JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table);
-        final Field field = JoinInfo.class.getDeclaredField("daoJoinMetadataPool");
-        field.setAccessible(true);
-        final Map<?, ?> daoMetadataPool = (Map<?, ?>) field.get(null);
-
-        JoinInfo.retainDaoJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table, first);
-        JoinInfo.retainDaoJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table, second);
-
-        JoinInfo.releaseDaoJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table, second);
-        assertTrue(daoMetadataPool.containsKey(key), "still retained by the other DAO");
-        assertSame(first, JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table));
-
-        JoinInfo.releaseDaoJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table, first);
-        assertFalse(daoMetadataPool.containsKey(key), "released by its last DAO");
-
-        // Later lookups use the bounded cache again; the released maps stay usable.
-        final Map<String, JoinInfo> rebuilt = JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table);
-        assertTrue(metadataPool().containsKey(key));
-        assertEquals(table, rebuilt.get("orders").tableName);
-        assertEquals(table, first.get("orders").tableName);
-
-        // Releasing a combination that is not retained is a no-op.
-        JoinInfo.releaseDaoJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table, first);
-        assertFalse(daoMetadataPool.containsKey(key));
+        assertSame(metadata, JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table));
     }
 
     static final String REENTRANT_TABLE = "reentrant_user";
@@ -188,10 +139,9 @@ class JoinInfoMemoryTest {
     void lookupFromAnEntityInitializerDuringTheBuildSucceeds() throws Exception {
         final Map<String, JoinInfo> joinInfo = JoinInfo.getEntityJoinInfo(JoinInfoMemoryTest.class, ReentrantUser.class, REENTRANT_TABLE);
 
-        // Built inside the map's computeIfAbsent callback, the nested lookup failed with IllegalStateException("Recursive update").
+        // Built outside ClassValue.computeValue and without holding a lock, the nested lookup succeeds and shares the published map.
         assertSame(joinInfo, ReentrantUserRoleLink.NESTED_LOOKUP, String.valueOf(ReentrantUserRoleLink.NESTED_LOOKUP));
         assertSame(joinInfo, JoinInfo.getEntityJoinInfo(JoinInfoMemoryTest.class, ReentrantUser.class, REENTRANT_TABLE));
-        assertEquals(metadataPool().size(), metadataQueue().size());
     }
 
     static final String RACE_TABLE = "promotion_race_user";
@@ -224,31 +174,25 @@ class JoinInfoMemoryTest {
     }
 
     @Test
-    void lookupThatMissedBeforeDaoRegistrationDoesNotRefillTheBoundedCache() throws Exception {
-        final Object key = Tuple.of(JoinInfoMemoryTest.class, RaceUser.class, RACE_TABLE);
-        // retainDaoJoinInfo stores whatever map the DAO captured. This one is built up front: building RaceUser's map
-        // here would wait for the bean metadata the racing lookup is in the middle of building.
-        final Map<String, JoinInfo> registered = JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, "race_registered");
-        final ExecutorService executor = Executors.newSingleThreadExecutor();
+    void concurrentLookupsPublishAndShareSingleMetadataInstance() throws Exception {
+        final ExecutorService executor = Executors.newFixedThreadPool(2);
 
         try {
-            final Future<Map<String, JoinInfo>> lookup = executor
-                    .submit(() -> JoinInfo.getEntityJoinInfo(JoinInfoMemoryTest.class, RaceUser.class, RACE_TABLE));
+            final Future<Map<String, JoinInfo>> first = executor.submit(() -> JoinInfo.getEntityJoinInfo(JoinInfoMemoryTest.class, RaceUser.class, RACE_TABLE));
             assertTrue(RACE_BUILDING.await(10, TimeUnit.SECONDS));
 
-            // The lookup has missed both caches and is building the metadata: register the key for a DAO meanwhile.
-            JoinInfo.retainDaoJoinInfo(JoinInfoMemoryTest.class, RaceUser.class, RACE_TABLE, registered);
+            final Future<Map<String, JoinInfo>> second = executor
+                    .submit(() -> JoinInfo.getEntityJoinInfo(JoinInfoMemoryTest.class, RaceUser.class, RACE_TABLE + "_2"));
             RACE_REGISTERED.countDown();
 
-            assertSame(registered, lookup.get(20, TimeUnit.SECONDS));
+            final Map<String, JoinInfo> firstMap = first.get(20, TimeUnit.SECONDS);
+            final Map<String, JoinInfo> secondMap = second.get(20, TimeUnit.SECONDS);
+            assertSame(firstMap, secondMap);
+            assertSame(firstMap, JoinInfo.getEntityJoinInfo(JoinInfoMemoryTest.class, RaceUser.class, RACE_TABLE));
         } finally {
             RACE_REGISTERED.countDown();
             executor.shutdownNow();
         }
-
-        assertFalse(metadataPool().containsKey(key), "a lookup finishing after the registration must not cache the key again");
-        assertFalse(metadataQueue().contains(key));
-        assertEquals(metadataPool().size(), metadataQueue().size());
     }
 
     @Test
@@ -258,7 +202,6 @@ class JoinInfoMemoryTest {
         final JoinEntityHelperIntegrationTest.JoinUserDao dao = JdbcUtil.createDao(JoinEntityHelperIntegrationTest.JoinUserDao.class, ds);
         final Map<String, JoinInfo> daoJoinInfo = JoinInfo.getEntityJoinInfo(dao.targetDaoInterface(), dao.targetEntityClass(), dao.targetTableName());
         assertFalse(daoJoinInfo.isEmpty());
-        assertFalse(metadataPool().containsKey(Tuple.of(dao.targetDaoInterface(), dao.targetEntityClass(), dao.targetTableName())));
 
         for (final JoinInfo info : daoJoinInfo.values()) {
             assertFalse(plansOf(info).isEmpty(), "DAO creation must build the plans of its dialect");
@@ -271,18 +214,52 @@ class JoinInfoMemoryTest {
         assertSame(daoJoinInfo, JoinInfo.getEntityJoinInfo(dao.targetDaoInterface(), dao.targetEntityClass(), dao.targetTableName()));
     }
 
+    // Dedicated entities so PlanFailureUserDao and UnannotatedMethodUserDao do not share ClassValue metadata with JoinUserDao.
+    public static final class PlanFailureUser {
+        @Id
+        private long userId;
+
+        @JoinedBy("userId")
+        private List<JoinInfoTest.OrderEntity> primaryOrders;
+
+        @JoinedBy("userId")
+        private List<JoinInfoTest.OrderEntity> secondaryOrders;
+
+        public long getUserId() {
+            return userId;
+        }
+
+        public void setUserId(final long userId) {
+            this.userId = userId;
+        }
+
+        public List<JoinInfoTest.OrderEntity> getPrimaryOrders() {
+            return primaryOrders;
+        }
+
+        public void setPrimaryOrders(final List<JoinInfoTest.OrderEntity> primaryOrders) {
+            this.primaryOrders = primaryOrders;
+        }
+
+        public List<JoinInfoTest.OrderEntity> getSecondaryOrders() {
+            return secondaryOrders;
+        }
+
+        public void setSecondaryOrders(final List<JoinInfoTest.OrderEntity> secondaryOrders) {
+            this.secondaryOrders = secondaryOrders;
+        }
+    }
+
     // Used only by daoCreationFailsWhenItsJoinPlansCannotBeBuilt, so no other test shares its join metadata.
-    public interface PlanFailureUserDao extends UncheckedCrudDao<JoinEntityHelperIntegrationTest.JoinUser, Long, PlanFailureUserDao>,
-            UncheckedCrudJoinEntityHelper<JoinEntityHelperIntegrationTest.JoinUser, Long, PlanFailureUserDao> {
+    public interface PlanFailureUserDao
+            extends UncheckedCrudDao<PlanFailureUser, Long, PlanFailureUserDao>, UncheckedCrudJoinEntityHelper<PlanFailureUser, Long, PlanFailureUserDao> {
     }
 
     @Test
     void daoCreationFailsWhenItsJoinPlansCannotBeBuilt() throws Exception {
-        final Class<JoinEntityHelperIntegrationTest.JoinUser> entityClass = JoinEntityHelperIntegrationTest.JoinUser.class;
-        final String tableName = "join_user";
-        // Pin the metadata createDao looks up, so the bounded cache cannot replace the instrumented JoinInfo objects.
+        final Class<PlanFailureUser> entityClass = PlanFailureUser.class;
+        final String tableName = "plan_failure_user";
         final Map<String, JoinInfo> joinInfo = JoinInfo.getEntityJoinInfo(PlanFailureUserDao.class, entityClass, tableName);
-        JoinInfo.retainDaoJoinInfo(PlanFailureUserDao.class, entityClass, tableName, joinInfo);
         assertTrue(joinInfo.size() > 1);
 
         // Fail only the last join, after the earlier joins of the same DAO have been planned successfully.
@@ -318,18 +295,41 @@ class JoinInfoMemoryTest {
         }
     }
 
+    public static final class UnannotatedMethodUser {
+        @Id
+        private long userId;
+
+        @JoinedBy("userId")
+        private List<JoinInfoTest.OrderEntity> orders;
+
+        public long getUserId() {
+            return userId;
+        }
+
+        public void setUserId(final long userId) {
+            this.userId = userId;
+        }
+
+        public List<JoinInfoTest.OrderEntity> getOrders() {
+            return orders;
+        }
+
+        public void setOrders(final List<JoinInfoTest.OrderEntity> orders) {
+            this.orders = orders;
+        }
+    }
+
     // Used only by invalidDaoIsRejectedBeforeItsJoinPlansAreBuilt: the unannotated abstract method fails DAO validation.
-    public interface UnannotatedMethodUserDao extends UncheckedCrudDao<JoinEntityHelperIntegrationTest.JoinUser, Long, UnannotatedMethodUserDao>,
-            UncheckedCrudJoinEntityHelper<JoinEntityHelperIntegrationTest.JoinUser, Long, UnannotatedMethodUserDao> {
-        List<JoinEntityHelperIntegrationTest.JoinUser> listWithoutQuery();
+    public interface UnannotatedMethodUserDao extends UncheckedCrudDao<UnannotatedMethodUser, Long, UnannotatedMethodUserDao>,
+            UncheckedCrudJoinEntityHelper<UnannotatedMethodUser, Long, UnannotatedMethodUserDao> {
+        List<UnannotatedMethodUser> listWithoutQuery();
     }
 
     @Test
     void invalidDaoIsRejectedBeforeItsJoinPlansAreBuilt() throws Exception {
-        final Class<JoinEntityHelperIntegrationTest.JoinUser> entityClass = JoinEntityHelperIntegrationTest.JoinUser.class;
-        final String tableName = "join_user";
+        final Class<UnannotatedMethodUser> entityClass = UnannotatedMethodUser.class;
+        final String tableName = "unannotated_method_user";
         final Map<String, JoinInfo> joinInfo = JoinInfo.getEntityJoinInfo(UnannotatedMethodUserDao.class, entityClass, tableName);
-        JoinInfo.retainDaoJoinInfo(UnannotatedMethodUserDao.class, entityClass, tableName, joinInfo);
         final Field builderField = JoinInfo.class.getDeclaredField("planBuilder");
         builderField.setAccessible(true);
         final Map<JoinInfo, Object> builders = new java.util.IdentityHashMap<>();
@@ -456,16 +456,12 @@ class JoinInfoMemoryTest {
         assertEquals(limit, plansOf(info).size());
     }
 
-    private static Map<?, ?> metadataPool() throws Exception {
-        final Field field = JoinInfo.class.getDeclaredField("joinMetadataPool");
+    @SuppressWarnings("unchecked")
+    private static AtomicReferenceArray<?> metadataSlots(final Class<?> entityClass) throws Exception {
+        final Field field = JoinInfo.class.getDeclaredField("joinMetadataByEntity");
         field.setAccessible(true);
-        return (Map<?, ?>) field.get(null);
-    }
-
-    private static Collection<?> metadataQueue() throws Exception {
-        final Field field = JoinInfo.class.getDeclaredField("joinMetadataKeys");
-        field.setAccessible(true);
-        return (Collection<?>) field.get(null);
+        final ClassValue<AtomicReferenceArray<?>> cache = (ClassValue<AtomicReferenceArray<?>>) field.get(null);
+        return cache.get(entityClass);
     }
 
     @Test

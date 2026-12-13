@@ -1,6 +1,7 @@
 package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.verify;
@@ -36,6 +37,8 @@ class DaoImplProcedureTest extends JdbcUtilTestSupport {
         when(mockCallableStatement.getConnection()).thenReturn(mockConnection);
         when(mockCallableStatement.getUpdateCount()).thenReturn(-1);
         when(mockCallableStatement.getInt(1)).thenReturn(11);
+        when(mockCallableStatement.getString(2)).thenReturn("done");
+        when(mockCallableStatement.getInt("count")).thenReturn(11);
         when(mockCallableStatement.getString("message")).thenReturn("done");
         dao = JdbcUtil.createDao(ProcedureDao.class, mockDataSource);
         clearInvocations(mockConnection, mockCallableStatement);
@@ -43,17 +46,43 @@ class DaoImplProcedureTest extends JdbcUtilTestSupport {
 
     @Test
     void executesProcedureAndReadsIndexedAndNamedOutputs() throws SQLException {
-        final Jdbc.OutParamResult outputs = dao.outputs();
+        final Jdbc.OutParamResult positional = dao.outputs();
 
-        assertEquals(11, (Integer) outputs.getOutParamValue(1));
-        assertEquals("done", outputs.getOutParamValue("message"));
+        assertEquals(11, (Integer) positional.getOutParamValue(1));
+        assertEquals("done", positional.getOutParamValue(2));
         verify(mockCallableStatement).registerOutParameter(1, Types.INTEGER);
-        verify(mockCallableStatement).registerOutParameter("message", Types.VARCHAR);
+        verify(mockCallableStatement).registerOutParameter(2, Types.VARCHAR);
         verify(mockCallableStatement).setFetchSize(17);
         verify(mockCallableStatement).setQueryTimeout(9);
         verify(mockCallableStatement).execute();
         verify(mockCallableStatement).close();
         verify(mockConnection).close();
+
+        clearInvocations(mockConnection, mockCallableStatement);
+
+        final Jdbc.OutParamResult named = dao.namedOutputs();
+
+        assertEquals(11, (Integer) named.getOutParamValue("count"));
+        assertEquals("done", named.getOutParamValue("message"));
+        verify(mockCallableStatement).registerOutParameter("count", Types.INTEGER);
+        verify(mockCallableStatement).registerOutParameter("message", Types.VARCHAR);
+        verify(mockCallableStatement).execute();
+        verify(mockCallableStatement).close();
+        verify(mockConnection).close();
+    }
+
+    @Test
+    void rejectsMixedNamedAndPositionalOutParametersAtCreation() {
+        final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
+                () -> JdbcUtil.createDao(MixedOutParameterProcedureDao.class, mockDataSource));
+        assertTrue(ex.getMessage().contains("Cannot mix named and positional @OutParameter"), ex.getMessage());
+    }
+
+    interface MixedOutParameterProcedureDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, MixedOutParameterProcedureDao> {
+        @Query(value = "{call sample(?, ?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        @OutParameter(position = 1, sqlType = Types.INTEGER)
+        @OutParameter(name = "message", sqlType = Types.VARCHAR)
+        Jdbc.OutParamResult outputs() throws SQLException;
     }
 
     // Regression: a zero-argument procedure whose named markers are all OUT parameters (registered by name through
@@ -95,7 +124,7 @@ class DaoImplProcedureTest extends JdbcUtilTestSupport {
             final Tuple2<List<Dataset>, Jdbc.OutParamResult> result = dao.datasetsWithOutputs();
             results = result._1;
             assertEquals(11, (Integer) result._2.getOutParamValue(1));
-            assertEquals("done", result._2.getOutParamValue("message"));
+            assertEquals("done", result._2.getOutParamValue(2));
         } else {
             results = dao.datasets();
         }
@@ -272,15 +301,20 @@ class DaoImplProcedureTest extends JdbcUtilTestSupport {
     interface ProcedureDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, ProcedureDao> {
         @Query(value = "{call sample(?, ?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, fetchSize = 17, queryTimeoutSeconds = 9)
         @OutParameter(position = 1, sqlType = Types.INTEGER)
-        @OutParameter(name = "message", sqlType = Types.VARCHAR)
+        @OutParameter(position = 2, sqlType = Types.VARCHAR)
         Jdbc.OutParamResult outputs() throws SQLException;
+
+        @Query(value = "{call sample(?, ?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        @OutParameter(name = "count", sqlType = Types.INTEGER)
+        @OutParameter(name = "message", sqlType = Types.VARCHAR)
+        Jdbc.OutParamResult namedOutputs() throws SQLException;
 
         @Query(value = "{call sample()}", procedure = true, op = QueryOperation.queryAll)
         List<Dataset> datasets() throws SQLException;
 
         @Query(value = "{call sample(?, ?)}", procedure = true, op = QueryOperation.queryAll)
         @OutParameter(position = 1, sqlType = Types.INTEGER)
-        @OutParameter(name = "message", sqlType = Types.VARCHAR)
+        @OutParameter(position = 2, sqlType = Types.VARCHAR)
         Tuple2<List<Dataset>, Jdbc.OutParamResult> datasetsWithOutputs() throws SQLException;
 
         @Query(value = "{call sample()}", procedure = true, op = QueryOperation.listAll)

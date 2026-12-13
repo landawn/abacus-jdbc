@@ -18,8 +18,9 @@
  * Runtime annotations for declaring and configuring JDBC DAO methods.
  *
  * <p>{@link com.landawn.abacus.jdbc.annotation.Query} declares inline or externally
- * mapped SQL, with parameters supplied through {@link com.landawn.abacus.jdbc.annotation.Bind}
- * and {@link com.landawn.abacus.jdbc.annotation.BindList}.
+ * mapped SQL (sourced via {@link com.landawn.abacus.jdbc.annotation.SqlSource} or
+ * {@link com.landawn.abacus.jdbc.annotation.SqlScript}), with parameters supplied through
+ * {@link com.landawn.abacus.jdbc.annotation.Bind} and {@link com.landawn.abacus.jdbc.annotation.BindList}.
  * {@link com.landawn.abacus.jdbc.annotation.SqlFragment} and
  * {@link com.landawn.abacus.jdbc.annotation.SqlFragmentList} support controlled
  * substitution of SQL structure, while {@link com.landawn.abacus.jdbc.annotation.OutParameter}
@@ -28,12 +29,17 @@
  *
  * <p>Additional annotations configure transactions
  * ({@link com.landawn.abacus.jdbc.annotation.Transactional}), DAO behavior
- * ({@link com.landawn.abacus.jdbc.annotation.DaoConfig}), result mapping
- * ({@link com.landawn.abacus.jdbc.annotation.MappedByKey} and
- * {@link com.landawn.abacus.jdbc.annotation.MergedById}), invocation interception
- * ({@link com.landawn.abacus.jdbc.annotation.Handler}), caching
+ * ({@link com.landawn.abacus.jdbc.annotation.DaoConfig} and
+ * {@link com.landawn.abacus.jdbc.annotation.NonDBOperation}), result mapping
+ * ({@link com.landawn.abacus.jdbc.annotation.MappedByKey},
+ * {@link com.landawn.abacus.jdbc.annotation.MergedById},
+ * {@link com.landawn.abacus.jdbc.annotation.PrefixFieldMapping}, and
+ * {@link com.landawn.abacus.jdbc.annotation.FetchColumnByEntityClass}), invocation interception
+ * ({@link com.landawn.abacus.jdbc.annotation.Handler} and
+ * {@link com.landawn.abacus.jdbc.annotation.Handlers}), caching
  * ({@link com.landawn.abacus.jdbc.annotation.Cache},
- * {@link com.landawn.abacus.jdbc.annotation.CacheResult} and
+ * {@link com.landawn.abacus.jdbc.annotation.CacheResult},
+ * {@link com.landawn.abacus.jdbc.annotation.CacheSerialization}, and
  * {@link com.landawn.abacus.jdbc.annotation.RefreshCache}), and SQL or performance logging
  * ({@link com.landawn.abacus.jdbc.annotation.SqlLogEnabled} and
  * {@link com.landawn.abacus.jdbc.annotation.PerfLog}).</p>
@@ -45,9 +51,15 @@
  *
  * @see com.landawn.abacus.jdbc.annotation.Query
  * @see com.landawn.abacus.jdbc.annotation.SqlSource
+ * @see com.landawn.abacus.jdbc.annotation.SqlScript
  * @see com.landawn.abacus.jdbc.annotation.Transactional
+ * @see com.landawn.abacus.jdbc.annotation.NonDBOperation
  * @see com.landawn.abacus.jdbc.annotation.Handler
+ * @see com.landawn.abacus.jdbc.annotation.Handlers
  * @see com.landawn.abacus.jdbc.annotation.CacheResult
+ * @see com.landawn.abacus.jdbc.annotation.CacheSerialization
+ * @see com.landawn.abacus.jdbc.annotation.PrefixFieldMapping
+ * @see com.landawn.abacus.jdbc.annotation.FetchColumnByEntityClass
  * @see com.landawn.abacus.jdbc.dao.Dao
  */
 package com.landawn.abacus.jdbc.annotation;

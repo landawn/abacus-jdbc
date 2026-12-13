@@ -145,7 +145,7 @@ class AbstractQueryDrainAndBatchTypeTest extends AbstractQueryTestSupport {
         final java.io.IOException undeclaredFailure = new java.io.IOException("undeclared");
 
         for (final Throwable failure : new Throwable[] { runtimeFailure, undeclaredFailure }) {
-            for (int overload = 0; overload < 3; overload++) {
+            for (int overload = 0; overload < 4; overload++) {
                 final PreparedStatement stmt = Mockito.mock(PreparedStatement.class);
                 final LinkageError closeFailure = new LinkageError("close failed " + overload);
                 doThrow(closeFailure).when(stmt).close();
@@ -161,7 +161,8 @@ class AbstractQueryDrainAndBatchTypeTest extends AbstractQueryTestSupport {
                     final Throwable thrown = assertThrows(Throwable.class, () -> {
                         switch (o) {
                             case 0 -> q.addBatchParameters(values, UnresolvableBatchValue.class);
-                            case 1 -> q.addBatchParameters(values.iterator(), UnresolvableBatchValue.class);
+                            case 1 -> q.addBatchParameters(List.<UnresolvableBatchValue> of(), UnresolvableBatchValue.class);
+                            case 2 -> q.addBatchParameters(values.iterator(), UnresolvableBatchValue.class);
                             default -> q.addBatchParameters(Collections.<UnresolvableBatchValue> emptyIterator(), UnresolvableBatchValue.class);
                         }
                     });
@@ -178,19 +179,16 @@ class AbstractQueryDrainAndBatchTypeTest extends AbstractQueryTestSupport {
         }
     }
 
-    // An empty collection returns before resolving the type: nothing fails and the query stays open.
+    // An empty collection still resolves the declared element type eagerly (matching addBatchParameters(Iterator, Class)
+    // and setParametersFrom(int, Collection, Class)), closing the query if resolution fails and staying open if valid.
     @Test
-    void emptyCollectionDoesNotResolveTheElementType() throws SQLException {
+    void emptyCollectionResolvesTheElementTypeEagerly() throws SQLException {
         final PreparedStatement stmt = Mockito.mock(PreparedStatement.class);
         final TestQuery q = new TestQuery(stmt);
 
-        try (MockedStatic<Type> types = Mockito.mockStatic(Type.class, Mockito.CALLS_REAL_METHODS)) {
-            types.when(() -> Type.of(UnresolvableBatchValue.class)).thenThrow(new IllegalArgumentException("must not be resolved"));
-
-            assertSame(q, q.addBatchParameters(List.<UnresolvableBatchValue> of(), UnresolvableBatchValue.class));
-        }
-
+        assertSame(q, q.addBatchParameters(List.<String> of(), String.class));
         assertFalse(q.isClosed);
+        verify(stmt, never()).addBatch();
         q.close();
     }
 

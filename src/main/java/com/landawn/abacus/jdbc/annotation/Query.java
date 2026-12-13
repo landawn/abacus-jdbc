@@ -424,13 +424,14 @@ public @interface Query {
      * Indicates whether the SQL statement is a stored procedure call.
      * When {@code true}, the framework treats the SQL as a callable statement
      * and handles input/output parameters accordingly.
-     * A single {@link java.util.Map} parameter supplies callable parameter names as its keys.
+     * A single unannotated {@link java.util.Map} parameter supplies callable parameter names as its keys
+     * (unless {@link #collectionAsSingleParameter()} is {@code true}, in which case it is bound as one value).
      * Both these keys and {@link Bind @Bind} names use the JDBC driver's named setters.
-     * Even with {@code ?} markers, each {@code @Bind} must have a distinct, nonblank name.
+     * Even with {@code ?} markers, each {@code @Bind} must resolve to a distinct, nonblank name.
      * A single bean, record or {@link com.landawn.abacus.util.EntityId} parameter cannot supply procedure
-     * parameters and causes DAO initialization to throw {@link UnsupportedOperationException}, including when it is
-     * annotated with {@code @Bind} in positional ({@code ?}) SQL. Only in named-parameter SQL can such an object be
-     * bound as one value, through {@code @Bind} or {@link #collectionAsSingleParameter()}.
+     * parameters in positional {@code ?} SQL and causes DAO initialization to throw {@link UnsupportedOperationException}
+     * even when {@link #collectionAsSingleParameter()} is {@code true} or {@code @Bind} is present; in named-parameter
+     * procedure SQL it can be bound as one value via {@code @Bind} or {@link #collectionAsSingleParameter()}.
      * Otherwise (no {@code @Bind}, no {@code Map}) the IN values are bound to positions {@code 1..n} in
      * method-parameter order, regardless of the positions declared by {@link OutParameter#position()}, so
      * OUT-only positions must follow every IN position.
@@ -602,14 +603,21 @@ public @interface Query {
      *   <li>A sole, unannotated {@code Collection} or reference array used with positional
      *       {@code ?} SQL supplies the individual positional values; primitive arrays are passed
      *       as one value unless expanded explicitly with {@link BindList}</li>
+     *   <li>A sole, unannotated {@code Map}, bean, record, or {@link com.landawn.abacus.util.EntityId}
+     *       supplies named-parameter values from its entries or properties rather than being bound as a
+     *       single value</li>
      *   <li>For batch operations, the outer collection supplies the rows to process</li>
      * </ul>
      *
      * <p>When {@code collectionAsSingleParameter = true}:</p>
      * <ul>
-     *   <li>The argument is bound once, the same way as {@code AbstractQuery.setObject(int, Object)}: through the
-     *       Abacus {@code Type} of its runtime class. It is bound to its {@code @Bind} name if it has one (named SQL
-     *       or a stored-procedure call). Otherwise, with positional ({@code ?}) SQL or on a stored-procedure call,
+     *   <li>The sole statement argument &mdash; whether a {@code Collection}, array, {@code Map}, bean,
+     *       record, or {@link com.landawn.abacus.util.EntityId} (except a bean, record, or {@code EntityId}
+     *       in positional {@code ?} stored-procedure SQL, which is still rejected; see {@link #procedure()})
+     *       &mdash; is bound once, the same way as
+     *       {@code AbstractQuery.setObject(int, Object)}: through the Abacus {@code Type} of its runtime
+     *       class. It is bound to its {@code @Bind} name if it has one (named SQL or a stored-procedure
+     *       call). Otherwise, with positional ({@code ?}) SQL or on a stored-procedure call,
      *       it is bound to parameter 1, and with named SQL by the name of the SQL's only named parameter, at
      *       every occurrence of that parameter;
      *       the reserved system-time parameters do not count when {@link #injectCurrentTimeParameters()} is
@@ -652,7 +660,7 @@ public @interface Query {
      *
      * <p>Important notes:</p>
      * <ul>
-     *   <li>The collection/array must be the method's only statement/query parameter, apart from an
+     *   <li>The parameter must be the method's only statement/query parameter, apart from an
      *       optional {@code int} batch-size argument for batch methods; fragment and other
      *       framework-recognized auxiliary parameters are not statement parameters. Setting this
      *       element on a method with any other number of statement parameters fails DAO initialization
@@ -713,10 +721,11 @@ public @interface Query {
     boolean fragmentsContainNamedParameters() default false;
 
     /**
-     * Enables automatic system-time parameter injection for the query.
+     * Enables automatic system-time parameter injection for named-parameter queries.
      * When {@code true}, the named parameters {@code :now} and {@code :sysTime} are automatically set to the current
      * system timestamp, and the named parameter {@code :sysDate} is automatically set to the current system date,
-     * without requiring any of them to be passed as method parameters.
+     * without requiring any of them to be passed as method parameters. This option applies only to
+     * named-parameter SQL (including named stored-procedure calls); it is ignored on positional ({@code ?}) SQL.
      *
      * <p>This feature is useful for:</p>
      * <ul>
@@ -807,7 +816,13 @@ public @interface Query {
      *   <li>The value is obtained from the application server's system time, not the database server</li>
      *   <li>For database server time, use SQL functions like {@code CURRENT_TIMESTAMP} or {@code NOW()} instead</li>
      *   <li>The timestamp format and precision depend on the database column type and JDBC driver</li>
-     *   <li>Cannot manually override the {@code :now}, {@code :sysTime}, or {@code :sysDate} parameters when this is enabled</li>
+     *   <li>Applies only to named-parameter SQL (ignored on positional {@code ?} SQL)</li>
+     *   <li>Explicitly binding a reserved name with {@code @Bind("now")}, {@code @Bind("sysTime")}, or
+     *       {@code @Bind("sysDate")} (or a Java parameter of those names when {@code @Bind} is empty) on a
+     *       named query fails DAO creation with {@code UnsupportedOperationException}</li>
+     *   <li>When parameters are supplied by an unannotated bean, record, {@code Map}, or {@code EntityId},
+     *       any property or key named {@code now}, {@code sysTime}, or {@code sysDate} is overwritten at
+     *       runtime with the automatically injected system-time value</li>
      * </ul>
      *
      * <p>When not to use this feature:</p>

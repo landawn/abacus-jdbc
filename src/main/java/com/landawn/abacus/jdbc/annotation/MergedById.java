@@ -35,7 +35,9 @@ import com.landawn.abacus.annotation.JoinedBy;
  * <p>The merging is performed based on the entity's ID field(s). Rows with the
  * same ID are combined into one entity, with collection properties populated from the multiple rows.</p>
  *
- * <p>Per its {@code @Target}, this annotation is placed on a DAO query method returning the entity type
+ * <p>Per its {@code @Target}, this annotation applies only to abstract query {@link Query @Query}
+ * methods (declaring it on an {@code INSERT}/{@code UPDATE}/{@code DELETE} statement or a {@code default}
+ * method is rejected at DAO initialization). The method must return the entity type
  * produced by a one-to-many join (or a supertype, declared as a concrete type argument rather than a
  * wildcard) wrapped in a {@code List} or other {@code Collection},
  * with {@code QueryOperation} {@code DEFAULT} or {@code list}, or in a
@@ -113,7 +115,7 @@ import com.landawn.abacus.annotation.JoinedBy;
  */
 @Documented
 @Retention(RetentionPolicy.RUNTIME)
-@Target(value = { ElementType.METHOD })
+@Target(ElementType.METHOD)
 public @interface MergedById {
 
     /**

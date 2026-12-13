@@ -16,10 +16,15 @@ package com.landawn.abacus.jdbc;
 
 import java.lang.management.ManagementFactory;
 import java.lang.ref.WeakReference;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -161,6 +166,13 @@ public final class DBLock implements AutoCloseable {
      */
     private static final int MAX_IDLE_TIME = 60 * 1000;
 
+    // WHY 64 chars even though newly created lock tables use VARCHAR(255): deployments upgrading from earlier
+    // releases already have pre-existing lock tables created with host_name VARCHAR(64). Bounding host_name to
+    // 64 chars with a deterministic prefix + SHA-256 suffix prevents truncation/SQL errors on pre-existing schemas
+    // while keeping long container/FQDN hostnames distinct across restarts.
+    private static final int MAX_HOST_NAME_LENGTH = 64;
+    private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
+
     /** The scheduler registers a shutdown hook while refresh workers are running. */
     static final ScheduledExecutorService scheduledExecutor = JdbcWorkerFactory.newLockScheduler();
 
@@ -282,9 +294,10 @@ public final class DBLock implements AutoCloseable {
 
     private static String initializeTable(final Connection conn, final String tableName) throws SQLException {
         final String sqlTableName = JdbcUtil.toQualifiedSqlIdentifier(conn, tableName, cs.tableName);
+        final String datetimeType = datetimeColumnType(conn);
         final String schema = "CREATE TABLE " + sqlTableName
-                + "(host_name VARCHAR(64), target VARCHAR(255) NOT NULL, code VARCHAR(64), status VARCHAR(16) NOT NULL, "
-                + "expiry_time TIMESTAMP NOT NULL, update_time TIMESTAMP NOT NULL, create_time TIMESTAMP NOT NULL, UNIQUE (target))";
+                + "(host_name VARCHAR(255), target VARCHAR(255) NOT NULL, code VARCHAR(64), status VARCHAR(16) NOT NULL, " + "expiry_time " + datetimeType
+                + " NOT NULL, update_time " + datetimeType + " NOT NULL, create_time " + datetimeType + " NOT NULL, UNIQUE (target))";
 
         JdbcUtil.createTableIfNotExists(conn, tableName, schema);
 
@@ -297,11 +310,67 @@ public final class DBLock implements AutoCloseable {
         // host_name, and its live (refreshed) rows must not be deleted.
         final String removeDeadLockSQL = "DELETE FROM " + sqlTableName + " WHERE host_name = ? AND create_time < ? AND update_time < ?";
 
-        final int removedDeadLocks = JdbcUtil.executeUpdate(conn, removeDeadLockSQL, IOUtil.getHostName(),
+        final int removedDeadLocks = JdbcUtil.executeUpdate(conn, removeDeadLockSQL, boundHostName(IOUtil.getHostName()),
                 Dates.createTimestamp(ManagementFactory.getRuntimeMXBean().getStartTime()), Dates.createTimestamp(System.currentTimeMillis() - MAX_IDLE_TIME));
 
         JdbcUtil.logSafely(() -> logger.info("Initialized DBLock(tableName={}, removedDeadLocks={})", tableName, removedDeadLocks));
         return sqlTableName;
+    }
+
+    static String datetimeColumnType(final Connection conn) {
+        try {
+            final DatabaseMetaData metaData = conn.getMetaData();
+            return datetimeColumnType(metaData == null ? null : metaData.getDatabaseProductName());
+        } catch (final SQLException | UnsupportedOperationException | AbstractMethodError e) {
+            return "TIMESTAMP";
+        }
+    }
+
+    static String datetimeColumnType(final String productName) {
+        if (Strings.isEmpty(productName)) {
+            return "TIMESTAMP";
+        }
+        // WHY: On SQL Server, TIMESTAMP is an alias for ROWVERSION (a binary counter, not a date/time), so
+        // creating three TIMESTAMP columns fails outright; DATETIME2 is the standard date/time column type.
+        if (Strings.containsIgnoreCase(productName, "SQL Server")) {
+            return "DATETIME2";
+        }
+        // WHY: On MySQL/MariaDB, TIMESTAMP has the Y2038 limit and second-only default precision, and on SAP ASE
+        // TIMESTAMP is also a binary rowversion; DATETIME(3) provides millisecond precision matching java.sql.Timestamp.
+        if (Strings.containsAnyIgnoreCase(productName, "MySQL", "MariaDB", "Adaptive Server Enterprise", "SAP ASE") || "ASE".equalsIgnoreCase(productName)) {
+            return "DATETIME(3)";
+        }
+        return "TIMESTAMP";
+    }
+
+    static String boundHostName(final String hostName) {
+        if (hostName == null || hostName.length() <= MAX_HOST_NAME_LENGTH) {
+            return hostName;
+        }
+
+        final String suffix = hostNameHashSuffix(hostName);
+        int prefixLength = MAX_HOST_NAME_LENGTH - 1 - suffix.length();
+        if (prefixLength > 0 && Character.isHighSurrogate(hostName.charAt(prefixLength - 1))) {
+            prefixLength--;
+        }
+
+        return hostName.substring(0, prefixLength) + '-' + suffix;
+    }
+
+    private static String hostNameHashSuffix(final String hostName) {
+        try {
+            final byte[] digest = MessageDigest.getInstance("SHA-256").digest(hostName.getBytes(StandardCharsets.UTF_8));
+            final char[] hex = new char[16];
+            for (int i = 0; i < 8; i++) {
+                final int b = digest[i] & 0xFF;
+                hex[i * 2] = HEX_DIGITS[b >>> 4];
+                hex[i * 2 + 1] = HEX_DIGITS[b & 0x0F];
+            }
+            return new String(hex);
+        } catch (final NoSuchAlgorithmException e) {
+            // SHA-256 is required by the Java specification; fallback only for defense-in-depth.
+            return String.format(Locale.ROOT, "%08x", hostName.hashCode());
+        }
     }
 
     // A method reference to this::refreshLocks would keep an abandoned instance, its data source and
@@ -659,9 +728,9 @@ public final class DBLock implements AutoCloseable {
         long attempts = 0;
         Exception lastException = null;
 
-        // Host name is process-constant; resolve it once instead of on every retry attempt
+        // Host name is process-constant; resolve and bound it once instead of on every retry attempt
         // (IOUtil.getHostName() can perform an InetAddress/DNS lookup).
-        final String hostName = IOUtil.getHostName();
+        final String hostName = boundHostName(IOUtil.getHostName());
 
         JdbcUtil.logSafely(() -> logger.debug("Trying to acquire DB lock(target={}, liveTime={}, timeout={}, retryInterval={})", target, liveTime, timeout,
                 retryInterval));
@@ -1072,7 +1141,7 @@ public final class DBLock implements AutoCloseable {
                         final int skipped = heldLocks - attempted;
                         if (skipped > 0) {
                             JdbcUtil.logSafely(() -> logger.warn(
-                                    "Stopped releasing DB locks during close: no connection could be obtained(skipped={})" + ". Remaining rows can expire.",
+                                    "Stopped releasing DB locks during close: no connection could be obtained(skipped={}). Remaining rows can expire.",
                                     skipped));
                         }
 

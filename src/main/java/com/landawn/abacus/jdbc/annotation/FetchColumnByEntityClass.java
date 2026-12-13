@@ -23,7 +23,8 @@ import java.lang.annotation.Target;
 
 /**
  * Controls whether column values of a {@code Dataset} result are read using the property types of the DAO's
- * entity class. This annotation may only be applied to methods whose return type is {@code Dataset}.
+ * entity class. This annotation applies only to abstract query {@link Query @Query} methods whose return type
+ * is {@code Dataset}.
  *
  * <p>When enabled (default), each column whose label matches an entity property (directly, through the
  * entity's column-name mapping, or through a {@link PrefixFieldMapping @PrefixFieldMapping} prefix) is read
@@ -65,15 +66,15 @@ import java.lang.annotation.Target;
  *   <li>Prefixed join columns should resolve to nested properties through {@link PrefixFieldMapping @PrefixFieldMapping}</li>
  * </ul>
  *
- * <p>Note: This annotation may only be applied to methods whose return type is {@code Dataset}.
- * Applying it to a method with any other return type causes an {@code IllegalArgumentException}
- * to be thrown when the DAO is initialized.</p>
+ * <p>Note: This annotation applies only to abstract query {@link Query @Query} methods whose return type is
+ * {@code Dataset}. Applying it to an {@code INSERT}/{@code UPDATE}/{@code DELETE} statement, a {@code default}
+ * method, or a method with any other return type is rejected when the DAO is initialized.</p>
  *
  * @see DaoConfig#fetchColumnByEntityClassForDatasetQuery()
  */
 @Documented
 @Retention(RetentionPolicy.RUNTIME)
-@Target(value = { ElementType.METHOD })
+@Target(ElementType.METHOD)
 public @interface FetchColumnByEntityClass {
 
     /**

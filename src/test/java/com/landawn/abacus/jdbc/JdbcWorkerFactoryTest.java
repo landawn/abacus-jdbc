@@ -20,6 +20,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.util.AsyncExecutor;
+import com.landawn.abacus.util.IOUtil;
 
 @Tag("base-test")
 class JdbcWorkerFactoryTest {
@@ -46,9 +47,60 @@ class JdbcWorkerFactoryTest {
     @Test
     void defaultPoolCanRetireEveryWorker() {
         final ThreadPoolExecutor pool = assertInstanceOf(ThreadPoolExecutor.class, JdbcUtil.asyncExecutor.getExecutor());
+        final int expectedMaxThreads = Math.max(128, IOUtil.CPU_CORES * 16);
         assertInstanceOf(JdbcWorkerFactory.class, pool.getThreadFactory());
+        assertEquals(1, pool.getCorePoolSize());
+        assertEquals(expectedMaxThreads, pool.getMaximumPoolSize());
         assertTrue(pool.allowsCoreThreadTimeOut());
         assertEquals(180, pool.getKeepAliveTime(TimeUnit.SECONDS));
+    }
+
+    @Test
+    void sequentialTasksReuseIdleWorkersAndConcurrentTasksScaleUp() throws Exception {
+        final AsyncExecutor executor = JdbcWorkerFactory.newAsyncExecutor();
+        final ThreadPoolExecutor pool = (ThreadPoolExecutor) executor.getExecutor();
+        try {
+            // Sequential awaited traffic must reuse idle workers instead of accumulating 16 threads.
+            for (int i = 0; i < 16; i++) {
+                assertEquals(i, pool.submit(() -> {
+                    Thread.yield();
+                    return 0;
+                }).get(10, TimeUnit.SECONDS) + i);
+            }
+            assertTrue(pool.getLargestPoolSize() <= 2, "sequential tasks should reuse idle workers, but largestPoolSize was " + pool.getLargestPoolSize());
+
+            // Concurrent blocking tasks must scale immediately beyond corePoolSize (1) up to maximumPoolSize.
+            final int concurrency = 16;
+            final CountDownLatch allRunning = new CountDownLatch(concurrency);
+            final CountDownLatch release = new CountDownLatch(1);
+            final var futures = new java.util.ArrayList<java.util.concurrent.Future<Boolean>>(concurrency);
+            for (int i = 0; i < concurrency; i++) {
+                futures.add(pool.submit(() -> {
+                    allRunning.countDown();
+                    return release.await(10, TimeUnit.SECONDS);
+                }));
+            }
+            assertTrue(allRunning.await(10, TimeUnit.SECONDS), "pool must scale up to run all 16 blocking tasks concurrently");
+            assertTrue(pool.getLargestPoolSize() >= concurrency, "expected largestPoolSize >= 16, got " + pool.getLargestPoolSize());
+            release.countDown();
+            for (final var f : futures) {
+                assertTrue(f.get(10, TimeUnit.SECONDS));
+            }
+
+            // Bursts beyond maximumPoolSize must queue cleanly rather than throwing RejectedExecutionException.
+            pool.setMaximumPoolSize(4);
+            final CountDownLatch burstRelease = new CountDownLatch(1);
+            final var burstFutures = new java.util.ArrayList<java.util.concurrent.Future<Boolean>>(12);
+            for (int i = 0; i < 12; i++) {
+                burstFutures.add(pool.submit(() -> burstRelease.await(10, TimeUnit.SECONDS)));
+            }
+            burstRelease.countDown();
+            for (final var f : burstFutures) {
+                assertTrue(f.get(10, TimeUnit.SECONDS));
+            }
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test

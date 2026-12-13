@@ -38,7 +38,8 @@ import com.landawn.abacus.util.Throwables;
 
 /**
  * Provides the data source, SQL mapper, executor and statement factories shared by all DAO variants.
- * Operations on entities are defined by {@link ReadOps}, {@link InsertOps}, {@link UpdateOps} and {@link DeleteOps}.
+ * Entity read, insert, update and delete operations are exposed through the subinterfaces
+ * {@link ReadOnlyDao}, {@link NonUpdateDao}, {@link Dao}, {@link CrudDao}, and their unchecked counterparts.
  *
  * <p>Use try-with-resources for prepared queries, including those that are abandoned before execution.
  * Statement preparation and configuration can throw {@link SQLException}. Direct connection acquisition
@@ -52,8 +53,10 @@ import com.landawn.abacus.util.Throwables;
  *
  * @param <T> the entity type managed by this DAO
  * @param <TD> the self-referencing DAO type
- * @see ReadOps
  * @see Dao
+ * @see ReadOnlyDao
+ * @see CrudDao
+ * @see UncheckedDao
  */
 @SuppressWarnings({ "RedundantThrows", "resource" })
 public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, InsertOps, UpdateOps, DeleteOps, UncheckedDaoBase {

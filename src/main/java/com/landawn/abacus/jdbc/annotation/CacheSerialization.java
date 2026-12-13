@@ -15,8 +15,13 @@
  */
 package com.landawn.abacus.jdbc.annotation;
 
+import com.landawn.abacus.annotation.Beta;
+
 /**
  * Defines how DAO results are copied when stored in or retrieved from a cache.
+ *
+ * <p><strong>Note:</strong> Marked {@link Beta} along with {@link Cache}, {@link CacheResult},
+ * and {@link RefreshCache}.</p>
  *
  * <p>The copying strategies bypass serialization for top-level values implementing
  * {@link com.landawn.abacus.util.Immutable}, except collections, maps and populated optional/nullable
@@ -26,6 +31,7 @@ package com.landawn.abacus.jdbc.annotation;
  *
  * @see CacheResult#serialization()
  */
+@Beta
 public enum CacheSerialization {
     /** Stores and returns direct object references without serialization. */
     NONE,

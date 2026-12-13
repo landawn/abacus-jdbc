@@ -19,8 +19,9 @@ class JdbcCodeGenerationUtilTest extends JdbcCodeGenerationUtilTestSupport {
 
     @Test
     public void testInsertConversionValidatesDataSourceBeforeSql() {
-        assertTrue(
-                assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(null, null)).getMessage().contains("ds"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql((javax.sql.DataSource) null, null))
+                .getMessage()
+                .contains("ds"));
     }
 
     @Test

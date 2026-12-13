@@ -21,6 +21,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.Collection;
 import java.util.List;
+import java.util.Set;
 
 import javax.sql.DataSource;
 
@@ -35,6 +36,8 @@ import com.landawn.abacus.jdbc.PreparedQuery;
 import com.landawn.abacus.jdbc.SqlTransaction;
 import com.landawn.abacus.jdbc.annotation.NonDBOperation;
 import com.landawn.abacus.jdbc.cs;
+import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.ParsedSql;
 import com.landawn.abacus.query.QueryUtil;
@@ -411,7 +414,8 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      *
      * <p>A {@code null} match value is matched with {@code IS NULL}, so an existing row holding {@code NULL} in that
      * column is found and updated; the by-id lookups never match a {@code null} id component (see
-     * <i>{@code null} key values</i> in the {@linkplain CrudDao CrudDao class documentation}).</p>
+     * <i>{@code null} key values</i> in the {@linkplain CrudDao CrudDao class documentation}). When an existing row is
+     * updated, the stored values of the matched properties are preserved (matching {@link CrudDao#batchUpsert(Collection, Collection)}).</p>
      *
      * <p>Inside a transaction, the lookup and the write run in one transaction scope, as {@link #upsert(Object, Condition)}
      * describes.</p>
@@ -434,7 +438,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      * @throws UncheckedSQLException if direct connection acquisition or transaction management fails with a SQL error.
      *         Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if looking up an existing row or executing the required INSERT or UPDATE statement fails
-     * @throws DuplicateResultException if more than one record matches the specified {@code matchPropNames}
+     * @throws DuplicateResultException if more than one record matches the specified {@code matchPropNames} or is affected by the update
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in (see
      *         {@link #upsert(Object, Condition)})
      * @throws UnsupportedOperationException if the matching entity is immutable, or if this DAO implements
@@ -452,10 +456,13 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
         // insert a duplicate on every upsert of an entity holding null for a nullable key column, as most databases allow
         // several NULLs in a unique column. For NOT NULL key columns both rules match no row. The other values are bound with
         // their property types and resolved to canonical property names (see DaoUtil.typedAllEqual).
+        final Set<String> canonicalMatchPropNames = N.newHashSet(matchPropNames.size());
         @SuppressWarnings("deprecation")
-        final Condition cond = DaoUtil.typedAllEqual(entity, matchPropNames, targetEntityClass());
+        final Condition cond = DaoUtil.typedAllEqual(entity, matchPropNames, targetEntityClass(), canonicalMatchPropNames);
 
-        return upsert(entity, cond);
+        // WHY: carry canonical match property names through upsert(entity, cond) so mergeAndUpdate preserves
+        // stored match column values (matching CrudDao.batchUpsert) without bypassing overrides of upsert(T, Condition).
+        return DaoUtil.withUpsertMatchPropNames(this, cond, canonicalMatchPropNames, () -> upsert(entity, cond));
     }
 
     /**
@@ -497,7 +504,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      * @throws UncheckedSQLException if direct connection acquisition or transaction management fails with a SQL error.
      *         Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if looking up an existing row or executing the required INSERT or UPDATE statement fails
-     * @throws DuplicateResultException if more than one record matches the specified condition
+     * @throws DuplicateResultException if more than one record matches the specified condition or is affected by the update
      * @throws IllegalStateException if the DAO cannot participate in a Spring transaction, for example due to
      *         a missing {@link com.landawn.abacus.jdbc.SpringTransactionTracker}. See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
      * @throws UnsupportedOperationException if the matching entity is immutable, or if this DAO implements
@@ -525,7 +532,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
                     crud.insert(entity);
                 }
             } else {
-                mergeAndUpdate(entity, row, cond, crud);
+                mergeAndUpdate(entity, row, cond, crud, DaoUtil.upsertMatchPropNames(this, cond));
             }
 
             if (transaction != null) {
@@ -541,23 +548,38 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     }
 
     @SuppressWarnings("deprecation")
-    private void mergeAndUpdate(final T entity, final T row, final Condition cond, final CrudDao<T, ?, ?> crud) throws SQLException {
+    private void mergeAndUpdate(final T entity, final T row, final Condition cond, final CrudDao<T, ?, ?> crud, final Collection<String> matchPropNames)
+            throws SQLException {
         // Match persisted columns against the DAO's declared type. A subclass can add unrelated properties.
         final Class<T> target = targetEntityClass();
         final Class<?> type = target != null ? target : row.getClass();
         final List<String> ids = QueryUtil.idPropNames(type);
         if (ids.isEmpty()) {
-            Beans.mergeInto(entity, row);
+            if (N.notEmpty(matchPropNames)) {
+                // WHY: preserve stored match column values while keeping ignoreUnmatchedProperty=true for no-ID entities.
+                Beans.mergeInto(entity, row, true, DaoUtil.mergeIgnoredPropNames(row.getClass(), null, matchPropNames));
+            } else {
+                Beans.mergeInto(entity, row);
+            }
             if (crud != null) {
                 crud.update(row);
             } else if (N.notEmpty(JdbcUtil.getUpdatePropNames(type))) {
-                update(row, cond);
+                if (update(row, cond) > 1) {
+                    throw new DuplicateResultException("More than one record updated for condition: " + cond);
+                }
             }
             return;
         }
 
-        Beans.mergeInto(entity, row, false, DaoUtil.mergeIgnoredPropNames(row.getClass(), ids, null));
-        final boolean hasNullId = N.anyMatch(ids, id -> Beans.getPropValue(row, id) == null);
+        Beans.mergeInto(entity, row, false, DaoUtil.mergeIgnoredPropNames(row.getClass(), ids, matchPropNames));
+        final BeanInfo rowBeanInfo = ParserUtil.getBeanInfo(row.getClass());
+        boolean hasNullId = false;
+        for (final String id : ids) {
+            if (rowBeanInfo.getPropValue(row, id) == null) {
+                hasNullId = true;
+                break;
+            }
+        }
         if (crud != null && !hasNullId) {
             // Use the by-ID binder, including the property's declared JDBC conversion.
             crud.update(row);
@@ -568,7 +590,10 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
         // assign ID columns, since a generated identity can reject even a write of its current value.
         final Collection<String> columns = JdbcUtil.getUpdatePropNames(type, N.newHashSet(ids));
         if (N.notEmpty(columns)) {
-            update(row, columns, hasNullId ? cond : DaoUtil.typedAllEqual(row, ids, type));
+            final Condition updateCond = hasNullId ? cond : DaoUtil.typedAllEqual(row, ids, type);
+            if (update(row, columns, updateCond) > 1) {
+                throw new DuplicateResultException("More than one record updated for condition: " + updateCond);
+            }
         }
     }
 

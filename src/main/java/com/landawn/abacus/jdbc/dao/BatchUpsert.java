@@ -23,9 +23,11 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.jdbc.JdbcUtil;
@@ -81,13 +83,124 @@ final class BatchUpsert<T> {
         matchProperties = properties.toArray(PropInfo[]::new);
     }
 
+    /**
+     * Single-pass snapshot of a non-list input collection that validates all elements are non-null
+     * during the copy, avoiding a redundant copy and null scan when {@link CrudDao#batchUpsert(Collection, int)}
+     * delegates to {@link CrudDao#batchUpsert(Collection, Collection, int)}. Tracks mutations so any override that
+     * mutates the received list triggers re-validation.
+     *
+     * @param <T> the entity element type
+     */
+    static final class ValidatedBatchList<T> extends ArrayList<T> {
+        private static final long serialVersionUID = 1L;
+        private boolean modified;
+
+        private ValidatedBatchList(final int initialCapacity) {
+            super(initialCapacity);
+        }
+
+        static <T> ValidatedBatchList<T> copyAndValidate(final Collection<? extends T> entities) {
+            final ValidatedBatchList<T> list = new ValidatedBatchList<>(entities.size());
+            boolean first = true;
+
+            for (final T entity : entities) {
+                if (entity == null) {
+                    throw new IllegalArgumentException(
+                            first ? "The first element in the specified collection 'entities' cannot be null" : "An element of 'entities' cannot be null");
+                }
+
+                first = false;
+                list.addValidated(entity);
+            }
+
+            return list;
+        }
+
+        private void addValidated(final T element) {
+            super.add(element);
+        }
+
+        boolean isUnmodified() {
+            return !modified;
+        }
+
+        @Override
+        public T set(final int index, final T element) {
+            modified = true;
+            return super.set(index, element);
+        }
+
+        @Override
+        public boolean add(final T e) {
+            modified = true;
+            return super.add(e);
+        }
+
+        @Override
+        public void add(final int index, final T element) {
+            modified = true;
+            super.add(index, element);
+        }
+
+        @Override
+        public boolean addAll(final Collection<? extends T> c) {
+            modified = true;
+            return super.addAll(c);
+        }
+
+        @Override
+        public boolean addAll(final int index, final Collection<? extends T> c) {
+            modified = true;
+            return super.addAll(index, c);
+        }
+
+        @Override
+        public void replaceAll(final UnaryOperator<T> operator) {
+            modified = true;
+            super.replaceAll(operator);
+        }
+
+        @Override
+        public ListIterator<T> listIterator() {
+            modified = true;
+            return super.listIterator();
+        }
+
+        @Override
+        public ListIterator<T> listIterator(final int index) {
+            modified = true;
+            return super.listIterator(index);
+        }
+
+        @Override
+        public List<T> subList(final int fromIndex, final int toIndex) {
+            modified = true;
+            return super.subList(fromIndex, toIndex);
+        }
+    }
+
     @SuppressWarnings("deprecation")
     static <T> List<T> execute(final CrudDao<T, ?, ?> dao, final Collection<? extends T> entities, final Collection<String> matchPropNames, final int batchSize)
             throws SQLException {
         // A Collection need not iterate in the same order twice. Pairing keys from one iteration with the
         // payloads from another can update the wrong row, even before generated IDs change a filtered view.
-        final List<T> input = entities == null ? List.of() : new ArrayList<>(entities);
-        final T first = input.isEmpty() ? null : DaoUtil.checkEntitiesNotNullAndGetFirst(input);
+        final List<T> input;
+        final T first;
+        if (entities == null || entities.isEmpty()) {
+            input = List.of();
+            first = null;
+        } else if (entities instanceof final ValidatedBatchList<?> validated && validated.isUnmodified()) {
+            // WHY: CrudDao.batchUpsert(Collection, int) already snapshotted and null-checked this
+            // non-List collection in one pass; reuse it directly to avoid a second copy and scan.
+            @SuppressWarnings("unchecked")
+            final List<T> reused = (List<T>) validated;
+            input = reused;
+            first = reused.getFirst();
+        } else {
+            final ValidatedBatchList<T> copied = ValidatedBatchList.copyAndValidate(entities);
+            input = copied;
+            first = copied.isEmpty() ? null : copied.getFirst();
+        }
         N.checkArgNotEmpty(matchPropNames, cs.matchPropNames);
         N.checkArgPositive(batchSize, cs.batchSize);
 
@@ -249,6 +362,14 @@ final class BatchUpsert<T> {
             throws SQLException {
         if (missing.isEmpty() && !remaining.isEmpty()) {
             throw ambiguousMatch();
+        }
+
+        // WHY: when a single unmatched input key produced the sole stored row under a different
+        // spelling (e.g. case-insensitive "ABC" matching stored "abc"), only that key could have
+        // selected the row and uniqueness is already established — pair directly without a 2nd SELECT.
+        if (storedRows == 1 && !remaining.isEmpty() && missing.size() == 1) {
+            index.put(missing.getFirst(), index.get(remaining.iterator().next()));
+            return;
         }
 
         if (missing.isEmpty() && (storedRows == 1 || !DaoUtil.mayHaveKeyAliases(entityInfo, matchNames))) {

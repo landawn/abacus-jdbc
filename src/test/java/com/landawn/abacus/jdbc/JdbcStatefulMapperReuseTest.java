@@ -322,9 +322,11 @@ public class JdbcStatefulMapperReuseTest extends TestBase {
         }
     }
 
-    // Documented limitation (Jdbc class doc, ResultSetLayout): result sets are told apart by identity, so a driver that
-    // returns one ResultSet object from every executeQuery of a Statement (sqlite-jdbc) presents a re-executed statement
-    // as the same result set and the stale layout is applied; a new mapper per query sees the new layout.
+    // Documented limitation (Jdbc class doc, ResultSetLayout): single-argument RowMapper/RowConsumer/RowExtractor
+    // callbacks tell result sets apart by identity only, so a driver that returns one ResultSet object from every
+    // executeQuery of a Statement (sqlite-jdbc) presents a re-executed statement as the same result set and the stale
+    // layout is applied; a new mapper per query sees the new layout. By contrast, BiRowMapper/BiRowConsumer callbacks
+    // also track the column-label list identity and size, so passing a new label list detects the new layout.
     @Test
     public void testStatefulMappersTreatOneReusedResultSetObjectAsTheSameResultSet() throws SQLException {
         final ReexecutableResultSet reused = new ReexecutableResultSet();
@@ -338,11 +340,12 @@ public class JdbcStatefulMapperReuseTest extends TestBase {
 
         reused.execute(List.of("name", "id"), "n2", 2L); // the same object with a different layout
 
-        // Not re-initialized: the second column is dropped and the first keeps its stale key.
+        // RowMapper is not re-initialized (same ResultSet identity): the second column is dropped.
         assertArrayEquals(new Object[] { "n2" }, arrayMapper.apply(reused.rs));
-        assertEquals(Map.of("ID", "n2"), mapMapper.apply(reused.rs, JdbcUtil.getColumnLabels(reused.rs)));
+        // BiRowMapper detects the new column-label list even on the reused ResultSet object.
+        assertEquals(Map.of("NAME", "n2", "ID", 2L), mapMapper.apply(reused.rs, JdbcUtil.getColumnLabels(reused.rs)));
 
-        // A new instance per query sees the new layout.
+        // A new RowMapper instance per query sees the new layout.
         assertArrayEquals(new Object[] { "n2", 2L }, Jdbc.RowMapper.toArray(Jdbc.ColumnGetter.GET_OBJECT).apply(reused.rs));
         assertEquals(Map.of("NAME", "n2", "ID", 2L),
                 Jdbc.BiRowMapper.toMap(label -> label.toUpperCase(Locale.ROOT)).apply(reused.rs, JdbcUtil.getColumnLabels(reused.rs)));

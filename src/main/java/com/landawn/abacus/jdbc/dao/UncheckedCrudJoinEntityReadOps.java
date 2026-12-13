@@ -72,6 +72,7 @@ import com.landawn.abacus.util.u.Optional;
  * @see CrudJoinEntityHelper
  * @see com.landawn.abacus.annotation.JoinedBy
  */
+@SuppressWarnings("RedundantThrows")
 sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>> extends UncheckedJoinEntityReadOps<T, TD>,
         CrudJoinEntityReadOps<T, ID, TD> permits UncheckedCrudJoinEntityHelper, UncheckedReadOnlyCrudJoinEntityHelper {
 
@@ -380,7 +381,7 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      * Uses the default batch size ({@link JdbcUtil#DEFAULT_BATCH_SIZE}) for processing. The loaded related entities are populated in place on
      * each returned entity.
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param joinEntityClass the class of the join entities to load for each entity
      * @return a list of entities with the specified join entities loaded (order is not guaranteed to match the input IDs; duplicate ids,
      *         and ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation,
@@ -411,7 +412,7 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      * loaded entities are populated in place on each returned entity; when {@code false}, no join entities
      * are loaded.
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param includeAllJoinEntities if {@code true}, all join entities will be loaded;
      *         if {@code false}, no join entities are loaded
      * @return a list of entities with join entities loaded as specified (order is not guaranteed to match the input IDs; duplicate ids,
@@ -439,7 +440,7 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      * Uses the default batch size ({@link JdbcUtil#DEFAULT_BATCH_SIZE}) for processing. The loaded related entities are populated in place on
      * each returned entity.
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
      *         If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *         otherwise, any required source join key properties are included automatically
@@ -450,7 +451,7 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null},
      *         or if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
      *         (also for empty {@code ids}),
-     *         or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
+     *         or, when {@code sourceSelectPropNames} is not empty, if a join
      *         annotation of the entity class is invalid (also for empty {@code ids}),
      *         or if a single-column ID is not a scalar, composite IDs mix representations,
      *         or the IDs otherwise violate the
@@ -476,7 +477,7 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      * Uses the default batch size ({@link JdbcUtil#DEFAULT_BATCH_SIZE}) for processing. The loaded related entities are populated in place on each
      * returned entity; if {@code joinEntityClasses} is {@code null} or empty, no join entities are loaded.
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
      *         If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *         otherwise, any required source join key properties are included automatically
@@ -514,7 +515,7 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      * loaded entities are populated in place on each returned entity; when {@code false}, no join entities
      * are loaded.
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
      *         If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *         otherwise, when {@code includeAllJoinEntities} is {@code true}, any required source join key properties
@@ -550,7 +551,7 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      * Processes the retrieval in batches of the specified size to handle large ID collections efficiently.
      * The loaded related entities are populated in place on each returned entity.
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
      *         If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *         otherwise, any required source join key properties are included automatically
@@ -563,7 +564,7 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null}, or {@code batchSize} is not positive,
      *         or if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
      *         (also for empty {@code ids}),
-     *         or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
+     *         or, when {@code sourceSelectPropNames} is not empty, if a join
      *         annotation of the entity class is invalid (also for empty {@code ids}),
      *         or if a single-column ID is not a scalar, composite IDs mix representations,
      *         or the IDs otherwise violate the
@@ -594,7 +595,7 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      * The loaded related entities are populated in place on each returned entity; if {@code joinEntityClasses}
      * is {@code null} or empty, no join entities are loaded.
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
      *         If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *         otherwise, any required source join key properties are included automatically
@@ -639,7 +640,7 @@ sealed interface UncheckedCrudJoinEntityReadOps<T, ID, TD extends UncheckedDaoBa
      * When {@code includeAllJoinEntities} is {@code true}, the loaded entities are populated in place on each
      * returned entity; when {@code false}, no join entities are loaded.
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
      *         If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *         otherwise, when {@code includeAllJoinEntities} is {@code true}, any required source join key properties

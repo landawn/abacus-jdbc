@@ -14,6 +14,7 @@ import java.lang.reflect.Method;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.Beta;
 
 public class RefreshCacheTest extends TestBase {
 
@@ -51,8 +52,16 @@ public class RefreshCacheTest extends TestBase {
         Method m = RefreshCache.class.getDeclaredMethod("filter");
         Object defaultValue = m.getDefaultValue();
         assertNotNull(defaultValue);
-        String[] expected = { "update", "delete", "deleteById", "insert", "save", "add", "remove", "upsert", "batchUpdate", "batchDelete", "batchDeleteByIds",
-                "batchInsert", "batchSave", "batchAdd", "batchRemove", "batchUpsert", "execute" };
+        String[] expected = { "update", "delete", "insert", "save", "add", "remove", "upsert", "batchUpdate", "batchDelete", "batchInsert", "batchSave",
+                "batchAdd", "batchRemove", "batchUpsert", "execute" };
         assertArrayEquals(expected, (String[]) defaultValue);
+    }
+
+    @Test
+    public void testBetaAnnotation() throws Exception {
+        try (var in = RefreshCache.class.getResourceAsStream(RefreshCache.class.getSimpleName() + ".class")) {
+            assertNotNull(in);
+            assertTrue(new String(in.readAllBytes(), java.nio.charset.StandardCharsets.ISO_8859_1).contains("Lcom/landawn/abacus/annotation/Beta;"));
+        }
     }
 }

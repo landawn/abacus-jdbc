@@ -23,8 +23,8 @@ import java.util.List;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.exception.UncheckedSQLException;
-import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.jdbc.JdbcUtil;
+import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.u.Optional;
 
@@ -90,6 +90,7 @@ import com.landawn.abacus.util.u.Optional;
  *
  * @see com.landawn.abacus.annotation.JoinedBy
  */
+@SuppressWarnings("RedundantThrows")
 sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends JoinEntityReadOps<T, TD>
         permits CrudJoinEntityHelper, ReadOnlyCrudJoinEntityHelper, UncheckedCrudJoinEntityReadOps {
 
@@ -535,7 +536,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      * });
      * }</pre>
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param joinEntityClass the class of the join entities to load for each entity
      * @return a list of entities with the specified join entities loaded (order is not guaranteed to match the input IDs; duplicate ids,
      *         and ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation,
@@ -573,7 +574,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      * List<User> users = userDao.batchGet(userIds, true);
      * }</pre>
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param includeAllJoinEntities if {@code true}, all join entities will be loaded;
      *                                  if {@code false}, no join entities are loaded
      * @return a list of entities with join entities loaded as specified (order is not guaranteed to match the input IDs; duplicate ids,
@@ -609,7 +610,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                                     Order.class);
      * }</pre>
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
      *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *                       otherwise, any required source join key properties are included automatically
@@ -620,7 +621,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null},
      *                                  or if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
      *                                  (also for empty {@code ids}),
-     *                                  or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
+     *                                  or, when {@code sourceSelectPropNames} is not empty, if a join
      *                                  annotation of the entity class is invalid (also for empty {@code ids}),
      *                                  or if a single-column ID is not a scalar, composite IDs mix representations,
      *                                  or the IDs otherwise violate the
@@ -654,7 +655,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                                     Arrays.asList(Order.class, UserProfile.class));
      * }</pre>
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
      *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *                       otherwise, any required source join key properties are included automatically
@@ -700,7 +701,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                                     true);   // Load all relationships
      * }</pre>
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
      *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *                       otherwise, when {@code includeAllJoinEntities} is {@code true}, any required source join key properties
@@ -745,7 +746,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                                     100);  // batch size
      * }</pre>
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
      *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *                       otherwise, any required source join key properties are included automatically
@@ -758,7 +759,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null}, or {@code batchSize} is not positive,
      *                                  or if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
      *                                  (also for empty {@code ids}),
-     *                                  or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
+     *                                  or, when {@code sourceSelectPropNames} is not empty, if a join
      *                                  annotation of the entity class is invalid (also for empty {@code ids}),
      *                                  or if a single-column ID is not a scalar, composite IDs mix representations,
      *                                  or the IDs otherwise violate the
@@ -809,7 +810,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                                     50);   // batch size
      * }</pre>
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
      *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *                       otherwise, any required source join key properties are included automatically
@@ -876,7 +877,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                                     200);    // batch size
      * }</pre>
      *
-     * @param ids the collection of IDs to retrieve
+     * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param sourceSelectPropNames the properties (columns) to be selected from each entity, excluding join entity properties.
      *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *                       otherwise, when {@code includeAllJoinEntities} is {@code true}, any required source join key properties

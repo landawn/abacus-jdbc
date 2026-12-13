@@ -172,20 +172,235 @@ final class SpringTransactionOwners {
         // The enum only identifies which thread-local registry the completion callback should prune.
         private volatile SqlTransaction.CreatedBy participantRegistry;
 
+        // Active or pending PROPAGATION_NESTED entries while synchronization is disabled.
+        // Every entry holds ONLY a WeakReference (to either a confirmed Spring TransactionExecution scope
+        // or a pending RollbackActionLog.SavepointReservation) so a pending owner never retains application state.
+        // Guarded by this.
+        private List<UnsynchronizedNestedEntry> unsynchronizedNestedEntries;
+
+        private static final class UnsynchronizedNestedEntry {
+            final WeakReference<Object> scopeRef;
+            final WeakReference<RollbackActionLog.SavepointReservation> reservationRef;
+
+            private UnsynchronizedNestedEntry(final Object scope, final RollbackActionLog.SavepointReservation reservation) {
+                scopeRef = scope == null ? null : new WeakReference<>(scope);
+                reservationRef = reservation == null ? null : new WeakReference<>(reservation);
+            }
+
+            static UnsynchronizedNestedEntry confirmed(final Object scope) {
+                return new UnsynchronizedNestedEntry(scope, null);
+            }
+
+            static UnsynchronizedNestedEntry pending(final RollbackActionLog.SavepointReservation reservation) {
+                return new UnsynchronizedNestedEntry(null, reservation);
+            }
+
+            boolean isObsolete() {
+                if (scopeRef != null) {
+                    return scopeRef.refersTo(null);
+                }
+                final RollbackActionLog.SavepointReservation reservation = reservationRef.get();
+                return reservation == null || reservation.isObsolete();
+            }
+
+            boolean matchesScope(final Object scope) {
+                if (scopeRef != null) {
+                    return scopeRef.refersTo(scope);
+                }
+                final RollbackActionLog.SavepointReservation reservation = reservationRef.get();
+                return reservation != null && reservation.isFor(scope);
+            }
+
+            boolean matchesReservation(final RollbackActionLog.SavepointReservation reservation) {
+                return reservationRef != null && reservationRef.refersTo(reservation);
+            }
+        }
+
         void participantRegistered(final SqlTransaction.CreatedBy registry) {
             participantRegistry = registry;
         }
 
+        synchronized void addUnsynchronizedNestedScope(final Object scope) {
+            if (scope == null || synchronization() != null || completed || deciding || uncertain) {
+                return;
+            }
+
+            if (unsynchronizedNestedEntries == null) {
+                unsynchronizedNestedEntries = new ArrayList<>(2);
+            } else {
+                boolean alreadyTracked = false;
+                for (final var it = unsynchronizedNestedEntries.iterator(); it.hasNext();) {
+                    final UnsynchronizedNestedEntry entry = it.next();
+                    if (entry.isObsolete()) {
+                        it.remove();
+                    } else if (entry.scopeRef != null && entry.scopeRef.refersTo(scope)) {
+                        alreadyTracked = true;
+                    }
+                }
+                if (alreadyTracked) {
+                    return;
+                }
+            }
+
+            unsynchronizedNestedEntries.add(UnsynchronizedNestedEntry.confirmed(scope));
+        }
+
+        synchronized void addUnsynchronizedPendingReservation(final RollbackActionLog.SavepointReservation reservation) {
+            if (reservation == null || reservation.isObsolete() || synchronization() != null || completed || deciding || uncertain) {
+                return;
+            }
+
+            if (unsynchronizedNestedEntries == null) {
+                unsynchronizedNestedEntries = new ArrayList<>(2);
+            } else {
+                boolean alreadyTracked = false;
+                for (final var it = unsynchronizedNestedEntries.iterator(); it.hasNext();) {
+                    final UnsynchronizedNestedEntry entry = it.next();
+                    if (entry.isObsolete()) {
+                        it.remove();
+                    } else if (entry.matchesReservation(reservation)) {
+                        alreadyTracked = true;
+                    }
+                }
+                if (alreadyTracked) {
+                    return;
+                }
+            }
+
+            unsynchronizedNestedEntries.add(UnsynchronizedNestedEntry.pending(reservation));
+        }
+
+        synchronized void confirmUnsynchronizedPendingReservation(final RollbackActionLog.SavepointReservation reservation, final Object scope) {
+            if (synchronization() != null || completed || deciding || uncertain) {
+                return;
+            }
+
+            if (unsynchronizedNestedEntries == null) {
+                if (scope != null) {
+                    unsynchronizedNestedEntries = new ArrayList<>(2);
+                    unsynchronizedNestedEntries.add(UnsynchronizedNestedEntry.confirmed(scope));
+                }
+                return;
+            }
+
+            int replacementIndex = -1;
+            boolean scopeAlreadyPresent = false;
+            for (int i = 0; i < unsynchronizedNestedEntries.size();) {
+                final UnsynchronizedNestedEntry entry = unsynchronizedNestedEntries.get(i);
+                if (entry.matchesReservation(reservation)) {
+                    if (replacementIndex < 0 && scope != null && !scopeAlreadyPresent) {
+                        replacementIndex = i;
+                        unsynchronizedNestedEntries.set(i, UnsynchronizedNestedEntry.confirmed(scope));
+                        scopeAlreadyPresent = true;
+                        i++;
+                    } else {
+                        unsynchronizedNestedEntries.remove(i);
+                    }
+                } else if (entry.isObsolete()) {
+                    unsynchronizedNestedEntries.remove(i);
+                } else {
+                    if (scope != null && entry.scopeRef != null && entry.scopeRef.refersTo(scope)) {
+                        if (scopeAlreadyPresent) {
+                            unsynchronizedNestedEntries.remove(i);
+                            continue;
+                        }
+                        scopeAlreadyPresent = true;
+                    }
+                    i++;
+                }
+            }
+
+            if (replacementIndex < 0 && scope != null && !scopeAlreadyPresent) {
+                unsynchronizedNestedEntries.add(UnsynchronizedNestedEntry.confirmed(scope));
+            }
+
+            if (unsynchronizedNestedEntries.isEmpty()) {
+                unsynchronizedNestedEntries = null;
+            }
+        }
+
+        synchronized void removeUnsynchronizedPendingReservation(final RollbackActionLog.SavepointReservation reservation) {
+            if (reservation == null || unsynchronizedNestedEntries == null) {
+                return;
+            }
+
+            for (final var it = unsynchronizedNestedEntries.iterator(); it.hasNext();) {
+                final UnsynchronizedNestedEntry entry = it.next();
+                if (entry.isObsolete() || entry.matchesReservation(reservation)) {
+                    it.remove();
+                }
+            }
+
+            if (unsynchronizedNestedEntries.isEmpty()) {
+                unsynchronizedNestedEntries = null;
+            }
+        }
+
+        synchronized void removeUnsynchronizedNestedScope(final Object scope) {
+            if (scope == null || unsynchronizedNestedEntries == null) {
+                return;
+            }
+
+            for (final var it = unsynchronizedNestedEntries.iterator(); it.hasNext();) {
+                final UnsynchronizedNestedEntry entry = it.next();
+                if (entry.isObsolete() || entry.matchesScope(scope)) {
+                    it.remove();
+                }
+            }
+
+            if (unsynchronizedNestedEntries.isEmpty()) {
+                unsynchronizedNestedEntries = null;
+            }
+        }
+
+        synchronized List<Object> activeUnsynchronizedNestedEntries() {
+            if (synchronization() != null || unsynchronizedNestedEntries == null) {
+                return List.of();
+            }
+
+            List<Object> live = null;
+            for (final var it = unsynchronizedNestedEntries.iterator(); it.hasNext();) {
+                final UnsynchronizedNestedEntry entry = it.next();
+                final Object item;
+                if (entry.scopeRef != null) {
+                    item = entry.scopeRef.get();
+                } else {
+                    final RollbackActionLog.SavepointReservation reservation = entry.reservationRef.get();
+                    item = reservation == null || reservation.isObsolete() ? null : reservation;
+                }
+
+                if (item == null) {
+                    it.remove();
+                } else {
+                    if (live == null) {
+                        live = new ArrayList<>(unsynchronizedNestedEntries.size());
+                    }
+                    live.add(item);
+                }
+            }
+
+            if (unsynchronizedNestedEntries.isEmpty()) {
+                unsynchronizedNestedEntries = null;
+            }
+
+            return live == null ? List.of() : live;
+        }
+
         // An owner with synchronization disabled still reports PROPAGATION_NESTED boundaries
-        // through its execution listener. Only a currently open participant has actions to mark.
-        void forEachParticipantLog(final Consumer<RollbackActionLog> action) {
+        // through its execution listener. Pass createIfAbsent=true when placing a savepoint mark
+        // so a participant with no earlier writes still records the boundary before its first nested insert.
+        void forEachParticipantLog(final boolean createIfAbsent, final Consumer<RollbackActionLog> action) {
             final SqlTransaction.CreatedBy registry = participantRegistry;
             if (registry != null && synchronization == null) {
-                registry.forEachParticipantLog(this, action);
+                registry.forEachParticipantLog(this, createIfAbsent, action);
             }
         }
 
         private void detachParticipants() {
+            synchronized (this) {
+                unsynchronizedNestedEntries = null;
+            }
+
             final SqlTransaction.CreatedBy registry = participantRegistry;
 
             if (registry != null) {
@@ -421,6 +636,10 @@ final class SpringTransactionOwners {
          * decision is taken under the lock, the logging outside it.
          */
         void warnIfUnresolved() {
+            if (warned) {
+                return;
+            }
+
             final List<String> tablesWritten;
             final String failureDescription;
 
@@ -685,7 +904,7 @@ final class SpringTransactionOwners {
      *         savepoint of one, which complete with it)
      */
     static Owner ofTransaction(final Object transaction) {
-        return ownersByTransaction.get(transaction);
+        return transaction == null || !tracking ? null : ownersByTransaction.get(transaction);
     }
 
     /**

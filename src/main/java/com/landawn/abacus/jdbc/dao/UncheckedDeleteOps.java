@@ -28,7 +28,7 @@ import com.landawn.abacus.query.condition.Condition;
  * @see DeleteOps
  * @see UncheckedDao
  */
-@SuppressWarnings({ "RedundantThrows", "resource" })
+@SuppressWarnings("RedundantThrows")
 @Beta
 sealed interface UncheckedDeleteOps<T, TD extends UncheckedDaoBase<T, TD>> extends DeleteOps<T, TD>, UncheckedDaoBase<T, TD>
         permits UncheckedDao, UncheckedCrudDeleteOps {

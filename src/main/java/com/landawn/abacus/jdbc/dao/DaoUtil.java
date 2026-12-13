@@ -18,14 +18,15 @@ package com.landawn.abacus.jdbc.dao;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.UndeclaredThrowableException;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.sql.Date;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Time;
 import java.text.Normalizer;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
 import java.time.ZoneId;
@@ -37,11 +38,13 @@ import java.util.Calendar;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -49,6 +52,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+
+import javax.sql.DataSource;
 
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.exception.UncheckedInterruptedException;
@@ -73,6 +78,7 @@ import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.ExceptionUtil;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 import com.landawn.abacus.util.Seid;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.Throwables;
@@ -87,17 +93,16 @@ import com.landawn.abacus.util.function.Function;
  * various operations including:
  * <ul>
  *   <li>Capability detection — determining which optional DAO interfaces (for example
- *       {@link CrudReadOps}, {@link JoinEntityReadOps}) a given DAO
+ *       {@link CrudDao}, {@link JoinEntityHelper}) a given DAO
  *       interface extends</li>
  *   <li>Method classification — recognizing whether a method's declaring class belongs to the base
  *       DAO, CRUD DAO, or join-entity-helper families, used to drive proxy-based dispatch</li>
- *   <li>ID handling — extraction of single and composite IDs from entities (see
- *       {@link #extractId(Object, List, BeanInfo)} and {@link #createIdExtractor(List, BeanInfo)})
+ *   <li>ID handling — extraction of single and composite IDs from entities
  *       and client-side ID generation (see {@link #generateId(DaoBase)})</li>
  *   <li>Refresh support — computing the set of properties to select so that ID columns are always
- *       included (see {@link #getRefreshSelectPropNames(Collection, List)})</li>
+ *       included</li>
  *   <li>DAO type casting and validation — narrowing join-entity helpers to their backing
- *       {@link ReadOps}/{@link CrudReadOps} (and unchecked) views</li>
+ *       read and CRUD read views</li>
  *   <li>Asynchronous operation completion and result aggregation — joining batches of futures,
  *       restoring the interrupt status when needed, and combining failures without losing their causes</li>
  *   <li>Join metadata retrieval — looking up {@link JoinInfo} for an entity's join properties</li>
@@ -145,12 +150,129 @@ public final class DaoUtil {
         return update;
     }
 
+    private record PinnedDataSource(DaoBase<?, ?> dao, DataSource source, PinnedDataSource previous) {
+    }
+
+    private static final ThreadLocal<PinnedDataSource> PINNED_DATA_SOURCE = new ThreadLocal<>();
+
+    /**
+     * Pins {@code source} as the active data source for {@code dao} on the current thread while {@code operation}
+     * executes. Nested calls form a stack and the {@link ThreadLocal} entry is removed when the outermost call
+     * unwinds so no thread-local reference leaks across pooled threads or class loaders.
+     *
+     * @param <T> the result type of {@code operation}
+     * @param <E> the exception type that {@code operation} may throw
+     * @param dao the DAO whose data source is pinned; must not be {@code null}
+     * @param source the data source to pin; must not be {@code null}
+     * @param operation the operation to execute while {@code source} is pinned; must not be {@code null}
+     * @return the value returned by {@code operation}
+     * @throws IllegalArgumentException if {@code dao}, {@code source}, or {@code operation} is {@code null}
+     * @throws E if {@code operation} throws {@code E}
+     */
+    @Internal
+    public static <T, E extends Throwable> T withPinnedDataSource(final DaoBase<?, ?> dao, final DataSource source, final Throwables.Supplier<T, E> operation)
+            throws E {
+        N.checkArgNotNull(dao, cs.dao);
+        N.checkArgNotNull(source, "source");
+        N.checkArgNotNull(operation, "operation");
+
+        final PinnedDataSource previous = PINNED_DATA_SOURCE.get();
+        PINNED_DATA_SOURCE.set(new PinnedDataSource(dao, source, previous));
+
+        try {
+            return operation.get();
+        } finally {
+            // WHY: remove the ThreadLocal entry when unwinding the outermost frame so pooled
+            // threads never retain DAO, DataSource, or application ClassLoader references.
+            if (previous == null) {
+                PINNED_DATA_SOURCE.remove();
+            } else {
+                PINNED_DATA_SOURCE.set(previous);
+            }
+        }
+    }
+
+    /**
+     * Returns the data source currently pinned on the calling thread for {@code dao} via
+     * {@link #withPinnedDataSource(DaoBase, DataSource, Throwables.Supplier)}, or {@code null} if none is pinned.
+     *
+     * @param dao the DAO to inspect; may be {@code null}
+     * @return the pinned {@link DataSource} for {@code dao}, or {@code null} if none is active
+     */
+    @Internal
+    public static DataSource pinnedDataSource(final DaoBase<?, ?> dao) {
+        if (dao == null) {
+            return null;
+        }
+
+        for (PinnedDataSource frame = PINNED_DATA_SOURCE.get(); frame != null; frame = frame.previous) {
+            if (frame.dao == dao) {
+                return frame.source;
+            }
+        }
+
+        return null;
+    }
+
+    private record UpsertMatchContext(DaoBase<?, ?> dao, Condition cond, Collection<String> propNames, UpsertMatchContext previous) {
+    }
+
+    private static final ThreadLocal<UpsertMatchContext> UPSERT_MATCH_CONTEXT = new ThreadLocal<>();
+
+    /**
+     * Carries canonical match property names from {@code Dao.upsert(entity, matchPropNames)} across its delegation to
+     * {@code upsert(entity, cond)} so stored match columns are preserved during merge without breaking overrides or mocks
+     * of {@code upsert(T, Condition)}.
+     */
+    static <T> T withUpsertMatchPropNames(final DaoBase<?, ?> dao, final Condition cond, final Collection<String> propNames,
+            final Throwables.Supplier<T, SQLException> action) throws SQLException {
+        final UpsertMatchContext previous = UPSERT_MATCH_CONTEXT.get();
+        UPSERT_MATCH_CONTEXT.set(new UpsertMatchContext(dao, cond, propNames, previous));
+
+        try {
+            return action.get();
+        } finally {
+            if (previous == null) {
+                UPSERT_MATCH_CONTEXT.remove();
+            } else {
+                UPSERT_MATCH_CONTEXT.set(previous);
+            }
+        }
+    }
+
+    static Collection<String> upsertMatchPropNames(final DaoBase<?, ?> dao, final Condition cond) {
+        for (UpsertMatchContext frame = UPSERT_MATCH_CONTEXT.get(); frame != null; frame = frame.previous) {
+            if (frame.dao == dao && frame.cond == cond) {
+                return frame.propNames;
+            }
+        }
+
+        return null;
+    }
+
+    /** Pairs an extracted entity ID with its precomputed content-equality hash key for batch refresh. */
+    record RefreshId(Object id, Object key) {
+    }
+
     // Column expressions have no property metadata. Use the normalizing reader for those and the
     // property's own JDBC conversion for mapped names. The caller chooses R through type inference.
     @SuppressWarnings({ "deprecation", "unchecked" })
     static <R> Jdbc.RowMapper<R> columnMapper(final DaoBase<?, ?> dao, final String name) {
-        final PropInfo property = selectedProperty(ParserUtil.getBeanInfo(dao.targetEntityClass()), name);
+        final Class<?> entityClass = dao.targetEntityClass();
+        final PropInfo property = entityClass != null && Beans.isBeanClass(entityClass) ? selectedProperty(ParserUtil.getBeanInfo(entityClass), name) : null;
         return property == null ? ColumnOne.getObject() : ColumnOne.get((Type<R>) property.dbType);
+    }
+
+    @SuppressWarnings("deprecation")
+    static Jdbc.RowConsumer disposableRowConsumer(final DaoBase<?, ?> dao, final Consumer<DisposableObjArray> rowConsumer) {
+        final Class<?> entityClass = dao.targetEntityClass();
+        return entityClass == null ? Jdbc.RowConsumer.forDisposableObjArray(rowConsumer) : Jdbc.RowConsumer.forDisposableObjArray(entityClass, rowConsumer);
+    }
+
+    @SuppressWarnings("deprecation")
+    static <T> Collection<String> updatePropNames(final DaoBase<?, ?> dao, final T entity) {
+        final Class<?> entityClass = dao.targetEntityClass();
+        return JdbcUtil.getUpdatePropNames(entityClass != null ? entityClass : entity.getClass());
     }
 
     /**
@@ -306,6 +428,11 @@ public final class DaoUtil {
      */
     static Condition typedAllEqual(final Object entity, final Collection<String> matchPropNames, final Class<?> targetEntityClass)
             throws IllegalArgumentException {
+        return typedAllEqual(entity, matchPropNames, targetEntityClass, null);
+    }
+
+    static Condition typedAllEqual(final Object entity, final Collection<String> matchPropNames, final Class<?> targetEntityClass,
+            final Collection<String> resolvedPropNames) throws IllegalArgumentException {
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotEmpty(matchPropNames, cs.matchPropNames);
 
@@ -319,6 +446,10 @@ public final class DaoUtil {
             // WHY no nested paths: Filters.allEqual read "address.street" through the nested bean but rendered it as a
             // qualified column, so the lookup failed in the database ("Column ADDRESS.STREET not found").
             N.checkArgument(propInfo != null, "No property found with name: %s in class: %s", propName, ClassUtil.getCanonicalClassName(cls));
+
+            if (resolvedPropNames != null) {
+                resolvedPropNames.add(propInfo.name);
+            }
 
             conditions.add(typedEqual(propInfo.name, propInfo.getPropValue(entity), propInfo));
         }
@@ -482,7 +613,7 @@ public final class DaoUtil {
      */
     @Internal
     public static boolean isScalarIdWithAccessors(final Class<?> type) {
-        return Calendar.class.isAssignableFrom(type) || type == AtomicBoolean.class;
+        return type != null && (Calendar.class.isAssignableFrom(type) || AtomicBoolean.class.isAssignableFrom(type));
     }
 
     /**
@@ -534,18 +665,21 @@ public final class DaoUtil {
 
     /**
      * Determines whether a key can match a row even when its comparison hint differs.
-     * Collations can ignore characters, and a driver can round or truncate fractional seconds.
-     * Retain the full precision in the hint and check unresolved predicates in SQL. Rounding
-     * locally would merge distinct keys on drivers that preserve nanoseconds.
+     * Collations can ignore characters, a driver can round or truncate fractional seconds,
+     * fixed-length binary columns can right-pad bytes, and custom/domain scalar types (such as
+     * {@link java.net.URI}) can bind to text or normalized columns whose SQL equality differs from
+     * local Java equality. Retain the full precision in the hint and check unresolved predicates in
+     * SQL. Only exact scalar types ({@link #mayHaveKeyAliases(Class)} is {@code false}), exact
+     * {@link BigDecimal} (canonicalized by {@code stripTrailingZeros()}), and floating-point signed
+     * zero ({@code float}/{@code double}) are fully covered by local hints.
      *
      * @param type the declared key component type
      * @return whether an unmatched key can need a further SQL lookup
      */
     @Internal
     public static boolean mayMatchOutsideHint(final Class<?> type) {
-        return isTextKeyType(type) || type.isAssignableFrom(LocalDateTime.class) || type.isAssignableFrom(LocalTime.class)
-                || type.isAssignableFrom(OffsetDateTime.class) || type.isAssignableFrom(ZonedDateTime.class) || type.isAssignableFrom(Instant.class)
-                || type.isAssignableFrom(OffsetTime.class) || java.util.Date.class.isAssignableFrom(type) || Calendar.class.isAssignableFrom(type);
+        return mayHaveKeyAliases(type) && type != BigDecimal.class && type != float.class && type != Float.class && type != double.class
+                && type != Double.class;
     }
 
     /**
@@ -557,8 +691,17 @@ public final class DaoUtil {
      */
     @Internal
     public static boolean mayHaveKeyAliases(final Class<?> type) {
-        return mayMatchOutsideHint(type) || type.isAssignableFrom(BigDecimal.class) || type == double.class || type == float.class
-                || type.isAssignableFrom(Double.class) || type.isAssignableFrom(Float.class);
+        // WHY: default to true for custom/unknown scalar types, binary arrays (e.g. fixed-length
+        // BINARY right-padding), and BigDecimal subclasses; only standard exact scalar types with
+        // one-to-one SQL representations can safely skip database verification.
+        if (type == null) {
+            return true;
+        }
+
+        return !(type == boolean.class || type == Boolean.class || type == byte.class || type == Byte.class || type == short.class || type == Short.class
+                || type == int.class || type == Integer.class || type == long.class || type == Long.class || type == BigInteger.class || type == UUID.class
+                || type == LocalDate.class || type == AtomicInteger.class || type == AtomicLong.class || type == AtomicBoolean.class
+                || (type != Enum.class && Enum.class.isAssignableFrom(type)));
     }
 
     static boolean mayHaveKeyAliases(final BeanInfo bean, final List<String> properties) {
@@ -582,14 +725,14 @@ public final class DaoUtil {
      */
     @Internal
     public static Function<Object, Object> matchHintForBatch(final Collection<?> keys, final boolean composite) {
-        if (keys.size() > 1) {
-            for (final Object key : keys) {
-                if (hasDiaeresis(key, composite)) {
-                    return value -> {
-                        final Object hint = normalizedMatchCandidate(value);
-                        return hint instanceof final TextCandidate text ? text.folded().replace('y', 'u') : hint;
-                    };
-                }
+        // WHY: check 1-row result sets as well so a single stored diaeresis key (e.g. "Ü") still
+        // folds "y" -> "u" when paired against multiple requested keys (e.g. "Y" and "Ü").
+        for (final Object key : keys) {
+            if (hasDiaeresis(key, composite)) {
+                return value -> {
+                    final Object hint = normalizedMatchCandidate(value);
+                    return hint instanceof final TextCandidate text ? text.folded().replace('y', 'u') : hint;
+                };
             }
         }
         return DaoUtil::normalizedMatchCandidate;
@@ -739,7 +882,7 @@ public final class DaoUtil {
      * Returns whether the specified DAO interface exposes readable CRUD operations.
      *
      * @param daoInterface the DAO interface to inspect.
-     * @return {@code true} if {@code daoInterface} extends {@link CrudReadOps}; otherwise {@code false}.
+     * @return {@code true} if {@code daoInterface} exposes readable CRUD operations (such as {@link CrudDao} or {@link ReadOnlyCrudDao}); otherwise {@code false}.
      * @throws IllegalArgumentException if {@code daoInterface} is {@code null}
      */
     public static boolean isCrudReadOps(final Class<?> daoInterface) throws IllegalArgumentException {
@@ -750,7 +893,7 @@ public final class DaoUtil {
 
     /**
      * Returns the {@code idExtractor()} declared by the given DAO when it is a CRUD-insert-capable DAO
-     * (any {@link CrudInsertOps} variant, including the non-update composite), otherwise {@code null}.
+     * (any {@code CrudInsertOps} variant, including {@link CrudDao} and {@link NonUpdateCrudDao}), otherwise {@code null}.
      *
      * @param dao the DAO instance to inspect.
      * @return the DAO's declared id extractor, or {@code null} if the DAO has none.
@@ -763,7 +906,7 @@ public final class DaoUtil {
      * Returns whether the specified DAO interface exposes readable CRUD join-entity helper operations.
      *
      * @param daoInterface the DAO interface to inspect.
-     * @return {@code true} if {@code daoInterface} extends {@link CrudJoinEntityReadOps}; otherwise {@code false}.
+     * @return {@code true} if {@code daoInterface} exposes readable CRUD join-entity operations (such as {@link CrudJoinEntityHelper} or {@link ReadOnlyCrudJoinEntityHelper}); otherwise {@code false}.
      * @throws IllegalArgumentException if {@code daoInterface} is {@code null}
      */
     public static boolean isCrudJoinEntityReadOps(final Class<?> daoInterface) throws IllegalArgumentException {
@@ -776,7 +919,7 @@ public final class DaoUtil {
      * Returns whether the specified DAO interface exposes readable join-entity helper operations.
      *
      * @param daoInterface the DAO interface to inspect.
-     * @return {@code true} if {@code daoInterface} extends {@link JoinEntityReadOps}; otherwise {@code false}.
+     * @return {@code true} if {@code daoInterface} exposes readable join-entity operations (such as {@link JoinEntityHelper} or {@link ReadOnlyJoinEntityHelper}); otherwise {@code false}.
      * @throws IllegalArgumentException if {@code daoInterface} is {@code null}
      */
     public static boolean isJoinEntityReadOps(final Class<?> daoInterface) throws IllegalArgumentException {
@@ -789,7 +932,7 @@ public final class DaoUtil {
      * Returns whether the specified DAO interface exposes join-entity delete helper operations.
      *
      * @param daoInterface the DAO interface to inspect.
-     * @return {@code true} if {@code daoInterface} extends {@link JoinEntityDeleteOps}; otherwise {@code false}.
+     * @return {@code true} if {@code daoInterface} exposes join-entity delete operations (such as {@link JoinEntityHelper}); otherwise {@code false}.
      * @throws IllegalArgumentException if {@code daoInterface} is {@code null}
      */
     public static boolean isJoinEntityDeleteOps(final Class<?> daoInterface) throws IllegalArgumentException {
@@ -802,7 +945,7 @@ public final class DaoUtil {
      * Returns whether the specified DAO interface exposes unchecked readable operations.
      *
      * @param daoInterface the DAO interface to inspect.
-     * @return {@code true} if {@code daoInterface} extends {@link UncheckedReadOps}; otherwise {@code false}.
+     * @return {@code true} if {@code daoInterface} exposes unchecked read operations (such as {@link UncheckedDao} or {@link UncheckedReadOnlyDao}); otherwise {@code false}.
      * @throws IllegalArgumentException if {@code daoInterface} is {@code null}
      */
     public static boolean isUncheckedReadOps(final Class<?> daoInterface) throws IllegalArgumentException {
@@ -854,13 +997,15 @@ public final class DaoUtil {
     public static boolean isJoinEntityHelperDeclaringClass(final Class<?> declaringClass) throws IllegalArgumentException {
         N.checkArgNotNull(declaringClass, cs.declaringClass);
 
-        return declaringClass.equals(JoinEntityReadOps.class) || declaringClass.equals(JoinEntityDeleteOps.class)
-                || declaringClass.equals(UncheckedJoinEntityReadOps.class) || declaringClass.equals(UncheckedJoinEntityDeleteOps.class)
-                || declaringClass.equals(JoinEntityHelper.class) || declaringClass.equals(UncheckedJoinEntityHelper.class);
+        return declaringClass.equals(JoinEntityBase.class) || declaringClass.equals(JoinEntityReadOps.class) || declaringClass.equals(JoinEntityDeleteOps.class)
+                || declaringClass.equals(CrudJoinEntityReadOps.class) || declaringClass.equals(UncheckedJoinEntityReadOps.class)
+                || declaringClass.equals(UncheckedJoinEntityDeleteOps.class) || declaringClass.equals(UncheckedCrudJoinEntityReadOps.class)
+                || declaringClass.equals(JoinEntityHelper.class) || declaringClass.equals(UncheckedJoinEntityHelper.class)
+                || declaringClass.equals(CrudJoinEntityHelper.class) || declaringClass.equals(UncheckedCrudJoinEntityHelper.class);
     }
 
     /**
-     * Generates a new ID for entity insertion by delegating to {@link CrudInsertOps#generateId()}.
+     * Generates a new ID for entity insertion by delegating to the DAO's {@code generateId()} method.
      * <p>
      * The default {@code generateId()} implementation throws {@link UnsupportedOperationException};
      * a value is only produced when the DAO overrides it with a client-side ID generation strategy
@@ -868,12 +1013,12 @@ public final class DaoUtil {
      * path is rarely used.
      * </p>
      *
-     * @param dao the DAO used to generate the identifier; must implement {@link CrudInsertOps}.
+     * @param dao the DAO used to generate the identifier; must support CRUD insert operations (such as {@link CrudDao} or {@link NonUpdateCrudDao}).
      * @return the generated identifier.
      * @throws IllegalArgumentException if {@code dao} is {@code null}
-     * @throws ClassCastException if {@code dao} does not implement {@link CrudInsertOps}.
-     * @throws UnsupportedOperationException if {@code dao} does not override {@link CrudInsertOps#generateId()}.
-     * @throws UncheckedSQLException if {@code dao} implements {@link UncheckedCrudInsertOps} and its overriding ID generator throws {@link UncheckedSQLException}.
+     * @throws ClassCastException if {@code dao} does not support CRUD insert operations.
+     * @throws UnsupportedOperationException if {@code dao} does not override {@code generateId()}.
+     * @throws UncheckedSQLException if {@code dao} is an unchecked CRUD DAO (such as {@link UncheckedCrudDao}) and its overriding ID generator throws {@link UncheckedSQLException}.
      * @throws SQLException if the DAO's overriding ID generator fails while accessing the database.
      */
     @SuppressWarnings({ "rawtypes", "unchecked", "deprecation" })
@@ -1548,7 +1693,17 @@ public final class DaoUtil {
     }
 
     static <T> T checkEntitiesNotNullAndGetFirst(final Collection<? extends T> entities) {
-        return JoinEntityReadOps.checkEntitiesNotNullAndGetFirst(entities);
+        final Iterator<? extends T> it = entities.iterator();
+        final T first = it.next();
+        N.checkArgNotNull(first, "The first element in the specified collection 'entities' cannot be null");
+
+        while (it.hasNext()) {
+            if (it.next() == null) {
+                throw new IllegalArgumentException("An element of 'entities' cannot be null");
+            }
+        }
+
+        return first;
     }
 
     /** Returns the ID-based read operations of the DAO implementing this join helper. */
@@ -1565,7 +1720,7 @@ public final class DaoUtil {
     // DAO. Overload resolution would use the static type of "this" inside a checked default method.
     @SuppressWarnings("unchecked")
     private static <V> V requireReadOps(final JoinEntityBase<?, ?> dao, final Class<? super V> checked, final Class<?> unchecked) {
-        final Class<?> operations = dao instanceof UncheckedJoinEntityReadOps<?, ?> ? unchecked : checked;
+        final Class<?> operations = dao instanceof UncheckedJoinEntityReadOps<?, ?> || dao instanceof UncheckedJoinEntityDeleteOps<?, ?> ? unchecked : checked;
         if (!operations.isInstance(dao)) {
             throw new UnsupportedOperationException(
                     ClassUtil.getCanonicalClassName(dao.getClass()) + " does not implement " + operations.getSimpleName() + " interface");
@@ -1767,9 +1922,21 @@ public final class DaoUtil {
      */
     @Internal
     public static PropInfo selectedProperty(final BeanInfo bean, final String name) {
-        if (name == null || name.isEmpty() || !Character.isJavaIdentifierStart(name.codePointAt(0))
-                || !name.codePoints().allMatch(Character::isJavaIdentifierPart)) {
+        if (name == null || name.isEmpty()) {
             return null;
+        }
+
+        final int firstCodePoint = name.codePointAt(0);
+        if (!Character.isJavaIdentifierStart(firstCodePoint)) {
+            return null;
+        }
+
+        for (int i = Character.charCount(firstCodePoint), len = name.length(); i < len;) {
+            final int cp = name.codePointAt(i);
+            if (!Character.isJavaIdentifierPart(cp)) {
+                return null;
+            }
+            i += Character.charCount(cp);
         }
 
         final PropInfo property = bean.getPropInfo(name);
@@ -2225,7 +2392,15 @@ public final class DaoUtil {
                     try {
                         result = future.get();
                     } catch (final InterruptedException e) {
-                        if (!interrupted) {
+                        if (tasks != null) {
+                            // WHY: coordinate with JoinTasks.closeAndAwait() so at most one wait
+                            // InterruptedException is recorded across both waits in encounter order.
+                            if (tasks.recordWaitInterruption(e)) {
+                                interrupted = true;
+                                failures = TaskFailures.collect(failures, e);
+                                tasks.markWaitInterruptionReported();
+                            }
+                        } else if (!interrupted) {
                             interrupted = true;
                             failures = TaskFailures.collect(failures, e);
                         }
@@ -2242,6 +2417,11 @@ public final class DaoUtil {
                             // Cancellation hides a running action's result. Collect it before any later task.
                             // Promoting it after collection could suppress two recurring errors on each other.
                             final Throwable cancelled = tasks.awaitAction(index);
+                            final InterruptedException awaitInterrupted = tasks.takeUnreportedWaitInterruption();
+                            if (awaitInterrupted != null) {
+                                interrupted = true;
+                                failures = TaskFailures.collect(failures, awaitInterrupted);
+                            }
                             if (cancelled != null) {
                                 failures = TaskFailures.collect(failures, cancelled instanceof final Exception ex ? ex : new ExecutionException(cancelled));
                             }
@@ -2331,16 +2511,14 @@ public final class DaoUtil {
 
             if (outranks(next, first)) {
                 // Keep the earlier failures together under their original primary.
-                record(first);
-                suppressOnce(carrier, reportedFailure(primary, first));
-                for (final Throwable existing : carrier.getSuppressed()) {
-                    reported.add(taskFailureIdentity(existing));
-                }
-                for (final Throwable existing : next.getSuppressed()) {
-                    reported.add(taskFailureIdentity(existing));
+                record(first, first);
+                suppressOnce(carrier, next, reportedFailure(primary, first));
+                indexSuppressed(carrier);
+                if (next != carrier) {
+                    indexSuppressed(next);
                 }
                 primary = carrier;
-            } else if (first == next || !record(next)) {
+            } else if (first == next || !record(next, first)) {
                 // Suppressing a wrapper of the same failure would create a cycle after unwrapping.
                 if (carrier != next) {
                     transferSuppressed(carrier, next);
@@ -2356,17 +2534,26 @@ public final class DaoUtil {
             return failure instanceof Error ? transferSuppressed(carrier, failure) : carrier;
         }
 
-        private boolean record(final Throwable failure) {
+        private boolean record(final Throwable failure, final Throwable first) {
             if (reported == null) {
                 // Repeated completion of the same failed futures must not grow the original exception.
                 // Index once instead of copying its whole suppressed array for every later failure.
                 reported = Collections.newSetFromMap(new IdentityHashMap<>(4));
-                for (final Throwable existing : primary.getSuppressed()) {
-                    reported.add(taskFailureIdentity(existing));
+                indexSuppressed(primary);
+                // WHY: primary may be a wrapper whose unwrapped failure (first) already carries
+                // suppressed exceptions; index them too so later wrapped duplicates are not re-added.
+                if (first != primary) {
+                    indexSuppressed(first);
                 }
             }
 
             return reported.add(failure);
+        }
+
+        private void indexSuppressed(final Throwable throwable) {
+            for (final Throwable existing : throwable.getSuppressed()) {
+                reported.add(taskFailureIdentity(existing));
+            }
         }
     }
 
@@ -2380,22 +2567,40 @@ public final class DaoUtil {
         return failure instanceof final Exception ex ? completionFailure(ex, false) : failure;
     }
 
-    // Promotions and rejected submissions have no accumulating index of their own.
-    private static void suppressOnce(final Throwable primary, final Throwable secondary) {
-        final Throwable failure = taskFailureIdentity(secondary);
-        for (final Throwable existing : primary.getSuppressed()) {
+    private static boolean alreadySuppressedBy(final Throwable target, final Throwable secondary, final Throwable identity) {
+        for (final Throwable existing : target.getSuppressed()) {
             if (existing == secondary) {
-                return;
+                return true;
             }
-            if (taskFailureIdentity(existing) == failure) {
-                if (secondary != failure) {
-                    transferSuppressed((Exception) secondary, failure);
+            if (taskFailureIdentity(existing) == identity) {
+                if (secondary != identity) {
+                    transferSuppressed((Exception) secondary, identity);
                 }
-                return;
+                return true;
             }
         }
 
-        primary.addSuppressed(secondary);
+        return false;
+    }
+
+    // Promotions and rejected submissions have no accumulating index of their own.
+    private static void suppressOnce(final Throwable primary, final Throwable secondary) {
+        suppressOnce(primary, primary, secondary);
+    }
+
+    private static void suppressOnce(final Throwable carrier, final Throwable unwrapped, final Throwable secondary) {
+        final Throwable failure = taskFailureIdentity(secondary);
+        if (alreadySuppressedBy(carrier, secondary, failure)) {
+            return;
+        }
+        // WHY: when promoting a carrier wrapping an Error (carrier != unwrapped), the unwrapped
+        // failure may already suppress secondary under a different wrapper; check unwrapped too
+        // so cleanup failures on secondary transfer to its identity without duplicating it.
+        if (unwrapped != carrier && alreadySuppressedBy(unwrapped, secondary, failure)) {
+            return;
+        }
+
+        carrier.addSuppressed(secondary);
     }
 
     /**
@@ -2406,6 +2611,7 @@ public final class DaoUtil {
      * is copied once. When neither {@code target} nor its cause is found in the (depth-bounded) cause chain of
      * {@code source}, only the suppressed exceptions of {@code source} are copied.
      *
+     * @param <E> the type of the target throwable
      * @param source the exception whose suppressed exceptions (and those of its unwrapped wrappers) are transferred.
      * @param target the exception that receives the suppressed exceptions and is returned.
      * @return {@code target} with the suppressed exceptions of {@code source} and of the wrappers added to it.
@@ -2483,7 +2689,7 @@ public final class DaoUtil {
             return propagating;
         }
 
-        suppressOnce(primary, taskFailure);
+        suppressOnce(primary, first, taskFailure);
 
         return primary;
     }

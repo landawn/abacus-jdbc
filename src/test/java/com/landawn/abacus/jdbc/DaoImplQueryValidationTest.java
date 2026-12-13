@@ -205,6 +205,8 @@ class DaoImplQueryValidationTest extends TestBase {
                         "annotated by @MergedById must be: Optional/List/Collection with a concrete (non-wildcard) element type that is Record or a supertype"),
                 Arguments.of(PrefixWildcardReturnDao.class, IllegalArgumentException.class,
                         "annotated by @PrefixFieldMapping must be: Optional/List/Collection/Stream with a concrete (non-wildcard) element type that is Record or a supertype"),
+                Arguments.of(PrefixObjectListDao.class, IllegalArgumentException.class,
+                        "annotated by @PrefixFieldMapping must be: Optional/List/Collection/Stream with a concrete (non-wildcard) element type that is PrefixOwner or a supertype"),
                 Arguments.of(NullableFindFirstDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
                 Arguments.of(StreamWrongOperationDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
                 Arguments.of(DatasetWrongOperationDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
@@ -254,8 +256,8 @@ class DaoImplQueryValidationTest extends TestBase {
     private static Stream<Arguments> validPrefixFieldMappings() {
         return Stream.of(Arguments.of(PrefixValidRowDao.class), Arguments.of(PrefixValidSpellingRowDao.class), Arguments.of(PrefixValidEntityDao.class),
                 Arguments.of(PrefixValidOptionalDao.class), Arguments.of(PrefixValidMergedDao.class), Arguments.of(PrefixNestedLevelMergedDao.class),
-                Arguments.of(PrefixNestedLevelMappedDao.class), Arguments.of(PrefixCollectionElementMergedDao.class), Arguments.of(PrefixValidDatasetDao.class),
-                Arguments.of(PrefixObjectListDao.class));
+                Arguments.of(PrefixNestedLevelMappedDao.class), Arguments.of(PrefixCollectionElementMergedDao.class),
+                Arguments.of(PrefixValidDatasetDao.class));
     }
 
     interface PrefixNestedPathRowDao extends CrudDao<PrefixOwner, Long, PrefixNestedPathRowDao> {
@@ -405,7 +407,7 @@ class DaoImplQueryValidationTest extends TestBase {
         Dataset read() throws SQLException;
     }
 
-    // Not mapped into a bean class: nothing to check the field name against (every call fails building the row mapper).
+    // Not a concrete bean class: rejected eagerly at DAO creation instead of failing on every call.
     interface PrefixObjectListDao extends CrudDao<PrefixOwner, Long, PrefixObjectListDao> {
         @Query("SELECT id, name FROM prefix_owner")
         @PrefixFieldMapping("u=user")

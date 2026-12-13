@@ -326,10 +326,16 @@ class DaoCacheRuntimeCompatibilityTest {
             }
         }
 
-        private static final class UnprintableArgument {
-            @Override
-            public String toString() {
+        @com.landawn.abacus.annotation.AccessFieldByMethod
+        public static final class UnprintableArgument {
+            private String name;
+
+            public String getName() {
                 throw new IllegalStateException("argument unavailable");
+            }
+
+            public void setName(final String name) {
+                this.name = name;
             }
         }
 
@@ -383,7 +389,7 @@ class DaoCacheRuntimeCompatibilityTest {
             assertEquals(nameKey, JdbcUtil.createCacheKey("events", "EventDao.list", "1", names, JdbcUtil.logger));
 
             // Discovering an anonymous argument's enclosing method can load Probe's optional Kryo signatures.
-            // A named class also exercises the separate toString() fallback on the no-Kryo path.
+            // A named bean whose getter fails exercises the JSON serialization failure path when Kryo is absent.
             final Object anonymous = new Object() {
                 @Override
                 public String toString() {

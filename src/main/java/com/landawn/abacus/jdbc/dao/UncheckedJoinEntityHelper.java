@@ -15,30 +15,40 @@
  */
 package com.landawn.abacus.jdbc.dao;
 
-import com.landawn.abacus.exception.UncheckedSQLException;
-
 import java.sql.SQLException;
+
+import com.landawn.abacus.exception.UncheckedSQLException;
 
 /**
  * Helper mix-in for loading and deleting join entities with unchecked exceptions.
  *
- * <p>Full unchecked join-entity capability, composed of the read side
- * ({@link UncheckedJoinEntityReadOps}) and the delete side
- * ({@link UncheckedJoinEntityDeleteOps}). All operations throw
- * {@link UncheckedSQLException} instead of {@link SQLException}.
- * See those interfaces for the individual operations; read-only unchecked DAOs mix in only
- * {@link UncheckedJoinEntityReadOps} (via {@link UncheckedReadOnlyJoinEntityHelper}).</p>
+ * <p>Full unchecked join-entity capability providing both read and delete operations while
+ * throwing {@link UncheckedSQLException} instead of {@link SQLException}. Read-only unchecked
+ * DAOs mix in only the read side via {@link UncheckedReadOnlyJoinEntityHelper}.</p>
  *
  * <p>Many-to-many reads follow {@link JoinEntityHelper}. Repeating a junction key pair
  * does not repeat the target row. Batch reads may check ambiguous keys with
  * additional single-owner queries.</p>
  *
+ * <p><b>Warning (Deprecated Parallel Deletes):</b> When invoked outside an active transaction,
+ * the deprecated parallel {@code deleteJoinEntities}/{@code deleteAllJoinEntities} overloads
+ * execute each property delete independently without wrapping them in a single transaction, so
+ * a later failure does not roll back earlier deletes. Prefer the sequential overloads, which run
+ * multi-property deletes inside a single transaction when not already in one.</p>
+ *
+ * <p><b>Spring Connection Acquisition Failures:</b> Under Spring-managed data sources, a
+ * {@code CannotGetJdbcConnectionException} whose cause is a {@link SQLException} is translated to
+ * {@link UncheckedSQLException} by unchecked join operations (except when opening a transaction
+ * for sequential multi-property deletes or when the cause is not a {@link SQLException}, in which
+ * case the Spring exception propagates directly).</p>
+ *
  * @param <T> the entity type that this helper manages
  * @param <TD> the companion {@link UncheckedDao} type that owns this helper
- * @see UncheckedJoinEntityReadOps
- * @see UncheckedJoinEntityDeleteOps
+ * @see UncheckedReadOnlyJoinEntityHelper
+ * @see UncheckedCrudJoinEntityHelper
  * @see JoinEntityHelper
  * @see com.landawn.abacus.annotation.JoinedBy
  */
-public non-sealed interface UncheckedJoinEntityHelper<T, TD extends UncheckedDao<T, TD>> extends UncheckedJoinEntityDeleteOps<T, TD>, JoinEntityHelper<T, TD> {
+public non-sealed interface UncheckedJoinEntityHelper<T, TD extends UncheckedDao<T, TD>>
+        extends UncheckedJoinEntityReadOps<T, TD>, UncheckedJoinEntityDeleteOps<T, TD>, JoinEntityHelper<T, TD> {
 }

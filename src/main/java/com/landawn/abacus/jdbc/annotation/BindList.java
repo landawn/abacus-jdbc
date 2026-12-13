@@ -129,7 +129,11 @@ public @interface BindList {
      * this requires compiling with the {@code -parameters} javac flag, otherwise initialization
      * fails with {@code UnsupportedOperationException}.</p>
      *
-     * <p>The parameter is referenced in the SQL using curly braces: {@code {paramName}}</p>
+     * <p>The parameter is referenced in the SQL using curly braces: {@code {paramName}}. Enclosing curly
+     * braces in this attribute are accepted and normalized (for example, {@code @BindList("{ids}")} is
+     * equivalent to {@code @BindList("ids")}). A blank or empty-braces value (such as {@code " "},
+     * {@code "{}"}, or {@code "{ }"}) does not fall back to the method parameter name and fails DAO
+     * initialization with {@code UnsupportedOperationException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

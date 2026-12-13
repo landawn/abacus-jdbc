@@ -53,7 +53,10 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * invalid values fail DAO initialization with {@code UnsupportedOperationException}.</p>
  *
  * <p>{@code @Cache} is optional: a cacheable DAO without it that enables {@link CacheResult @CacheResult}
- * gets a {@link Jdbc.DefaultDaoCache} with the default capacity and eviction interval. A cache supplied
+ * gets a {@link Jdbc.DefaultDaoCache} with the default capacity and eviction interval. Only one
+ * {@code @Cache} applies to a DAO: the one declared on the DAO interface itself or, when it has none,
+ * the first one found while traversing its super-interfaces (annotations on multiple interfaces are not
+ * merged, matching {@link DaoConfig}). A cache supplied
  * through {@link JdbcUtil.DaoCreationOptions} ({@code cache}) is used instead of one configured here:
  * {@link #capacity()}, {@link #evictDelayMillis()} and {@link #impl()} are then ignored, although
  * negative values still fail DAO initialization.</p>
@@ -89,7 +92,7 @@ import com.landawn.abacus.jdbc.JdbcUtil;
 @Documented
 @Beta
 @Retention(RetentionPolicy.RUNTIME)
-@Target(value = { ElementType.TYPE })
+@Target(ElementType.TYPE)
 public @interface Cache {
 
     /**
@@ -227,5 +230,5 @@ public @interface Cache {
      *
      * @return the cache implementation class; defaults to {@link Jdbc.DefaultDaoCache}
      */
-    Class<? extends DaoCache> impl() default Jdbc.DefaultDaoCache.class; //NOSONAR
+    Class<? extends DaoCache> impl() default Jdbc.DefaultDaoCache.class;
 }

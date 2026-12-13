@@ -32,6 +32,7 @@ import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.query.condition.Condition;
 
 /**
  * {@code batchGet} queries the ids chunk by chunk. Two ids the database matches to one row ({@code "abc"} and {@code "ABC"} on
@@ -384,10 +385,20 @@ class CrudReadOpsDatabaseEqualIdTest extends TestBase {
         final DeiRow second = stale("def");
         first.setName("first");
         second.setName("second");
-        Mockito.doReturn(List.of(first)).when(dao).batchGet(Mockito.eq(List.of("abc", "m1")), Mockito.anyCollection(), Mockito.eq(2));
-        Mockito.doReturn(List.of(second)).when(dao).batchGet(Mockito.eq(List.of("m2", "def")), Mockito.anyCollection(), Mockito.eq(2));
+        // batchRefresh queries batches directly via list(selectPropNames, condition) to avoid composite-ID heap pollution through batchGet.
         final SQLException failure = new SQLException("verification failed");
-        Mockito.doThrow(failure).when(dao).batchGet(Mockito.eq(List.of("m1", "m2")), Mockito.anyCollection(), Mockito.eq(2));
+        Mockito.doAnswer(invocation -> {
+            final Condition cond = invocation.getArgument(1);
+            final List<Object> params = cond.parameters().stream().map(p -> p instanceof final DaoUtil.TypedParameter t ? t.value() : p).toList();
+            if (List.of("abc", "m1").equals(params)) {
+                return List.of(first);
+            } else if (List.of("m2", "def").equals(params)) {
+                return List.of(second);
+            } else if (List.of("m1", "m2").equals(params)) {
+                throw failure;
+            }
+            throw new AssertionError("Unexpected refresh query parameters: " + params);
+        }).when(dao).list(Mockito.anyCollection(), Mockito.any(Condition.class));
 
         final List<DeiRow> rows = List.of(stale("abc"), stale("m1"), stale("m2"), stale("def"));
         assertSame(failure, assertThrows(SQLException.class, () -> dao.batchRefresh(rows, List.of("name"), 2)));

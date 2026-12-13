@@ -106,20 +106,20 @@ public class DaoUtilTest extends TestBase {
     void timestampPrecisionAndCollationNeedSqlConfirmationEvenForDifferentHints() {
         for (final Class<?> type : List.of(java.sql.Timestamp.class, java.util.Date.class, java.util.GregorianCalendar.class, java.time.Instant.class,
                 java.time.OffsetDateTime.class, java.time.ZonedDateTime.class, java.time.LocalDateTime.class, java.time.LocalTime.class,
-                java.time.OffsetTime.class, String.class, StringBuilder.class, char.class, CharSequence.class)) {
+                java.time.OffsetTime.class, String.class, StringBuilder.class, char.class, CharSequence.class, byte[].class, java.net.URI.class)) {
             assertTrue(DaoUtil.mayMatchOutsideHint(type), type.getName());
             assertTrue(DaoUtil.mayHaveKeyAliases(type), type.getName());
         }
 
-        // BigDecimal scale and the sign of floating-point zero already have lossless comparison hints.
+        // Exact BigDecimal (stripTrailingZeros) and floating-point signed zero are fully covered by local hints.
         for (final Class<?> type : List.of(java.math.BigDecimal.class, Double.class, float.class)) {
-            assertFalse(DaoUtil.mayMatchOutsideHint(type));
-            assertTrue(DaoUtil.mayHaveKeyAliases(type));
+            assertFalse(DaoUtil.mayMatchOutsideHint(type), type.getName());
+            assertTrue(DaoUtil.mayHaveKeyAliases(type), type.getName());
         }
 
-        for (final Class<?> type : List.of(int.class, Long.class, java.util.UUID.class, byte[].class)) {
-            assertFalse(DaoUtil.mayMatchOutsideHint(type));
-            assertFalse(DaoUtil.mayHaveKeyAliases(type));
+        for (final Class<?> type : List.of(int.class, Long.class, java.util.UUID.class, java.math.BigInteger.class, java.time.LocalDate.class)) {
+            assertFalse(DaoUtil.mayMatchOutsideHint(type), type.getName());
+            assertFalse(DaoUtil.mayHaveKeyAliases(type), type.getName());
         }
     }
 

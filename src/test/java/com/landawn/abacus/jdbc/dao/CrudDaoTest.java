@@ -885,7 +885,8 @@ public class CrudDaoTest extends TestBase {
         dbEntity.setId(7L);
         dbEntity.setName("fresh");
 
-        Mockito.doReturn(List.of(dbEntity)).when(dao).batchGet(ArgumentMatchers.anyCollection(), ArgumentMatchers.anyCollection(), ArgumentMatchers.eq(2));
+        // batchRefresh queries batches directly via list(selectPropNames, condition) rather than batchGet.
+        Mockito.doReturn(List.of(dbEntity)).when(dao).list(ArgumentMatchers.anyCollection(), ArgumentMatchers.any(Condition.class));
 
         int count = dao.batchRefresh(entities, List.of("name"), 2);
 
@@ -902,7 +903,7 @@ public class CrudDaoTest extends TestBase {
         IdAnnotatedEntity dbEntity = new IdAnnotatedEntity();
         dbEntity.setId(7L);
 
-        Mockito.doReturn(List.of(dbEntity)).when(dao).batchGet(ArgumentMatchers.anyCollection(), ArgumentMatchers.anyCollection(), ArgumentMatchers.eq(2));
+        Mockito.doReturn(List.of(dbEntity)).when(dao).list(ArgumentMatchers.anyCollection(), ArgumentMatchers.any(Condition.class));
 
         assertEquals(1, dao.batchRefresh(List.of(entity), List.of("name"), 2));
         assertNull(entity.getName());
@@ -924,7 +925,7 @@ public class CrudDaoTest extends TestBase {
         IdAnnotatedEntity entity = new IdAnnotatedEntity();
         entity.setId(1L);
 
-        Mockito.doReturn(List.of()).when(dao).batchGet(ArgumentMatchers.anyCollection(), ArgumentMatchers.anyCollection(), ArgumentMatchers.eq(5));
+        Mockito.doReturn(List.of()).when(dao).list(ArgumentMatchers.anyCollection(), ArgumentMatchers.any(Condition.class));
 
         assertEquals(0, dao.batchRefresh(List.of(entity), List.of("name"), 5));
     }

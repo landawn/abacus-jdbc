@@ -33,7 +33,7 @@ import com.landawn.abacus.util.N;
  * @param <TD> self DAO type
  * @see CrudDao
  */
-@SuppressWarnings({ "RedundantThrows", "resource" })
+@SuppressWarnings("RedundantThrows")
 sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateOps<T, TD> permits CrudDao, UncheckedCrudUpdateOps {
     /**
      * Updates an existing row using the entity's ID properties as the search key.
@@ -104,6 +104,7 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an UPDATE statement fails
+     * @see #update(Map, Object)
      */
     default int update(final String propName, final Object propValue, final ID id) throws IllegalArgumentException, UncheckedSQLException, SQLException {
         N.checkArgNotBlank(propName, cs.propName);
@@ -159,6 +160,7 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      * @return the total number of rows updated (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null}
      *         or empty or the entity class has no updatable non-ID property
+     * @throws IllegalArgumentException if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
      *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
@@ -166,11 +168,9 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      *         due to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an UPDATE statement fails
      * @throws ArithmeticException if the total affected-row count overflows an {@code int}
-     * @throws IllegalArgumentException if an element of {@code entities} is {@code null} (checked for every element before any row is
-     *         written), or a batch entity lacks a property required by the named SQL parameters
      */
     default int batchUpdate(final Collection<? extends T> entities)
-            throws IllegalStateException, UncheckedSQLException, SQLException, ArithmeticException, IllegalArgumentException {
+            throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, SQLException, ArithmeticException {
         return batchUpdate(entities, JdbcUtil.DEFAULT_BATCH_SIZE);
     }
 
@@ -191,9 +191,8 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      * @return the total number of rows updated (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null}
      *         or empty or the entity class has no updatable non-ID property
-     * @throws IllegalArgumentException if {@code batchSize} is not positive,
-     *         if an element of {@code entities} is {@code null} (checked for every element before any row is written),
-     *         or a batch entity lacks a property required by the named SQL parameters
+     * @throws IllegalArgumentException if {@code batchSize} is not positive (checked even when {@code entities} is {@code null} or empty),
+     *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
      *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
@@ -228,9 +227,8 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      * @return the total number of rows updated (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null} or empty
      * @throws IllegalArgumentException if {@code propNamesToUpdate} is {@code null} or empty, if a target is repeated, null, blank
-     *         or neither an entity property nor a raw SET expression,
-     *         if an element of {@code entities} is {@code null} (checked for every element before any row is written),
-     *         or a batch entity lacks a property required by the named SQL parameters
+     *         or neither an entity property nor a raw SET expression (checked even when {@code entities} is {@code null} or empty),
+     *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
      *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
@@ -269,9 +267,9 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      * @return the total number of rows updated (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null} or empty
      * @throws IllegalArgumentException if {@code propNamesToUpdate} is {@code null} or empty, if a target is repeated, null, blank
-     *         or neither an entity property nor a raw SET expression, if {@code batchSize} is not positive,
-     *         if an element of {@code entities} is {@code null} (checked for every element before any row is written),
-     *         or a batch entity lacks a property required by the named SQL parameters
+     *         or neither an entity property nor a raw SET expression, or if {@code batchSize} is not positive
+     *         (all checked even when {@code entities} is {@code null} or empty),
+     *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
      *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.

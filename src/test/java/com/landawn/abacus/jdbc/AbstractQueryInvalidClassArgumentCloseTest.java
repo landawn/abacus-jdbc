@@ -127,23 +127,29 @@ class AbstractQueryInvalidClassArgumentCloseTest extends AbstractQueryTestSuppor
         }
     }
 
-    // The metadata is checked before the function/consumer: closed query (ISE), null class, non-bean class, invalid metadata,
-    // null function/consumer.
+    // Null arguments are checked before resolving bean metadata (matching listThenApply/listThenAccept):
+    // closed query (ISE), null class, null callback, then non-bean class / invalid metadata.
     @Test
-    void invalidPropertyMetadataIsReportedBeforeANullCallback() throws SQLException {
+    void nullCallbackIsReportedBeforeInvalidPropertyMetadata() throws SQLException {
         final TestQuery nullFunction = new TestQuery(Mockito.mock(PreparedStatement.class));
         final IllegalArgumentException functionFailure = assertThrows(IllegalArgumentException.class,
                 () -> nullFunction.queryThenApply(AbstractQueryStreamTest.BlankPaddedColumnBean.class,
                         (com.landawn.abacus.util.Throwables.Function<Dataset, Object, RuntimeException>) null));
-        assertTrue(functionFailure.getMessage().contains("whitespace"), functionFailure.getMessage());
+        assertTrue(functionFailure.getMessage().contains("func"), functionFailure.getMessage());
         assertTrue(nullFunction.isClosed);
 
         final TestQuery nullConsumer = new TestQuery(Mockito.mock(PreparedStatement.class));
         final IllegalArgumentException consumerFailure = assertThrows(IllegalArgumentException.class,
                 () -> nullConsumer.queryThenAccept(AbstractQueryStreamTest.BlankPaddedColumnBean.class,
                         (com.landawn.abacus.util.Throwables.Consumer<Dataset, RuntimeException>) null));
-        assertTrue(consumerFailure.getMessage().contains("whitespace"), consumerFailure.getMessage());
+        assertTrue(consumerFailure.getMessage().contains("consumer"), consumerFailure.getMessage());
         assertTrue(nullConsumer.isClosed);
+
+        final TestQuery nullForeachConsumer = new TestQuery(Mockito.mock(PreparedStatement.class));
+        final IllegalArgumentException foreachFailure = assertThrows(IllegalArgumentException.class,
+                () -> nullForeachConsumer.foreach(AbstractQueryStreamTest.BlankPaddedColumnBean.class, null));
+        assertTrue(foreachFailure.getMessage().contains("rowConsumer"), foreachFailure.getMessage());
+        assertTrue(nullForeachConsumer.isClosed);
 
         for (int method = 0; method < 4; method++) {
             final TestQuery closed = new TestQuery(Mockito.mock(PreparedStatement.class));
@@ -171,9 +177,9 @@ class AbstractQueryInvalidClassArgumentCloseTest extends AbstractQueryTestSuppor
         }
     }
 
-    // The order of the checks is unchanged: closed query (ISE), null class, non-bean class, null function/consumer.
+    // Validation order: closed query (ISE), null class, null callback, then non-bean class / invalid metadata.
     @Test
-    void validationOrderIsClosedThenClassThenCallback() throws SQLException {
+    void validationOrderIsClosedThenNullArgumentsThenClassMetadata() throws SQLException {
         final TestQuery nullClass = new TestQuery(Mockito.mock(PreparedStatement.class));
         final IllegalArgumentException nullClassFailure = assertThrows(IllegalArgumentException.class,
                 () -> nullClass.queryThenApply((Class<?>) null, dataset -> dataset));
@@ -181,16 +187,22 @@ class AbstractQueryInvalidClassArgumentCloseTest extends AbstractQueryTestSuppor
         assertTrue(nullClass.isClosed);
 
         final TestQuery nonBeanAndNullFunction = new TestQuery(Mockito.mock(PreparedStatement.class));
-        final IllegalArgumentException classFailure = assertThrows(IllegalArgumentException.class, () -> nonBeanAndNullFunction.queryThenApply(String.class,
-                (com.landawn.abacus.util.Throwables.Function<Dataset, Object, RuntimeException>) null));
-        assertTrue(classFailure.getMessage().contains("not a valid entity class"), classFailure.getMessage());
+        final IllegalArgumentException nullFunctionFailure = assertThrows(IllegalArgumentException.class, () -> nonBeanAndNullFunction
+                .queryThenApply(String.class, (com.landawn.abacus.util.Throwables.Function<Dataset, Object, RuntimeException>) null));
+        assertTrue(nullFunctionFailure.getMessage().contains("func"), nullFunctionFailure.getMessage());
         assertTrue(nonBeanAndNullFunction.isClosed);
 
         final TestQuery nonBeanAndNullConsumer = new TestQuery(Mockito.mock(PreparedStatement.class));
-        final IllegalArgumentException consumerClassFailure = assertThrows(IllegalArgumentException.class,
+        final IllegalArgumentException nullConsumerFailure = assertThrows(IllegalArgumentException.class,
                 () -> nonBeanAndNullConsumer.queryThenAccept(String.class, (com.landawn.abacus.util.Throwables.Consumer<Dataset, RuntimeException>) null));
-        assertTrue(consumerClassFailure.getMessage().contains("not a valid entity class"), consumerClassFailure.getMessage());
+        assertTrue(nullConsumerFailure.getMessage().contains("consumer"), nullConsumerFailure.getMessage());
         assertTrue(nonBeanAndNullConsumer.isClosed);
+
+        final TestQuery nonBeanWithFunction = new TestQuery(Mockito.mock(PreparedStatement.class));
+        final IllegalArgumentException classFailure = assertThrows(IllegalArgumentException.class,
+                () -> nonBeanWithFunction.queryThenApply(String.class, dataset -> dataset));
+        assertTrue(classFailure.getMessage().contains("not a valid entity class"), classFailure.getMessage());
+        assertTrue(nonBeanWithFunction.isClosed);
 
         final TestQuery beanAndNullFunction = new TestQuery(Mockito.mock(PreparedStatement.class));
         final IllegalArgumentException functionFailure = assertThrows(IllegalArgumentException.class, () -> beanAndNullFunction.queryThenApply(DatasetRow.class,

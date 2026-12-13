@@ -25,12 +25,13 @@ import java.io.Serial;
  *
  * <p>A nested scope marks the transaction rollback-only when it ends without a successful commit, typically because its
  * work threw, and so does a nested scope that is never completed (the enclosing scope's completion exits it), or a nested
- * scope whose exit cannot restore the enclosing isolation level. When code around the nested scope catches that failure and
+ * scope whose entry or exit cannot restore the previous isolation level. When code around the nested scope catches that failure and
  * carries on, the outermost {@code commit()} cannot commit the transaction's work; it rolls the transaction back and throws
  * this exception, so the caller does not take the rolled-back work for committed. If that rollback fails (for a transaction
  * participating in a Spring-managed transaction: marking the Spring transaction rollback-only, which may then still commit
  * the work), the failure of the rollback is thrown instead, with the reason attached as a suppressed
- * {@link IllegalStateException}; an unchecked failure of the connection cleanup after a successful rollback is thrown with
+ * {@link IllegalStateException}; a non-SQL failure of the connection cleanup after a successful rollback (such as an unchecked
+ * exception, an {@link Error}, or an undeclared checked exception) is thrown with
  * this exception attached. It plays the role of Spring's {@code UnexpectedRollbackException}.
  * {@link JdbcUtil#callInTransaction(javax.sql.DataSource, com.landawn.abacus.util.Throwables.Callable) callInTransaction},
  * {@link JdbcUtil#runInTransaction(javax.sql.DataSource, com.landawn.abacus.util.Throwables.Runnable) runInTransaction} and

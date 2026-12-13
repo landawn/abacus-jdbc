@@ -156,6 +156,18 @@ final class SqlIdentifierUtil {
         return new IllegalArgumentException("Identifier quoting is disabled; cannot render identifier: " + identifier);
     }
 
+    private static String checkUnquotedIdentifier(final String identifier) {
+        if (!isUnquotedIdentifier(identifier)) {
+            throw quotingDisabled(identifier);
+        }
+        return identifier;
+    }
+
+    private static boolean isMismatchedUnquotedCase(final String identifier, final int unquotedIdentifierCase) {
+        return (unquotedIdentifierCase > 0 && !identifier.equals(identifier.toUpperCase(Locale.ROOT)))
+                || (unquotedIdentifierCase < 0 && !identifier.equals(identifier.toLowerCase(Locale.ROOT)));
+    }
+
     /**
      * Returns a dialect delimiter when no connection metadata is available. SQL Server/ASE use brackets;
      * MySQL, MariaDB, Spark, Databricks, Hive and BigQuery use backticks. Other products use double quotes.
@@ -236,10 +248,7 @@ final class SqlIdentifierUtil {
     static String renderStoredIdentifier(final String identifier, final String quote) {
         N.checkArgNotBlank(identifier, cs.identifier);
         if (!isIdentifierQuotingEnabled()) {
-            if (!isUnquotedIdentifier(identifier)) {
-                throw quotingDisabled(identifier);
-            }
-            return identifier;
+            return checkUnquotedIdentifier(identifier);
         }
         if (quote != null) {
             return quoteIdentifier(identifier, quote);
@@ -254,18 +263,28 @@ final class SqlIdentifierUtil {
      * Renders an exact metadata name, rejecting a spelling that would resolve differently without delimiters.
      *
      * @param identifier the exact metadata name
-     * @param quote the driver's delimiter
+     * @param quote the driver's delimiter, or {@code null} if quoting is unsupported
      * @param unquotedIdentifierCase positive for upper-case storage, negative for lower-case storage, zero for no folding
      * @return the SQL identifier
-     * @throws IllegalArgumentException if the name cannot be rendered under the current quoting policy
+     * @throws IllegalArgumentException if the name cannot be rendered under the current quoting policy or without delimiter support
      */
     static String renderStoredIdentifier(final String identifier, final String quote, final int unquotedIdentifierCase) {
         N.checkArgNotBlank(identifier, cs.identifier);
-        if (!isIdentifierQuotingEnabled() && ((unquotedIdentifierCase > 0 && !identifier.equals(identifier.toUpperCase(Locale.ROOT)))
-                || (unquotedIdentifierCase < 0 && !identifier.equals(identifier.toLowerCase(Locale.ROOT))))) {
-            throw quotingDisabled(identifier);
+        if (!isIdentifierQuotingEnabled()) {
+            if (isMismatchedUnquotedCase(identifier, unquotedIdentifierCase)) {
+                throw quotingDisabled(identifier);
+            }
+            return checkUnquotedIdentifier(identifier);
         }
-        return renderStoredIdentifier(identifier, quote);
+        if (quote != null) {
+            return quoteIdentifier(identifier, quote);
+        }
+        // WHY: Even when quoting is enabled by policy, a driver with quote == null renders the identifier unquoted,
+        // so stored letter case must still match the database's unquoted case-folding rule.
+        if (isMismatchedUnquotedCase(identifier, unquotedIdentifierCase) || !isUnquotedIdentifier(identifier)) {
+            throw new IllegalArgumentException("Database does not support quoting identifier: " + identifier);
+        }
+        return identifier;
     }
 
     /**
@@ -324,14 +343,15 @@ final class SqlIdentifierUtil {
     }
 
     /**
-     * Tests whether an identifier is a single identifier wrapped in a matching pair of delimiters, with any
-     * embedded closing delimiters escaped by doubling.
+     * Tests whether an identifier is a single identifier wrapped in a matching pair of delimiters (once outer text
+     * skipped by the identifier parser is removed, see {@code stripAsParsed}), with any embedded closing delimiters
+     * escaped by doubling.
      *
      * @param identifier the raw, caller-supplied identifier text
      * @return {@code true} if the text opens and closes with the same delimiter style and has no unescaped interior closing delimiter
      */
     static boolean isDelimitedIdentifier(final String identifier) {
-        final String trimmed = Strings.stripToEmpty(identifier);
+        final String trimmed = stripAsParsed(identifier);
         final int len = trimmed.length();
 
         if (len < 2) {
@@ -506,7 +526,7 @@ final class SqlIdentifierUtil {
         if (!isIdentifierQuotingEnabled()) {
             for (int i = 0; i < parts.length; i++) {
                 checkExplicitDelimiters(parts[i], explicitlyDelimitedParts[i]);
-                renderStoredIdentifier(parts[i], null);
+                checkUnquotedIdentifier(parts[i]);
             }
             return String.join(".", parts);
         }
@@ -569,7 +589,7 @@ final class SqlIdentifierUtil {
 
         if (!isIdentifierQuotingEnabled()) {
             checkExplicitDelimiters(parts[0], startsWithIdentifierDelimiter(columnName));
-            return renderStoredIdentifier(parts[0], null);
+            return checkUnquotedIdentifier(parts[0]);
         }
 
         // Parse every input, not just explicitly delimited names: this strips insignificant outer
@@ -593,7 +613,7 @@ final class SqlIdentifierUtil {
 
         if (!isIdentifierQuotingEnabled()) {
             checkExplicitDelimiters(columnName, explicitlyDelimited);
-            return renderStoredIdentifier(columnName, null);
+            return checkUnquotedIdentifier(columnName);
         }
 
         // See the keyword letter-case caveat in renderTableNameWithQuote.

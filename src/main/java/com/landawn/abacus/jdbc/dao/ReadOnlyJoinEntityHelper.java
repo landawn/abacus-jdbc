@@ -18,9 +18,8 @@ package com.landawn.abacus.jdbc.dao;
 /**
  * Read-only helper for join entity operations in DAOs.
  *
- * <p>This interface mixes in only the read side of join-entity support
- * ({@link JoinEntityReadOps}); it does <b>not</b> extend
- * {@link JoinEntityDeleteOps}, so the {@code deleteJoinEntities} and
+ * <p>This interface mixes in only the read side of join-entity support; it does <b>not</b>
+ * expose join-entity delete operations, so the {@code deleteJoinEntities} and
  * {@code deleteAllJoinEntities} families are simply absent from the type. Attempting to
  * call them fails at <b>compile time</b> rather than throwing
  * {@link UnsupportedOperationException} at runtime.</p>
@@ -57,8 +56,9 @@ package com.landawn.abacus.jdbc.dao;
  * @param <T> the entity type that this helper manages
  * @param <TD> the companion {@link ReadOnlyDao} self-type that owns this helper
  *
- * @see JoinEntityReadOps
  * @see JoinEntityHelper
+ * @see ReadOnlyCrudJoinEntityHelper
+ * @see UncheckedReadOnlyJoinEntityHelper
  * @see ReadOnlyDao
  * @see com.landawn.abacus.annotation.JoinedBy
  */

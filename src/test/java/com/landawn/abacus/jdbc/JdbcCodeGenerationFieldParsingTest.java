@@ -80,22 +80,20 @@ class JdbcCodeGenerationFieldParsingTest extends JdbcCodeGenerationUtilTestSuppo
     void getSourceCodeLines_keepsCodeAfterATextBlockStatementEndingAtALowerDepth() throws Exception {
         final String arrayInitializer = "private static final String[] A = {\"\"\"\n x\n \"\"\"}; private List<String> tags;";
         assertEquals(List.of("private static final String[] A = {\"\"\"", "  private List<String> tags;"), sourceCodeLines(arrayInitializer));
-        assertEquals(List.of("private static final String[] A = {\"\"\"", "  private List<String> tags;"), sourceCodeLines(arrayInitializer, true));
 
-        // The code after the statement's own ';' is returned as well (members of the body need imports too); with
-        // topLevelOnly, only the code after the top-level ';'.
+        // The code after the statement's own ';' is returned as well (members of the body need imports too).
         final String anonymousClass = "private Runnable r = new Runnable() {\n public void run() { String s = \"\"\"\n x\n \"\"\"; } }; private Set<String> s;";
         assertEquals(List.of("private Runnable r = new Runnable() {", " public void run() { String s = \"\"\"", "  } }; private Set<String> s;",
                 "  private Set<String> s;"), sourceCodeLines(anonymousClass));
-        assertEquals(List.of("private Runnable r = new Runnable() {", "  private Set<String> s;"), sourceCodeLines(anonymousClass, true));
 
         final String lambda = "private Runnable r = () -> { run(\"\"\"\n x\n \"\"\"); run(); }; private Map<String, String> m; int n;";
         assertEquals(List.of("private Runnable r = () -> { run(\"\"\"", "  run(); }; private Map<String, String> m; int n;",
                 "  private Map<String, String> m; int n;"), sourceCodeLines(lambda));
-        assertEquals(List.of("private Runnable r = () -> { run(\"\"\"", "  private Map<String, String> m; int n;"), sourceCodeLines(lambda, true));
 
-        // With topLevelOnly, a text block's statement inside a nested type that stays open on the line yields nothing.
-        assertEquals(List.of("class C {", "private int x;"), sourceCodeLines("class C {\n String s = \"\"\"\n x\n \"\"\"; int y;\n}\nprivate int x;", true));
+        // A nested-class field placed directly after the '}' closing a method containing a text block is also captured.
+        final String methodInNestedClass = "static class Nested {\n String m() { return \"\"\"\n x\n \"\"\"; } private List<String> tags;\n}";
+        assertEquals(List.of("static class Nested {", " String m() { return \"\"\"", "  } private List<String> tags;", "  private List<String> tags;", "}"),
+                sourceCodeLines(methodInNestedClass));
     }
 
     // A '\r' alone ends a line, as in Java source; every other test uses "\r\n" or "\n".
@@ -106,15 +104,11 @@ class JdbcCodeGenerationFieldParsingTest extends JdbcCodeGenerationUtilTestSuppo
         assertEquals(List.of("s = \"\"\"", "  private List<String> a;"), sourceCodeLines("s = \"\"\"\r x\r \"\"\"; private List<String> a;"));
     }
 
-    private static List<String> sourceCodeLines(final String source) throws Exception {
-        return sourceCodeLines(source, false);
-    }
-
     @SuppressWarnings("unchecked")
-    private static List<String> sourceCodeLines(final String source, final boolean topLevelOnly) throws Exception {
-        final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("getSourceCodeLines", String.class, boolean.class);
+    private static List<String> sourceCodeLines(final String source) throws Exception {
+        final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("getSourceCodeLines", String.class);
         method.setAccessible(true);
-        return (List<String>) method.invoke(null, source, topLevelOnly);
+        return (List<String>) method.invoke(null, source);
     }
 
     @Test

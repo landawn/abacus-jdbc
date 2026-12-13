@@ -67,10 +67,11 @@ class NamedQueryTest extends NamedQueryTestSupport {
         }
     }
 
-    // Like AbstractQuery.setLong(int, BigInteger) and CallableQuery.setLong(String, BigInteger), a binding failure of a
-    // non-null value closes the query, not only an overflow.
+    // Like AbstractQuery.setLong(int, BigInteger) and CallableQuery.setLong(String, BigInteger), driver failures from
+    // setLong leave the query open consistently for both non-null and null values; only argument/range conversion errors
+    // close the query.
     @Test
-    public void testBigIntegerBindingFailureClosesQueryInBothLookupStrategies() throws SQLException {
+    public void testBigIntegerDriverFailureLeavesQueryOpenInBothLookupStrategies() throws SQLException {
         for (final String sql : List.of("SELECT :param1, :param2", "SELECT :param1, :param2, :param3, :param4, :param5")) {
             final PreparedStatement stmt = mock(PreparedStatement.class);
             final SQLException driverFailure = new SQLException("rejected");
@@ -78,10 +79,10 @@ class NamedQueryTest extends NamedQueryTestSupport {
             final NamedQuery query = new NamedQuery(stmt, ParsedSql.parse(sql));
 
             assertSame(driverFailure, assertThrows(SQLException.class, () -> query.setLong("param1", BigInteger.valueOf(42L))));
-            verify(stmt, times(1)).close();
+            verify(stmt, never()).close();
         }
 
-        // Guard: SQL NULL for a null value keeps the plain-setter behavior (no close on driver failure).
+        // Guard: SQL NULL for a null value also keeps the plain-setter behavior (no close on driver failure).
         final PreparedStatement stmt = mock(PreparedStatement.class);
         doThrow(new SQLException("rejected")).when(stmt).setNull(1, java.sql.Types.BIGINT);
         final NamedQuery query = new NamedQuery(stmt, ParsedSql.parse("SELECT :param1"));

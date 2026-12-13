@@ -78,7 +78,7 @@ import com.landawn.abacus.jdbc.dao.CrudDao;
  */
 @Documented
 @Retention(RetentionPolicy.RUNTIME)
-@Target(value = { ElementType.TYPE })
+@Target(ElementType.TYPE)
 public @interface DaoConfig {
 
     /**

@@ -435,7 +435,7 @@ class BatchUpsertDatabaseEqualKeyTest extends TestBase {
         selectCount.set(0);
         List<DeqItem> result = dao.batchUpsert(List.of(item("ABC", null, null, "x"), item("ABC", null, null, "y")), List.of("code"));
 
-        assertEquals(2, selectCount.get(), "the batch lookup and one lookup for the key");
+        assertEquals(1, selectCount.get(), "the single unmatched key pairs directly with the sole stored row");
         assertEquals(1L, result.get(0).getId());
         assertSame(result.get(0), result.get(1));
         assertEquals(List.of("1/y", "2/old-2"), rows(dao));
@@ -857,7 +857,7 @@ class BatchUpsertDatabaseEqualKeyTest extends TestBase {
     }
 
     // The stored match value is kept for an entity paired by its lookup, as for one paired by Java equality (the match
-    // properties are not merged into the loaded row); upsert writes the entity's spelling.
+    // properties are not merged into the loaded row); single-entity upsert(entity, matchPropNames) matches this behavior.
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
     void theStoredMatchValueIsKept(final boolean unchecked) throws SQLException {
@@ -869,7 +869,7 @@ class BatchUpsertDatabaseEqualKeyTest extends TestBase {
         assertEquals(List.of("1/abc/x", "2/def/old-2"), query("SELECT id, code, name FROM deq_item ORDER BY id"));
 
         dao.upsert(item("DEF", null, null, "y"), List.of("code"));
-        assertEquals(List.of("1/abc/x", "2/DEF/y"), query("SELECT id, code, name FROM deq_item ORDER BY id"));
+        assertEquals(List.of("1/abc/x", "2/def/y"), query("SELECT id, code, name FROM deq_item ORDER BY id"));
     }
 
     private List<String> query(final String sql) throws SQLException {

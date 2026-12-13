@@ -121,6 +121,12 @@ final class ResultSetProxy implements ResultSet {
     private Map<String, LabelGetter> columnGettersByLabel;
 
     /**
+     * Lazily cached {@link ResultSetMetaData} reused across index and label {@code getObject} lookups
+     * so multiple columns do not re-fetch metadata from the driver. Cleared on {@link #close()}.
+     */
+    private ResultSetMetaData metaData;
+
+    /**
      * The resolved column index of one label and, once a non-null value has been read, its getter strategy.
      */
     private static final class LabelGetter {
@@ -237,13 +243,17 @@ final class ResultSetProxy implements ResultSet {
      * @param rs the ResultSet to wrap, may be {@code null}
      * @param readToEndOnClose ignored when {@code closeHandler} is not {@code null}; otherwise as for
      *        {@link #wrap(ResultSet, boolean)}
-     * @param closeHandler run by the first {@link #close()} call; if {@code null}, the new wrapper behaves as one created by
+     * @param closeHandler run by the first {@link #close()} call; if {@code null}, delegates to
      *        {@link #wrap(ResultSet, boolean)} with the same {@code readToEndOnClose}
-     * @return a new ResultSetProxy, or {@code null} if rs is {@code null}
+     * @return a ResultSetProxy (reusing {@code rs} when {@code closeHandler} is {@code null} and
+     *         {@link #wrap(ResultSet, boolean)} does), or {@code null} if {@code rs} is {@code null}
      */
     static ResultSetProxy wrap(final ResultSet rs, final boolean readToEndOnClose, final Throwables.Runnable<SQLException> closeHandler) {
         if (rs == null) {
             return null;
+        }
+        if (closeHandler == null) {
+            return wrap(rs, readToEndOnClose);
         }
         final ResultSetProxy result = new ResultSetProxy(rs);
         result.readToEndOnClose = readToEndOnClose;
@@ -254,12 +264,15 @@ final class ResultSetProxy implements ResultSet {
     /**
      * Lets the statement drain the current streaming cursor before advancing to later results.
      *
-     * @param rs the current driver cursor
-     * @param closeHandler the statement's cleanup operation, called once with the wrapper even if cleanup fails
+     * @param rs the current driver cursor; must not be {@code null}
+     * @param closeHandler the statement's cleanup operation, called once with the wrapper even if cleanup fails; must not be {@code null}
      * @return a wrapper that delegates closing to the handler
+     * @throws IllegalArgumentException if {@code rs} or {@code closeHandler} is {@code null}
      */
-    static ResultSetProxy wrapStreaming(final ResultSet rs, final Throwables.Consumer<ResultSetProxy, SQLException> closeHandler) {
+    static ResultSetProxy wrapStreaming(final ResultSet rs, final Throwables.Consumer<ResultSetProxy, SQLException> closeHandler)
+            throws IllegalArgumentException {
         final ResultSetProxy result = new ResultSetProxy(rs);
+        N.checkArgNotNull(closeHandler, cs.closeHandler);
         result.readToEndOnClose = true;
         result.closeHandler = () -> closeHandler.accept(result);
         return result;
@@ -326,6 +339,7 @@ final class ResultSetProxy implements ResultSet {
     public void close() throws SQLException {
         columnGetters = null;
         columnGettersByLabel = null;
+        metaData = null;
 
         if (closeHandler != null) {
             if (!closed) {
@@ -919,7 +933,24 @@ final class ResultSetProxy implements ResultSet {
      */
     @Override
     public ResultSetMetaData getMetaData() throws SQLException {
-        return delegate.getMetaData();
+        final ResultSetMetaData result = delegate.getMetaData();
+        if (result != null && metaData == null && !closed) {
+            metaData = result;
+        }
+        return result;
+    }
+
+    private ResultSetMetaData cachedMetaData() throws SQLException {
+        ResultSetMetaData result = metaData;
+
+        if (result == null) {
+            result = delegate.getMetaData();
+            if (result != null && !closed) {
+                metaData = result;
+            }
+        }
+
+        return result;
     }
 
     /**
@@ -955,10 +986,8 @@ final class ResultSetProxy implements ResultSet {
      */
     @Override
     public Object getObject(int columnIndex) throws SQLException {
-        ResultSetMetaData metadata = null;
-
         if (columnGetters == null) {
-            metadata = delegate.getMetaData();
+            final ResultSetMetaData metadata = cachedMetaData();
 
             if (metadata == null) {
                 // WHY: a driver returning null metadata (a JDBC violation the label form and the type checks below already
@@ -977,7 +1006,7 @@ final class ResultSetProxy implements ResultSet {
         }
 
         final ColumnGetter<?> getter = columnGetters[columnIndex];
-        return getter != null ? getter.get(delegate, columnIndex) : readUncached(columnIndex, metadata, null);
+        return getter != null ? getter.get(delegate, columnIndex) : readUncached(columnIndex, null);
     }
 
     /**
@@ -1035,10 +1064,10 @@ final class ResultSetProxy implements ResultSet {
             label.getter = columnGetters[columnIndex];
         }
 
-        return label.getter != null ? label.getter.get(delegate, columnIndex) : readUncached(columnIndex, null, label);
+        return label.getter != null ? label.getter.get(delegate, columnIndex) : readUncached(columnIndex, label);
     }
 
-    private Object readUncached(final int columnIndex, final ResultSetMetaData knownMetadata, final LabelGetter label) throws SQLException {
+    private Object readUncached(final int columnIndex, final LabelGetter label) throws SQLException {
         // Materialize and release a LOB before any further metadata access. A failed metadata lookup
         // after getObject() used to leave the driver handle unfreed, even though LOBs need no metadata.
         Object value = JdbcUtil.getColumnValue(delegate, columnIndex, false);
@@ -1056,7 +1085,7 @@ final class ResultSetProxy implements ResultSet {
             final boolean oracleDate = className.startsWith("oracle.sql.DATE");
 
             if (oracleTimestamp || zonedTimestamp || oracleDate || value instanceof Date) {
-                final ResultSetMetaData metadata = knownMetadata != null ? knownMetadata : delegate.getMetaData();
+                final ResultSetMetaData metadata = cachedMetaData();
 
                 if (metadata == null) {
                     // Match the index fallback. A date in one row cannot establish the type of all later rows.

@@ -31,6 +31,13 @@ final class WeakIdentityConcurrentMap<V> {
     private final ConcurrentHashMap<Object, V> map = new ConcurrentHashMap<>();
     private final ReferenceQueue<Object> queue = new ReferenceQueue<>();
 
+    /**
+     * Returns the value associated with {@code key} by reference identity, or {@code null} if
+     * {@code key} is {@code null} or not currently mapped.
+     *
+     * @param key the key to look up, may be {@code null}
+     * @return the associated value, or {@code null} if absent or if {@code key} is {@code null}
+     */
     V get(final Object key) {
         if (key == null) {
             return null;
@@ -40,6 +47,15 @@ final class WeakIdentityConcurrentMap<V> {
         return map.get(new LookupKey(key));
     }
 
+    /**
+     * Associates {@code value} with {@code key} by reference identity. A {@code null} {@code key}
+     * is ignored as a no-op; {@code value} must be non-{@code null} and must not strongly retain
+     * {@code key}.
+     *
+     * @param key the key to associate with {@code value}, or {@code null} to do nothing
+     * @param value the non-{@code null} value to associate with {@code key}
+     * @throws NullPointerException if {@code key} is non-{@code null} and {@code value} is {@code null}
+     */
     void put(final Object key, final V value) {
         if (key == null) {
             return;
@@ -88,7 +104,8 @@ final class WeakIdentityConcurrentMap<V> {
 
             if (obj instanceof WeakKey other) {
                 final Object referent = get();
-                return referent != null && referent == other.get();
+                // WHY: refersTo avoids creating a temporary strong reference to other's referent during concurrent GC marking.
+                return referent != null && other.refersTo(referent);
             }
 
             return false;

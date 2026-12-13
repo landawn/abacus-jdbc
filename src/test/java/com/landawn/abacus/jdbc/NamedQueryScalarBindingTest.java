@@ -298,24 +298,28 @@ class NamedQueryScalarBindingTest extends NamedQueryBindingTestSupport {
         assertSame(closeFailure, thrown.getSuppressed()[0]);
     }
 
-    // A driver (or a proxy written in Kotlin, a sneaky throw) can throw a checked exception setLong does not declare. It
-    // escaped the SQLException | RuntimeException | Error cleanup of setLong(String, BigInteger), leaving the statement (and a
-    // data-source query's connection, released by a close handler) open. It must close the query and stay primary.
+    // A custom BigInteger conversion (e.g., from Kotlin or a sneaky throw) can throw an undeclared checked exception while
+    // converting the value before calling the JDBC driver. It must close the query, preserve the close failure as suppressed,
+    // and never call the driver.
     @Test
-    void testSetLongBigIntegerDriverThrowsUndeclaredCheckedExceptionClosesQueryAndPropagatesIt() throws SQLException {
+    void testSetLongBigIntegerConversionThrowsUndeclaredCheckedExceptionClosesQueryAndPropagatesIt() throws SQLException {
         final Exception checkedFailure = new Exception("undeclared checked failure");
         final RuntimeException closeFailure = new RuntimeException("close handler failed");
-        org.mockito.Mockito.doAnswer(invocation -> {
-            throw checkedFailure;
-        }).when(mockPreparedStatement).setLong(anyInt(), anyLong());
+        final BigInteger failingValue = new BigInteger("42") {
+            @Override
+            public long longValueExact() {
+                throw JdbcFailures.rethrow(checkedFailure);
+            }
+        };
         namedQuery.onClose(() -> {
             throw closeFailure;
         });
 
-        final Throwable thrown = assertThrows(Throwable.class, () -> namedQuery.setLong("param1", BigInteger.valueOf(42L)));
+        final Throwable thrown = assertThrows(Throwable.class, () -> namedQuery.setLong("param1", failingValue));
 
         assertSame(checkedFailure, thrown);
         verify(mockPreparedStatement).close();
+        verify(mockPreparedStatement, never()).setLong(anyInt(), anyLong());
         assertEquals(1, thrown.getSuppressed().length);
         assertSame(closeFailure, thrown.getSuppressed()[0]);
     }

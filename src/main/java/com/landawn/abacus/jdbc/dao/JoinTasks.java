@@ -46,6 +46,7 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
     private final List<JoinAction> submitted = new ArrayList<>();
     private boolean callerInterrupted;
     private InterruptedException waitInterruption;
+    private boolean waitInterruptionReported;
     private JoinAction submitting;
 
     private JoinTasks(final Executor executor, final Throwables.Function<String, R, SQLException> action) {
@@ -53,12 +54,50 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
         this.action = action;
     }
 
+    /** Captures a DAO's resolved data source and whether it is currently in a transaction from a single lookup. */
+    record TransactionState(DaoBase<?, ?> dao, DataSource dataSource, boolean inTransaction) {
+    }
+
     /** Loads properties on the calling thread when transaction participation may be required. */
     static void load(final JoinEntityBase<?, ?> dao, final Collection<String> names, final Executor requested,
             final Throwables.Consumer<String, SQLException> action) throws SQLException {
         // A separate thread would miss uncommitted writes and could block on a connection held by this caller.
-        final Executor executor = isInTransaction(dao) ? DaoUtil.CALLING_THREAD : requested;
-        final JoinTasks<Void> tasks = new JoinTasks<>(executor, name -> {
+        // Resolve dataSource() once and pin it across all sequential property loads so a dynamically routed
+        // dataSource() cannot switch targets mid-transaction.
+        final TransactionState txState = transactionState(dao);
+        if (txState.inTransaction()) {
+            // WHY: run sequentially and fail-fast on the calling thread without FutureTask/executor
+            // overhead while preserving the Executor-overload SQL exception translation and caller
+            // interrupt restoration (matching JoinEntityDeleteOps in-transaction behavior).
+            final Throwables.Supplier<Void, SQLException> sequentialLoad = () -> {
+                for (final String name : names) {
+                    try {
+                        action.accept(name);
+                    } catch (final Exception ex) {
+                        if (DaoUtil.isLocalInterruption(ex)) {
+                            Thread.currentThread().interrupt();
+                        }
+
+                        if (dao instanceof UncheckedJoinEntityReadOps<?, ?>) {
+                            DaoUtil.throwUncheckedSQLException.accept(ex);
+                        } else {
+                            DaoUtil.throwSQLExceptionAction.accept(ex);
+                        }
+                    }
+                }
+                return null;
+            };
+
+            if (txState.dao() != null && txState.dataSource() != null) {
+                DaoUtil.withPinnedDataSource(txState.dao(), txState.dataSource(), sequentialLoad);
+            } else {
+                sequentialLoad.get();
+            }
+
+            return;
+        }
+
+        final JoinTasks<Void> tasks = new JoinTasks<>(requested, name -> {
             action.accept(name);
             return null;
         });
@@ -66,9 +105,9 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
         try {
             final List<ContinuableFuture<Void>> futures = submit(names, tasks);
             if (dao instanceof UncheckedJoinEntityReadOps<?, ?>) {
-                DaoUtil.complete(futures, executor == DaoUtil.CALLING_THREAD, tasks, DaoUtil.throwUncheckedSQLException);
+                DaoUtil.complete(futures, false, tasks, DaoUtil.throwUncheckedSQLException);
             } else {
-                DaoUtil.complete(futures, executor == DaoUtil.CALLING_THREAD, tasks, DaoUtil.throwSQLExceptionAction);
+                DaoUtil.complete(futures, false, tasks, DaoUtil.throwSQLExceptionAction);
             }
         } catch (final Throwable failure) {
             tasks.finish(failure);
@@ -150,13 +189,40 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
                 try {
                     wait();
                 } catch (final InterruptedException e) {
-                    if (waitInterruption == null) {
-                        waitInterruption = e;
-                    }
+                    recordWaitInterruption(e);
                 }
             }
             return failure;
         }
+    }
+
+    /**
+     * Records the first wait interruption seen across {@code submit}, {@code awaitAll}, and {@code closeAndAwait}.
+     *
+     * @return {@code true} only when this call recorded the very first wait interruption
+     */
+    boolean recordWaitInterruption(final InterruptedException e) {
+        if (waitInterruption == null) {
+            waitInterruption = e;
+            return true;
+        }
+
+        return false;
+    }
+
+    /** Marks the recorded wait interruption as already attached to the collected failure in encounter order. */
+    void markWaitInterruptionReported() {
+        waitInterruptionReported = true;
+    }
+
+    /** Returns the recorded wait interruption if not yet attached, marking it reported. */
+    InterruptedException takeUnreportedWaitInterruption() {
+        if (waitInterruption != null && !waitInterruptionReported) {
+            waitInterruptionReported = true;
+            return waitInterruption;
+        }
+
+        return null;
     }
 
     /** Retrieves the outcome that cancellation hid, before processing the next task. */
@@ -174,11 +240,12 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
                 failure = DaoUtil.collectSubmittedTaskFailure(failure, unreported);
             }
         }
+        final InterruptedException unreportedWait = takeUnreportedWaitInterruption();
         if (callerInterrupted || waitInterruption != null) {
             Thread.currentThread().interrupt();
         }
-        if (waitInterruption != null) {
-            failure = DaoUtil.collectSubmittedTaskFailure(failure, waitInterruption);
+        if (unreportedWait != null) {
+            failure = DaoUtil.collectSubmittedTaskFailure(failure, unreportedWait);
         }
 
         if (failure != primary && failure instanceof final Error error) {
@@ -186,20 +253,49 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
         }
     }
 
-    /** If transaction state is unavailable, stay on the calling thread and preserve an interrupted lookup. */
-    static boolean isInTransaction(final JoinEntityBase<?, ?> dao) {
-        final DataSource ds = dao instanceof final DaoBase<?, ?> daoBase ? daoBase.dataSource() : null;
+    /** Resolves the DAO's data source once and determines whether that data source is in a transaction. */
+    static TransactionState transactionState(final JoinEntityBase<?, ?> dao) {
+        final DaoBase<?, ?> daoBase = dao instanceof final DaoBase<?, ?> base ? base : null;
+        final DataSource ds = daoBase != null ? daoBase.dataSource() : null;
+
+        if (ds == null) {
+            return new TransactionState(daoBase, null, true);
+        }
 
         try {
-            return ds == null || JdbcUtil.isInTransaction(ds);
+            return new TransactionState(daoBase, ds, JdbcUtil.isInTransaction(ds));
         } catch (final RuntimeException e) {
             // The fallback consumes the exception. A proxy may have wrapped this thread's
             // interruption, while an asynchronous failure belongs to the worker that reported it.
             if (DaoUtil.isLocalInterruption(e)) {
                 Thread.currentThread().interrupt();
             }
-            return true;
+            return new TransactionState(daoBase, ds, true);
         }
+    }
+
+    /** If transaction state is unavailable, stay on the calling thread and preserve an interrupted lookup. */
+    static boolean isInTransaction(final JoinEntityBase<?, ?> dao) {
+        return transactionState(dao).inTransaction();
+    }
+
+    /**
+     * Resolves {@code dao}'s data source once and pins it across {@code action} when not already pinned,
+     * so sequential multi-property join loads on a dynamically routed DAO stay on a single database.
+     */
+    static void runPinned(final JoinEntityBase<?, ?> dao, final Throwables.Runnable<SQLException> action) throws SQLException {
+        if (dao instanceof final DaoBase<?, ?> daoBase) {
+            final DataSource ds = daoBase.dataSource();
+            if (ds != null && DaoUtil.pinnedDataSource(daoBase) != ds) {
+                DaoUtil.withPinnedDataSource(daoBase, ds, () -> {
+                    action.run();
+                    return null;
+                });
+                return;
+            }
+        }
+
+        action.run();
     }
 
     /**
@@ -225,6 +321,7 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
             Throwable failure = submitFailure;
             // Avoid capturing ? super String in Eclipse's instanceof check for cancelled join tasks.
             final Function<?, ?> submitter = taskSubmitter;
+            final JoinTasks<?> joins = submitter instanceof final JoinTasks<?> t ? t : null;
             int index = 0;
 
             for (final ContinuableFuture<R> future : futures) {
@@ -235,13 +332,21 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
                     } catch (final InterruptedException e) {
                         // Finish waiting and report the first interruption on whichever failure wins.
                         // An accepted task may still throw an Error that outranks the rejection.
-                        if (waitInterruption == null) {
+                        // WHY: share wait-interruption tracking with JoinTasks so an interruption during
+                        // future.get() and another during closeAndAwait() never attach two wait interruptions.
+                        if (joins != null) {
+                            joins.recordWaitInterruption(e);
+                        } else if (waitInterruption == null) {
                             waitInterruption = e;
                         }
                     } catch (final ExecutionException | RuntimeException e) { // Includes CancellationException.
                         failure = DaoUtil.collectSubmittedTaskFailure(failure, e);
-                        if (e instanceof CancellationException && submitter instanceof final JoinTasks<?> joins) {
+                        if (e instanceof CancellationException && joins != null) {
                             final Throwable cancelled = joins.awaitAction(index);
+                            final InterruptedException awaitInterrupted = joins.takeUnreportedWaitInterruption();
+                            if (awaitInterrupted != null) {
+                                failure = DaoUtil.collectSubmittedTaskFailure(failure, awaitInterrupted);
+                            }
                             if (cancelled != null) {
                                 failure = DaoUtil.collectSubmittedTaskFailure(failure, cancelled);
                             }
@@ -252,12 +357,13 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
                 index++;
             }
 
-            if (waitInterruption != null || DaoUtil.isLocalInterruption(submitFailure)) {
+            final InterruptedException reportedWait = joins != null ? joins.takeUnreportedWaitInterruption() : waitInterruption;
+            if (reportedWait != null || (joins != null && joins.waitInterruption != null) || DaoUtil.isLocalInterruption(submitFailure)) {
                 Thread.currentThread().interrupt();
             }
 
-            if (waitInterruption != null) {
-                failure = DaoUtil.collectSubmittedTaskFailure(failure, waitInterruption);
+            if (reportedWait != null) {
+                failure = DaoUtil.collectSubmittedTaskFailure(failure, reportedWait);
             }
 
             if (failure instanceof final Error error) {

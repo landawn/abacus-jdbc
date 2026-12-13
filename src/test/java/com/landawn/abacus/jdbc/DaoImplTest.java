@@ -1025,29 +1025,53 @@ public class DaoImplTest extends TestBase {
         assertTrue(ex.getMessage().contains("either all procedure parameters must be bound"), ex::getMessage);
     }
 
-    // BUG FIX: a bare @Bind (empty value) among named procedure parameters used to pass DAO
-    // initialization and then bind the empty string at call time, failing with an obscure driver
-    // error. Bind's documented contract declares the combination unsupported; reject it eagerly
-    // like the sibling all-or-none check above.
+    // BUG FIX: a bare @Bind (empty value) resolves to the compiled parameter name when compiled with
+    // '-parameters', or fails DAO initialization with UnsupportedOperationException when compiled without
+    // '-parameters' (matching @BindList/@SqlFragment/@SqlFragmentList).
     @Test
     @Tag("2025")
-    void testProcedureBindRejectsEmptyBindNameAmongNamedOnes() {
-        final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
-                () -> JdbcUtil.createDao(EmptyBindProcedureDao.class, mockDataSourceForDaoCreation()));
-        assertTrue(ex.getMessage().contains("non-empty"), ex::getMessage);
+    void testProcedureBindRejectsEmptyBindNameAmongNamedOnes() throws Exception {
+        final boolean namePresent = EmptyBindProcedureDao.class.getMethod("callProc", String.class, String.class).getParameters()[1].isNamePresent();
+
+        if (namePresent) {
+            assertNotNull(JdbcUtil.createDao(EmptyBindProcedureDao.class, mockDataSourceForDaoCreation()));
+        } else {
+            final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
+                    () -> JdbcUtil.createDao(EmptyBindProcedureDao.class, mockDataSourceForDaoCreation()));
+            assertTrue(ex.getMessage().contains("non-empty"), ex::getMessage);
+        }
     }
 
     @Test
     void testSingleBareBindIsRejectedForProcedureAndNamedParameters() throws Exception {
-        assertThrows(UnsupportedOperationException.class,
-                () -> DaoImpl.createDao(SingleEmptyBindProcedureDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null));
-        assertThrows(IllegalArgumentException.class,
-                () -> DaoImpl.createDao(SingleEmptyBindNamedDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null));
+        final boolean procNamePresent = SingleEmptyBindProcedureDao.class.getMethod("callProc", String.class).getParameters()[0].isNamePresent();
+        final boolean namedNamePresent = SingleEmptyBindNamedDao.class.getMethod("list", TestEntity.class).getParameters()[0].isNamePresent();
+        final boolean dynamicNamePresent = SingleEmptyBindDynamicDao.class.getMethod("list", TestEntity.class, String.class).getParameters()[0].isNamePresent();
 
-        // Dynamic names cannot be checked against the SQL template, but an empty name can never resolve.
-        final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
-                () -> JdbcUtil.createDao(SingleEmptyBindDynamicDao.class, mockDataSourceForDaoCreation()));
-        assertTrue(ex.getMessage().contains("non-empty"), ex::getMessage);
+        if (procNamePresent) {
+            assertNotNull(DaoImpl.createDao(SingleEmptyBindProcedureDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null));
+        } else {
+            assertThrows(UnsupportedOperationException.class,
+                    () -> DaoImpl.createDao(SingleEmptyBindProcedureDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null));
+        }
+
+        if (namedNamePresent) {
+            // Parameter name 'parameters' does not match ':name' in SQL -> IllegalArgumentException.
+            assertThrows(IllegalArgumentException.class,
+                    () -> DaoImpl.createDao(SingleEmptyBindNamedDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null));
+        } else {
+            // Without '-parameters', empty @Bind fails parameter-name resolution with UnsupportedOperationException.
+            assertThrows(UnsupportedOperationException.class,
+                    () -> DaoImpl.createDao(SingleEmptyBindNamedDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null));
+        }
+
+        if (dynamicNamePresent) {
+            assertNotNull(JdbcUtil.createDao(SingleEmptyBindDynamicDao.class, mockDataSourceForDaoCreation()));
+        } else {
+            final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
+                    () -> JdbcUtil.createDao(SingleEmptyBindDynamicDao.class, mockDataSourceForDaoCreation()));
+            assertTrue(ex.getMessage().contains("non-empty"), ex::getMessage);
+        }
     }
 
     @Test

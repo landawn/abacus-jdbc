@@ -16,6 +16,8 @@
 
 package com.landawn.abacus.jdbc;
 
+import com.landawn.abacus.annotation.Internal;
+
 /**
  * Parameter names for JDBC argument validation and diagnostic messages.
  *
@@ -31,6 +33,7 @@ package com.landawn.abacus.jdbc;
  * }
  * }</pre>
  */
+@Internal
 public final class cs { // NOSONAR
     /**
      * Private constructor to prevent instantiation of this utility class.
@@ -47,6 +50,10 @@ public final class cs { // NOSONAR
      * Parameter name for the callback that adds the current parameters to a batch.
      */
     public static final String addBatchAction = "addBatchAction";
+    /**
+     * Parameter name for the function composed after another in {@code andThen} operations.
+     */
+    public static final String after = "after";
     /**
      * Parameter name for actions to be executed after method invocation.
      */
@@ -68,29 +75,65 @@ public final class cs { // NOSONAR
      */
     public static final String beforeInvokeAction = "beforeInvokeAction";
     /**
+     * Parameter name for the backing map of a map-based DAO cache.
+     */
+    public static final String cache = "cache";
+    /**
+     * Parameter name for {@link java.nio.charset.Charset} values.
+     */
+    public static final String charset = "charset";
+    /**
      * Parameter name for handlers responsible for resource cleanup and closing operations.
      */
     public static final String closeHandler = "closeHandler";
+    /**
+     * Parameter name for Class objects (camelCase {@code cls} form).
+     */
+    public static final String cls = "cls";
     /**
      * Parameter name for command objects or command specifications.
      */
     public static final String cmd = "cmd";
     /**
+     * Parameter name for the unlock code of a database lock.
+     */
+    public static final String code = "code";
+    /**
      * Parameter name for functions that extract values from database columns.
      */
     public static final String columnGetter = "columnGetter";
+    /**
+     * Parameter name for a single column getter applied to every column in a row.
+     */
+    public static final String columnGetterForAll = "columnGetterForAll";
     /**
      * Parameter name for one-based column index in result sets.
      */
     public static final String columnIndex = "columnIndex";
     /**
+     * Parameter name for a result-set column label (the JDBC label, which falls back to the column name).
+     */
+    public static final String columnLabel = "columnLabel";
+    /**
+     * Parameter name for the list of result-set column labels ({@code columnLabelList} form).
+     */
+    public static final String columnLabelList = "columnLabelList";
+    /**
+     * Parameter name for the list of result-set column labels.
+     */
+    public static final String columnLabels = "columnLabels";
+    /**
      * Parameter name for database column names.
      */
     public static final String columnName = "columnName";
     /**
-     * Parameter name for a result-set column label (the JDBC label, which falls back to the column name).
+     * Parameter name for functions that convert column labels into map keys.
      */
-    public static final String columnLabel = "columnLabel";
+    public static final String columnNameConverter = "columnNameConverter";
+    /**
+     * Parameter name for collections of database column names.
+     */
+    public static final String columnNames = "columnNames";
     /**
      * Parameter name for condition objects used in query filtering.
      */
@@ -112,25 +155,49 @@ public final class cs { // NOSONAR
      */
     public static final String count = "count";
     /**
-     * Parameter name for Data Access Object interface classes.
+     * Parameter name for the {@code CreatedBy} value identifying which component created a transaction.
      */
-    public static final String daoInterface = "daoInterface";
+    public static final String creator = "creator";
     /**
      * Parameter name for a data access object instance.
      */
     public static final String dao = "dao";
     /**
+     * Parameter name for Data Access Object interface classes (alternate {@code daoClass} form).
+     */
+    public static final String daoClass = "daoClass";
+    /**
+     * Parameter name for Data Access Object interface classes.
+     */
+    public static final String daoInterface = "daoInterface";
+    /**
+     * Parameter name for {@link com.landawn.abacus.util.Dataset} objects to be imported or exported.
+     */
+    public static final String dataset = "dataset";
+    /**
      * Parameter name for the class declaring a DAO method.
      */
     public static final String declaringClass = "declaringClass";
+    /**
+     * Parameter name for the default cache key of a DAO cache entry.
+     */
+    public static final String defaultCacheKey = "defaultCacheKey";
     /**
      * Parameter name for default column value extraction functions.
      */
     public static final String defaultColumnGetter = "defaultColumnGetter";
     /**
+     * Parameter name for {@link java.time.Duration} delays between batches.
+     */
+    public static final String delay = "delay";
+    /**
      * Parameter name for the JDBC result set delegated to by a proxy.
      */
     public static final String delegate = "delegate";
+    /**
+     * Parameter name for {@link FetchDirection} values passed to statement-configuration methods.
+     */
+    public static final String direction = "direction";
     /**
      * Parameter name for downstream collectors or operations in stream processing.
      */
@@ -144,17 +211,17 @@ public final class cs { // NOSONAR
      */
     public static final String ds = "ds";
     /**
-     * Parameter name for entity objects representing database records or domain models.
+     * Parameter name for the SQL builder/DSL used to generate a DAO's SQL.
      */
-    public static final String entity = "entity";
+    public static final String dsl = "dsl";
     /**
      * Parameter name for a collection of entities.
      */
     public static final String entities = "entities";
     /**
-     * Parameter name for an entity's named identifier values.
+     * Parameter name for entity objects representing database records or domain models.
      */
-    public static final String entityId = "entityId";
+    public static final String entity = "entity";
     /**
      * Parameter name for Class objects representing entity types.
      */
@@ -164,9 +231,37 @@ public final class cs { // NOSONAR
      */
     public static final String entityClassForExtractor = "entityClassForExtractor";
     /**
+     * Parameter name for an entity's named identifier values.
+     */
+    public static final String entityId = "entityId";
+    /**
+     * Parameter name for {@code BeanInfo} descriptors of entity classes.
+     */
+    public static final String entityInfo = "entityInfo";
+    /**
+     * Parameter name for the simple name of the entity class to generate.
+     */
+    public static final String entityName = "entityName";
+    /**
+     * Parameter name for bi-predicates that filter entries (column label and value) before they are placed into the result map.
+     */
+    public static final String entryFilter = "entryFilter";
+    /**
      * Parameter name for Executor objects used for asynchronous task execution.
      */
     public static final String executor = "executor";
+    /**
+     * Parameter name for the JDBC fetch size applied to a statement or result set.
+     */
+    public static final String fetchSize = "fetchSize";
+    /**
+     * Parameter name for the list of bean property names bound, in order, as statement parameters.
+     */
+    public static final String fieldNameList = "fieldNameList";
+    /**
+     * Parameter name for {@link java.io.File} objects to read from or write to.
+     */
+    public static final String file = "file";
     /**
      * Parameter name for predicates used to filter elements (retaining those that match).
      */
@@ -176,9 +271,25 @@ public final class cs { // NOSONAR
      */
     public static final String finisher = "finisher";
     /**
+     * Parameter name for the class of the value held by the first column of a row.
+     */
+    public static final String firstColumnType = "firstColumnType";
+    /**
      * Parameter name for function objects or functional interfaces.
      */
     public static final String func = "func";
+    /**
+     * Parameter name for arrays of column indexes to be returned from insert operations.
+     */
+    public static final String generatedKeyColumnIndexes = "generatedKeyColumnIndexes";
+    /**
+     * Parameter name for arrays of column names to be returned from insert operations.
+     */
+    public static final String generatedKeyColumnNames = "generatedKeyColumnNames";
+    /**
+     * Parameter name for joined entities grouped by their key values.
+     */
+    public static final String groupedPropEntities = "groupedPropEntities";
     /**
      * Parameter name for handler objects that process events or manage operations.
      */
@@ -188,29 +299,41 @@ public final class cs { // NOSONAR
      */
     public static final String handlerClass = "handlerClass";
     /**
-     * Parameter name for functions that extract unique identifier values from entities.
+     * Parameter name for identifier fields or properties.
      */
-    public static final String idExtractor = "idExtractor";
-    /**
-     * Parameter name for joined entities grouped by their key values.
-     */
-    public static final String groupedPropEntities = "groupedPropEntities";
-    /**
-     * Parameter name for entities assigned to a joined property.
-     */
-    public static final String joinPropEntities = "joinPropEntities";
+    public static final String id = "id";
     /**
      * Parameter name for a decoded SQL identifier.
      */
     public static final String identifier = "identifier";
     /**
+     * Parameter name for functions that extract unique identifier values from entities.
+     */
+    public static final String idExtractor = "idExtractor";
+    /**
      * Parameter name for the single property name used to identify entities to merge.
      */
     public static final String idPropNameForMerge = "idPropNameForMerge";
     /**
+     * Parameter name for the list of ID property names of an entity.
+     */
+    public static final String idPropNameList = "idPropNameList";
+    /**
      * Parameter name for the property names forming the composite key used to identify entities to merge.
      */
     public static final String idPropNamesForMerge = "idPropNamesForMerge";
+    /**
+     * Parameter name for a collection of identifier values.
+     */
+    public static final String ids = "ids";
+    /**
+     * Parameter name for insert SQL statements.
+     */
+    public static final String insertSql = "insertSql";
+    /**
+     * Parameter name for the target {@code PreparedStatement} of an insert in a copy operation.
+     */
+    public static final String insertStmt = "insertStmt";
     /**
      * Parameter name for predicates that test whether an ID value is the default/unset value.
      */
@@ -220,13 +343,61 @@ public final class cs { // NOSONAR
      */
     public static final String isolationLevel = "isolationLevel";
     /**
+     * Parameter name for {@link java.util.Iterator} sources of rows or records.
+     */
+    public static final String iter = "iter";
+    /**
+     * Parameter name for the entity class used by a join operation.
+     */
+    public static final String joinEntityClass = "joinEntityClass";
+    /**
+     * Parameter name for the collection of entity classes used by a multi-class join operation.
+     */
+    public static final String joinEntityClasses = "joinEntityClasses";
+    /**
+     * Parameter name for join entity property names used in join operations.
+     */
+    public static final String joinEntityPropName = "joinEntityPropName";
+    /**
+     * Parameter name for entities assigned to a joined property.
+     */
+    public static final String joinPropEntities = "joinPropEntities";
+    /**
+     * Parameter name for the entity class referenced by a join property.
+     */
+    public static final String joinPropEntityClass = "joinPropEntityClass";
+    /**
+     * Parameter name for the key column used in a generated UPDATE statement's WHERE clause.
+     */
+    public static final String keyColumnName = "keyColumnName";
+    /**
      * Parameter name for functions that extract key values for grouping or mapping operations.
      */
     public static final String keyExtractor = "keyExtractor";
     /**
+     * Parameter name for the live time, in milliseconds, of a lock or cache entry.
+     */
+    public static final String liveTime = "liveTime";
+    /**
      * Parameter name for the thread-local DAO cache opened on the current thread.
      */
     public static final String localThreadCache = "localThreadCache";
+    /**
+     * Parameter name for {@link java.util.Map} instances supplied as backing storage.
+     */
+    public static final String map = "map";
+    /**
+     * Parameter name for suppliers that create map instances for collecting results.
+     */
+    public static final String mapSupplier = "mapSupplier";
+    /**
+     * Parameter name for the property names used to match an existing record (e.g., in upsert operations).
+     */
+    public static final String matchPropNames = "matchPropNames";
+    /**
+     * Parameter name for the maximum idle time, in milliseconds, of a cache entry.
+     */
+    public static final String maxIdleTime = "maxIdleTime";
     /**
      * Parameter name for the maximum number of connections in a pool.
      */
@@ -256,6 +427,10 @@ public final class cs { // NOSONAR
      */
     public static final String n = "n";
     /**
+     * Parameter name for named insert SQL statements.
+     */
+    public static final String namedInsertSql = "namedInsertSql";
+    /**
      * Parameter name for SQL queries that use named parameters instead of positional parameters.
      */
     public static final String namedSql = "namedSql";
@@ -267,6 +442,30 @@ public final class cs { // NOSONAR
      * Parameter name for alternative actions to execute when the primary action cannot be performed.
      */
     public static final String orElseAction = "orElseAction";
+    /**
+     * Parameter name for the other function combined in {@code and}/{@code or} operations.
+     */
+    public static final String other = "other";
+    /**
+     * Parameter name for the output sink (file, writer, or stream) of an export operation.
+     */
+    public static final String output = "output";
+    /**
+     * Parameter name for the caller-supplied array that receives the values of a row.
+     */
+    public static final String outputRow = "outputRow";
+    /**
+     * Parameter name for the page size used in paginated query execution.
+     */
+    public static final String pageSize = "pageSize";
+    /**
+     * Parameter name for the one-based parameter index of a callable-statement OUT parameter.
+     */
+    public static final String parameterIndex = "parameterIndex";
+    /**
+     * Parameter name for the name of a named/callable-statement parameter.
+     */
+    public static final String parameterName = "parameterName";
     /**
      * Parameter name for collections of parameter names used in named SQL queries.
      */
@@ -280,25 +479,73 @@ public final class cs { // NOSONAR
      */
     public static final String parameters = "parameters";
     /**
-     * Parameter name for lists of parameter sets used in batch SQL execution.
-     */
-    public static final String parametersList = "parametersList";
-    /**
      * Parameter name for functions that set parameters on statements during data transfer.
      */
     public static final String parameterSetter = "parameterSetter";
+    /**
+     * Parameter name for lists of parameter sets used in batch SQL execution.
+     */
+    public static final String parametersList = "parametersList";
     /**
      * Parameter name for functions that set multiple parameters on PreparedStatement objects.
      */
     public static final String parametersSetter = "parametersSetter";
     /**
+     * Parameter name for arrays or lists of parameter values bound to a statement.
+     */
+    public static final String params = "params";
+    /**
+     * Parameter name for the setter that binds the next page's parameters in paginated DAO queries.
+     */
+    public static final String paramSetter = "paramSetter";
+    /**
+     * Parameter name for a prepared query instance.
+     */
+    public static final String preparedQuery = "preparedQuery";
+    /**
+     * Parameter name for a bean property descriptor.
+     */
+    public static final String propInfo = "propInfo";
+    /**
+     * Parameter name for a single entity property name.
+     */
+    public static final String propName = "propName";
+    /**
+     * Parameter name for collections of property names to include in insert operations.
+     */
+    public static final String propNamesToInsert = "propNamesToInsert";
+    /**
      * Parameter name for collections of property names that should be refreshed after database operations.
      */
     public static final String propNamesToRefresh = "propNamesToRefresh";
     /**
+     * Parameter name for collections of property names to include in save operations.
+     */
+    public static final String propNamesToSave = "propNamesToSave";
+    /**
+     * Parameter name for collections of property names to include in update operations.
+     */
+    public static final String propNamesToUpdate = "propNamesToUpdate";
+    /**
+     * Parameter name for property values to update, typically a map from property name to its new value, used by update operations to provide partial updates.
+     */
+    public static final String propsToUpdate = "propsToUpdate";
+    /**
      * Parameter name for qualifier strings used as a unique key to identify or categorize a registered object.
      */
     public static final String qualifier = "qualifier";
+    /**
+     * Parameter name for the SQL query whose result columns define a generated entity class.
+     */
+    public static final String query = "query";
+    /**
+     * Parameter name for the quote string surrounding an SQL identifier.
+     */
+    public static final String quote = "quote";
+    /**
+     * Parameter name for {@link java.io.Reader} sources of character data.
+     */
+    public static final String reader = "reader";
     /**
      * Parameter name for the {@code ParametersSetter} that registers OUT parameters of a callable statement.
      */
@@ -320,13 +567,9 @@ public final class cs { // NOSONAR
      */
     public static final String resultExtractor3 = "resultExtractor3";
     /**
-     * Parameter name for arrays of column indexes to be returned from insert operations.
+     * Parameter name for the interval, in milliseconds, between lock acquisition retries.
      */
-    public static final String generatedKeyColumnIndexes = "generatedKeyColumnIndexes";
-    /**
-     * Parameter name for arrays of column names to be returned from insert operations.
-     */
-    public static final String generatedKeyColumnNames = "generatedKeyColumnNames";
+    public static final String retryInterval = "retryInterval";
     /**
      * Parameter name for consumer functions that process individual rows from result sets.
      */
@@ -364,6 +607,50 @@ public final class cs { // NOSONAR
      */
     public static final String rsmd = "rsmd";
     /**
+     * Parameter name for a transaction savepoint.
+     */
+    public static final String savepoint = "savepoint";
+    /**
+     * Parameter name for the DDL schema/script used to create a table.
+     */
+    public static final String schema = "schema";
+    /**
+     * Parameter name for a single property name to select in a query.
+     */
+    public static final String selectPropName = "selectPropName";
+    /**
+     * Parameter name for the property names to select.
+     */
+    public static final String selectPropNames = "selectPropNames";
+    /**
+     * Parameter name for the select SQL statement of a copy/export operation.
+     */
+    public static final String selectSql = "selectSql";
+    /**
+     * Parameter name for the source {@code PreparedStatement} of a select in a copy operation.
+     */
+    public static final String selectStmt = "selectStmt";
+    /**
+     * Parameter name for the property selected by a single-column query.
+     */
+    public static final String singleSelectPropName = "singleSelectPropName";
+    /**
+     * Parameter name for the source database Connection of a copy operation.
+     */
+    public static final String sourceConn = "sourceConn";
+    /**
+     * Parameter name for the source DataSource of a copy operation.
+     */
+    public static final String sourceDataSource = "sourceDataSource";
+    /**
+     * Parameter name for the source-entity property names to select with join entities.
+     */
+    public static final String sourceSelectPropNames = "sourceSelectPropNames";
+    /**
+     * Parameter name for the source table name of a copy operation.
+     */
+    public static final String sourceTableName = "sourceTableName";
+    /**
      * Parameter name for SQL query strings.
      */
     public static final String sql = "sql";
@@ -396,6 +683,14 @@ public final class cs { // NOSONAR
      */
     public static final String sqlLogHandler = "sqlLogHandler";
     /**
+     * Parameter name for {@code java.sql.SQLType} values used when registering OUT parameters.
+     */
+    public static final String sqlType = "sqlType";
+    /**
+     * Parameter name for the one-based index of the first parameter set by a bulk setter.
+     */
+    public static final String startParameterIndex = "startParameterIndex";
+    /**
      * Parameter name for Statement or PreparedStatement objects.
      */
     public static final String stmt = "stmt";
@@ -412,21 +707,49 @@ public final class cs { // NOSONAR
      */
     public static final String supplier = "supplier";
     /**
+     * Parameter name for database table names.
+     */
+    public static final String tableName = "tableName";
+    /**
+     * Parameter name for the target identifier of a database lock.
+     */
+    public static final String target = "target";
+    /**
      * Parameter name for Class objects representing target types for mapping or conversion operations.
      */
     public static final String targetClass = "targetClass";
+    /**
+     * Parameter name for the destination connection of a transfer.
+     */
+    public static final String targetConn = "targetConn";
+    /**
+     * Parameter name for the destination data source of a transfer.
+     */
+    public static final String targetDataSource = "targetDataSource";
+    /**
+     * Parameter name for the destination table of a transfer.
+     */
+    public static final String targetTableName = "targetTableName";
     /**
      * Parameter name for Type objects representing target types for generic operations.
      */
     public static final String targetType = "targetType";
     /**
+     * Parameter name for specifying the target value type in mapping or conversion operations.
+     */
+    public static final String targetValueType = "targetValueType";
+    /**
+     * Parameter name for timeouts, in milliseconds, of blocking operations.
+     */
+    public static final String timeout = "timeout";
+    /**
      * Parameter name for type specifications or Type objects.
      */
     public static final String type = "type";
     /**
-     * Parameter name for the property names used to match an existing record (e.g., in upsert operations).
+     * Parameter name for the map of property names to their new values passed to {@code update} operations.
      */
-    public static final String matchPropNames = "matchPropNames";
+    public static final String updateProps = "updateProps";
     /**
      * Parameter name for URL strings, typically database connection URLs.
      */
@@ -436,331 +759,7 @@ public final class cs { // NOSONAR
      */
     public static final String valueExtractor = "valueExtractor";
     /**
-     * Parameter name for a single property name to select in a query.
-     */
-    public static final String selectPropName = "selectPropName";
-    /**
-     * Parameter name for specifying the target value type in mapping or conversion operations.
-     */
-    public static final String targetValueType = "targetValueType";
-    /**
-     * Parameter name for identifier fields or properties.
-     */
-    public static final String id = "id";
-    /**
-     * Parameter name for a collection of identifier values.
-     */
-    public static final String ids = "ids";
-    /**
-     * Parameter name for a transaction savepoint.
-     */
-    public static final String savepoint = "savepoint";
-    /**
-     * Parameter name for collections of property names to include in insert operations.
-     */
-    public static final String propNamesToInsert = "propNamesToInsert";
-    /**
-     * Parameter name for collections of property names to include in save operations.
-     */
-    public static final String propNamesToSave = "propNamesToSave";
-    /**
-     * Parameter name for collections of property names to include in update operations.
-     */
-    public static final String propNamesToUpdate = "propNamesToUpdate";
-    /**
-     * Parameter name for property values to update, typically a map from property name to its new value, used by update operations to provide partial updates.
-     */
-    public static final String propsToUpdate = "propsToUpdate";
-    /**
-     * Parameter name for named insert SQL statements.
-     */
-    public static final String namedInsertSql = "namedInsertSql";
-    /**
-     * Parameter name for join entity property names used in join operations.
-     */
-    public static final String joinEntityPropName = "joinEntityPropName";
-    /**
-     * Parameter name for {@link FetchDirection} values passed to statement-configuration methods.
-     */
-    public static final String direction = "direction";
-    /**
-     * Parameter name for the one-based parameter index of a callable-statement OUT parameter.
-     */
-    public static final String parameterIndex = "parameterIndex";
-    /**
-     * Parameter name for {@code java.sql.SQLType} values used when registering OUT parameters.
-     */
-    public static final String sqlType = "sqlType";
-    /**
-     * Parameter name for a single column getter applied to every column in a row.
-     */
-    public static final String columnGetterForAll = "columnGetterForAll";
-    /**
-     * Parameter name for the function composed after another in {@code andThen} operations.
-     */
-    public static final String after = "after";
-    /**
-     * Parameter name for the other function combined in {@code and}/{@code or} operations.
-     */
-    public static final String other = "other";
-    /**
-     * Parameter name for bi-predicates that filter entries (column label and value) before they are placed into the result map.
-     */
-    public static final String entryFilter = "entryFilter";
-    /**
-     * Parameter name for suppliers that create map instances for collecting results.
-     */
-    public static final String mapSupplier = "mapSupplier";
-    /**
-     * Parameter name for functions that convert column labels into map keys.
-     */
-    public static final String columnNameConverter = "columnNameConverter";
-    /**
-     * Parameter name for Class objects (camelCase {@code cls} form).
-     */
-    public static final String cls = "cls";
-    /**
-     * Parameter name for {@link java.nio.charset.Charset} values.
-     */
-    public static final String charset = "charset";
-    /**
-     * Parameter name for the SQL query whose result columns define a generated entity class.
-     */
-    public static final String query = "query";
-    /**
-     * Parameter name for the quote string surrounding an SQL identifier.
-     */
-    public static final String quote = "quote";
-    /**
-     * Parameter name for the page size used in paginated query execution.
-     */
-    public static final String pageSize = "pageSize";
-    /**
-     * Parameter name for the DDL schema/script used to create a table.
-     */
-    public static final String schema = "schema";
-    /**
-     * Parameter name for database table names.
-     */
-    public static final String tableName = "tableName";
-    /**
-     * Parameter name for {@link com.landawn.abacus.util.Dataset} objects to be imported or exported.
-     */
-    public static final String dataset = "dataset";
-    /**
-     * Parameter name for the backing map of a map-based DAO cache.
-     */
-    public static final String cache = "cache";
-    /**
-     * Parameter name for the unlock code of a database lock.
-     */
-    public static final String code = "code";
-    /**
-     * Parameter name for collections of database column names.
-     */
-    public static final String columnNames = "columnNames";
-    /**
-     * Parameter name for the {@code CreatedBy} value identifying which component created a transaction.
-     */
-    public static final String creator = "creator";
-    /**
-     * Parameter name for Data Access Object interface classes (alternate {@code daoClass} form).
-     */
-    public static final String daoClass = "daoClass";
-    /**
-     * Parameter name for {@link java.time.Duration} delays between batches.
-     */
-    public static final String delay = "delay";
-    /**
-     * Parameter name for the SQL builder/DSL used to generate a DAO's SQL.
-     */
-    public static final String dsl = "dsl";
-    /**
-     * Parameter name for {@code BeanInfo} descriptors of entity classes.
-     */
-    public static final String entityInfo = "entityInfo";
-    /**
-     * Parameter name for the JDBC fetch size applied to a statement or result set.
-     */
-    public static final String fetchSize = "fetchSize";
-
-    /**
-     * Parameter name for the list of bean property names bound, in order, as statement parameters.
-     */
-    public static final String fieldNameList = "fieldNameList";
-    /**
-     * Parameter name for {@link java.io.File} objects to read from or write to.
-     */
-    public static final String file = "file";
-    /**
-     * Parameter name for the class of the value held by the first column of a row.
-     */
-    public static final String firstColumnType = "firstColumnType";
-    /**
-     * Parameter name for the list of ID property names of an entity.
-     */
-    public static final String idPropNameList = "idPropNameList";
-    /**
-     * Parameter name for insert SQL statements.
-     */
-    public static final String insertSql = "insertSql";
-    /**
-     * Parameter name for the target {@code PreparedStatement} of an insert in a copy operation.
-     */
-    public static final String insertStmt = "insertStmt";
-    /**
-     * Parameter name for {@link java.util.Iterator} sources of rows or records.
-     */
-    public static final String iter = "iter";
-    /**
-     * Parameter name for the entity class referenced by a join property.
-     */
-    public static final String joinPropEntityClass = "joinPropEntityClass";
-    /**
-     * Parameter name for the live time, in milliseconds, of a lock or cache entry.
-     */
-    public static final String liveTime = "liveTime";
-
-    /**
-     * Parameter name for the maximum idle time, in milliseconds, of a cache entry.
-     */
-    public static final String maxIdleTime = "maxIdleTime";
-
-    /**
-     * Parameter name for the default cache key of a DAO cache entry.
-     */
-    public static final String defaultCacheKey = "defaultCacheKey";
-    /**
-     * Parameter name for {@link java.util.Map} instances supplied as backing storage.
-     */
-    public static final String map = "map";
-    /**
-     * Parameter name for the output sink (file, writer, or stream) of an export operation.
-     */
-    public static final String output = "output";
-    /**
-     * Parameter name for the caller-supplied array that receives the values of a row.
-     */
-    public static final String outputRow = "outputRow";
-    /**
-     * Parameter name for the name of a named/callable-statement parameter.
-     */
-    public static final String parameterName = "parameterName";
-    /**
-     * Parameter name for arrays or lists of parameter values bound to a statement.
-     */
-    public static final String params = "params";
-    /**
-     * Parameter name for a single entity property name.
-     */
-    public static final String propName = "propName";
-    /**
-     * Parameter name for {@link java.io.Reader} sources of character data.
-     */
-    public static final String reader = "reader";
-    /**
-     * Parameter name for the interval, in milliseconds, between lock acquisition retries.
-     */
-    public static final String retryInterval = "retryInterval";
-    /**
-     * Parameter name for the select SQL statement of a copy/export operation.
-     */
-    public static final String selectSql = "selectSql";
-    /**
-     * Parameter name for the source {@code PreparedStatement} of a select in a copy operation.
-     */
-    public static final String selectStmt = "selectStmt";
-    /**
-     * Parameter name for the source database Connection of a copy operation.
-     */
-    public static final String sourceConn = "sourceConn";
-    /**
-     * Parameter name for the source DataSource of a copy operation.
-     */
-    public static final String sourceDataSource = "sourceDataSource";
-    /**
-     * Parameter name for the source table name of a copy operation.
-     */
-    public static final String sourceTableName = "sourceTableName";
-    /**
-     * Parameter name for the one-based index of the first parameter set by a bulk setter.
-     */
-    public static final String startParameterIndex = "startParameterIndex";
-    /**
-     * Parameter name for the target identifier of a database lock.
-     */
-    public static final String target = "target";
-    /**
-     * Parameter name for timeouts, in milliseconds, of blocking operations.
-     */
-    public static final String timeout = "timeout";
-    /**
      * Parameter name for collections of property values to match.
      */
     public static final String values = "values";
-    /**
-     * Parameter name for the setter that binds the next page's parameters in paginated DAO queries.
-     */
-    public static final String paramSetter = "paramSetter";
-    /**
-     * Parameter name for the map of property names to their new values passed to {@code update} operations.
-     */
-    public static final String updateProps = "updateProps";
-    /**
-     * Parameter name for the simple name of the entity class to generate.
-     */
-    public static final String entityName = "entityName";
-    /**
-     * Parameter name for the key column used in a generated UPDATE statement's WHERE clause.
-     */
-    public static final String keyColumnName = "keyColumnName";
-    /**
-     * Parameter name for the entity class used by a join operation.
-     */
-    public static final String joinEntityClass = "joinEntityClass";
-    /**
-     * Parameter name for the collection of entity classes used by a multi-class join operation.
-     */
-    public static final String joinEntityClasses = "joinEntityClasses";
-    /**
-     * Parameter name for the property selected by a single-column query.
-     */
-    public static final String singleSelectPropName = "singleSelectPropName";
-    /**
-     * Parameter name for the destination data source of a transfer.
-     */
-    public static final String targetDataSource = "targetDataSource";
-    /**
-     * Parameter name for the destination connection of a transfer.
-     */
-    public static final String targetConn = "targetConn";
-    /**
-     * Parameter name for the destination table of a transfer.
-     */
-    public static final String targetTableName = "targetTableName";
-    /**
-     * Parameter name for a bean property descriptor.
-     */
-    public static final String propInfo = "propInfo";
-    /**
-     * Parameter name for the list of result-set column labels.
-     */
-    public static final String columnLabels = "columnLabels";
-    /**
-     * Parameter name for the list of result-set column labels ({@code columnLabelList} form).
-     */
-    public static final String columnLabelList = "columnLabelList";
-    /**
-     * Parameter name for a prepared query instance.
-     */
-    public static final String preparedQuery = "preparedQuery";
-    /**
-     * Parameter name for the property names to select.
-     */
-    public static final String selectPropNames = "selectPropNames";
-    /**
-     * Parameter name for the source-entity property names to select with join entities.
-     */
-    public static final String sourceSelectPropNames = "sourceSelectPropNames";
-
 }

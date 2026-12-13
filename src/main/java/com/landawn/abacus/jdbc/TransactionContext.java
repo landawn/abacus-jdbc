@@ -210,6 +210,24 @@ final class TransactionContext {
             _originalAutoCommit = false;
             _originalIsolationLevel = Connection.TRANSACTION_NONE;
 
+            if (_springOwner != null && _springOwner.synchronization() == null) {
+                // WHY: under SYNCHRONIZATION_NEVER, a participating SqlTransaction opened after
+                // PROPAGATION_NESTED began (or inside another manager's savepoint() callback before afterBegin)
+                // was not registered when the boundary was created; seed its rollback log with fresh per-log
+                // marks for each active scope and pending reservation in exact chronological order.
+                final List<Object> activeNestedEntries = _springOwner.activeUnsynchronizedNestedEntries();
+                if (!activeNestedEntries.isEmpty()) {
+                    _rollbackActions = new RollbackActionLog();
+                    for (final Object entry : activeNestedEntries) {
+                        if (entry instanceof final RollbackActionLog.SavepointReservation reservation) {
+                            _rollbackActions.mark(reservation);
+                        } else {
+                            _rollbackActions.mark(entry);
+                        }
+                    }
+                }
+            }
+
             logSafely(() -> logger.info("Started transaction(id={}) participating in the Spring-managed transaction", _timedId));
             return;
         }
@@ -233,6 +251,14 @@ final class TransactionContext {
                 isolationAttempted = true;
                 conn.setTransactionIsolation(isolationLevel.intValue());
             }
+
+            // WHY inside try: an appender Error (non-LinkageError) must still restore autoCommit/isolation
+            // before beginTransaction releases the connection.
+            logSafely(() -> {
+                logger.info("Started transaction(id={}, isolationLevel={}, closeConnection={})", _timedId, _isolationLevel, _closeConnection);
+                logger.debug("Original connection state for transaction(id={}): autoCommit={}, isolationLevel={}", _timedId, _originalAutoCommit,
+                        _originalIsolationLevel);
+            });
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             if (autoCommitAttempted) {
                 try {
@@ -252,16 +278,33 @@ final class TransactionContext {
 
             throw e;
         }
-
-        logSafely(() -> {
-            logger.info("Started transaction(id={}, isolationLevel={}, closeConnection={})", _timedId, _isolationLevel, _closeConnection);
-            logger.debug("Original connection state for transaction(id={}): autoCommit={}, isolationLevel={}", _timedId, _originalAutoCommit,
-                    _originalIsolationLevel);
-        });
     }
 
     private void warn(final Throwable failure, final String template) {
         logSafely(() -> logger.warn(failure, template, _timedId));
+    }
+
+    private static Throwable logCapturingError(final Runnable diagnostic) {
+        return logCapturingError(diagnostic, null);
+    }
+
+    private static Throwable logCapturingError(final Runnable diagnostic, final Throwable primaryFailure) {
+        try {
+            logSafely(diagnostic);
+            return primaryFailure;
+        } catch (final Throwable logError) { //NOSONAR - appender Error must not skip state cleanup or replace primaryFailure
+            return withSuppressed(primaryFailure, logError);
+        }
+    }
+
+    private void warnWithPrimaryFailure(final Throwable failure, final String template, final Throwable primaryFailure) {
+        try {
+            logSafely(() -> logger.warn(failure, template, _timedId));
+        } catch (final Throwable logError) { //NOSONAR - appender Error must not replace primaryFailure or skip cleanup
+            if (primaryFailure != null) {
+                addSuppressed(primaryFailure, logError);
+            }
+        }
     }
 
     /**
@@ -393,8 +436,13 @@ final class TransactionContext {
      *         restored on a best-effort basis and no scope is opened. If restoration also fails, the transaction
      *         becomes rollback-only and its pending rollback actions run.
      */
-    @SuppressWarnings("deprecation")
     SqlTransaction enterScope(final IsolationLevel isolationLevel) throws IllegalStateException, IllegalArgumentException, UncheckedSQLException {
+        return enterScope(isolationLevel, null);
+    }
+
+    @SuppressWarnings("deprecation")
+    SqlTransaction enterScope(final IsolationLevel isolationLevel, final Runnable beforePushLog)
+            throws IllegalStateException, IllegalArgumentException, UncheckedSQLException {
         assertOwnerThread();
 
         // A transaction marked rollback-only accepts new scopes, as a Spring transaction does: their work is rolled back with it,
@@ -415,8 +463,9 @@ final class TransactionContext {
 
         // Compare the physical levels: the constructor already applied the outermost scope's level, and some drivers reject
         // setTransactionIsolation once transaction work has started, even for the current value.
-        if (effectiveIsolationLevel != IsolationLevel.DEFAULT
-                && toConnectionIsolationLevel(effectiveIsolationLevel) != toConnectionIsolationLevel(_isolationLevel)) {
+        final boolean isolationChanged = effectiveIsolationLevel != IsolationLevel.DEFAULT
+                && toConnectionIsolationLevel(effectiveIsolationLevel) != toConnectionIsolationLevel(_isolationLevel);
+        if (isolationChanged) {
             try {
                 _conn.setTransactionIsolation(effectiveIsolationLevel.intValue());
             } catch (final SQLException e) {
@@ -431,10 +480,24 @@ final class TransactionContext {
 
         final SqlTransaction scope = new SqlTransaction(this, !nested, effectiveIsolationLevel);
 
+        // WHY before pushing onto _openScopes: an appender Error (non-LinkageError) from either scope-entry
+        // or reuse logging must never leave an unreachable scope leaked on _openScopes or leave a changed
+        // isolation level un-restored.
+        try {
+            logSafely(() -> logger.debug("Entered transaction scope(id={}, isolationLevel={}, depth={})", _timedId, effectiveIsolationLevel,
+                    _openScopes.size() + 1));
+            if (beforePushLog != null) {
+                beforePushLog.run();
+            }
+        } catch (final Throwable e) { //NOSONAR
+            if (isolationChanged) {
+                restoreIsolationLevel(_isolationLevel, e, e);
+            }
+            throw e;
+        }
+
         _openScopes.push(scope);
         _isolationLevel = effectiveIsolationLevel;
-
-        logSafely(() -> logger.debug("Entered transaction scope(id={}, isolationLevel={}, depth={})", _timedId, _isolationLevel, _openScopes.size()));
 
         return scope;
     }
@@ -514,12 +577,13 @@ final class TransactionContext {
                         _status = Status.MARKED_ROLLBACK;
                     }
 
-                    logSafely(() -> logger.warn(e, "Failed to restore isolation level for transaction(id={}) to {}; exited scope and marked for rollback",
-                            _timedId, _isolationLevel));
-
                     if (!(e instanceof SQLException)) {
                         forcedExitFailure = e;
                     }
+
+                    forcedExitFailure = logCapturingError(() -> logger.warn(e,
+                            "Failed to restore isolation level for transaction(id={}) to {}; exited scope and marked for rollback", _timedId, _isolationLevel),
+                            forcedExitFailure);
                 } else {
                     // Undo the exit so it can be retried by the scope's cleanup call.
                     final IsolationLevel failedTargetIsolationLevel = _isolationLevel;
@@ -531,14 +595,18 @@ final class TransactionContext {
                     // The driver may have changed the physical isolation before reporting the failure.
                     restoreIsolationLevel(preIsolationLevel, failure, e);
 
-                    logSafely(() -> logger.warn(e, "Failed to restore isolation level for transaction(id={}) to {}", _timedId, failedTargetIsolationLevel));
+                    logCapturingError(
+                            () -> logger.warn(e, "Failed to restore isolation level for transaction(id={}) to {}", _timedId, failedTargetIsolationLevel),
+                            failure);
 
                     throw JdbcFailures.rethrow(failure);
                 }
             }
         }
 
-        logSafely(() -> logger.debug("Left nested transaction scope(id={}, isolationLevel={}, depth={})", _timedId, _isolationLevel, _openScopes.size()));
+        forcedExitFailure = logCapturingError(
+                () -> logger.debug("Left nested transaction scope(id={}, isolationLevel={}, depth={})", _timedId, _isolationLevel, _openScopes.size()),
+                forcedExitFailure);
 
         if (forcedExitFailure != null) {
             throw JdbcFailures.rethrow(forcedExitFailure);
@@ -565,8 +633,6 @@ final class TransactionContext {
         while (_openScopes.peek() != scope) {
             final SqlTransaction leaked = _openScopes.peek();
 
-            logSafely(() -> logger.warn("A nested scope of transaction(id={}) was never completed; the transaction is marked for rollback", _timedId));
-
             // Its own commit() must not report its work as committed later: see commit(SqlTransaction).
             leaked.markExitedByEnclosingScope();
 
@@ -579,6 +645,10 @@ final class TransactionContext {
             } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                 failure = withSuppressed(failure, e);
             }
+
+            // WHY after exitScope with logCapturingError: an appender Error must not leave leaked scopes on _openScopes.
+            failure = logCapturingError(
+                    () -> logger.warn("A nested scope of transaction(id={}) was never completed; the transaction is marked for rollback", _timedId), failure);
         }
 
         // A rollback-only transaction can only end rolled back: undo the in-memory changes tied to its work right away (unless
@@ -693,6 +763,11 @@ final class TransactionContext {
         try {
             exitScope(scope, false);
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
+            if (_openScopes.peek() != scope) {
+                // Scope was already popped (e.g. an appender Error while logging the exit); mark it completed so
+                // close()/rollbackIfNotCommitted() remains a safe no-op instead of failing on a missing scope.
+                scope.markCompleted();
+            }
             if (leakExitFailure != null) {
                 addSuppressed(e, leakExitFailure);
             }
@@ -745,7 +820,8 @@ final class TransactionContext {
         }
 
         if (_status == Status.MARKED_ROLLBACK) {
-            logSafely(() -> logger.warn("Transaction(id={}) will be rolled back because it is marked for rollback only", _timedId));
+            final Throwable logFailure = logCapturingError(
+                    () -> logger.warn("Transaction(id={}) will be rolled back because it is marked for rollback only", _timedId));
 
             try {
                 executeRollback();
@@ -754,11 +830,18 @@ final class TransactionContext {
                 // Why the commit failed is attached, worded after the recorded outcome, as for a leaked scope above: it used to be
                 // missing, and a cleanup failure did not say that the transaction had been rolled back.
                 e.addSuppressed(rollbackOnlyException());
+                if (logFailure != null) {
+                    addSuppressed(e, logFailure);
+                }
                 throw e;
             }
 
             // Otherwise the caller must learn that nothing was committed.
-            throw rollbackOnlyException();
+            final IllegalStateException rollbackOnly = rollbackOnlyException();
+            if (logFailure != null) {
+                addSuppressed(rollbackOnly, logFailure);
+            }
+            throw rollbackOnly;
         }
 
         // No check that the status is ACTIVE here: while a scope is open, the transaction is ACTIVE or MARKED_ROLLBACK (every
@@ -772,9 +855,8 @@ final class TransactionContext {
                 // while Spring had decided the outcome of its work without it, and may have rolled it back. Its rollback fails
                 // here as well (see executeRollback); its commit must not claim success.
                 _status = Status.FAILED_COMMIT;
-                discardLocalRollbackActions("the Spring-managed transaction it participates in has completed");
-
                 final IllegalStateException failure = springCommitFailure();
+                discardLocalRollbackActions("the Spring-managed transaction it participates in has completed", failure);
 
                 complete(failure);
                 throw failure;
@@ -784,11 +866,18 @@ final class TransactionContext {
             _status = Status.COMMITTED;
 
             // Recorded here only when Spring's transaction synchronization was not active: its outcome can't be observed.
-            discardLocalRollbackActions(
-                    "Spring transaction synchronization is not active, so they can't run if the Spring-managed transaction" + " is rolled back");
-            logSafely(() -> logger.info("Completed transaction(id={}); the Spring-managed transaction it participates in decides its outcome", _timedId));
+            Throwable logFailure = discardLocalRollbackActions(
+                    "Spring transaction synchronization is not active, so they can't run if the Spring-managed transaction is rolled back", null);
+            logFailure = logCapturingError(
+                    () -> logger.info("Completed transaction(id={}); the Spring-managed transaction it participates in decides its outcome", _timedId),
+                    logFailure);
 
-            complete(null);
+            complete(logFailure);
+
+            if (logFailure != null) {
+                throw JdbcFailures.rethrow(logFailure);
+            }
+
             return;
         }
 
@@ -802,24 +891,25 @@ final class TransactionContext {
         } catch (final SQLException e) {
             final UncheckedSQLException failure = new UncheckedSQLException("Failed to commit transaction(id=" + _timedId + ")", e);
             commitFailure = failure;
-            warn(e, "Failed to commit transaction(id={}). Automatically rolling back");
+            warnWithPrimaryFailure(e, "Failed to commit transaction(id={}). Automatically rolling back", failure);
             throw failure;
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             commitFailure = e;
-            warn(e, "Failed to commit transaction(id={}). Automatically rolling back");
+            warnWithPrimaryFailure(e, "Failed to commit transaction(id={}). Automatically rolling back", e);
             throw e;
         } finally {
             if (_status == Status.COMMITTED) {
-                logSafely(() -> logger.info("Transaction(id={}) has been committed successfully", _timedId));
                 _rollbackActions = null;
+                final Throwable logFailure = logCapturingError(() -> logger.info("Transaction(id={}) has been committed successfully", _timedId));
 
                 // Run before the connection cleanup, whose failure must not keep them from running: the work is committed.
                 final Error commitActionError = runCommitActions();
+                final Throwable postCommitFailure = withSuppressed(commitActionError, logFailure);
 
-                complete(commitActionError);
+                complete(postCommitFailure);
 
-                if (commitActionError != null) {
-                    throw commitActionError;
+                if (postCommitFailure != null) {
+                    throw JdbcFailures.rethrow(postCommitFailure);
                 }
             } else {
                 // The rollback discards the commit actions, though the failed commit may have committed: the database committed, and
@@ -837,7 +927,8 @@ final class TransactionContext {
                         addSuppressed(commitFailure, rollbackEx);
                     }
 
-                    warn(rollbackEx, "Failed to roll back transaction(id={}) after failed commit. Rollback error attached to commit failure.");
+                    warnWithPrimaryFailure(rollbackEx, "Failed to roll back transaction(id={}) after failed commit. Rollback error attached to commit failure.",
+                            commitFailure);
                 } finally {
                     _commitActions = uncertainCommitActions;
                     final Error commitActionError = runCommitActions();
@@ -912,17 +1003,22 @@ final class TransactionContext {
 
         if (!scope.isOutermost()) {
             _status = Status.MARKED_ROLLBACK;
-            logSafely(() -> logger.warn("Marked nested transaction(id={}) for rollback; remaining scopes={}", _timedId, _openScopes.size()));
+            final Throwable logFailure = logCapturingError(
+                    () -> logger.warn("Marked nested transaction(id={}) for rollback; remaining scopes={}", _timedId, _openScopes.size()));
             // A rollback-only transaction can only end rolled back: undo the in-memory changes tied to its work right away (unless
             // it participates in a Spring-managed transaction, which decides the outcome).
             final Error actionError = runRollbackActionsUnlessParticipating(failure);
+            final Throwable primary = failure != null ? failure : actionError;
 
-            if (failure != null) {
-                throw JdbcFailures.rethrow(failure);
+            if (primary != null) {
+                if (logFailure != null) {
+                    addSuppressed(primary, logFailure);
+                }
+                throw JdbcFailures.rethrow(primary);
             }
 
-            if (actionError != null) {
-                throw actionError;
+            if (logFailure != null) {
+                throw JdbcFailures.rethrow(logFailure);
             }
 
             return;
@@ -960,7 +1056,8 @@ final class TransactionContext {
         if (_springParticipating) {
             // Rolling back the connection would discard the Spring transaction's work done before this scope, and Spring would
             // then commit whatever follows. Mark the Spring transaction rollback-only instead: it rolls back when it completes.
-            logSafely(() -> logger.warn("Marking the Spring-managed transaction rollback-only for transaction(id={}, status={})", _timedId, previousStatus));
+            final Throwable logFailure = logCapturingError(
+                    () -> logger.warn("Marking the Spring-managed transaction rollback-only for transaction(id={}, status={})", _timedId, previousStatus));
 
             Throwable markFailure = null;
             Error actionError = null;
@@ -982,7 +1079,7 @@ final class TransactionContext {
                 } else {
                     // The transaction participated in, not the one Spring binds now: completed while Spring runs another transaction
                     // on the data source (REQUIRES_NEW), this marked that one instead, and the one participated in could commit.
-                    JdbcUtil.markUnboundSpringTransactionRollbackOnly(_springResource);
+                    actionError = JdbcUtil.markUnboundSpringTransactionRollbackOnly(_ds, _springResource);
                 }
             } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                 markFailure = e;
@@ -997,21 +1094,41 @@ final class TransactionContext {
                     // any more, a JPA owner that refused it): Spring may still commit the work. A mark that reached no JPA owner used
                     // to count as done: ROLLED_BACK, no exception, and a commit() claiming a rollback, while Spring committed the work.
                     _status = Status.FAILED_ROLLBACK;
-                    warn(markFailure, "Failed to mark the Spring-managed transaction rollback-only for transaction(id={}); it may still"
-                            + " commit the work, so the in-memory changes tied to this transaction are left to its outcome");
+                    warnWithPrimaryFailure(markFailure, "Failed to mark the Spring-managed transaction rollback-only for transaction(id={}); it may still"
+                            + " commit the work, so the in-memory changes tied to this transaction are left to its outcome", markFailure);
 
                     // Actions recorded here (synchronization not active) can't follow that outcome: discarded. They used to run after
                     // a mark that reached no JPA owner, undoing the changes of work that Spring then committed.
                     discardLocalRollbackActions(
-                            "Spring transaction synchronization is not active, so they can't follow the Spring-managed" + " transaction's outcome");
+                            "Spring transaction synchronization is not active, so they can't follow the Spring-managed transaction's outcome", markFailure);
+
+                    if (logFailure != null) {
+                        addSuppressed(markFailure, logFailure);
+                    }
+                }
+
+                final Throwable primary;
+                if (markFailure != null) {
+                    primary = markFailure;
+                } else if (actionError != null) {
+                    if (logFailure != null) {
+                        addSuppressed(actionError, logFailure);
+                    }
+                    primary = actionError;
+                } else {
+                    primary = logFailure;
                 }
 
                 // The Error of a rollback action propagates once the connection has been released, with any cleanup failure attached.
-                complete(markFailure != null ? markFailure : actionError);
+                complete(primary);
             }
 
             if (actionError != null) {
                 throw actionError;
+            }
+
+            if (logFailure != null) {
+                throw JdbcFailures.rethrow(logFailure);
             }
 
             return;
@@ -1020,6 +1137,7 @@ final class TransactionContext {
         _status = Status.FAILED_ROLLBACK;
         Throwable rollbackFailure = null;
         Error actionError = null;
+        Throwable logFailure = null;
 
         try {
             _conn.rollback();
@@ -1028,34 +1146,57 @@ final class TransactionContext {
         } catch (final SQLException e) {
             final UncheckedSQLException sqlFailure = new UncheckedSQLException("Failed to roll back transaction(id=" + _timedId + ")", e);
             rollbackFailure = sqlFailure;
-            warn(e, "Failed to roll back transaction(id={})");
+            warnWithPrimaryFailure(e, "Failed to roll back transaction(id={})", sqlFailure);
             throw sqlFailure;
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             rollbackFailure = e;
-            warn(e, "Failed to roll back transaction(id={})");
+            warnWithPrimaryFailure(e, "Failed to roll back transaction(id={})", e);
             throw e;
         } finally {
-            if (_status == Status.ROLLED_BACK) {
-                logSafely(() -> logger.info("Transaction(id={}) has been rolled back successfully", _timedId));
-            }
+            final Throwable localLogFailure = _status == Status.ROLLED_BACK
+                    ? logCapturingError(() -> logger.info("Transaction(id={}) has been rolled back successfully", _timedId))
+                    : null;
+            logFailure = localLogFailure;
 
             // Also after a failed ROLLBACK: the work was never committed, so in-memory changes tied to it are undone either way.
-            actionError = runRollbackActions(rollbackFailure);
+            final Error localActionError = runRollbackActions(rollbackFailure);
+            actionError = localActionError;
+            final Throwable primary;
+            if (rollbackFailure != null) {
+                primary = rollbackFailure;
+            } else if (localActionError != null) {
+                if (localLogFailure != null) {
+                    addSuppressed(localActionError, localLogFailure);
+                }
+                primary = localActionError;
+            } else {
+                primary = localLogFailure;
+            }
             // The Error of a rollback action propagates once the connection has been released, with any cleanup failure attached.
-            complete(rollbackFailure != null ? rollbackFailure : actionError);
+            complete(primary);
         }
 
         if (actionError != null) {
             throw actionError;
         }
+
+        if (logFailure != null) {
+            throw JdbcFailures.rethrow(logFailure);
+        }
     }
 
-    // No local log means no earlier actions to protect. A suspended participant can sit
-    // below a different transaction on the same data source, so match the owner by identity.
-    void forEachParticipantLog(final SpringTransactionOwners.Owner owner, final Consumer<RollbackActionLog> action) {
+    // A suspended participant can sit below a different transaction on the same data source, so match the owner
+    // by identity. When createIfAbsent is true (placing a PROPAGATION_NESTED savepoint mark), eagerly create the
+    // log even if no outer writes have occurred yet so the first insert inside the nested scope sits after the mark.
+    void forEachParticipantLog(final SpringTransactionOwners.Owner owner, final boolean createIfAbsent, final Consumer<RollbackActionLog> action) {
         for (TransactionContext current = this; current != null; current = current._shadowed) {
-            if (current._springOwner == owner && current._rollbackActions != null) {
-                action.accept(current._rollbackActions);
+            if (current._springOwner == owner) {
+                if (current._rollbackActions == null && createIfAbsent) {
+                    current._rollbackActions = new RollbackActionLog();
+                }
+                if (current._rollbackActions != null) {
+                    action.accept(current._rollbackActions);
+                }
             }
         }
     }
@@ -1065,8 +1206,10 @@ final class TransactionContext {
      * rollback-only (a nested scope rolls back, or is exited by its enclosing scope because it was never completed: the
      * transaction can then only end rolled back), or when the outermost scope rolls back. Each action runs at most once,
      * newest first. In a participating transaction, the action is registered with Spring's transaction synchronization when
-     * it is active; otherwise it runs only once the outermost scope has marked the Spring-managed transaction rollback-only,
-     * and is discarded if that mark fails or the outermost scope commits (Spring may then commit the work).
+     * it is active; otherwise it is stored locally on this context and runs when the outermost scope successfully marks
+     * the Spring-managed transaction rollback-only, or when a tracked {@code PROPAGATION_NESTED} savepoint rolls back
+     * cleanly while this participating context remains open. Local actions are discarded if marking rollback-only fails or
+     * when the outermost scope commits (after which Spring alone decides the outer outcome).
      *
      * @param action the action to run; ignored if {@code null}
      * @throws IllegalStateException if called from a thread other than the transaction's owner thread
@@ -1141,7 +1284,10 @@ final class TransactionContext {
             } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception, which skipped the remaining actions
                 // A commit action may wrap the interrupt before this best-effort callback logs it.
                 JdbcFailures.restoreInterruptIfInterrupted(e);
-                warn(e, "Failed to run an action after the commit of transaction(id={})");
+                final Throwable logError = logCapturingError(() -> logger.warn(e, "Failed to run an action after the commit of transaction(id={})", _timedId));
+                if (logError instanceof final Error error) {
+                    firstError = withSuppressed(firstError, error);
+                }
             }
         }
 
@@ -1184,7 +1330,14 @@ final class TransactionContext {
                 }
             }
 
-            warn(e, "Failed to run a rollback action of transaction(id={})");
+            final Throwable logError = logCapturingError(() -> logger.warn(e, "Failed to run a rollback action of transaction(id={})", _timedId));
+            if (logError != null) {
+                if (primaryFailure != null) {
+                    addSuppressed(primaryFailure, logError);
+                } else if (logError instanceof final Error error) {
+                    firstError[0] = withSuppressed(firstError[0], error);
+                }
+            }
         };
 
         if (_springParticipating && actions.markCount() != 0) {
@@ -1233,13 +1386,19 @@ final class TransactionContext {
      * Discards the rollback actions this transaction recorded itself, logging that they won't run, and why.
      *
      * @param reason why they can't run, to follow "Discarded n rollback action(s) of transaction(id=...): "
+     * @param primaryFailure the failure already propagating, or {@code null}
+     * @return {@code primaryFailure} (with any appender error suppressed), or the appender error if {@code primaryFailure} was {@code null}
      */
-    private void discardLocalRollbackActions(final String reason) {
-        if (_rollbackActions != null && _rollbackActions.size() > 0) {
-            logSafely(() -> logger.warn("Discarded {} rollback action(s) of transaction(id={}): {}", _rollbackActions.size(), _timedId, reason));
+    private Throwable discardLocalRollbackActions(final String reason, final Throwable primaryFailure) {
+        final RollbackActionLog actions = _rollbackActions;
+        _rollbackActions = null;
+
+        if (actions != null && actions.size() > 0) {
+            return logCapturingError(() -> logger.warn("Discarded {} rollback action(s) of transaction(id={}): {}", actions.size(), _timedId, reason),
+                    primaryFailure);
         }
 
-        _rollbackActions = null;
+        return primaryFailure;
     }
 
     /**
@@ -1309,6 +1468,7 @@ final class TransactionContext {
         }
 
         Throwable cleanupFailure = null;
+        Throwable logFailure = null;
 
         // Restore both original settings even if the constructor left them unchanged: callers can modify the exposed connection.
         // Throwable: a driver or wrapper can throw a checked exception it does not declare (Kotlin, a sneaky throw); escaping at
@@ -1316,7 +1476,8 @@ final class TransactionContext {
         try {
             _conn.setAutoCommit(_originalAutoCommit);
         } catch (final SQLException e) {
-            logSafely(() -> logger.warn(e, "Failed to reset autoCommit for transaction(id={}) to {}", _timedId, _originalAutoCommit));
+            logFailure = logCapturingError(() -> logger.warn(e, "Failed to reset autoCommit for transaction(id={}) to {}", _timedId, _originalAutoCommit),
+                    logFailure);
         } catch (final Throwable e) { //NOSONAR - see above
             cleanupFailure = e;
         }
@@ -1324,7 +1485,8 @@ final class TransactionContext {
         try {
             _conn.setTransactionIsolation(_originalIsolationLevel);
         } catch (final SQLException e) {
-            logSafely(() -> logger.warn(e, "Failed to reset transaction isolation for transaction(id={}) to {}", _timedId, _originalIsolationLevel));
+            logFailure = logCapturingError(
+                    () -> logger.warn(e, "Failed to reset transaction isolation for transaction(id={}) to {}", _timedId, _originalIsolationLevel), logFailure);
         } catch (final Throwable e) { //NOSONAR - see above
             cleanupFailure = withSuppressed(cleanupFailure, e);
         }
@@ -1336,6 +1498,8 @@ final class TransactionContext {
                 cleanupFailure = withSuppressed(cleanupFailure, e);
             }
         }
+
+        cleanupFailure = withSuppressed(cleanupFailure, logFailure);
 
         if (cleanupFailure != null) {
             throw JdbcFailures.rethrow(cleanupFailure);
@@ -1535,49 +1699,67 @@ final class TransactionContext {
         // Suspend any transaction chain currently bound under the key (not only when this == head) so cmd always runs outside
         // any transaction on ds even when invoked on a shadowed or already-completed handle, and always enforce the leak check
         // in finally (including when no transaction was active on entry).
-        final TransactionContext suspended = creator.replace(ds, null);
-
+        TransactionContext suspended = null;
+        boolean suspendedReplaced = false;
         Throwable throwable = null;
 
         try {
+            suspended = creator.replace(ds, null);
+            suspendedReplaced = true;
             return cmd.call();
         } catch (final Throwable e) { //NOSONAR
             throwable = e;
             throw e;
         } finally {
+            Throwable cleanupFailure = null;
+
             if (suspensionKey != null) {
-                JdbcUtil.resumeSpringTransactional(suspensionKey);
+                try {
+                    JdbcUtil.resumeSpringTransactional(suspensionKey);
+                } catch (final Throwable e) { //NOSONAR - must still clean up leaks and restore suspended outer chain
+                    cleanupFailure = e;
+                }
             }
 
             IllegalStateException leakFailure = null;
 
-            if (creator.current(ds) != null) {
-                final List<Throwable> rollbackFailures = new ArrayList<>(1);
-                final String outcome = rollBackLeftOpen(ds, creator, rollbackFailures);
+            try {
+                if (suspendedReplaced && creator.current(ds) != null) {
+                    final List<Throwable> rollbackFailures = new ArrayList<>(1);
+                    final String outcome = rollBackLeftOpen(ds, creator, rollbackFailures);
 
-                // WHY created after the rollback, worded after its outcome: it said "it has been rolled back" also when that
-                // rollback (or the Spring mark) had failed, as the failure of a commit that exits a leaked scope used to.
-                leakFailure = new IllegalStateException("Another transaction is opened but not closed in '" + methodName + "'; it " + outcome); //NOSONAR
+                    // WHY created after the rollback, worded after its outcome: it said "it has been rolled back" also when that
+                    // rollback (or the Spring mark) had failed, as the failure of a commit that exits a leaked scope used to.
+                    leakFailure = new IllegalStateException("Another transaction is opened but not closed in '" + methodName + "'; it " + outcome); //NOSONAR
 
-                for (final Throwable rollbackFailure : rollbackFailures) {
-                    // The leak report itself will be suppressed on the command failure. Do not point back to it.
-                    if (rollbackFailure != throwable) {
-                        JdbcFailures.addSuppressed(leakFailure, rollbackFailure);
+                    for (final Throwable rollbackFailure : rollbackFailures) {
+                        // The leak report itself will be suppressed on the command failure. Do not point back to it.
+                        if (rollbackFailure != throwable) {
+                            JdbcFailures.addSuppressed(leakFailure, rollbackFailure);
+                        }
+                    }
+                }
+            } catch (final Throwable e) { //NOSONAR - leak cleanup Error must not prevent restoring suspended outer chain
+                cleanupFailure = withSuppressed(cleanupFailure, e);
+            } finally {
+                if (suspendedReplaced) {
+                    final TransactionContext toRegister = compactOpenChain(suspended, null);
+
+                    if (toRegister != null) {
+                        creator.replace(ds, toRegister);
                     }
                 }
             }
 
-            final TransactionContext toRegister = compactOpenChain(suspended, null);
-
-            if (toRegister != null) {
-                creator.replace(ds, toRegister);
+            if (leakFailure != null) {
+                cleanupFailure = withSuppressed(cleanupFailure, leakFailure);
             }
 
-            if (leakFailure != null) {
+            if (cleanupFailure != null) {
                 if (throwable != null) {
-                    throwable.addSuppressed(leakFailure);
+                    addSuppressed(throwable, cleanupFailure);
                 } else {
-                    throw leakFailure;
+                    throw JdbcFailures.rethrow(cleanupFailure);
                 }
             }
         }

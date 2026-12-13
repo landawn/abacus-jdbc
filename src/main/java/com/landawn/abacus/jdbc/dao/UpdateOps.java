@@ -21,7 +21,6 @@ import java.util.Map;
 
 import com.landawn.abacus.annotation.JoinedBy;
 import com.landawn.abacus.exception.UncheckedSQLException;
-import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.N;
@@ -33,7 +32,7 @@ import com.landawn.abacus.util.N;
  * @param <TD> the self-referencing DAO type
  * @see Dao
  */
-@SuppressWarnings({ "RedundantThrows", "resource" })
+@SuppressWarnings("RedundantThrows")
 sealed interface UpdateOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> permits Dao, CrudUpdateOps, UncheckedUpdateOps {
     /**
      * Updates a single property for all records matching the condition.
@@ -52,6 +51,7 @@ sealed interface UpdateOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an UPDATE statement fails
+     * @see #update(Map, Condition)
      */
     default int update(final String propName, final Object propValue, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
@@ -119,8 +119,8 @@ sealed interface UpdateOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotNull(cond, cs.cond);
 
-        @SuppressWarnings("deprecation")
-        final Collection<String> propNamesToUpdate = JdbcUtil.getUpdatePropNames(targetEntityClass());
+        // WHY: fall back to entity.getClass() when targetEntityClass() is null (e.g., hand-implemented/mock DAOs).
+        final Collection<String> propNamesToUpdate = DaoUtil.updatePropNames(this, entity);
 
         return update(entity, propNamesToUpdate, cond);
     }

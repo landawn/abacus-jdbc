@@ -28,7 +28,6 @@ import org.springframework.transaction.ConfigurableTransactionManager;
 import org.springframework.transaction.TransactionExecution;
 import org.springframework.transaction.TransactionExecutionListener;
 import org.springframework.transaction.support.DefaultTransactionStatus;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * Tells this library, from a Spring transaction manager, when each transaction it runs is committed or rolled back, so that
@@ -163,6 +162,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  */
 public final class SpringTransactionTracker implements TransactionExecutionListener {
 
+    private static final SpringTransactionTracker INSTANCE = new SpringTransactionTracker();
+
     /**
      * Creates a tracker. Every instance reports to the same records.
      */
@@ -250,7 +251,7 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
      * @return {@code true} if this call resolved the record; {@code false} if it was already resolved or is unknown
      * @throws IllegalStateException if the ID belongs to a transaction still active with no failure report
      */
-    public static boolean confirmSettled(final long transactionId) {
+    public static boolean confirmSettled(final long transactionId) throws IllegalStateException {
         return SpringTransactionOwners.confirmSettled(transactionId);
     }
 
@@ -295,7 +296,7 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
 
         for (final ConfigurableTransactionManager transactionManager : transactionManagers) {
             final List<TransactionExecutionListener> listeners = new ArrayList<>();
-            listeners.add(new SpringTransactionTracker());
+            listeners.add(INSTANCE);
 
             for (final TransactionExecutionListener listener : transactionManager.getTransactionExecutionListeners()) {
                 if (!(listener instanceof SpringTransactionTracker)) {
@@ -398,10 +399,10 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
 
     @Override
     public void beforeRollback(final TransactionExecution transaction) {
-        final SpringTransactionOwners.Owner nestedOwner = ownerOfNestedScope(transaction);
-        if (nestedOwner != null) {
-            // A scope begun without synchronization has a status-keyed mark even if synchronization has resumed.
-            JdbcUtil.SpringRollbackActions.rollbackNestedScope(nestedOwner, transaction, !TransactionSynchronizationManager.isSynchronizationActive());
+        if (ownerOfNestedScope(transaction) != null) {
+            // WHY: do not run rollback actions before the DB savepoint rollback succeeds;
+            // afterRollback completes nested rollback cleanup once rollbackFailure == null.
+            return;
         }
 
         deciding(transaction);
@@ -409,10 +410,31 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
 
     @Override
     public void afterRollback(final TransactionExecution transaction, final Throwable rollbackFailure) {
+        final SpringTransactionOwners.Owner nestedOwner = ownerOfNestedScope(transaction);
+        if (nestedOwner != null) {
+            if (rollbackFailure == null) {
+                if (nestedOwner.synchronization() instanceof final JdbcUtil.SpringRollbackActions actions) {
+                    actions.nestedScopeRolledBack(transaction);
+                } else {
+                    // Under SYNCHRONIZATION_NEVER, participant logs hold the nested scope's status-keyed mark:
+                    // drop the ended nested scope from the owner first so no late participant inherits it,
+                    // then run nested rollback actions now that the DB savepoint rollback succeeded.
+                    nestedOwner.removeUnsynchronizedNestedScope(transaction);
+                    nestedOwner.forEachParticipantLog(false,
+                            log -> log.completeNestedRollback(transaction, JdbcUtil.SpringRollbackActions::logSavepointFailure));
+                }
+            }
+            return;
+        }
+
         completed(transaction, rollbackFailure);
     }
 
     private static void deciding(final TransactionExecution transaction) {
+        if (transaction == null || !transaction.isNewTransaction()) {
+            return;
+        }
+
         final SpringTransactionOwners.Owner owner = SpringTransactionOwners.ofTransaction(transaction);
 
         if (owner != null) {
@@ -435,8 +457,13 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
                     actions.nestedScopeCompleted(transaction);
                 }
             } else if (failure == null) {
-                nestedOwner.forEachParticipantLog(log -> log.releaseMark(transaction));
+                nestedOwner.removeUnsynchronizedNestedScope(transaction);
+                nestedOwner.forEachParticipantLog(false, log -> log.releaseMark(transaction));
             }
+            return;
+        }
+
+        if (transaction == null || !transaction.isNewTransaction()) {
             return;
         }
 
@@ -460,11 +487,11 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
      *         exposes no JDBC connection holder
      */
     private static Object connectionHolderOf(final TransactionExecution transaction) {
-        if (!transaction.isNewTransaction()) {
+        if (transaction == null || !transaction.isNewTransaction()) {
             return null;
         }
 
-        return transaction instanceof final DefaultTransactionStatus status && status.getTransaction() instanceof final JdbcTransactionObjectSupport tx
-                && tx.hasConnectionHolder() ? tx.getConnectionHolder() : null;
+        return transaction instanceof final DefaultTransactionStatus status && status.hasTransaction()
+                && status.getTransaction() instanceof final JdbcTransactionObjectSupport tx && tx.hasConnectionHolder() ? tx.getConnectionHolder() : null;
     }
 }

@@ -16,6 +16,7 @@ import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.jdbc.JdbcUtil;
 
 public class CacheResultTest extends TestBase {
@@ -70,9 +71,23 @@ public class CacheResultTest extends TestBase {
     }
 
     @Test
+    public void testDefaultCacheNestedResults() throws Exception {
+        assertEquals(true, CacheResult.class.getMethod("cacheNestedResults").getDefaultValue());
+    }
+
+    @Test
     public void testDefaultFilter() throws Exception {
-        String[] expected = { "query", "queryFor", "list", "get", "batchGet", "find", "findFirst", "findOnlyOne", "exists", "notExists", "count" };
+        String[] expected = { "query", "list", "get", "batchGet", "find", "exists", "notExists", "count" };
         assertArrayEquals(expected, (String[]) CacheResult.class.getMethod("filter").getDefaultValue());
+    }
+
+    @Test
+    public void testBetaAnnotation() throws Exception {
+        // @Beta has CLASS retention, so verify its RuntimeInvisibleAnnotations entry in bytecode.
+        try (var in = CacheResult.class.getResourceAsStream(CacheResult.class.getSimpleName() + ".class")) {
+            assertNotNull(in);
+            assertTrue(new String(in.readAllBytes(), java.nio.charset.StandardCharsets.ISO_8859_1).contains("Lcom/landawn/abacus/annotation/Beta;"));
+        }
     }
 
     @Test

@@ -62,7 +62,6 @@ import com.landawn.abacus.query.condition.Condition;
  * @see CrudDao
  * @see com.landawn.abacus.query.Filters
  */
-@SuppressWarnings("resource")
 @Beta
 public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<T, ID, TD>> extends UncheckedCrudReadOps<T, ID, TD>,
         UncheckedCrudInsertOps<T, ID, TD>, UncheckedCrudUpdateOps<T, ID, TD>, UncheckedCrudDeleteOps<T, ID, TD>, UncheckedDao<T, TD>, CrudDao<T, ID, TD> {
@@ -158,7 +157,7 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
      */
     @Override
     default List<T> batchUpsert(final Collection<? extends T> entities)
-            throws IllegalArgumentException, UncheckedSQLException, IllegalStateException, UnsupportedOperationException {
+            throws IllegalArgumentException, UncheckedSQLException, IllegalStateException, DuplicateResultException, UnsupportedOperationException {
         return batchUpsert(entities, JdbcUtil.DEFAULT_BATCH_SIZE);
     }
 
@@ -178,7 +177,7 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
      */
     @Override
     default List<T> batchUpsert(final Collection<? extends T> entities, final int batchSize)
-            throws IllegalArgumentException, UncheckedSQLException, IllegalStateException, UnsupportedOperationException {
+            throws IllegalArgumentException, UncheckedSQLException, IllegalStateException, DuplicateResultException, UnsupportedOperationException {
         try {
             return CrudDao.super.batchUpsert(entities, batchSize);
         } catch (final SQLException e) {
@@ -202,7 +201,7 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
      */
     @Override
     default List<T> batchUpsert(final Collection<? extends T> entities, final Collection<String> matchPropNames)
-            throws IllegalArgumentException, UncheckedSQLException, IllegalStateException, UnsupportedOperationException {
+            throws IllegalArgumentException, UncheckedSQLException, IllegalStateException, DuplicateResultException, UnsupportedOperationException {
         return batchUpsert(entities, matchPropNames, JdbcUtil.DEFAULT_BATCH_SIZE);
     }
 
@@ -223,7 +222,7 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
      */
     @Override
     default List<T> batchUpsert(final Collection<? extends T> entities, final Collection<String> matchPropNames, final int batchSize)
-            throws IllegalArgumentException, UncheckedSQLException, IllegalStateException, UnsupportedOperationException {
+            throws IllegalArgumentException, UncheckedSQLException, IllegalStateException, DuplicateResultException, UnsupportedOperationException {
         try {
             return CrudDao.super.batchUpsert(entities, matchPropNames, batchSize);
         } catch (final SQLException e) {

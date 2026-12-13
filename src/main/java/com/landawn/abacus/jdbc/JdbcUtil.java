@@ -355,8 +355,11 @@ public final class JdbcUtil {
         String clsName = stmtToUse.getClass().getName();
 
         if ((clsName.startsWith("com.zaxxer.hikari") || clsName.startsWith("com.mchange.v2.c3p0")) && stmt.isWrapperFor(Statement.class)) {
-            stmtToUse = stmt.unwrap(Statement.class);
-            clsName = stmtToUse.getClass().getName();
+            final Statement unwrapped = stmt.unwrap(Statement.class);
+            if (unwrapped != null) {
+                stmtToUse = unwrapped;
+                clsName = stmtToUse.getClass().getName();
+            }
         }
 
         if (clsName.startsWith("oracle.jdbc") && (stmtToUse instanceof oracle.jdbc.internal.OraclePreparedStatement)) { //NOSONAR
@@ -425,21 +428,19 @@ public final class JdbcUtil {
     /**
      * Method-name prefixes identifying DAO methods as (read-only) query operations.
      */
-    static final Set<String> QUERY_METHOD_NAME_SET = N.toSet("query", "queryFor", "list", "get", "batchGet", "find", "findFirst", "findOnlyOne", "load",
-            "exist", "notExist", "count");
+    static final Set<String> QUERY_METHOD_NAME_SET = Set.of("query", "list", "get", "batchGet", "find", "load", "exist", "notExist", "count");
 
     /**
      * Method-name prefixes identifying DAO methods as update (write) operations.
      */
-    static final Set<String> UPDATE_METHOD_NAME_SET = N.toSet("update", "delete", "deleteById", "insert", "save", "batchUpdate", "batchDelete",
-            "batchDeleteByIds", "batchInsert", "batchSave", "batchUpsert", "upsert", "execute");
+    static final Set<String> UPDATE_METHOD_NAME_SET = Set.of("update", "delete", "insert", "save", "batchUpdate", "batchDelete", "batchInsert", "batchSave",
+            "batchUpsert", "upsert", "execute");
 
     /**
      * The public, non-static update methods declared by the built-in DAO interfaces in the DAO package,
      * excluding methods annotated with {@link NonDBOperation}; used to recognize update operations on DAO proxies.
      */
     static final Set<Method> BUILT_IN_DAO_UPDATE_METHODS = StreamEx.of(builtInDaoInterfaces()) //
-            .filter(DaoBase.class::isAssignableFrom)
             .flatMapArray(Class::getDeclaredMethods)
             .filter(it -> Modifier.isPublic(it.getModifiers()) && !Modifier.isStatic(it.getModifiers()))
             .filter(it -> it.getAnnotation(NonDBOperation.class) == null)
@@ -449,14 +450,12 @@ public final class JdbcUtil {
     /**
      * Returns {@code true} if the given method's name starts with one of the {@link #QUERY_METHOD_NAME_SET} prefixes.
      */
-    static final Predicate<Method> IS_QUERY_METHOD = method -> N.anyMatch(QUERY_METHOD_NAME_SET,
-            it -> Strings.isNotEmpty(it) && Strings.startsWith(method.getName(), it));
+    static final Predicate<Method> IS_QUERY_METHOD = method -> N.anyMatch(QUERY_METHOD_NAME_SET, it -> Strings.startsWith(method.getName(), it));
 
     /**
      * Returns {@code true} if the given method's name starts with one of the {@link #UPDATE_METHOD_NAME_SET} prefixes.
      */
-    static final Predicate<Method> IS_UPDATE_METHOD = method -> N.anyMatch(UPDATE_METHOD_NAME_SET,
-            it -> Strings.isNotEmpty(it) && Strings.startsWith(method.getName(), it));
+    static final Predicate<Method> IS_UPDATE_METHOD = method -> N.anyMatch(UPDATE_METHOD_NAME_SET, it -> Strings.startsWith(method.getName(), it));
 
     /**
      * The currently active SQL extractor used for SQL logging; initially {@link #DEFAULT_SQL_EXTRACTOR}
@@ -636,20 +635,20 @@ public final class JdbcUtil {
     private static final ThreadLocal<DaoCacheScope> daoCacheScope_TL = new ThreadLocal<>();
 
     /**
-     * Returns the built-in DAO interfaces: those reachable from the sealed roots {@link DaoBase} and
-     * {@link com.landawn.abacus.jdbc.dao.JoinEntityBase} through their permitted subtypes. Every built-in DAO interface is
-     * {@code sealed} or {@code non-sealed}, so it has a sealed direct supertype that permits it.
+     * Returns the built-in DAO interfaces: those reachable from the sealed root {@link DaoBase} through its
+     * permitted subtypes. Every built-in DAO interface is {@code sealed} or {@code non-sealed}, so it has a sealed
+     * direct supertype that permits it.
      *
      * <p>WHY not a class-path scan of the DAO package: {@code ClassUtil.findClassesInPackage} resolves through abacus-common's
      * class loader. With abacus-jdbc in a child loader (e.g. a web application's) and abacus-common in a parent, it found no
      * DAO package (failing this class's initialization) or the parent's copies of the interfaces, none assignable to this
      * {@code DaoBase}, and an empty set.</p>
      *
-     * @return the built-in DAO interfaces, roots included
+     * @return the built-in DAO interfaces, root included
      */
     private static Set<Class<?>> builtInDaoInterfaces() {
         final Set<Class<?>> result = new java.util.LinkedHashSet<>();
-        final java.util.Deque<Class<?>> pending = new java.util.ArrayDeque<>(List.of(DaoBase.class, com.landawn.abacus.jdbc.dao.JoinEntityBase.class));
+        final java.util.Deque<Class<?>> pending = new java.util.ArrayDeque<>(List.of(DaoBase.class));
 
         while (!pending.isEmpty()) {
             final Class<?> cls = pending.poll();
@@ -835,12 +834,11 @@ public final class JdbcUtil {
             config.setPassword(password);
 
             final com.zaxxer.hikari.HikariDataSource dataSource = new com.zaxxer.hikari.HikariDataSource(config);
-            logSafely(() -> logger.info("Created HikariDataSource(urlConfigured={}, userConfigured={})", Strings.isNotEmpty(url), Strings.isNotEmpty(user)));
+            logSafely(() -> logger.info("Created HikariDataSource(urlConfigured=true, userConfigured={})", Strings.isNotEmpty(user)));
 
             return dataSource;
         } catch (final Exception e) {
-            logSafely(() -> logger.warn(e, "Failed to create HikariDataSource(urlConfigured={}, userConfigured={})", Strings.isNotEmpty(url),
-                    Strings.isNotEmpty(user)));
+            logSafely(() -> logger.warn(e, "Failed to create HikariDataSource(urlConfigured=true, userConfigured={})", Strings.isNotEmpty(user)));
             throw ExceptionUtil.toRuntimeException(e, true);
         }
     }
@@ -897,13 +895,13 @@ public final class JdbcUtil {
             config.setMaximumPoolSize(maxPoolSize);
 
             final com.zaxxer.hikari.HikariDataSource dataSource = new com.zaxxer.hikari.HikariDataSource(config);
-            logSafely(() -> logger.info("Created HikariDataSource(urlConfigured={}, userConfigured={}, minIdle={}, maxPoolSize={})", Strings.isNotEmpty(url),
-                    Strings.isNotEmpty(user), minIdle, maxPoolSize));
+            logSafely(() -> logger.info("Created HikariDataSource(urlConfigured=true, userConfigured={}, minIdle={}, maxPoolSize={})", Strings.isNotEmpty(user),
+                    minIdle, maxPoolSize));
 
             return dataSource;
         } catch (final Exception e) {
-            logSafely(() -> logger.warn(e, "Failed to create HikariDataSource(urlConfigured={}, userConfigured={}, poolSize={})", Strings.isNotEmpty(url),
-                    Strings.isNotEmpty(user), minIdle + ".." + maxPoolSize));
+            logSafely(() -> logger.warn(e, "Failed to create HikariDataSource(urlConfigured=true, userConfigured={}, poolSize={})", Strings.isNotEmpty(user),
+                    minIdle + ".." + maxPoolSize));
             throw ExceptionUtil.toRuntimeException(e, true);
         }
     }
@@ -946,12 +944,11 @@ public final class JdbcUtil {
             cpds.setUser(user);
             cpds.setPassword(password);
 
-            logSafely(() -> logger.info("Created C3P0 DataSource(urlConfigured={}, userConfigured={})", Strings.isNotEmpty(url), Strings.isNotEmpty(user)));
+            logSafely(() -> logger.info("Created C3P0 DataSource(urlConfigured=true, userConfigured={})", Strings.isNotEmpty(user)));
 
             return cpds;
         } catch (final Exception e) {
-            logSafely(() -> logger.warn(e, "Failed to create C3P0 DataSource(urlConfigured={}, userConfigured={})", Strings.isNotEmpty(url),
-                    Strings.isNotEmpty(user)));
+            logSafely(() -> logger.warn(e, "Failed to create C3P0 DataSource(urlConfigured=true, userConfigured={})", Strings.isNotEmpty(user)));
             throw ExceptionUtil.toRuntimeException(e, true);
         }
     }
@@ -983,8 +980,8 @@ public final class JdbcUtil {
      * @param minPoolSize The minimum number of connections the pool will maintain; must not be negative or greater than {@code maxPoolSize}.
      * @param maxPoolSize The maximum number of connections the pool will allow; must be positive.
      * @return A {@code javax.sql.DataSource} instance configured with C3P0 and custom pool settings.
-     * @throws IllegalArgumentException if {@code url} is {@code null} or empty, {@code maxPoolSize} is not positive,
-     *         {@code minPoolSize} is negative, or {@code minPoolSize} exceeds {@code maxPoolSize}.
+     * @throws IllegalArgumentException if {@code url} is {@code null} or empty, {@code minPoolSize} is negative,
+     *         {@code maxPoolSize} is not positive, or {@code minPoolSize} exceeds {@code maxPoolSize}.
      * @throws RuntimeException if constructing or configuring the C3P0 connection pool fails.
      * @see #createC3p0DataSource(String, String, String)
      * @see com.mchange.v2.c3p0.ComboPooledDataSource
@@ -993,10 +990,10 @@ public final class JdbcUtil {
     public static javax.sql.DataSource createC3p0DataSource(final String url, final String user, final String password, final int minPoolSize,
             final int maxPoolSize) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotEmpty(url, cs.url);
+        N.checkArgNotNegative(minPoolSize, cs.minPoolSize);
         // C3P0 accepts a non-positive max pool size without complaint, and getConnection() then waits forever
         // (default checkoutTimeout 0) for a connection the pool may never create. HikariCP rejects it eagerly.
         N.checkArgPositive(maxPoolSize, cs.maxPoolSize);
-        N.checkArgNotNegative(minPoolSize, cs.minPoolSize);
         N.checkArgument(minPoolSize <= maxPoolSize, "'minPoolSize' ({}) cannot be greater than 'maxPoolSize' ({})", minPoolSize, maxPoolSize);
 
         try {
@@ -1006,13 +1003,13 @@ public final class JdbcUtil {
             cpds.setPassword(password);
             cpds.setMinPoolSize(minPoolSize);
             cpds.setMaxPoolSize(maxPoolSize);
-            logSafely(() -> logger.info("Created C3P0 DataSource(urlConfigured={}, userConfigured={}, minPoolSize={}, maxPoolSize={})", Strings.isNotEmpty(url),
+            logSafely(() -> logger.info("Created C3P0 DataSource(urlConfigured=true, userConfigured={}, minPoolSize={}, maxPoolSize={})",
                     Strings.isNotEmpty(user), minPoolSize, maxPoolSize));
 
             return cpds;
         } catch (final Exception e) {
-            logSafely(() -> logger.warn(e, "Failed to create C3P0 DataSource(urlConfigured={}, userConfigured={}, poolSize={})", Strings.isNotEmpty(url),
-                    Strings.isNotEmpty(user), minPoolSize + ".." + maxPoolSize));
+            logSafely(() -> logger.warn(e, "Failed to create C3P0 DataSource(urlConfigured=true, userConfigured={}, poolSize={})", Strings.isNotEmpty(user),
+                    minPoolSize + ".." + maxPoolSize));
             throw ExceptionUtil.toRuntimeException(e, true);
         }
     }
@@ -1085,14 +1082,42 @@ public final class JdbcUtil {
      * @throws UncheckedSQLException if registering the JDBC driver or opening the connection fails.
      * @see #createConnection(Class, String, String, String)
      */
+    @SuppressWarnings("unchecked")
     public static Connection createConnection(final String driverClass, final String url, final String user, final String password)
             throws IllegalArgumentException, RuntimeException, ClassCastException, UncheckedSQLException {
         N.checkArgNotEmpty(driverClass, cs.driverClass);
         N.checkArgNotEmpty(url, cs.url);
 
-        final Class<? extends Driver> cls = ClassUtil.forName(driverClass);
+        // WHY load without initializing: ClassUtil.forName runs <clinit> immediately, so an arbitrary non-Driver
+        // class name would execute its static initializer before Driver.class.isAssignableFrom rejects it.
+        final Class<? extends Driver> cls = (Class<? extends Driver>) loadDriverClassWithoutInit(driverClass);
 
         return createConnection(cls, url, user, password);
+    }
+
+    private static Class<?> loadDriverClassWithoutInit(final String driverClass) throws IllegalArgumentException {
+        final ClassLoader contextLoader = Thread.currentThread().getContextClassLoader();
+        ClassNotFoundException firstFailure = null;
+
+        if (contextLoader != null) {
+            try {
+                return Class.forName(driverClass, false, contextLoader);
+            } catch (final ClassNotFoundException e) {
+                firstFailure = e;
+            }
+        }
+
+        if (jdbcUtilClassLoader != contextLoader) {
+            try {
+                return Class.forName(driverClass, false, jdbcUtilClassLoader);
+            } catch (final ClassNotFoundException e) {
+                if (firstFailure == null) {
+                    firstFailure = e;
+                }
+            }
+        }
+
+        throw new IllegalArgumentException("Failed to load driver class: " + driverClass, firstFailure);
     }
 
     /**
@@ -1135,13 +1160,19 @@ public final class JdbcUtil {
      * @throws IllegalArgumentException if {@code driverClass} is {@code null}, {@code url} is {@code null} or empty, or the driver class is abstract
      *         or has no supported constructor.
      * @throws RuntimeException if reflective construction of the JDBC driver fails.
+     * @throws ClassCastException if {@code driverClass} does not implement {@link Driver}.
      * @throws UncheckedSQLException if registering the JDBC driver or opening the connection fails.
      * @see #createConnection(String, String, String, String)
      * @see DriverManager#registerDriver(Driver)
      */
     public static Connection createConnection(final Class<? extends Driver> driverClass, final String url, final String user, final String password)
-            throws IllegalArgumentException, RuntimeException, UncheckedSQLException {
+            throws IllegalArgumentException, RuntimeException, ClassCastException, UncheckedSQLException {
         N.checkArgNotNull(driverClass, cs.driverClass);
+        // WHY check assignable before isDriverVisible/N.newInstance: callers passing a class name or raw Class
+        // must fail with ClassCastException before <clinit> or reflective instantiation runs on an arbitrary class.
+        if (!Driver.class.isAssignableFrom(driverClass)) {
+            throw new ClassCastException("Class '" + driverClass.getName() + "' does not implement " + Driver.class.getName());
+        }
         N.checkArgNotEmpty(url, cs.url);
 
         try {
@@ -1160,8 +1191,8 @@ public final class JdbcUtil {
 
             return DriverManager.getConnection(url, user, password);
         } catch (final SQLException e) {
-            logSafely(() -> logger.warn(e, "Failed to create JDBC connection(urlConfigured={}, userConfigured={}, driver={})", Strings.isNotEmpty(url),
-                    Strings.isNotEmpty(user), ClassUtil.getCanonicalClassName(driverClass)));
+            logSafely(() -> logger.warn(e, "Failed to create JDBC connection(urlConfigured=true, userConfigured={}, driver={})", Strings.isNotEmpty(user),
+                    ClassUtil.getCanonicalClassName(driverClass)));
             throw new UncheckedSQLException("Failed to create connection", e);
         }
     }
@@ -1399,9 +1430,7 @@ public final class JdbcUtil {
                 throw e;
             }
 
-            // Suppressed (not propagated): an undeclared InterruptedException must not take the interrupt request with it.
-            restoreInterruptIfInterrupted(e);
-            addSuppressedIfDistinct(primaryFailure, e);
+            JdbcFailures.addSuppressed(primaryFailure, e);
         }
     }
 
@@ -1443,11 +1472,33 @@ public final class JdbcUtil {
         try {
             // Through a TransactionAwareDataSourceProxy, DataSourceUtils requested the connection of a holder bound for the proxy,
             // which Spring's completion releases.
-            if (unwrapSpringDataSource(ds) == ds && participatedResource instanceof final org.springframework.jdbc.datasource.ConnectionHolder holder) {
+            if (unwrapSpringDataSource(ds) == ds) {
+                releaseUnboundSpringHolder(participatedResource);
+            }
+        } catch (final LinkageError e) {
+            // A Spring class that fails to link: nothing to release then, the transaction's completion releases the connection.
+        }
+    }
+
+    private static void releaseUnboundSpringHolder(final Object resource) {
+        try {
+            if (resource instanceof final org.springframework.jdbc.datasource.ConnectionHolder holder) {
                 holder.released();
             }
         } catch (final LinkageError e) {
             // A Spring class that fails to link: nothing to release then, the transaction's completion releases the connection.
+        }
+    }
+
+    private static Object getDirectSpringResource(final javax.sql.DataSource ds) {
+        if (!isInSpring) {
+            return null;
+        }
+
+        try {
+            return org.springframework.transaction.support.TransactionSynchronizationManager.getResource(ds);
+        } catch (final LinkageError e) {
+            return null;
         }
     }
 
@@ -1516,17 +1567,24 @@ public final class JdbcUtil {
     static Runnable createCloseHandler(final Connection conn, final javax.sql.DataSource ds) {
         if (conn != null && ds != null && isSpringTransactionalUsed(ds) && isBoundBySpring(conn, ds)) {
             final Thread acquiringThread = Thread.currentThread();
-            final Object acquiringResource = boundSpringResource(ds);
+            // WHY capture both directResource and targetResource: a TransactionAwareDataSourceProxy can have a
+            // direct binding on ds, a target binding on its unwrapped target, or both. If either changes before close
+            // (e.g. REQUIRES_NEW or NOT_SUPPORTED), DataSourceUtils.releaseConnection(conn, ds) would close the
+            // suspended outer Spring transaction's connection prematurely.
+            final javax.sql.DataSource target = dataSourceOutsideSpringTransaction(ds);
+            final Object directResource = getDirectSpringResource(ds);
+            final Object targetResource = target == ds ? directResource : getDirectSpringResource(target);
 
             return () -> {
                 if (Thread.currentThread() == acquiringThread) {
                     // Not releaseConnection: that re-reads the thread's Spring setting at close time and, inside a
                     // runIgnoringSpringTransaction scope, closed the Spring transaction's connection mid-transaction.
-                    if (boundSpringResource(ds) == acquiringResource) {
+                    if (getDirectSpringResource(ds) == directResource && (target == ds || getDirectSpringResource(target) == targetResource)) {
                         releaseSpringManagedConnection(conn, ds);
                     } else {
-                        // DataSourceUtils would close the outer connection while REQUIRES_NEW has another holder bound.
-                        releaseUnboundParticipatingConnection(ds, acquiringResource);
+                        // DataSourceUtils would close the outer connection while REQUIRES_NEW/NOT_SUPPORTED has
+                        // another holder (or none) bound. Release only the captured direct holder's request.
+                        releaseUnboundSpringHolder(directResource);
                     }
                 } else {
                     logSafely(() -> logger.debug("Not releasing the Spring-bound connection on thread '{}': it was obtained on thread '{}',"
@@ -1786,17 +1844,6 @@ public final class JdbcUtil {
                 // An undeclared checked exception (Kotlin, sneaky throw) escaped raw, while the multi-resource overloads wrap it.
                 throwCloseFailure(e);
             }
-        }
-    }
-
-    /**
-     * Attaches a secondary failure without allowing {@link Throwable#addSuppressed(Throwable)} to
-     * replace the primary failure with an {@link IllegalArgumentException} when a driver or test
-     * double throws the same {@code Throwable} instance from more than one cleanup operation.
-     */
-    private static void addSuppressedIfDistinct(final Throwable primaryFailure, final Throwable secondaryFailure) {
-        if (primaryFailure != secondaryFailure) {
-            primaryFailure.addSuppressed(secondaryFailure);
         }
     }
 
@@ -2126,7 +2173,7 @@ public final class JdbcUtil {
                 throw closeError;
             }
 
-            addSuppressedIfDistinct(lookupError, closeError);
+            JdbcFailures.addSuppressed(lookupError, closeError);
         }
 
         if (lookupError != null) {
@@ -2344,7 +2391,7 @@ public final class JdbcUtil {
      * }
      * }</pre>
      *
-     * @param rs The {@link ResultSet} to advance; must not be {@code null}.
+     * @param rs The {@link ResultSet} to advance; must not be {@code null} when {@code rowsToSkip} is positive.
      * @param rowsToSkip The number of rows to skip; values {@code <= 0} are no-ops.
      * @return The number of rows actually skipped (may be less than {@code rowsToSkip} if the end of
      *         the {@code ResultSet} is reached).
@@ -2466,7 +2513,7 @@ public final class JdbcUtil {
      * }
      * }</pre>
      *
-     * @param rs The {@link ResultSet} to skip rows in.
+     * @param rs The {@link ResultSet} to skip rows in; must not be {@code null} when {@code rowsToSkip} is positive.
      * @param rowsToSkip The number of rows to skip. Values {@code <= 0} are no-ops and return {@code 0}.
      * @return The number of rows actually skipped, which may be less than {@code rowsToSkip} if the end of the
      *         {@code ResultSet} is reached.
@@ -2705,23 +2752,7 @@ public final class JdbcUtil {
                 // which then may have been left aborted: the same rule as tableExists and getSearchPathSchemas. A database with a
                 // null or blank product name may be PostgreSQL-compatible too, so a savepoint is tried there as well (4.10.0
                 // probed it without one).
-                final java.sql.Savepoint savepoint = probeSavepointPolicy(metadata) == PROBE_SAVEPOINT_NONE ? null : setSavepointForTableProbe(conn);
-
-                try {
-                    columnNameList = getColumnNamesBySelect(conn, safeQualifiedTableName);
-                } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-                    // Throwable: a RuntimeException, Error or undeclared checked exception of the probe skipped the rollback,
-                    // leaving the caller's PostgreSQL transaction aborted.
-                    if (savepoint != null) {
-                        rollbackToProbeSavepoint(conn, savepoint, e);
-                    }
-
-                    throw e;
-                }
-
-                if (savepoint != null) {
-                    releaseSavepointQuietly(conn, savepoint);
-                }
+                columnNameList = runWithTableProbeSavepoint(conn, probeSavepointPolicy(metadata), () -> getColumnNamesBySelect(conn, safeQualifiedTableName));
             }
         }
 
@@ -2761,13 +2792,12 @@ public final class JdbcUtil {
 
         return JdbcFailures.useAndClose(rs, rows -> {
             final List<String> columnNameList = new ArrayList<>();
-            String tableNameInMetadata = null;
             String currentTableName = null;
             String currentSchema = null;
             String currentCatalog = null;
 
             while (rows.next()) {
-                tableNameInMetadata = rows.getString("TABLE_NAME");
+                final String tableNameInMetadata = rows.getString("TABLE_NAME");
                 final String schemaInMetadata = rows.getString("TABLE_SCHEM");
                 final String catalogInMetadata = rows.getString("TABLE_CAT");
 
@@ -2912,6 +2942,9 @@ public final class JdbcUtil {
         N.checkArgNotNull(rs, cs.rs);
 
         final ResultSetMetaData metaData = rs.getMetaData();
+        if (metaData == null) {
+            return new ArrayList<>();
+        }
         final int columnCount = metaData.getColumnCount();
         final List<String> labelList = new ArrayList<>(columnCount);
 
@@ -3058,12 +3091,14 @@ public final class JdbcUtil {
     public static int getColumnIndex(final ResultSetMetaData rsmd, final String columnLabel) throws IllegalArgumentException, SQLException {
         N.checkArgNotNull(rsmd, cs.rsmd);
 
+        if (columnLabel == null) {
+            return -1;
+        }
+
         final int columnCount = rsmd.getColumnCount();
 
-        String colName = null;
-
         for (int columnIndex = 1; columnIndex <= columnCount; columnIndex++) {
-            colName = rsmd.getColumnLabel(columnIndex);
+            String colName = rsmd.getColumnLabel(columnIndex);
 
             if (colName != null && colName.equalsIgnoreCase(columnLabel)) {
                 return columnIndex;
@@ -3543,9 +3578,7 @@ public final class JdbcUtil {
                 throw e;
             }
 
-            addSuppressedIfDistinct(primaryFailure, e);
-            // WHY: a suppressed, undeclared InterruptedException from free() would otherwise take the thread's interrupt request with it.
-            restoreInterruptIfInterrupted(e);
+            JdbcFailures.addSuppressed(primaryFailure, e);
         }
     }
 
@@ -3565,9 +3598,7 @@ public final class JdbcUtil {
                 throw e;
             }
 
-            addSuppressedIfDistinct(primaryFailure, e);
-            // WHY: a suppressed, undeclared InterruptedException from free() would otherwise take the thread's interrupt request with it.
-            restoreInterruptIfInterrupted(e);
+            JdbcFailures.addSuppressed(primaryFailure, e);
         }
     }
 
@@ -3590,22 +3621,28 @@ public final class JdbcUtil {
      *
      * @param <T> The expected type of the elements in the returned list.
      * @param rs The {@link ResultSet} to retrieve values from. It will be iterated to the end.
-     * @param columnIndex The 1-based index of the column to retrieve.
+     * @param columnIndex The 1-based index of the column to retrieve; must be positive.
      * @return A {@link List} containing all values from the specified column.
-     * @throws IllegalArgumentException if {@code rs} is {@code null}.
+     * @throws IllegalArgumentException if {@code rs} is {@code null} or {@code columnIndex} is not positive.
      * @throws SQLException if advancing the result set, resolving its columns, or reading a requested value fails.
      */
     @SuppressWarnings("unchecked")
     public static <T> List<T> getAllColumnValues(final ResultSet rs, final int columnIndex) throws IllegalArgumentException, SQLException {
         N.checkArgNotNull(rs, cs.rs);
+        N.checkArgPositive(columnIndex, cs.columnIndex);
 
         final List<T> result = new ArrayList<>();
+        Boolean checkDateType = null;
 
         while (rs.next()) {
+            if (checkDateType == null) {
+                checkDateType = !(rs instanceof ResultSetProxy) && checkDateType(rs);
+            }
+
             // Convert each row independently. JDBC drivers can return different runtime representations
             // across rows (notably a scalar followed by a LOB), so the first non-null value cannot select a
             // safe fast path for the rest of the result set.
-            result.add((T) getColumnValue(rs, columnIndex));
+            result.add((T) getColumnValue(rs, columnIndex, checkDateType));
         }
 
         return result;
@@ -4365,7 +4402,6 @@ public final class JdbcUtil {
     public static NamedQuery prepareNamedQuery(final javax.sql.DataSource ds, final String namedSql)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
         N.checkArgNotNull(ds, cs.ds);
-        N.checkArgNotEmpty(namedSql, cs.namedSql);
         final ParsedSql parsedSql = parseNamedSql(namedSql);
 
         return prepareDataSourceQuery(ds, conn -> prepareNamedQuery(conn, parsedSql));
@@ -4410,7 +4446,6 @@ public final class JdbcUtil {
     public static NamedQuery prepareNamedQuery(final javax.sql.DataSource ds, final String namedSql, final boolean autoGeneratedKeys)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
         N.checkArgNotNull(ds, cs.ds);
-        N.checkArgNotEmpty(namedSql, cs.namedSql);
         final ParsedSql parsedSql = parseNamedSql(namedSql);
 
         return prepareDataSourceQuery(ds, conn -> prepareNamedQuery(conn, parsedSql, autoGeneratedKeys));
@@ -4457,7 +4492,6 @@ public final class JdbcUtil {
     public static NamedQuery prepareNamedQuery(final javax.sql.DataSource ds, final String namedSql, final int[] generatedKeyColumnIndexes)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
         N.checkArgNotNull(ds, cs.ds);
-        N.checkArgNotEmpty(namedSql, cs.namedSql);
         N.checkArgNotEmpty(generatedKeyColumnIndexes, cs.generatedKeyColumnIndexes);
         final ParsedSql parsedSql = parseNamedSql(namedSql);
 
@@ -4479,10 +4513,11 @@ public final class JdbcUtil {
      * // Assuming a table with an auto-incrementing 'id' and a 'created_at' column with a default value
      * String query = "INSERT INTO logs (message, severity) VALUES (:message, :severity)";
      *
+     * // Use insert(RowMapper) to read the requested generated column(s)
      * Optional<Long> newId = JdbcUtil.prepareNamedQuery(dataSource, query, new String[]{"id", "created_at"})
      *     .setString("message", "User logged in")
      *     .setString("severity", "INFO")
-     *     .insert();
+     *     .insert(rs -> rs.getLong("id"));
      *
      * newId.ifPresent(id ->
      *     System.out.println("New log entry created with ID: " + id));
@@ -4504,7 +4539,6 @@ public final class JdbcUtil {
     public static NamedQuery prepareNamedQuery(final javax.sql.DataSource ds, final String namedSql, final String[] generatedKeyColumnNames)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
         N.checkArgNotNull(ds, cs.ds);
-        N.checkArgNotEmpty(namedSql, cs.namedSql);
         N.checkArgNotEmpty(generatedKeyColumnNames, cs.generatedKeyColumnNames);
         final ParsedSql parsedSql = parseNamedSql(namedSql);
 
@@ -4548,7 +4582,6 @@ public final class JdbcUtil {
             final Throwables.BiFunction<Connection, String, PreparedStatement, SQLException> stmtCreator)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
         N.checkArgNotNull(ds, cs.ds);
-        N.checkArgNotEmpty(namedSql, cs.namedSql);
         N.checkArgNotNull(stmtCreator, cs.stmtCreator);
         final ParsedSql parsedSql = parseNamedSql(namedSql);
 
@@ -4584,8 +4617,6 @@ public final class JdbcUtil {
      */
     public static NamedQuery prepareNamedQuery(final Connection conn, final String namedSql) throws IllegalArgumentException, SQLException {
         N.checkArgNotNull(conn, cs.conn);
-        N.checkArgNotEmpty(namedSql, cs.namedSql);
-
         final ParsedSql parsedSql = parseNamedSql(namedSql);
 
         return new NamedQuery(prepareStatement(conn, parsedSql), parsedSql);
@@ -4623,8 +4654,6 @@ public final class JdbcUtil {
     public static NamedQuery prepareNamedQuery(final Connection conn, final String namedSql, final boolean autoGeneratedKeys)
             throws IllegalArgumentException, SQLException {
         N.checkArgNotNull(conn, cs.conn);
-        N.checkArgNotEmpty(namedSql, cs.namedSql);
-
         final ParsedSql parsedSql = parseNamedSql(namedSql);
 
         return new NamedQuery(prepareStatement(conn, parsedSql, autoGeneratedKeys), parsedSql);
@@ -5859,9 +5888,11 @@ public final class JdbcUtil {
 
         try {
             final BatchBindingState batchState = new BatchBindingState(parsedSql);
+            final Object[] singleParam = new Object[1];
 
             for (final Object parameters : parametersList) {
-                setParameters(parsedSql, stmt, N.asArray(parameters), batchState);
+                singleParam[0] = parameters;
+                setParameters(parsedSql, stmt, singleParam, batchState);
                 stmt.addBatch();
             }
         } catch (final Throwable e) { //NOSONAR - as in prepareStmt
@@ -5898,9 +5929,11 @@ public final class JdbcUtil {
 
         try {
             final BatchBindingState batchState = new BatchBindingState(parsedSql);
+            final Object[] singleParam = new Object[1];
 
             for (final Object parameters : parametersList) {
-                setParameters(parsedSql, stmt, N.asArray(parameters), batchState);
+                singleParam[0] = parameters;
+                setParameters(parsedSql, stmt, singleParam, batchState);
                 stmt.addBatch();
             }
         } catch (final Throwable e) { //NOSONAR - as in prepareStmt
@@ -5922,12 +5955,7 @@ public final class JdbcUtil {
             stmt.close();
         } catch (final Throwable closeFailure) { //NOSONAR
             // Throwable: an undeclared checked exception from a driver or wrapper replaced the binding failure.
-            addSuppressedIfDistinct(failure, closeFailure);
-
-            if (closeFailure != failure) {
-                // Kept only as suppressed: an undeclared InterruptedException must not take the interrupt request with it.
-                restoreInterruptIfInterrupted(closeFailure);
-            }
+            JdbcFailures.addSuppressed(failure, closeFailure);
         }
     }
 
@@ -7131,7 +7159,7 @@ public final class JdbcUtil {
                 throw e;
             }
 
-            addSuppressedIfDistinct(primaryFailure, e);
+            JdbcFailures.addSuppressed(primaryFailure, e);
         }
     }
 
@@ -7461,7 +7489,7 @@ public final class JdbcUtil {
                 throw e;
             }
 
-            addSuppressedIfDistinct(executionFailure, e);
+            JdbcFailures.addSuppressed(executionFailure, e);
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw), or a sneaky-thrown
             // Throwable that is neither an Exception nor an Error: either escaped and replaced the batch failure.
 
@@ -7972,6 +8000,7 @@ public final class JdbcUtil {
         }
 
         final List<String> namedParameters = parsedSql.namedParameters();
+        final int[] firstIndexes = namedParameters.isEmpty() ? null : firstIndexesOfRepeatedNames(namedParameters);
         final Object[] parameters = new Object[1];
         // The properties of a bean class are checked once: the sets of a batch are usually of one class.
         Class<?> checkedBeanClass = null;
@@ -7985,7 +8014,7 @@ public final class JdbcUtil {
 
                 // Only a bean class is ever recorded as checked, so every Map and EntityId set is checked.
                 if (cls != checkedBeanClass) {
-                    checkNamedParameterSource(namedParameters, parameter, index);
+                    checkNamedParameterSource(namedParameters, firstIndexes, parameter, index);
 
                     if (!isKeyedParameter(parameter)) {
                         checkedBeanClass = cls;
@@ -8018,19 +8047,33 @@ public final class JdbcUtil {
      */
     private static void checkNamedParameterSource(final List<String> namedParameters, final Object parameter, final int setIndex)
             throws IllegalArgumentException {
+        checkNamedParameterSource(namedParameters, firstIndexesOfRepeatedNames(namedParameters), parameter, setIndex);
+    }
+
+    private static void checkNamedParameterSource(final List<String> namedParameters, final int[] firstIndexes, final Object parameter, final int setIndex)
+            throws IllegalArgumentException {
         final Class<?> cls = parameter.getClass();
+        final int count = namedParameters.size();
 
         if (!isKeyedParameter(parameter)) {
             final BeanInfo entityInfo = ParserUtil.getBeanInfo(cls);
 
-            for (final String name : namedParameters) {
+            for (int i = 0; i < count; i++) {
+                if (firstIndexes != null && firstIndexes[i] != i) {
+                    continue;
+                }
+                final String name = namedParameters.get(i);
                 if (entityInfo.getPropInfo(name) == null && getNestedParameterPropPath(entityInfo, name) == null) {
                     throw new IllegalArgumentException(
                             "No property found with name: " + name + " in class: " + ClassUtil.getCanonicalClassName(cls) + parameterSetLocation(setIndex));
                 }
             }
         } else if (parameter instanceof final Map<?, ?> m) {
-            for (final String name : namedParameters) {
+            for (int i = 0; i < count; i++) {
+                if (firstIndexes != null && firstIndexes[i] != i) {
+                    continue;
+                }
+                final String name = namedParameters.get(i);
                 // Reading values here can open a stream or consume the first value of a non-idempotent source.
                 if (!m.containsKey(name)) {
                     throw new IllegalArgumentException("Missing parameter for property: '" + name + "'" + parameterSetLocation(setIndex));
@@ -8039,7 +8082,11 @@ public final class JdbcUtil {
         } else {
             final EntityId entityId = (EntityId) parameter;
 
-            for (final String name : namedParameters) {
+            for (int i = 0; i < count; i++) {
+                if (firstIndexes != null && firstIndexes[i] != i) {
+                    continue;
+                }
+                final String name = namedParameters.get(i);
                 if (!entityId.containsKey(name)) {
                     throw new IllegalArgumentException("Missing parameter for property: '" + name + "'" + parameterSetLocation(setIndex));
                 }
@@ -8119,7 +8166,7 @@ public final class JdbcUtil {
 
         final Class<?> cls = parameters[0].getClass();
 
-        if (Beans.isBeanClass(cls) || Beans.isRecordClass(cls)) {
+        if (Beans.isBeanClass(cls)) {
             // Some value classes pass Beans.isBeanClass only because they expose getter/setter pairs (GregorianCalendar,
             // MutableBoolean, a class with a registered Type). With exactly one named placeholder, bind such a value directly,
             // as '?' SQL and NamedQuery do, instead of failing to find a property named after the parameter. A placeholder
@@ -8852,7 +8899,7 @@ public final class JdbcUtil {
                     throw e;
                 }
 
-                addSuppressedIfDistinct(extractionFailure, e);
+                JdbcFailures.addSuppressed(extractionFailure, e);
             }
 
             return;
@@ -8865,11 +8912,7 @@ public final class JdbcUtil {
                 throw e;
             }
 
-            if (e != extractionFailure) {
-                extractionFailure.addSuppressed(e);
-                // Attached as suppressed, an undeclared InterruptedException of the close (handler) lost the interrupt request.
-                restoreInterruptIfInterrupted(e);
-            }
+            JdbcFailures.addSuppressed(extractionFailure, e);
         }
     }
 
@@ -9485,7 +9528,7 @@ public final class JdbcUtil {
      * @throws IllegalArgumentException if {@code stmt} or {@code resultExtractor} is {@code null}.
      */
     @SuppressWarnings("resource")
-    public static <R> Stream<R> streamAllResultSets(final Statement stmt, final ResultExtractor<R> resultExtractor) throws IllegalArgumentException {
+    public static <R> Stream<R> streamAllResultSets(final Statement stmt, final ResultExtractor<? extends R> resultExtractor) throws IllegalArgumentException {
         N.checkArgNotNull(stmt, cs.stmt);
         N.checkArgNotNull(resultExtractor, cs.resultExtractor);
 
@@ -9546,7 +9589,8 @@ public final class JdbcUtil {
      * @throws IllegalArgumentException if {@code stmt} or {@code resultExtractor} is {@code null}.
      */
     @SuppressWarnings("resource")
-    public static <R> Stream<R> streamAllResultSets(final Statement stmt, final BiResultExtractor<R> resultExtractor) throws IllegalArgumentException {
+    public static <R> Stream<R> streamAllResultSets(final Statement stmt, final BiResultExtractor<? extends R> resultExtractor)
+            throws IllegalArgumentException {
         N.checkArgNotNull(stmt, cs.stmt);
         N.checkArgNotNull(resultExtractor, cs.resultExtractor);
 
@@ -9648,8 +9692,12 @@ public final class JdbcUtil {
                                 if (useKeepCurrentResult && !isResultSetClosed(previous)) {
                                     try {
                                         isNextResultSet = stmt.getMoreResults(Statement.KEEP_CURRENT_RESULT);
-                                    } catch (final java.sql.SQLFeatureNotSupportedException e) {
-                                        // Only an explicit unsupported-feature failure permits a retry with CLOSE_CURRENT_RESULT.
+                                    } catch (final SQLException | UnsupportedOperationException | AbstractMethodError e) {
+                                        if (!JdbcFailures.isFeatureNotSupported(e)) {
+                                            throw e;
+                                        }
+                                        // Only an explicit unsupported-feature failure (including legacy SQLStates) permits
+                                        // a retry with CLOSE_CURRENT_RESULT.
                                         useKeepCurrentResult = false;
                                         isNextResultSet = stmt.getMoreResults();
                                     }
@@ -9688,7 +9736,7 @@ public final class JdbcUtil {
                             } else {
                                 noMoreResult = true;
                                 reachedEndOfResults = true;
-                                closeLastStreamedResult();
+                                closeLastStreamedResult(null);
 
                                 break;
                             }
@@ -9702,13 +9750,17 @@ public final class JdbcUtil {
             }
 
             // Nothing streams once no results remain. Closing restores Connector/J's net_write_timeout. As in
-            // discardRemainingResults, a driver or pool exception here must not discard the completed results.
-            private void closeLastStreamedResult() {
+            // discardRemainingResults, a driver or pool exception here must not discard the completed results,
+            // and a close Error must not replace a primary drain failure (except VirtualMachineError).
+            private void closeLastStreamedResult(final Throwable primaryFailure) {
                 if (lastStreamedResult != null) {
                     try {
                         lastStreamedResult.closeDelegate();
                     } catch (final Error e) {
-                        throw e;
+                        if (primaryFailure == null) {
+                            throw e;
+                        }
+                        addRestoreFailure(primaryFailure, e);
                     } catch (final Throwable e) { //NOSONAR - as in closeQuietly, including undeclared checked exceptions
                         restoreInterruptIfInterrupted(e);
                         logSafely(() -> logger.warn(e, "Failed to close the last streamed ResultSet"));
@@ -9793,7 +9845,8 @@ public final class JdbcUtil {
                 }
 
                 isClosed = true;
-                SQLException readFailure = null;
+                UncheckedSQLException readFailure = null;
+                Throwable primaryFailure = null;
 
                 try {
                     if (!noMoreResult && isMySqlStreaming()) {
@@ -9817,7 +9870,8 @@ public final class JdbcUtil {
                             } catch (final SQLException e) {
                                 // Unlike a close failure, this can be an error the statement itself raised after the results
                                 // read so far (e.g. a procedure's SIGNAL): logging it would make a failed call look successful.
-                                readFailure = e;
+                                readFailure = new UncheckedSQLException(e);
+                                primaryFailure = readFailure;
                             }
                         }
                     } else if (prefetched != null) {
@@ -9828,18 +9882,21 @@ public final class JdbcUtil {
                     }
                 } catch (final SQLException e) {
                     logSafely(() -> logger.warn(e, "Failed to close unconsumed ResultSet while closing result-set iterator"));
+                } catch (final Throwable e) { //NOSONAR - preserve primary failure if closeLastStreamedResult throws an Error
+                    primaryFailure = e;
+                    throw e;
                 } finally {
                     isNextResultSet = false;
                     prefetched = null;
                     previouslyDelivered = null;
-                    // A failed getUpdateCount may have left a drained delegate with no successor.
-                    closeLastStreamedResult();
                     advancePending = false;
                     noMoreResult = true;
+                    // A failed getUpdateCount may have left a drained delegate with no successor.
+                    closeLastStreamedResult(primaryFailure);
                 }
 
                 if (readFailure != null) {
-                    throw new UncheckedSQLException(readFailure);
+                    throw readFailure;
                 }
             }
         };
@@ -9936,6 +9993,7 @@ public final class JdbcUtil {
     private static void discardRemainingResults(final Statement stmt, final boolean readEachResult, final ResultSetProxy current, final ResultSetProxy previous)
             throws SQLException {
         ResultSet lastRead = current != null ? current.delegate() : previous == null ? null : previous.delegate();
+        Throwable primaryFailure = null;
         try {
             if (current != null) {
                 current.drainStreamingRows();
@@ -9957,15 +10015,27 @@ public final class JdbcUtil {
                     }
                 }
             }
+        } catch (final Throwable e) { //NOSONAR - preserve primary failure when closing lastRead throws an Error
+            primaryFailure = e;
+            throw e;
         } finally {
             // Only the last streaming cursor can restore Connector/J's timeout. Also attempt it on a failed drain.
-            closeQuietly(lastRead);
+            try {
+                closeQuietly(lastRead);
+            } catch (final Error e) {
+                if (primaryFailure == null) {
+                    throw e;
+                }
+                addRestoreFailure(primaryFailure, e);
+            }
         }
     }
 
     /**
      * Returns whether MySQL Connector/J streams the results of {@code stmt} one at a time: a forward-only, read-only
-     * statement with {@code fetchSize = Integer.MIN_VALUE}. Failing to tell is reported as {@code false}.
+     * statement with {@code fetchSize = Integer.MIN_VALUE}. An {@link SQLException},
+     * {@link UnsupportedOperationException}, or {@link AbstractMethodError} while inspecting the statement or
+     * connection metadata is logged and reported as {@code false}.
      *
      * @param stmt The statement to check.
      * @return {@code true} if Connector/J, identified through connection metadata, streams the statement's results.
@@ -10000,8 +10070,11 @@ public final class JdbcUtil {
     static boolean isResultSetClosed(final ResultSet rs) throws SQLException {
         try {
             return rs != null && rs.isClosed();
-        } catch (final java.sql.SQLFeatureNotSupportedException | UnsupportedOperationException | AbstractMethodError e) {
-            // Older drivers may lack this optional observation; retain the existing KEEP behavior in that case.
+        } catch (final SQLException | UnsupportedOperationException | AbstractMethodError e) {
+            if (!JdbcFailures.isFeatureNotSupported(e)) {
+                throw e;
+            }
+            // Older drivers may lack this optional observation (including legacy SQLStates); retain the existing KEEP behavior.
             return false;
         }
     }
@@ -10103,7 +10176,7 @@ public final class JdbcUtil {
      */
     @SuppressWarnings("rawtypes")
     public static Stream<Dataset> queryByPage(final javax.sql.DataSource ds, final String sql, final int pageSize,
-            final Jdbc.BiParametersSetter<? super AbstractQuery, Dataset> parametersSetter) throws IllegalArgumentException {
+            final Jdbc.BiParametersSetter<? super AbstractQuery, ? super Dataset> parametersSetter) throws IllegalArgumentException {
         return queryByPage(ds, sql, pageSize, parametersSetter, Jdbc.ResultExtractor.TO_DATASET);
     }
 
@@ -10162,7 +10235,7 @@ public final class JdbcUtil {
      */
     @SuppressWarnings("rawtypes")
     public static <R> Stream<R> queryByPage(final javax.sql.DataSource ds, final String sql, final int pageSize,
-            final Jdbc.BiParametersSetter<? super AbstractQuery, R> parametersSetter, final Jdbc.ResultExtractor<R> resultExtractor)
+            final Jdbc.BiParametersSetter<? super AbstractQuery, ? super R> parametersSetter, final Jdbc.ResultExtractor<? extends R> resultExtractor)
             throws IllegalArgumentException {
         N.checkArgNotNull(ds, cs.ds);
         N.checkArgNotBlank(sql, cs.sql);
@@ -10230,7 +10303,7 @@ public final class JdbcUtil {
      */
     @SuppressWarnings("rawtypes")
     public static <R> Stream<R> queryByPage(final javax.sql.DataSource ds, final String sql, final int pageSize,
-            final Jdbc.BiParametersSetter<? super AbstractQuery, R> parametersSetter, final Jdbc.BiResultExtractor<R> resultExtractor)
+            final Jdbc.BiParametersSetter<? super AbstractQuery, ? super R> parametersSetter, final Jdbc.BiResultExtractor<? extends R> resultExtractor)
             throws IllegalArgumentException {
         N.checkArgNotNull(ds, cs.ds);
         N.checkArgNotBlank(sql, cs.sql);
@@ -10286,7 +10359,7 @@ public final class JdbcUtil {
      */
     @SuppressWarnings("rawtypes")
     public static Stream<Dataset> queryByPage(final Connection conn, final String sql, final int pageSize,
-            final Jdbc.BiParametersSetter<? super AbstractQuery, Dataset> parametersSetter) throws IllegalArgumentException {
+            final Jdbc.BiParametersSetter<? super AbstractQuery, ? super Dataset> parametersSetter) throws IllegalArgumentException {
         return queryByPage(conn, sql, pageSize, parametersSetter, Jdbc.ResultExtractor.TO_DATASET);
     }
 
@@ -10345,7 +10418,7 @@ public final class JdbcUtil {
      */
     @SuppressWarnings("rawtypes")
     public static <R> Stream<R> queryByPage(final Connection conn, final String sql, final int pageSize,
-            final Jdbc.BiParametersSetter<? super AbstractQuery, R> parametersSetter, final Jdbc.ResultExtractor<R> resultExtractor)
+            final Jdbc.BiParametersSetter<? super AbstractQuery, ? super R> parametersSetter, final Jdbc.ResultExtractor<? extends R> resultExtractor)
             throws IllegalArgumentException {
         N.checkArgNotNull(conn, cs.conn);
         N.checkArgNotBlank(sql, cs.sql);
@@ -10414,7 +10487,7 @@ public final class JdbcUtil {
      */
     @SuppressWarnings("rawtypes")
     public static <R> Stream<R> queryByPage(final Connection conn, final String sql, final int pageSize,
-            final Jdbc.BiParametersSetter<? super AbstractQuery, R> parametersSetter, final Jdbc.BiResultExtractor<R> resultExtractor)
+            final Jdbc.BiParametersSetter<? super AbstractQuery, ? super R> parametersSetter, final Jdbc.BiResultExtractor<? extends R> resultExtractor)
             throws IllegalArgumentException {
         N.checkArgNotNull(conn, cs.conn);
         N.checkArgNotBlank(sql, cs.sql);
@@ -10435,8 +10508,9 @@ public final class JdbcUtil {
      * A failure reading a page stays primary if its query also fails to close.
      */
     @SuppressWarnings("rawtypes")
-    static <R> Stream<R> queryPages(final Throwables.Supplier<AbstractQuery<?, ?>, SQLException> prepare, final int pageSize,
-            final Jdbc.BiParametersSetter<? super AbstractQuery, R> parametersSetter, final Throwables.Function<AbstractQuery<?, ?>, R, SQLException> execute) {
+    static <R> Stream<R> queryPages(final Throwables.Supplier<? extends AbstractQuery<?, ?>, SQLException> prepare, final int pageSize,
+            final Jdbc.BiParametersSetter<? super AbstractQuery, ? super R> parametersSetter,
+            final Throwables.Function<? super AbstractQuery<?, ?>, ? extends R, SQLException> execute) {
         final Holder<R> previous = Holder.of(null);
 
         return Stream.of(previous).cycled().map(page -> {
@@ -10820,12 +10894,17 @@ public final class JdbcUtil {
         private final boolean checkMetadata;
         private final boolean delimited;
         private final boolean caseFolded;
+        private boolean probeNameComputed;
+        private String cachedProbeName;
+        private boolean databaseProductNameLoaded;
+        private String databaseProductName;
+        private Boolean h2MixedCaseQuoted;
 
         TableLookup(final Connection conn, final String tableName) throws SQLException {
             final String[] parts = splitQualifiedSqlIdentifier(tableName, cs.tableName);
             final boolean[] exact = SqlIdentifierUtil.explicitlyDelimitedIdentifierParts(tableName, parts.length);
             // Normalization also marks folded names as exact. Keep the original delimiter information for SQL generation.
-            delimited = exact[0] || (exact.length > 1 && exact[1]) || (exact.length > 2 && exact[2]);
+            delimited = N.contains(exact, true);
             metadata = conn.getMetaData();
             caseFolded = normalizeMetadataIdentifierParts(metadata, parts, exact);
             // Some databases preserve unquoted spelling and distinguish Foo from FOO (e.g. H2
@@ -10849,8 +10928,11 @@ public final class JdbcUtil {
             final boolean catalogOnly = parts.length == 2 && !metadata.supportsSchemasInTableDefinitions() && metadata.supportsCatalogsInTableDefinitions();
             explicitCatalog = parts.length == 3 || catalogOnly;
             if (!explicitCatalog) {
-                catalog = conn.getCatalog();
-            } else if (parts.length == 3 && "H2".equalsIgnoreCase(metadata.getDatabaseProductName())) {
+                // WHY: normalize an empty catalog string to null (matching getCurrentSchema) so tableExists,
+                // getColumnNamesFromMetadata, and isCurrentNamespaceLookup treat empty catalogs consistently.
+                final String currentCatalog = conn.getCatalog();
+                catalog = Strings.isEmpty(currentCatalog) ? null : currentCatalog;
+            } else if (parts.length == 3 && "H2".equalsIgnoreCase(databaseProductName())) {
                 catalog = SqlIdentifierUtil.metadataCatalog(metadata, parts[0], conn.getCatalog());
             } else {
                 catalog = parts[0];
@@ -10863,14 +10945,46 @@ public final class JdbcUtil {
             checkMetadata = !unqualified || schema != null || isCurrentNamespaceLookup(metadata, catalog);
         }
 
-        String probeName() throws SQLException {
-            if (delimited) {
-                return null;
+        private String databaseProductName() throws SQLException {
+            if (!databaseProductNameLoaded) {
+                databaseProductName = metadata.getDatabaseProductName();
+                databaseProductNameLoaded = true;
             }
 
-            // Current catalog and schema restrict metadata only. Adding them to the SQL would change name resolution.
-            return buildSimpleQualifiedTableName(explicitCatalog ? catalog : null, unqualified ? null : schema, table,
-                    caseFolded ? normalizeIdentifierQuote(metadata) : null);
+            return databaseProductName;
+        }
+
+        private boolean isH2MixedCaseQuoted() throws SQLException {
+            if (h2MixedCaseQuoted == null) {
+                if (!"H2".equalsIgnoreCase(databaseProductName())) {
+                    h2MixedCaseQuoted = Boolean.FALSE;
+                } else {
+                    try {
+                        h2MixedCaseQuoted = metadata.storesMixedCaseQuotedIdentifiers();
+                    } catch (final SQLException e) {
+                        if (!JdbcFailures.isFeatureNotSupported(e)) {
+                            throw e;
+                        }
+                        h2MixedCaseQuoted = Boolean.FALSE;
+                    } catch (final UnsupportedOperationException | AbstractMethodError unsupported) {
+                        h2MixedCaseQuoted = Boolean.FALSE;
+                    }
+                }
+            }
+
+            return h2MixedCaseQuoted;
+        }
+
+        String probeName() throws SQLException {
+            if (!probeNameComputed) {
+                // Current catalog and schema restrict metadata only. Adding them to the SQL would change name resolution.
+                cachedProbeName = delimited ? null
+                        : buildSimpleQualifiedTableName(explicitCatalog ? catalog : null, unqualified ? null : schema, table,
+                                caseFolded ? normalizeIdentifierQuote(metadata) : null);
+                probeNameComputed = true;
+            }
+
+            return cachedProbeName;
         }
 
         boolean exists(final String inSchema) throws SQLException {
@@ -10928,19 +11042,7 @@ public final class JdbcUtil {
          * resolve. Even under this setting, two schema names differing only in case can coexist.
          */
         private String h2StoredTable(final String inSchema) throws SQLException {
-            if (inSchema == null || probeName() != null || !"H2".equalsIgnoreCase(metadata.getDatabaseProductName())) {
-                return null;
-            }
-            try {
-                if (!metadata.storesMixedCaseQuotedIdentifiers()) {
-                    return null;
-                }
-            } catch (final SQLException e) {
-                if (!JdbcFailures.isFeatureNotSupported(e)) {
-                    throw e;
-                }
-                return null;
-            } catch (final UnsupportedOperationException | AbstractMethodError unsupported) {
+            if (inSchema == null || probeName() != null || !isH2MixedCaseQuoted()) {
                 return null;
             }
 
@@ -11016,7 +11118,7 @@ public final class JdbcUtil {
             // The debug log above already carries a savepoint-release failure attached to e; such an Error still propagates (not
             // one from closing the query's statement/result set, attached before the restore).
             rethrowRestoreError(e, restoreFailuresFrom);
-            return new ArrayList<>();
+            return N.emptyList();
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             // WHY: as in the getColumnNames/tableExists probes, an Error or undeclared checked exception of the PostgreSQL query
             // (or of reading its array) skipped the rollback to the savepoint, leaving the caller's transaction aborted. It is
@@ -11268,6 +11370,76 @@ public final class JdbcUtil {
         }
     }
 
+    private static int probeSavepointPolicy(final Connection conn) {
+        try {
+            final DatabaseMetaData metadata = conn.getMetaData();
+
+            return metadata == null ? PROBE_SAVEPOINT_BEST_EFFORT : probeSavepointPolicy(metadata);
+        } catch (final SQLException | RuntimeException e) {
+            restoreInterruptIfInterrupted(e);
+            logSafely(() -> logger.debug(e, "Failed to read database metadata for the table probe; assuming PostgreSQL-like behavior"));
+            return PROBE_SAVEPOINT_REQUIRED;
+        }
+    }
+
+    /**
+     * Runs a read-only table probe action under a JDBC savepoint when {@code conn} belongs to a database that may abort
+     * the enclosing transaction on a failed statement (PostgreSQL-compatible or unidentified databases when auto-commit is
+     * disabled). On any failure of {@code action}, rolls back to and releases the savepoint before rethrowing (attaching
+     * rollback/release failures as suppressed, with {@link VirtualMachineError} taking precedence); on success, releases
+     * the savepoint quietly outside the {@code try} block so a release failure cannot roll back the succeeded probe.
+     *
+     * @param <R> The result type of the probe action.
+     * @param conn The database connection on which the probe executes.
+     * @param action The probe action to execute.
+     * @return The value returned by {@code action}.
+     * @throws SQLException if {@code action} fails with a {@link SQLException}.
+     */
+    static <R> R runWithTableProbeSavepoint(final Connection conn, final Throwables.Callable<R, SQLException> action) throws SQLException {
+        // WHY check autoCommit before reading DatabaseMetaData: outside an explicit transaction JDBC forbids
+        // savepoints anyway, so checking autoCommit first avoids an unnecessary DatabaseMetaData.getDatabaseProductName()
+        // round trip on auto-commit connections (e.g., DataTransferUtil.copyTable).
+        if (isAutoCommitForProbe(conn)) {
+            return action.call();
+        }
+
+        return runWithTableProbeSavepoint(conn, probeSavepointPolicy(conn), action);
+    }
+
+    private static boolean isAutoCommitForProbe(final Connection conn) {
+        try {
+            return conn.getAutoCommit();
+        } catch (final SQLException | RuntimeException e) {
+            restoreInterruptIfInterrupted(e);
+            logSafely(() -> logger.debug(e, "Failed to read auto-commit mode for table probe; falling back to savepoint policy"));
+            return false;
+        }
+    }
+
+    private static <R> R runWithTableProbeSavepoint(final Connection conn, final int savepointPolicy, final Throwables.Callable<R, SQLException> action)
+            throws SQLException {
+        final java.sql.Savepoint savepoint = savepointPolicy == PROBE_SAVEPOINT_NONE ? null : setSavepointForTableProbe(conn);
+        final R result;
+
+        try {
+            result = action.call();
+        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
+            if (savepoint != null) {
+                rollbackToProbeSavepoint(conn, savepoint, e);
+            }
+
+            throw e;
+        }
+
+        // WHY after the try: only a failure of the probe itself may roll back to the savepoint. An Error of the release
+        // must not reach the catch (Throwable) above, which would roll back to the already-released savepoint.
+        if (savepoint != null) {
+            releaseSavepointQuietly(conn, savepoint);
+        }
+
+        return result;
+    }
+
     /**
      * Returns whether a failed {@code CREATE} of {@code createTableIfNotExists} or {@code DROP} of {@code dropTableIfExists}
      * (including its retry) aborts {@code conn}'s enclosing transaction: PostgreSQL-compatible databases, identified by product
@@ -11391,15 +11563,13 @@ public final class JdbcUtil {
         // discarded, e.g. tableExists' "table not found"); it propagates, as from createTableIfNotExists' re-check and
         // absoluteSupportKey.
         if (restoreFailure instanceof final VirtualMachineError vmError && !(primaryFailure instanceof VirtualMachineError)) {
-            addSuppressedIfDistinct(vmError, primaryFailure);
-            // WHY: the primary failure is now only a suppressed one; an InterruptedException (an action or command may throw one,
-            // declared or not) took the thread's interrupt request with it, as DaoImpl.keepPrimaryFailure prevents.
-            restoreInterruptIfInterrupted(primaryFailure);
+            // WHY: JdbcFailures.addSuppressed also restores the thread's interrupt flag when primaryFailure is an
+            // InterruptedException (now suppressed instead of propagating), matching DaoImpl.keepPrimaryFailure.
+            JdbcFailures.addSuppressed(vmError, primaryFailure);
             throw vmError;
         }
 
-        restoreInterruptIfInterrupted(restoreFailure);
-        addSuppressedIfDistinct(primaryFailure, restoreFailure);
+        JdbcFailures.addSuppressed(primaryFailure, restoreFailure);
     }
 
     /**
@@ -11452,8 +11622,8 @@ public final class JdbcUtil {
     }
 
     /**
-     * Frees {@code array}'s resources, logging a failure (e.g. of a driver that doesn't support {@code free()}) instead of
-     * throwing it.
+     * Frees {@code array}'s resources, logging and ignoring a failure (e.g. of a driver that doesn't support {@code free()}),
+     * including an undeclared checked exception or an {@link AbstractMethodError}. Any other {@code Error} is rethrown.
      *
      * @param array The array to free.
      */
@@ -11461,6 +11631,11 @@ public final class JdbcUtil {
         try {
             array.free();
         } catch (final SQLException | RuntimeException | AbstractMethodError e) {
+            restoreInterruptIfInterrupted(e);
+            logSafely(() -> logger.debug(e, "Failed to free the SQL array"));
+        } catch (final Error e) {
+            throw e;
+        } catch (final Throwable e) { //NOSONAR - an undeclared checked exception (Kotlin, sneaky throw): as quiet as a SQLException
             restoreInterruptIfInterrupted(e);
             logSafely(() -> logger.debug(e, "Failed to free the SQL array"));
         }
@@ -11704,40 +11879,6 @@ public final class JdbcUtil {
         return parts.toArray(String[]::new);
     }
 
-    /**
-     * Returns {@code true} if any part of the dotted qualified name begins with an identifier delimiter
-     * ({@code "}, {@code `}, or {@code [}).
-     *
-     * @param qualifiedName The qualified identifier to inspect.
-     * @return {@code true} if at least one part is delimited.
-     */
-    private static boolean hasDelimitedIdentifierPart(final String qualifiedName) {
-        // Scan the text splitQualifiedSqlIdentifier parses: its String.trim() also drops outer control characters such as
-        // U+0001, which would otherwise hide the delimiter of the first part and let an unquoted probe run for it.
-        final String trimmed = qualifiedName.trim();
-        boolean atPartStart = true;
-
-        for (int i = 0, len = trimmed.length(); i < len; i++) {
-            final char ch = trimmed.charAt(i);
-
-            if (atPartStart) {
-                if (Character.isWhitespace(ch)) {
-                    continue;
-                }
-
-                if (SqlIdentifierUtil.closingDelimiter(ch) != 0) {
-                    return true;
-                }
-
-                atPartStart = false;
-            } else if (ch == '.') {
-                atPartStart = true;
-            }
-        }
-
-        return false;
-    }
-
     private static String decodeIdentifierPart(final String text, final String qualifiedName, final String argName) {
         final String part = SqlIdentifierUtil.stripIdentifierDelimiters(text);
         if (Strings.isEmpty(part)) {
@@ -11781,10 +11922,6 @@ public final class JdbcUtil {
 
         for (int i = 0, len = rawNameParts.length; i < len; i++) {
             final String part = rawNameParts[i];
-
-            if (Strings.isEmpty(part)) {
-                throw new IllegalArgumentException("Invalid " + argName + ": " + qualifiedName);
-            }
 
             if (i > 0) {
                 sb.append('.');
@@ -11944,13 +12081,12 @@ public final class JdbcUtil {
             } catch (final VirtualMachineError recheckFailure) {
                 // WHY: an OutOfMemoryError/StackOverflowError is no failure of the re-check to report as a detail of the CREATE
                 // failure (4.10.0 let it propagate, catching only RuntimeException); the CREATE failure is attached to it instead.
-                addSuppressedIfDistinct(recheckFailure, e);
+                JdbcFailures.addSuppressed(recheckFailure, e);
                 throw recheckFailure;
             } catch (final Throwable recheckFailure) { //NOSONAR
                 // The failed CREATE may have left the connection unusable; the re-check failure must not mask the CREATE failure itself.
                 // A suppressed (undeclared) InterruptedException must not take the thread's interrupt request with it.
-                restoreInterruptIfInterrupted(recheckFailure);
-                addSuppressedIfDistinct(e, recheckFailure);
+                JdbcFailures.addSuppressed(e, recheckFailure);
             }
 
             if (createdConcurrently) {
@@ -12059,9 +12195,8 @@ public final class JdbcUtil {
                 // (upper-/lower-case variants when the driver reports no canonical identifier case),
                 // so the quoted name may miss the table. Retry unquoted so the database applies its
                 // own case folding.
-                final String simpleTableName = SqlIdentifierUtil.isIdentifierQuotingEnabled() && !hasDelimitedIdentifierPart(tableName)
-                        ? buildSimpleQualifiedName(tableName)
-                        : null;
+                final String simpleTableName = SqlIdentifierUtil.isIdentifierQuotingEnabled()
+                        && !N.contains(SqlIdentifierUtil.explicitlyDelimitedIdentifierParts(tableName, 3), true) ? buildSimpleQualifiedName(tableName) : null;
 
                 if (simpleTableName != null && !simpleTableName.equals(sqlTableName) && tableExists(conn, tableName)) {
                     final java.sql.Savepoint retrySavepoint = abortsTransaction ? setSavepointForTableProbe(conn) : null;
@@ -12278,7 +12413,7 @@ public final class JdbcUtil {
             return isZeroNumber(number);
         } else if (value instanceof EntityId) {
             return N.allMatch(((EntityId) value).entrySet(), it -> JdbcUtil.isDefaultIdPropValue(it.getValue()));
-        } else if (Beans.isBeanClass(value.getClass()) || Beans.isRecordClass(value.getClass())) {
+        } else if (Beans.isBeanClass(value.getClass())) {
             final Class<?> entityClass = value.getClass();
             final List<String> idPropNameList = QueryUtil.idPropNames(entityClass);
 
@@ -13302,7 +13437,7 @@ public final class JdbcUtil {
      * @throws IllegalArgumentException if {@code output} is {@code null}, or if {@code blob} is not {@code null} and {@code output}
      *         denotes a directory.
      * @throws SQLException if obtaining the Blob stream or freeing the Blob fails.
-     * @throws IOException if opening or writing the output file, reading the LOB data, or closing its stream or reader fails.
+     * @throws IOException if opening or writing the output file, reading the LOB data, or closing its binary stream fails.
      */
     public static long writeBlobToFile(final Blob blob, final File output) throws IllegalArgumentException, SQLException, IOException {
         N.checkArgNotNull(output, cs.output);
@@ -13367,7 +13502,7 @@ public final class JdbcUtil {
      * @throws IllegalArgumentException if {@code output} is {@code null}, or if {@code clob} is not {@code null} and {@code output}
      *         denotes a directory.
      * @throws SQLException if obtaining the Clob reader or freeing the Clob fails.
-     * @throws IOException if opening or writing the output file, reading the LOB data, or closing its stream or reader fails.
+     * @throws IOException if opening or writing the output file, reading the LOB data, or closing its character reader fails.
      */
     public static long writeClobToFile(final Clob clob, final File output) throws IllegalArgumentException, SQLException, IOException {
         N.checkArgNotNull(output, cs.output);
@@ -13469,11 +13604,15 @@ public final class JdbcUtil {
             return columnName;
         }
 
-        if (N.notEmpty(prefixAndPropNameMap) && prefixAndPropNameMap.containsKey(prefix)) {
-            propInfo = entityInfo.getPropInfo(prefixAndPropNameMap.get(prefix));
+        if (N.notEmpty(prefixAndPropNameMap)) {
+            final String mappedPropName = prefixAndPropNameMap.get(prefix);
 
-            if (propInfo != null) {
-                return propInfo.name + columnName.substring(idx);
+            if (Strings.isNotEmpty(mappedPropName)) {
+                propInfo = entityInfo.getPropInfo(mappedPropName);
+
+                if (propInfo != null) {
+                    return propInfo.name + columnName.substring(idx);
+                }
             }
         }
 
@@ -13674,11 +13813,9 @@ public final class JdbcUtil {
     }
 
     /**
-     * Disables SQL logging for the current thread.
+     * Disables SQL logging for the current thread and resets its configured maximum SQL log length to
+     * {@link #DEFAULT_MAX_SQL_LOG_LENGTH}, removing the thread-local configuration entry.
      * After calling this method, SQL statements executed in the current thread will not be logged.
-     * The configured maximum SQL log length is left unchanged, but it is not reused on re-enabling:
-     * {@link #enableSqlLog()} resets it to {@link #DEFAULT_MAX_SQL_LOG_LENGTH} and {@link #enableSqlLog(int)}
-     * applies the given length.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -13691,7 +13828,7 @@ public final class JdbcUtil {
      *
      */
     public static void disableSqlLog() {
-        setSqlLogEnabled(false, sqlLogConfig().maxSqlLogLength);
+        setSqlLogEnabled(false, DEFAULT_MAX_SQL_LOG_LENGTH);
     }
 
     /**
@@ -14378,13 +14515,10 @@ public final class JdbcUtil {
      *         {@link #getConnection(javax.sql.DataSource)}).
      * @see SqlTransaction
      */
-    @SuppressWarnings("deprecation")
     public static SqlTransaction beginTransaction(final javax.sql.DataSource ds, final IsolationLevel isolationLevel)
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException {
         N.checkArgNotNull(ds, cs.ds);
-        N.checkArgNotNull(isolationLevel, cs.isolationLevel);
-        N.checkArgument(isolationLevel != IsolationLevel.NONE,
-                "'isolationLevel' must not be NONE because Connection.TRANSACTION_NONE is not a usable transaction isolation level");
+        checkTransactionIsolationLevel(isolationLevel);
 
         TransactionContext context = TransactionContext.getTransaction(ds, CreatedBy.JDBC_UTIL);
         final SqlTransaction scope;
@@ -14392,17 +14526,19 @@ public final class JdbcUtil {
         if (context == null) {
             // Opening an outermost scope on the connection of a Spring-managed transaction would commit (or roll back) Spring's
             // connection when the scope completes: participate in the Spring transaction instead.
-            final boolean springBound = isSpringTransactionalUsed(ds) && boundSpringTransactionHolder(ds) != null;
+            // Unwrap and resolve the bound Spring holder once instead of repeating lookups across checks.
+            final javax.sql.DataSource springKey = isSpringTransactionalUsed(ds) ? unwrapSpringDataSourceOrNull(ds) : null;
+            final Object springHolder = springKey == null ? null : boundSpringTransactionHolderForKey(springKey);
             // Unless the completion of that transaction has started (the required owner's isDeciding() below): a transaction of its own
             // then, on a connection of its own.
             // A JPA provider may already have restored auto-commit while its completed holder remains bound. That connection
             // must still be left to Spring: a local transaction started on it would not be independent of Spring's connection
             // and cleanup.
-            final SpringTransactionOwners.Owner springOwner = springBound ? SpringTransactionOwners.require(boundSpringResource(ds)) : null;
+            final SpringTransactionOwners.Owner springOwner = springHolder != null ? SpringTransactionOwners.require(springHolder) : null;
             final boolean afterSpringCompletion = springOwner != null && springOwner.isDeciding();
-            final boolean springParticipating = springBound && !afterSpringCompletion && isBoundToSpringTransaction(ds);
+            final boolean springParticipating = springHolder != null && !afterSpringCompletion && isConnectionAutoCommitDisabled(springHolder);
 
-            if (springParticipating && !SpringRollbackActions.canMarkRollbackOnly(unwrapSpringDataSource(ds))) {
+            if (springParticipating && !SpringRollbackActions.canMarkRollbackOnlyForHolder(springKey, springHolder)) {
                 // A rollback of this scope reaches the Spring transaction only through a rollback-only mark it consults: without
                 // one, Spring would commit the work rolled back here. Refused before any work runs.
                 throw new IllegalStateException("Cannot begin a transaction that participates in the Spring-managed transaction holding the connection"
@@ -14447,8 +14583,10 @@ public final class JdbcUtil {
 
             TransactionContext.putTransaction(context);
         } else {
-            scope = context.enterScope(isolationLevel);
-            logSafely(() -> logger.debug("Reusing existing SqlTransaction(id={})", scope.id()));
+            // WHY log inside enterScope before pushing onto _openScopes: if a logging appender throws an Error
+            // (e.g. AssertionError), enterScope restores any isolation change and never leaks an unreachable scope.
+            final TransactionContext existing = context;
+            scope = existing.enterScope(isolationLevel, () -> logSafely(() -> logger.debug("Reusing existing SqlTransaction(id={})", existing.id())));
         }
 
         return scope;
@@ -14487,44 +14625,25 @@ public final class JdbcUtil {
         // the work, also that of a failed scope. Spring advises a transaction of its own for transactional work started from
         // its completion callbacks. Checked only for a bound transaction: it reads the synchronizations (a sorted copy), on
         // every DAO insert and isInTransaction call.
-        return isBoundToSpringTransaction(ds) && !hasSpringCompletionStarted(ds);
-    }
-
-    /**
-     * Returns whether the completion of the Spring-managed transaction that owns the connection holder bound to {@code ds}
-     * has started: as its transaction manager reports it to a {@link SpringTransactionTracker}, if one is registered with it
-     * (the transaction that owns the holder, whatever synchronizations Spring runs meanwhile), or else see
-     * {@link #isSpringTransactionCompleting()} (the innermost transaction on the thread). WHY the owner: the innermost
-     * transaction need not be the one owning {@code ds}, and the owner's {@code afterCommit} callbacks went unrecognized if this
-     * library had used it only inside another transaction manager's transaction begun in it.
-     *
-     * @param ds the data source
-     * @return {@code true} if the transaction's completion has started
-     */
-    private static boolean hasSpringCompletionStarted(final javax.sql.DataSource ds) {
-        final SpringTransactionOwners.Owner owner = SpringTransactionOwners.of(boundSpringResource(ds));
-
-        return owner != null ? owner.isDeciding() : isSpringTransactionCompleting();
-    }
-
-    /**
-     * Returns whether a Spring-managed transaction owns the connection Spring bound to {@code ds} (or to the target of a
-     * {@code TransactionAwareDataSourceProxy}), whether or not its completion has started (see
-     * {@link #isOwnedBySpringTransaction(javax.sql.DataSource)}).
-     *
-     * @param ds the data source
-     * @return {@code true} if the holder bound to the data source belongs to a transaction and its connection has
-     *         auto-commit off
-     * @throws IllegalStateException if the ownership of the bound connection holder cannot be determined
-     * @throws UncheckedSQLException if the auto-commit mode of the bound connection cannot be read
-     */
-    private static boolean isBoundToSpringTransaction(final javax.sql.DataSource ds) throws IllegalStateException, UncheckedSQLException {
         final Object holder = boundSpringTransactionHolder(ds);
 
-        if (holder == null) {
+        if (holder == null || !isConnectionAutoCommitDisabled(holder)) {
             return false;
         }
 
+        final SpringTransactionOwners.Owner owner = SpringTransactionOwners.of(holder);
+
+        return !(owner != null ? owner.isDeciding() : isSpringTransactionCompleting());
+    }
+
+    /**
+     * Returns whether the connection held by {@code holder} has auto-commit disabled.
+     *
+     * @param holder a Spring {@code ConnectionHolder}, typed as {@code Object} so {@code JdbcUtil} signatures name no Spring types
+     * @return {@code true} if the holder's connection has auto-commit off
+     * @throws UncheckedSQLException if the auto-commit mode of the bound connection cannot be read
+     */
+    private static boolean isConnectionAutoCommitDisabled(final Object holder) throws UncheckedSQLException {
         // WHY outside the linkage catch in boundSpringTransactionHolder: an ORM's connection handle runs provider code.
         // Its LinkageError must propagate rather than allow a scope to take Spring's connection as one of its own.
         final Connection conn = SpringConnectionHolderAccess.connectionOf(holder);
@@ -14545,16 +14664,40 @@ public final class JdbcUtil {
      * @return its transaction holder, or {@code null} when none is bound
      */
     private static Object boundSpringTransactionHolder(final javax.sql.DataSource ds) {
+        final javax.sql.DataSource springKey = unwrapSpringDataSourceOrNull(ds);
+
+        return springKey == null ? null : boundSpringTransactionHolderForKey(springKey);
+    }
+
+    /**
+     * Unwraps Spring {@code TransactionAwareDataSourceProxy} layers, returning {@code null} if Spring JDBC classes
+     * fail to link.
+     *
+     * @param ds the data source
+     * @return the unwrapped target data source, or {@code null} on a Spring {@link LinkageError}
+     */
+    private static javax.sql.DataSource unwrapSpringDataSourceOrNull(final javax.sql.DataSource ds) {
+        try {
+            return unwrapSpringDataSource(ds);
+        } catch (final LinkageError e) {
+            return null;
+        }
+    }
+
+    /**
+     * Returns the transaction-owned connection holder bound to the already-unwrapped {@code springKey}.
+     *
+     * @param springKey the unwrapped Spring data source key
+     * @return its transaction holder, or {@code null} when none is bound
+     */
+    private static Object boundSpringTransactionHolderForKey(final javax.sql.DataSource springKey) {
         try {
             // A connection holder bound to ds doesn't prove that a transaction owns ds: Spring also binds one merely to
             // synchronize the connection with the thread, which SpringConnectionHolderAccess tells apart. Spring's "actual
             // transaction active" flag is not required: a transaction manager whose transaction synchronization is disabled
             // still binds its holder but never sets the flag, and ignoring its transaction made a JdbcUtil scope commit Spring's
             // connection, including the enclosing transaction's earlier work.
-
-            // DataSourceTransactionManager binds its holder under the target of a TransactionAwareDataSourceProxy, whose
-            // connections delegate to that binding.
-            final Object resource = org.springframework.transaction.support.TransactionSynchronizationManager.getResource(unwrapSpringDataSource(ds));
+            final Object resource = org.springframework.transaction.support.TransactionSynchronizationManager.getResource(springKey);
 
             if (!(resource instanceof final org.springframework.jdbc.datasource.ConnectionHolder ownedHolder)
                     || !SpringConnectionHolderAccess.isOwnedByTransaction(ownedHolder)) {
@@ -14676,23 +14819,73 @@ public final class JdbcUtil {
      * binds another resource to its data source, or none: Spring runs another transaction on the data source
      * ({@code REQUIRES_NEW}) or none ({@code NOT_SUPPORTED}), and resumes the suspended one later. The holder of
      * a {@code DataSourceTransactionManager} or {@code JdbcTransactionManager} transaction is marked, which it consults when it
-     * completes. The rollback actions are left to its outcome: its synchronizations are suspended with it, and run when it
-     * completes rolled back.
+     * completes. When that suspended transaction is tracked and Spring reports savepoints, rollback actions registered on its
+     * synchronization for {@code ds} since the newest savepoint mark run right away (matching
+     * {@link #markSpringTransactionRollbackOnly(javax.sql.DataSource)}); otherwise they run when it completes rolled back.
      *
+     * @param ds the data source of the participating transaction, or {@code null} to skip immediate rollback actions
      * @param participatedResource the connection holder of the transaction participated in
+     * @return the first {@code Error} thrown by a rollback action run right away (later ones attached to it), or {@code null}
      * @throws IllegalStateException if that transaction can't be marked: it has completed, or it exposes the connection
      *         through a handle of its own (a JPA transaction, which is suspended with its entity manager), so it may still
      *         commit the work
      * @throws LinkageError if Spring's transaction classes cannot be loaded or linked: the transaction is not marked
      */
-    static void markUnboundSpringTransactionRollbackOnly(final Object participatedResource) throws IllegalStateException, LinkageError {
+    static Error markUnboundSpringTransactionRollbackOnly(final javax.sql.DataSource ds, final Object participatedResource)
+            throws IllegalStateException, LinkageError {
         try {
-            SpringRollbackActions.markUnboundRollbackOnly(participatedResource);
+            return SpringRollbackActions.markUnboundRollbackOnly(ds == null ? null : unwrapSpringDataSource(ds), participatedResource);
         } catch (final LinkageError e) {
             // As in markSpringTransactionRollbackOnly: propagated, so that SqlTransaction leaves the undo to Spring's outcome.
             logSafely(() -> logger.warn("Cannot mark the Spring-managed transaction rollback-only: {}", e.toString()));
             throw e;
         }
+    }
+
+    /**
+     * Unwraps a reflective invocation failure: if {@code e} is an {@link InvocationTargetException} with a cause,
+     * rethrows an {@link Error} cause directly instead of swallowing or wrapping it as a reflection failure, restores
+     * the thread's interrupt flag if the resulting failure is an {@link InterruptedException}, and returns the cause.
+     *
+     * @param e the caught reflection or runtime failure
+     * @return the unwrapped non-{@link Error} cause (or {@code e} itself)
+     */
+    private static Throwable unwrapInvocationFailure(final Throwable e) {
+        final Throwable cause = e instanceof final InvocationTargetException ite && ite.getCause() != null ? ite.getCause() : e;
+
+        if (cause instanceof final Error error) {
+            throw error;
+        }
+
+        restoreInterruptIfInterrupted(cause);
+        return cause;
+    }
+
+    /**
+     * Combines two failures while giving {@link VirtualMachineError} precedence over non-{@code VirtualMachineError}
+     * failures, attaching the secondary failure via {@link JdbcFailures#addSuppressed(Throwable, Throwable)}.
+     *
+     * @param <T> the common throwable type
+     * @param primary the accumulated failure so far, or {@code null}
+     * @param next the newly caught failure, or {@code null}
+     * @return the failure that should remain primary
+     */
+    private static <T extends Throwable> T mergeFailurePreservingVmError(final T primary, final T next) {
+        if (primary == null) {
+            return next;
+        }
+
+        if (next == null) {
+            return primary;
+        }
+
+        if (next instanceof VirtualMachineError && !(primary instanceof VirtualMachineError)) {
+            JdbcFailures.addSuppressed(next, primary);
+            return next;
+        }
+
+        JdbcFailures.addSuppressed(primary, next);
+        return primary;
     }
 
     /**
@@ -14780,8 +14973,11 @@ public final class JdbcUtil {
      * the action follows that transaction's outcome. A rollback to a savepoint ({@code PROPAGATION_NESTED}) runs
      * the actions registered since the savepoint was created, with Spring 6.2
      * or later (older versions report no savepoints to their synchronizations: the actions then follow the transaction's
-     * outcome, and a participating rollback leaves them to it as well instead of running them right away). Spring reports the
-     * rollback before performing it and does not report its failure, so the actions have run even if rolling back to the
+     * outcome, and a participating rollback leaves them to it as well instead of running them right away). For a tracked
+     * {@code PROPAGATION_NESTED} scope, rollback actions run in {@link SpringTransactionTracker#afterRollback} only once the
+     * database savepoint rollback succeeds (including any inserts made by lower-precedence {@code savepointRollback}
+     * callbacks); for an untracked transaction or a manual savepoint, Spring reports {@code savepointRollback} before
+     * performing the JDBC rollback and does not report its failure, so the actions run even if rolling back to the
      * savepoint then fails. A participating {@code SqlTransaction} rolled back inside a
      * {@code PROPAGATION_NESTED} scope marks the whole Spring transaction rollback-only (see
      * {@link #beginTransaction(javax.sql.DataSource)}), but only the actions of work on {@code ds} registered since the
@@ -15235,6 +15431,10 @@ public final class JdbcUtil {
             // whose rows it may still commit. The actions follow the transaction's outcome then (see afterCompletion).
             final SpringRollbackActions synchronization = savepointsReported ? forHolder(holder, false) : null;
 
+            return runRollbackActionsSinceNewestMark(dataSourceKey, synchronization);
+        }
+
+        private static Error runRollbackActionsSinceNewestMark(final Object dataSourceKey, final SpringRollbackActions synchronization) {
             if (synchronization == null || synchronization.log == null) {
                 return null;
             }
@@ -15288,12 +15488,14 @@ public final class JdbcUtil {
 
         /**
          * Marks the transaction whose connection holder is {@code resource} rollback-only while it is not bound to the thread:
-         * see {@link JdbcUtil#markUnboundSpringTransactionRollbackOnly(Object)}.
+         * see {@link JdbcUtil#markUnboundSpringTransactionRollbackOnly(javax.sql.DataSource, Object)}.
          *
+         * @param dataSourceKey the (unwrapped) data source of the participating transaction, or {@code null}
          * @param resource the connection holder of the transaction participated in
+         * @return the first {@link Error} thrown by a rollback action run right away (later ones attached to it), or {@code null}
          * @throws IllegalStateException if the transaction has completed, or exposes the connection through a handle of its own
          */
-        static void markUnboundRollbackOnly(final Object resource) throws IllegalStateException {
+        static Error markUnboundRollbackOnly(final Object dataSourceKey, final Object resource) throws IllegalStateException {
             // A transaction manager clears the holder when its transaction completes (no longer transaction-active then), while
             // a suspended transaction's holder is left as it is. Only a holder with Spring's own handle is consulted: a JPA
             // transaction decides from its EntityTransaction, which is suspended with its entity manager, out of reach here.
@@ -15301,7 +15503,19 @@ public final class JdbcUtil {
                     && holder.getConnectionHandle() instanceof org.springframework.jdbc.datasource.SimpleConnectionHandle) {
                 if (SpringConnectionHolderAccess.isOwnedByTransaction(holder)) {
                     holder.setRollbackOnly();
-                    return;
+
+                    if (!savepointsReported || dataSourceKey == null) {
+                        return null;
+                    }
+
+                    // WHY SpringTransactionOwners.of(holder) instead of forHolder(holder, false): the participated
+                    // transaction is suspended, so forHolder's untracked fallback (registered()) would run the current
+                    // inner transaction's (e.g. REQUIRES_NEW) rollback log instead of the suspended owner's log.
+                    final SpringTransactionOwners.Owner owner = SpringTransactionOwners.of(holder);
+                    final SpringRollbackActions synchronization = owner != null && owner.synchronization() instanceof final SpringRollbackActions sync ? sync
+                            : null;
+
+                    return runRollbackActionsSinceNewestMark(dataSourceKey, synchronization);
                 }
 
                 throw new IllegalStateException("Cannot mark the Spring-managed transaction rollback-only: it has completed (no connection holder"
@@ -15337,23 +15551,42 @@ public final class JdbcUtil {
             }
 
             IllegalStateException failure = null;
+            Error error = null;
 
             for (final Object entityTransaction : entityTransactions) {
                 try {
                     SET_ROLLBACK_ONLY_BY_TRANSACTION_CLASS.methodOf(entityTransaction.getClass()).invoke(entityTransaction);
-                } catch (final ReflectiveOperationException | RuntimeException e) {
+                } catch (final ReflectiveOperationException | RuntimeException | Error e) {
                     // Keep marking the others (each marked one can then only end rolled back), but fail the mark: the transaction
                     // that owns the work may be the unmarked one and commit it. A partial mark used to be logged only, and the
                     // participating rollback was reported as done (ROLLED_BACK, no exception) while Spring committed the work.
-                    final Throwable providerFailure = e instanceof InvocationTargetException && e.getCause() != null ? e.getCause() : e;
+                    final Throwable providerFailure = e instanceof final InvocationTargetException ite && ite.getCause() != null ? ite.getCause() : e;
+
+                    // WHY unwrap Error directly: Method.invoke wraps an Error thrown by the JPA provider in
+                    // InvocationTargetException, which used to be wrapped in IllegalStateException instead of propagating
+                    // directly (preserving VirtualMachineError precedence across multiple JPA transactions).
+                    if (providerFailure instanceof final Error providerError) {
+                        error = mergeFailurePreservingVmError(error, providerError);
+                        continue;
+                    }
+
+                    restoreInterruptIfInterrupted(providerFailure);
 
                     if (failure == null) {
                         failure = new IllegalStateException("Cannot mark the Spring-managed transaction rollback-only: a JPA transaction owning the"
                                 + " connection of the data source refused the mark, so it may still commit the work", providerFailure);
                     } else {
-                        failure.addSuppressed(providerFailure);
+                        JdbcFailures.addSuppressed(failure, providerFailure);
                     }
                 }
+            }
+
+            if (error != null) {
+                if (failure != null) {
+                    JdbcFailures.addSuppressed(error, failure);
+                }
+
+                throw error;
             }
 
             if (failure != null) {
@@ -15373,8 +15606,11 @@ public final class JdbcUtil {
          * @return {@code true} if a rollback can be made to reach the Spring-managed transaction
          */
         static boolean canMarkRollbackOnly(final Object dataSourceKey) {
-            final Object resource = org.springframework.transaction.support.TransactionSynchronizationManager.getResource(dataSourceKey);
+            return canMarkRollbackOnlyForHolder(dataSourceKey,
+                    org.springframework.transaction.support.TransactionSynchronizationManager.getResource(dataSourceKey));
+        }
 
+        static boolean canMarkRollbackOnlyForHolder(final Object dataSourceKey, final Object resource) {
             return !(resource instanceof final org.springframework.jdbc.datasource.ConnectionHolder holder)
                     || holder.getConnectionHandle() instanceof org.springframework.jdbc.datasource.SimpleConnectionHandle
                     || !jpaOwnerTransactions(dataSourceKey, holder.getConnectionHandle()).isEmpty();
@@ -15425,7 +15661,8 @@ public final class JdbcUtil {
                 } catch (final ReflectiveOperationException | RuntimeException e) {
                     // Identification only (also run by canMarkRollbackOnly at every participating beginTransaction, which then
                     // succeeds): a lingering closed holder, for example, must not be reported as a failed mark.
-                    logSafely(() -> logger.warn(e, "Cannot inspect the JPA transaction bound to the thread"));
+                    final Throwable cause = unwrapInvocationFailure(e);
+                    logSafely(() -> logger.warn(cause, "Cannot inspect the JPA transaction bound to the thread"));
                 }
             }
 
@@ -15498,6 +15735,7 @@ public final class JdbcUtil {
 
                 return getDataSource.invoke(entityManagerFactory) instanceof final javax.sql.DataSource dataSource ? dataSource : null;
             } catch (final ReflectiveOperationException | RuntimeException e) {
+                unwrapInvocationFailure(e);
                 return null;
             }
         }
@@ -15532,40 +15770,83 @@ public final class JdbcUtil {
                 this.enclosing = enclosing;
             }
 
-            void finish(final SavepointCandidate held, final boolean transfer, final List<RollbackActionLog.SavepointMark> unused) {
+            boolean finish(final SavepointCandidate held, final boolean transfer, final List<RollbackActionLog.SavepointMark> unusedMarks,
+                    final List<PendingDecisionDiscard> unusedDecisions) {
                 // Detach first. Cancelling a reservation can invoke application ID setters.
                 final SavepointCandidate head = latest;
                 latest = null;
+                final SpringTransactionOwners.Owner nestedOwner = owner.get();
+                boolean confirmedUnsynchronizedOnOwner = false;
+
                 if (held != null) {
                     if (transfer) {
-                        held.local.transferTo(held.reserved);
-                    }
-                    final RollbackActionLog.SavepointMark mark = transfer ? held.reserved : held.local;
-                    if (mark != null) {
-                        mark.bindToScope(scope);
+                        if (held.reservedDecision != null) {
+                            held.local.discard();
+                            held.reservedDecision.confirm();
+                            if (nestedOwner != null) {
+                                nestedOwner.confirmUnsynchronizedPendingReservation(held.reservedDecision, scope.get());
+                                confirmedUnsynchronizedOnOwner = true;
+                            }
+                        } else {
+                            held.local.transferTo(held.reservedMark);
+                            if (held.reservedMark != null) {
+                                held.reservedMark.bindToScope(scope);
+                            }
+                        }
+                    } else {
+                        held.local.bindToScope(scope);
                     }
                 }
                 for (SavepointCandidate candidate = head; candidate != null; candidate = candidate.previous) {
-                    if (candidate != held && candidate.reserved != null) {
-                        unused.add(candidate.reserved);
+                    if (candidate != held) {
+                        if (candidate.reservedMark != null) {
+                            unusedMarks.add(candidate.reservedMark);
+                        }
+                        if (candidate.reservedDecision != null) {
+                            unusedDecisions.add(new PendingDecisionDiscard(nestedOwner, candidate.reservedDecision));
+                        }
                     }
+                }
+                return confirmedUnsynchronizedOnOwner;
+            }
+        }
+
+        private static final class TransactionStatusSavepointAccess {
+            // Resolved lazily on first ambiguous nested begin (multiple savepoints observed before afterBegin).
+            private static final Method GET_SAVEPOINT = findGetSavepoint();
+
+            private static Method findGetSavepoint() {
+                try {
+                    final Method method = org.springframework.transaction.support.AbstractTransactionStatus.class.getDeclaredMethod("getSavepoint");
+                    method.setAccessible(true);
+                    return method;
+                } catch (final ReflectiveOperationException | RuntimeException e) {
+                    logSafely(() -> logger.warn(e, "Cannot access AbstractTransactionStatus.getSavepoint()"));
+                    return null;
                 }
             }
         }
 
+        private record PendingDecisionDiscard(SpringTransactionOwners.Owner owner, RollbackActionLog.SavepointReservation decision) {
+        }
+
         // Keep the other manager's manual savepoints in its own log. A begin listener may
         // create one before the held savepoint, or inside its savepoint notification.
-        private record SavepointCandidate(RollbackActionLog.SavepointMark local, RollbackActionLog.SavepointMark reserved, SavepointCandidate previous) {
+        private record SavepointCandidate(RollbackActionLog.SavepointMark local, RollbackActionLog.SavepointMark reservedMark,
+                RollbackActionLog.SavepointReservation reservedDecision, SavepointCandidate previous) {
             SavepointCandidate heldBy(final Object scope) {
                 if (previous == null) {
                     return this;
                 }
 
+                final Method getter = TransactionStatusSavepointAccess.GET_SAVEPOINT;
+                if (getter == null) {
+                    return null;
+                }
+
                 // Only an ambiguous begin needs the protected accessor. Spring has assigned the
                 // held object by afterBegin, but the earlier savepoint callbacks have no owner.
                 try {
-                    final Method getter = org.springframework.transaction.support.AbstractTransactionStatus.class.getDeclaredMethod("getSavepoint");
-                    getter.setAccessible(true);
                     final Object held = getter.invoke(scope);
                     for (SavepointCandidate candidate = this; candidate != null; candidate = candidate.previous) {
                         if (candidate.local.isFor(held)) {
@@ -15573,7 +15854,8 @@ public final class JdbcUtil {
                         }
                     }
                 } catch (final ReflectiveOperationException | RuntimeException e) {
-                    logSafely(() -> logger.warn(e, "Cannot distinguish the held savepoint from a manual savepoint created during nested begin"));
+                    final Throwable cause = unwrapInvocationFailure(e);
+                    logSafely(() -> logger.warn(cause, "Cannot distinguish the held savepoint from a manual savepoint created during nested begin"));
                 }
                 return null;
             }
@@ -15582,19 +15864,35 @@ public final class JdbcUtil {
         private void cancelPendingBegin() {
             final NestedBegin pending = nestedBegin;
             nestedBegin = pending.enclosing;
-            final List<RollbackActionLog.SavepointMark> unused = new ArrayList<>();
-            pending.finish(null, false, unused);
-            discardReservations(unused);
+            final List<RollbackActionLog.SavepointMark> unusedMarks = new ArrayList<>();
+            final List<PendingDecisionDiscard> unusedDecisions = new ArrayList<>();
+            pending.finish(null, false, unusedMarks, unusedDecisions);
+            discardReservations(unusedMarks, unusedDecisions);
         }
 
-        private static void discardReservations(final List<RollbackActionLog.SavepointMark> unused) {
+        private static void discardReservations(final List<RollbackActionLog.SavepointMark> unusedMarks, final List<PendingDecisionDiscard> unusedDecisions) {
+            // Remove cancelled pending reservations from their owners BEFORE running any cancellation callbacks
+            // so no callback or newly opened participant can observe an already-cancelled reservation.
+            for (final PendingDecisionDiscard entry : unusedDecisions) {
+                if (entry.owner() != null) {
+                    entry.owner().removeUnsynchronizedPendingReservation(entry.decision());
+                }
+            }
+
             // Cancellation can invoke application ID setters. Detach every candidate before running any of them.
             Throwable failure = null;
-            for (final RollbackActionLog.SavepointMark reservation : unused) {
+            for (final RollbackActionLog.SavepointMark reservation : unusedMarks) {
                 try {
                     reservation.discard();
                 } catch (final Throwable e) {
-                    failure = JdbcFailures.withSuppressed(failure, e);
+                    failure = mergeFailurePreservingVmError(failure, e);
+                }
+            }
+            for (final PendingDecisionDiscard entry : unusedDecisions) {
+                try {
+                    entry.decision().cancel();
+                } catch (final Throwable e) {
+                    failure = mergeFailurePreservingVmError(failure, e);
                 }
             }
             if (failure != null) {
@@ -15640,24 +15938,32 @@ public final class JdbcUtil {
         static void nestedScopeStarted(final SpringTransactionOwners.Owner owner, final Object scope, final boolean savepointHeld) {
             final SpringRollbackActions current = savepointsReported ? observing(owner) : null;
             if (current != null) {
-                current.finishNestedBegin(scope, savepointHeld, current.owner != owner);
+                final boolean confirmedUnsynchronized = current.finishNestedBegin(scope, savepointHeld, current.owner != owner);
+                if (!confirmedUnsynchronized && savepointHeld && owner.synchronization() == null) {
+                    // Fallback when no savepoint reservation was observed for this unsynchronized scope
+                    // (e.g., driver returned null or afterBegin arrived without a prior savepoint callback).
+                    owner.addUnsynchronizedNestedScope(scope);
+                    owner.forEachParticipantLog(true, log -> log.mark(scope));
+                }
             } else if (savepointHeld && owner.synchronization() == null) {
-                // No savepoint callback was available. Only the execution listener can mark local actions.
-                owner.forEachParticipantLog(log -> log.mark(scope));
+                // No savepoint callback was available. Record the active nested scope weakly on the owner for
+                // late-opened participants and mark every already-open participant eagerly.
+                owner.addUnsynchronizedNestedScope(scope);
+                owner.forEachParticipantLog(true, log -> log.mark(scope));
             } else if (savepointHeld && savepointsReported && owner.synchronization() instanceof final SpringRollbackActions outer) {
                 // With no current synchronization Spring sends no savepoint events. The execution
-                // listener receives the same nested status again immediately before rollback.
+                // listener receives the same nested status again after rollback.
                 outer.rollbackLog().mark(scope);
             }
         }
 
-        private void finishNestedBegin(final Object scope, final boolean savepointHeld, final boolean transfer) {
+        private boolean finishNestedBegin(final Object scope, final boolean savepointHeld, final boolean transfer) {
             NestedBegin pending = nestedBegin;
             while (pending != null && !pending.scope.refersTo(scope)) {
                 pending = pending.enclosing;
             }
             if (pending == null) {
-                return;
+                return false;
             }
 
             // A later listener may abort a reentrant begin without an afterBegin notification.
@@ -15665,25 +15971,32 @@ public final class JdbcUtil {
             final NestedBegin head = nestedBegin;
             nestedBegin = pending.enclosing;
             final SavepointCandidate candidates = pending.latest;
-            final List<RollbackActionLog.SavepointMark> unused = new ArrayList<>();
-            pending.finish(savepointHeld && candidates != null ? candidates.heldBy(scope) : null, transfer, unused);
+            final List<RollbackActionLog.SavepointMark> unusedMarks = new ArrayList<>();
+            final List<PendingDecisionDiscard> unusedDecisions = new ArrayList<>();
+            final boolean confirmedUnsynchronized = pending.finish(savepointHeld && candidates != null ? candidates.heldBy(scope) : null, transfer, unusedMarks,
+                    unusedDecisions);
             for (NestedBegin aborted = head; aborted != pending; aborted = aborted.enclosing) {
-                aborted.finish(null, false, unused);
+                aborted.finish(null, false, unusedMarks, unusedDecisions);
             }
 
             // Every savepoint observed during this begin (including manual ones) was also
             // reserved by each enclosing begin. Keep only candidates that predate this begin.
             for (NestedBegin prior = pending.enclosing; prior != null; prior = prior.enclosing) {
+                final SpringTransactionOwners.Owner priorOwner = prior.owner.get();
                 SavepointCandidate shared = candidates;
                 while (shared != null && prior.latest != null && prior.latest.local == shared.local) {
-                    if (prior.latest.reserved != null) {
-                        unused.add(prior.latest.reserved);
+                    if (prior.latest.reservedMark != null) {
+                        unusedMarks.add(prior.latest.reservedMark);
+                    }
+                    if (prior.latest.reservedDecision != null) {
+                        unusedDecisions.add(new PendingDecisionDiscard(priorOwner, prior.latest.reservedDecision));
                     }
                     prior.latest = prior.latest.previous;
                     shared = shared.previous;
                 }
             }
-            discardReservations(unused);
+            discardReservations(unusedMarks, unusedDecisions);
+            return confirmedUnsynchronized;
         }
 
         void nestedScopeCompleted(final Object scope) {
@@ -15692,10 +16005,15 @@ public final class JdbcUtil {
             }
         }
 
-        static void rollbackNestedScope(final SpringTransactionOwners.Owner owner, final Object scope, final boolean noSynchronization) {
-            if (savepointsReported && owner.synchronization() instanceof final SpringRollbackActions outer && outer.log != null) {
-                // Leave JDBC-keyed marks for the savepoint callback unless Spring cannot send it.
-                outer.log.runNewestFirstSinceKnownMark(scope, noSynchronization, SpringRollbackActions::logSavepointFailure);
+        void nestedScopeRolledBack(final Object scope) {
+            if (log == null) {
+                return;
+            }
+
+            if (savepointsReported) {
+                log.completeNestedRollback(scope, SpringRollbackActions::logSavepointFailure);
+            } else {
+                log.releaseMark(scope);
             }
         }
 
@@ -15719,38 +16037,41 @@ public final class JdbcUtil {
             // An aborted reentrant beforeBegin can leave a newer pending scope with a different manual savepoint.
             // Let each enclosing begin identify its own held savepoint at afterBegin.
             for (NestedBegin pending = nestedBegin; pending != null; pending = pending.enclosing) {
-                pending.latest = new SavepointCandidate(mark, reserveForOwner(pending, savepoint), pending.latest);
+                pending.latest = reserveForOwner(pending, savepoint, mark, pending.latest);
             }
         }
 
-        private RollbackActionLog.SavepointMark reserveForOwner(final NestedBegin pending, final Object savepoint) {
+        private SavepointCandidate reserveForOwner(final NestedBegin pending, final Object savepoint, final RollbackActionLog.SavepointMark local,
+                final SavepointCandidate previous) {
             final SpringTransactionOwners.Owner nested = pending.owner.get();
             if (nested == null || nested == owner) {
-                return null;
+                return new SavepointCandidate(local, null, null, previous);
             }
             if (nested.synchronization() instanceof final SpringRollbackActions outer) {
                 // The other manager may retain its manual savepoint after the failed status is gone.
                 final RollbackActionLog.SavepointMark reservation = outer.rollbackLog().mark(savepoint, false);
                 reservation.bindToScope(pending.scope);
-                return reservation;
+                return new SavepointCandidate(local, reservation, null, previous);
             }
 
-            // The owner has synchronization disabled. An existing participant can roll back
-            // inside the next savepoint callback, before afterBegin can protect its earlier IDs.
+            // The owner has synchronization disabled. Share only the pending confirmation/cancellation decision;
+            // each participant (existing or opened during a later savepoint() callback) gets its own SavepointMark
+            // so completing or releasing one participant never invalidates sibling participants' marks.
             final Object scope = pending.scope.get();
             if (scope == null) {
-                return null;
+                return new SavepointCandidate(local, null, null, previous);
             }
-            final RollbackActionLog.SavepointMark reservation = new RollbackActionLog.SavepointMark(scope, false);
-            nested.forEachParticipantLog(log -> log.addMark(reservation));
-            return reservation;
+            final RollbackActionLog.SavepointReservation decision = new RollbackActionLog.SavepointReservation(scope);
+            nested.addUnsynchronizedPendingReservation(decision);
+            nested.forEachParticipantLog(true, log -> log.mark(decision));
+            return new SavepointCandidate(local, null, decision, previous);
         }
 
         private boolean rollbackToKnownSavepoint(final Object savepoint) {
             return log != null && log.runNewestFirstSinceKnownMark(savepoint, SpringRollbackActions::logSavepointFailure);
         }
 
-        private static void logSavepointFailure(final Throwable e) {
+        static void logSavepointFailure(final Throwable e) {
             logSafely(() -> logger.warn(e, "Failed to run a rollback action after the Spring-managed transaction was rolled back to a savepoint"));
         }
 
@@ -15855,9 +16176,18 @@ public final class JdbcUtil {
 
             stopWatching();
             watchedHolders = null;
-            // A failed beforeBegin listener can leave an unconfirmed reservation on another owner.
+
+            Throwable failure = null;
+
+            // WHY try/catch per pending begin: a failed beforeBegin listener can leave unconfirmed reservations on other
+            // owners, and cancelling one can invoke application ID setters that throw. Drain every pending begin while
+            // accumulating failures so none can skip owner.completed()/uncertain() or completeActions(status).
             while (nestedBegin != null) {
-                cancelPendingBegin();
+                try {
+                    cancelPendingBegin();
+                } catch (final Throwable e) { //NOSONAR
+                    failure = mergeFailurePreservingVmError(failure, e);
+                }
             }
 
             // Publish the original owner's outcome before application callbacks. Its connection holder might
@@ -15870,8 +16200,18 @@ public final class JdbcUtil {
                         owner.completed();
                     }
                 }
+            } catch (final Throwable e) { //NOSONAR
+                failure = mergeFailurePreservingVmError(failure, e);
             } finally {
-                completeActions(status);
+                try {
+                    completeActions(status);
+                } catch (final Throwable e) { //NOSONAR
+                    failure = mergeFailurePreservingVmError(failure, e);
+                }
+            }
+
+            if (failure != null) {
+                throw JdbcFailures.rethrow(failure);
             }
         }
 
@@ -15969,10 +16309,21 @@ public final class JdbcUtil {
     private static final class SpringConnectionHolderAccess {
         private static final Method IS_TRANSACTION_ACTIVE = findIsTransactionActive();
 
-        // Resolved on first use, by a failed rollback only: a missing one is logged then, not at every class initialization.
-        private static volatile Method setConnection; //NOSONAR
+        private static final class SetConnectionMethodHolder {
+            // Resolved lazily on first use, by a failed rollback only: a missing one is logged then, not at every class initialization.
+            private static final Method SET_CONNECTION = findSetConnection();
 
-        private static volatile boolean setConnectionResolved; //NOSONAR
+            private static Method findSetConnection() {
+                try {
+                    final Method method = org.springframework.jdbc.datasource.ConnectionHolder.class.getDeclaredMethod("setConnection", Connection.class);
+                    method.setAccessible(true);
+                    return method;
+                } catch (final ReflectiveOperationException | RuntimeException e) {
+                    logSafely(() -> logger.warn("Cannot access ConnectionHolder.setConnection(Connection): {}", e.toString()));
+                    return null;
+                }
+            }
+        }
 
         private SpringConnectionHolderAccess() {
             // utility class
@@ -16042,7 +16393,7 @@ public final class JdbcUtil {
                 return false;
             }
 
-            final Method method = setConnectionMethod();
+            final Method method = SetConnectionMethodHolder.SET_CONNECTION;
 
             if (method == null) {
                 return false;
@@ -16051,26 +16402,11 @@ public final class JdbcUtil {
             try {
                 method.invoke(holder, (Object) null);
                 return true;
-            } catch (final ReflectiveOperationException e) {
-                logSafely(() -> logger.warn(e, "Cannot take a connection from Spring's connection holder"));
+            } catch (final ReflectiveOperationException | RuntimeException e) {
+                final Throwable cause = unwrapInvocationFailure(e);
+                logSafely(() -> logger.warn(cause, "Cannot take a connection from Spring's connection holder"));
                 return false;
             }
-        }
-
-        private static Method setConnectionMethod() {
-            if (!setConnectionResolved) {
-                try {
-                    final Method method = org.springframework.jdbc.datasource.ConnectionHolder.class.getDeclaredMethod("setConnection", Connection.class);
-                    method.setAccessible(true);
-                    setConnection = method;
-                } catch (final ReflectiveOperationException | RuntimeException e) {
-                    logSafely(() -> logger.warn("Cannot access ConnectionHolder.setConnection(Connection): {}", e.toString()));
-                }
-
-                setConnectionResolved = true;
-            }
-
-            return setConnection;
         }
 
         private static boolean isTransactionActive(final org.springframework.jdbc.datasource.ConnectionHolder holder) throws IllegalStateException {
@@ -16085,7 +16421,8 @@ public final class JdbcUtil {
             try {
                 return Boolean.TRUE.equals(IS_TRANSACTION_ACTIVE.invoke(holder));
             } catch (final ReflectiveOperationException e) {
-                throw new IllegalStateException("Cannot read ConnectionHolder.isTransactionActive()", e);
+                final Throwable cause = unwrapInvocationFailure(e);
+                throw new IllegalStateException("Cannot read ConnectionHolder.isTransactionActive()", cause);
             }
         }
     }
@@ -16132,7 +16469,7 @@ public final class JdbcUtil {
      * try {
      *     JdbcUtil.callInTransaction(dataSource, () -> {
      *         // Runs inside 'outer'; no new connection is created
-     *         orderDao.save(order);
+     *         orderDao.insert(order);
      *         return order.getId();
      *     });
      *     outer.commit();
@@ -16158,16 +16495,60 @@ public final class JdbcUtil {
      *         propagates instead, with {@code cmd}'s failure suppressed.
      * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).
      * @see SqlTransaction
+     * @see #callInTransaction(javax.sql.DataSource, IsolationLevel, Throwables.Callable)
      * @see #runInTransaction(javax.sql.DataSource, Throwables.Runnable)
      * @see #beginTransaction(javax.sql.DataSource)
      */
     @Beta
     public static <R, E extends Throwable> R callInTransaction(final javax.sql.DataSource ds, final Throwables.Callable<? extends R, E> cmd)
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, E {
+        return callInTransaction(ds, IsolationLevel.DEFAULT, cmd);
+    }
+
+    /**
+     * Executes the given callable within a transaction using the specified {@link IsolationLevel} and returns its result.
+     * The transaction is committed if the callable completes normally; it is rolled back if the callable throws any exception.
+     *
+     * <p>Semantics match {@link #callInTransaction(javax.sql.DataSource, Throwables.Callable)}, except that the transaction
+     * is begun with {@link #beginTransaction(javax.sql.DataSource, IsolationLevel)} (applying a non-{@link IsolationLevel#DEFAULT}
+     * level to the connection for the duration of this scope, or ignoring it when participating in a Spring-managed transaction).</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * long newOrderId = JdbcUtil.callInTransaction(dataSource, IsolationLevel.READ_COMMITTED, () -> {
+     *     orderDao.insert(order);
+     *     return order.getId();
+     * });
+     * }</pre>
+     *
+     * @param <R> The type of the result returned by the callable.
+     * @param <E> The type of exception that the callable may throw.
+     * @param ds The {@link javax.sql.DataSource} for the transaction, must not be {@code null}.
+     * @param isolationLevel The isolation level for the transaction, must not be {@code null} or {@link IsolationLevel#NONE}.
+     * @param cmd The callable to execute within the transaction, must not be {@code null}.
+     * @return The result returned by {@code cmd}.
+     * @throws IllegalArgumentException if {@code ds}, {@code isolationLevel}, or {@code cmd} is {@code null}, or if
+     *         {@code isolationLevel} is {@link IsolationLevel#NONE}.
+     * @throws IllegalStateException if {@link #beginTransaction(javax.sql.DataSource, IsolationLevel)} refuses to begin the transaction;
+     *         if {@code cmd} completes or invalidates the shared transaction before this method commits it; or {@link RollbackOnlyException}
+     *         if this method's scope is the outermost one and the transaction was marked rollback-only.
+     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails.
+     *         A rollback failure is suppressed when {@code cmd} has already failed, except a {@link VirtualMachineError}, which
+     *         propagates instead, with {@code cmd}'s failure suppressed.
+     * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).
+     * @see SqlTransaction
+     * @see #callInTransaction(javax.sql.DataSource, Throwables.Callable)
+     * @see #runInTransaction(javax.sql.DataSource, IsolationLevel, Throwables.Runnable)
+     * @see #beginTransaction(javax.sql.DataSource, IsolationLevel)
+     */
+    @Beta
+    public static <R, E extends Throwable> R callInTransaction(final javax.sql.DataSource ds, final IsolationLevel isolationLevel,
+            final Throwables.Callable<? extends R, E> cmd) throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, E {
         N.checkArgNotNull(ds, cs.ds);
+        checkTransactionIsolationLevel(isolationLevel);
         N.checkArgNotNull(cmd, cs.cmd);
 
-        final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
+        final SqlTransaction tran = JdbcUtil.beginTransaction(ds, isolationLevel);
         R result = null;
         Throwable failure = null;
 
@@ -16240,16 +16621,60 @@ public final class JdbcUtil {
      *         propagates instead, with {@code cmd}'s failure suppressed.
      * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).
      * @see SqlTransaction
+     * @see #callInTransaction(javax.sql.DataSource, IsolationLevel, Throwables.Function)
      * @see #runInTransaction(javax.sql.DataSource, Throwables.Consumer)
      * @see #callInTransaction(javax.sql.DataSource, Throwables.Callable)
      */
     @Beta
-    public static <T, E extends Throwable> T callInTransaction(final javax.sql.DataSource ds, final Throwables.Function<Connection, T, E> cmd)
+    public static <T, E extends Throwable> T callInTransaction(final javax.sql.DataSource ds, final Throwables.Function<? super Connection, ? extends T, E> cmd)
+            throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, E {
+        return callInTransaction(ds, IsolationLevel.DEFAULT, cmd);
+    }
+
+    /**
+     * Executes the given function within a transaction using the specified {@link IsolationLevel}, passing the transaction's
+     * {@link Connection} as an argument, and returns its result.
+     * The transaction is committed if the function completes normally; it is rolled back if the function throws any exception.
+     *
+     * <p>Semantics match {@link #callInTransaction(javax.sql.DataSource, Throwables.Function)}, except that the transaction
+     * is begun with {@link #beginTransaction(javax.sql.DataSource, IsolationLevel)}.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * Dataset result = JdbcUtil.callInTransaction(dataSource, IsolationLevel.REPEATABLE_READ, conn ->
+     *     JdbcUtil.executeQuery(conn, "SELECT id, balance FROM accounts WHERE id = ?", accountId));
+     * }</pre>
+     *
+     * @param <T> The type of the result returned by the function.
+     * @param <E> The type of exception that the function may throw.
+     * @param ds The {@link javax.sql.DataSource} for the transaction, must not be {@code null}.
+     * @param isolationLevel The isolation level for the transaction, must not be {@code null} or {@link IsolationLevel#NONE}.
+     * @param cmd The function to execute with the transaction's {@link Connection}, must not be {@code null};
+     *            the connection must not be closed by the caller.
+     * @return The result returned by {@code cmd}.
+     * @throws IllegalArgumentException if {@code ds}, {@code isolationLevel}, or {@code cmd} is {@code null}, or if
+     *         {@code isolationLevel} is {@link IsolationLevel#NONE}.
+     * @throws IllegalStateException if {@link #beginTransaction(javax.sql.DataSource, IsolationLevel)} refuses to begin the transaction;
+     *         if {@code cmd} completes or invalidates the shared transaction before this method commits it; or {@link RollbackOnlyException}
+     *         if this method's scope is the outermost one and the transaction was marked rollback-only.
+     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails.
+     *         A rollback failure is suppressed when {@code cmd} has already failed, except a {@link VirtualMachineError}, which
+     *         propagates instead, with {@code cmd}'s failure suppressed.
+     * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).
+     * @see SqlTransaction
+     * @see #callInTransaction(javax.sql.DataSource, Throwables.Function)
+     * @see #runInTransaction(javax.sql.DataSource, IsolationLevel, Throwables.Consumer)
+     * @see #beginTransaction(javax.sql.DataSource, IsolationLevel)
+     */
+    @Beta
+    public static <T, E extends Throwable> T callInTransaction(final javax.sql.DataSource ds, final IsolationLevel isolationLevel,
+            final Throwables.Function<? super Connection, ? extends T, E> cmd)
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, E {
         N.checkArgNotNull(ds, cs.ds);
+        checkTransactionIsolationLevel(isolationLevel);
         N.checkArgNotNull(cmd, cs.cmd);
 
-        final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
+        final SqlTransaction tran = JdbcUtil.beginTransaction(ds, isolationLevel);
         T result = null;
         Throwable failure = null;
 
@@ -16324,16 +16749,56 @@ public final class JdbcUtil {
      *         propagates instead, with {@code cmd}'s failure suppressed.
      * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).
      * @see SqlTransaction
+     * @see #runInTransaction(javax.sql.DataSource, IsolationLevel, Throwables.Runnable)
      * @see #callInTransaction(javax.sql.DataSource, Throwables.Callable)
      * @see #beginTransaction(javax.sql.DataSource)
      */
     @Beta
     public static <E extends Throwable> void runInTransaction(final javax.sql.DataSource ds, final Throwables.Runnable<E> cmd)
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, E {
+        runInTransaction(ds, IsolationLevel.DEFAULT, cmd);
+    }
+
+    /**
+     * Executes the given runnable within a transaction using the specified {@link IsolationLevel}.
+     * The transaction is committed if the runnable completes normally; it is rolled back if the runnable throws any exception.
+     *
+     * <p>This is the void counterpart of {@link #callInTransaction(javax.sql.DataSource, IsolationLevel, Throwables.Callable)}.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * JdbcUtil.runInTransaction(dataSource, IsolationLevel.SERIALIZABLE, () -> {
+     *     userDao.insert(user);
+     *     auditDao.logUserCreation(user);
+     * });
+     * }</pre>
+     *
+     * @param <E> The type of exception that the runnable may throw.
+     * @param ds The {@link javax.sql.DataSource} for the transaction, must not be {@code null}.
+     * @param isolationLevel The isolation level for the transaction, must not be {@code null} or {@link IsolationLevel#NONE}.
+     * @param cmd The runnable to execute within the transaction, must not be {@code null}.
+     * @throws IllegalArgumentException if {@code ds}, {@code isolationLevel}, or {@code cmd} is {@code null}, or if
+     *         {@code isolationLevel} is {@link IsolationLevel#NONE}.
+     * @throws IllegalStateException if {@link #beginTransaction(javax.sql.DataSource, IsolationLevel)} refuses to begin the transaction;
+     *         if {@code cmd} completes or invalidates the shared transaction before this method commits it; or {@link RollbackOnlyException}
+     *         if this method's scope is the outermost one and the transaction was marked rollback-only.
+     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails.
+     *         A rollback failure is suppressed when {@code cmd} has already failed, except a {@link VirtualMachineError}, which
+     *         propagates instead, with {@code cmd}'s failure suppressed.
+     * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).
+     * @see SqlTransaction
+     * @see #runInTransaction(javax.sql.DataSource, Throwables.Runnable)
+     * @see #callInTransaction(javax.sql.DataSource, IsolationLevel, Throwables.Callable)
+     * @see #beginTransaction(javax.sql.DataSource, IsolationLevel)
+     */
+    @Beta
+    public static <E extends Throwable> void runInTransaction(final javax.sql.DataSource ds, final IsolationLevel isolationLevel,
+            final Throwables.Runnable<E> cmd) throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, E {
         N.checkArgNotNull(ds, cs.ds);
+        checkTransactionIsolationLevel(isolationLevel);
         N.checkArgNotNull(cmd, cs.cmd);
 
-        final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
+        final SqlTransaction tran = JdbcUtil.beginTransaction(ds, isolationLevel);
         Throwable failure = null;
 
         try {
@@ -16400,16 +16865,57 @@ public final class JdbcUtil {
      *         propagates instead, with {@code cmd}'s failure suppressed.
      * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).
      * @see SqlTransaction
+     * @see #runInTransaction(javax.sql.DataSource, IsolationLevel, Throwables.Consumer)
      * @see #callInTransaction(javax.sql.DataSource, Throwables.Function)
      * @see #runInTransaction(javax.sql.DataSource, Throwables.Runnable)
      */
     @Beta
-    public static <E extends Throwable> void runInTransaction(final javax.sql.DataSource ds, final Throwables.Consumer<Connection, E> cmd)
+    public static <E extends Throwable> void runInTransaction(final javax.sql.DataSource ds, final Throwables.Consumer<? super Connection, E> cmd)
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, E {
+        runInTransaction(ds, IsolationLevel.DEFAULT, cmd);
+    }
+
+    /**
+     * Executes the given consumer within a transaction using the specified {@link IsolationLevel}, passing the transaction's
+     * {@link Connection} as an argument.
+     * The transaction is committed if the consumer completes normally; it is rolled back if the consumer throws any exception.
+     *
+     * <p>This is the void counterpart of {@link #callInTransaction(javax.sql.DataSource, IsolationLevel, Throwables.Function)}.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * JdbcUtil.runInTransaction(dataSource, IsolationLevel.READ_COMMITTED, conn -> {
+     *     JdbcUtil.executeUpdate(conn, "UPDATE orders SET status = ? WHERE id = ?", "CLOSED", orderId);
+     * });
+     * }</pre>
+     *
+     * @param <E> The type of exception that the consumer may throw.
+     * @param ds The {@link javax.sql.DataSource} for the transaction, must not be {@code null}.
+     * @param isolationLevel The isolation level for the transaction, must not be {@code null} or {@link IsolationLevel#NONE}.
+     * @param cmd The consumer to execute with the transaction's {@link Connection}, must not be {@code null};
+     *            the connection must not be closed by the caller.
+     * @throws IllegalArgumentException if {@code ds}, {@code isolationLevel}, or {@code cmd} is {@code null}, or if
+     *         {@code isolationLevel} is {@link IsolationLevel#NONE}.
+     * @throws IllegalStateException if {@link #beginTransaction(javax.sql.DataSource, IsolationLevel)} refuses to begin the transaction;
+     *         if {@code cmd} completes or invalidates the shared transaction before this method commits it; or {@link RollbackOnlyException}
+     *         if this method's scope is the outermost one and the transaction was marked rollback-only.
+     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails.
+     *         A rollback failure is suppressed when {@code cmd} has already failed, except a {@link VirtualMachineError}, which
+     *         propagates instead, with {@code cmd}'s failure suppressed.
+     * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).
+     * @see SqlTransaction
+     * @see #runInTransaction(javax.sql.DataSource, Throwables.Consumer)
+     * @see #callInTransaction(javax.sql.DataSource, IsolationLevel, Throwables.Function)
+     * @see #beginTransaction(javax.sql.DataSource, IsolationLevel)
+     */
+    @Beta
+    public static <E extends Throwable> void runInTransaction(final javax.sql.DataSource ds, final IsolationLevel isolationLevel,
+            final Throwables.Consumer<? super Connection, E> cmd) throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, E {
         N.checkArgNotNull(ds, cs.ds);
+        checkTransactionIsolationLevel(isolationLevel);
         N.checkArgNotNull(cmd, cs.cmd);
 
-        final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
+        final SqlTransaction tran = JdbcUtil.beginTransaction(ds, isolationLevel);
         Throwable failure = null;
 
         try {
@@ -16421,6 +16927,13 @@ public final class JdbcUtil {
         } finally {
             rollbackAfterTransactionCommand(tran, failure);
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void checkTransactionIsolationLevel(final IsolationLevel isolationLevel) throws IllegalArgumentException {
+        N.checkArgNotNull(isolationLevel, cs.isolationLevel);
+        N.checkArgument(isolationLevel != IsolationLevel.NONE,
+                "'isolationLevel' must not be NONE because Connection.TRANSACTION_NONE is not a usable transaction isolation level");
     }
 
     /**
@@ -16583,8 +17096,8 @@ public final class JdbcUtil {
      * @see #runOutsideTransaction(javax.sql.DataSource, Throwables.Consumer)
      */
     @Beta
-    public static <T, E extends Throwable> T callOutsideTransaction(final javax.sql.DataSource ds, final Throwables.Function<javax.sql.DataSource, T, E> cmd)
-            throws IllegalArgumentException, E, IllegalStateException {
+    public static <T, E extends Throwable> T callOutsideTransaction(final javax.sql.DataSource ds,
+            final Throwables.Function<? super javax.sql.DataSource, ? extends T, E> cmd) throws IllegalArgumentException, E, IllegalStateException {
         N.checkArgNotNull(ds, cs.ds);
         N.checkArgNotNull(cmd, cs.cmd);
 
@@ -16689,8 +17202,8 @@ public final class JdbcUtil {
      * @see #callOutsideTransaction(javax.sql.DataSource, Throwables.Function)
      */
     @Beta
-    public static <E extends Throwable> void runOutsideTransaction(final javax.sql.DataSource ds, final Throwables.Consumer<javax.sql.DataSource, E> cmd)
-            throws IllegalArgumentException, E, IllegalStateException {
+    public static <E extends Throwable> void runOutsideTransaction(final javax.sql.DataSource ds,
+            final Throwables.Consumer<? super javax.sql.DataSource, E> cmd) throws IllegalArgumentException, E, IllegalStateException {
         N.checkArgNotNull(ds, cs.ds);
         N.checkArgNotNull(cmd, cs.cmd);
 
@@ -17161,6 +17674,7 @@ public final class JdbcUtil {
         final PropInfo generatedIdPropInfo = getDeclaredGeneratedIdProp(idPropInfoList);
         final boolean isEntityId = idType != null && EntityId.class.isAssignableFrom(idType);
         final BeanInfo idBeanInfo = Beans.isBeanClass(idType) ? ParserUtil.getBeanInfo(idType) : null;
+        N.checkArgument(isEntityId || idBeanInfo != null, "Unsupported composite ID type '{}' for entity '{}'", idType, entityClass);
 
         final Function<Object, Object> idGetter = entity -> {
             N.checkArgNotNull(entity, cs.entity);
@@ -17195,12 +17709,13 @@ public final class JdbcUtil {
                 }
 
                 if (!anyPropSet && entityId.size() == 1) {
-                    setSingleUnlabeledGeneratedKey(entityClass, generatedIdPropInfo, entityId, entity);
+                    setSingleUnlabeledGeneratedKey(entityClass, entityInfo, generatedIdPropInfo, entityId, entity);
                 }
             } else if (!isEntityId && id != null && Beans.isBeanClass(id.getClass())) {
                 N.checkArgNotNull(entity, cs.entity);
+                final BeanInfo sourceInfo = id.getClass() == idType ? idBeanInfo : ParserUtil.getBeanInfo(id.getClass());
                 for (final PropInfo propInfo : idPropInfoList) {
-                    propInfo.setPropValue(entity, Beans.getPropValue(id, propInfo.name));
+                    propInfo.setPropValue(entity, sourceInfo.getPropValue(id, propInfo.name));
                 }
             } else {
                 logSafely(() -> logger.warn("Cannot set generated keys for unsupported id type(idType={})",
@@ -17235,6 +17750,14 @@ public final class JdbcUtil {
                 if (propInfo != null) {
                     // Drivers may return generated non-ID columns too; these must never become an ID fallback.
                     return idPropNameList.contains(propInfo.name) ? id.set(propInfo.name, propInfo.dbType.get(rs, 1)) : id;
+                }
+
+                if (Strings.isEmpty(columnLabel)) {
+                    // WHY: Seid.set rejects empty/null property names with IllegalArgumentException. When a driver
+                    // returns a single unlabeled column, map it directly to the sole declared generated ID property
+                    // using getColumnValue (matching the generic-label path below; idSetter coerces via PropInfo),
+                    // or return an empty EntityId (matching the multi-column branch below).
+                    return generatedIdPropInfo != null ? id.set(generatedIdPropInfo.name, JdbcUtil.getColumnValue(rs, 1)) : id;
                 }
 
                 return id.set(columnLabel, JdbcUtil.getColumnValue(rs, 1));
@@ -17449,17 +17972,18 @@ public final class JdbcUtil {
      * identified reliably, so the key is left unassigned and a warning is logged.
      *
      * @param entityClass The entity class, for logging.
+     * @param entityInfo The pre-resolved {@link BeanInfo} of the entity class.
      * @param generatedIdPropInfo The declared database-generated ID property, or {@code null} if there is none.
      * @param generatedKey The single-entry generated key.
      * @param entity The entity to update.
      * @throws IllegalArgumentException if {@code entity} is {@code null}.
      */
-    private static void setSingleUnlabeledGeneratedKey(final Class<?> entityClass, final PropInfo generatedIdPropInfo, final EntityId generatedKey,
-            final Object entity) throws IllegalArgumentException {
+    private static void setSingleUnlabeledGeneratedKey(final Class<?> entityClass, final BeanInfo entityInfo, final PropInfo generatedIdPropInfo,
+            final EntityId generatedKey, final Object entity) throws IllegalArgumentException {
         final String keyName = generatedKey.keySet().iterator().next();
 
         // A recognized non-ID property is not an unlabeled generated key, including IDs supplied by a custom extractor.
-        if (ParserUtil.getBeanInfo(entityClass).getPropInfo(keyName) != null) {
+        if (entityInfo.getPropInfo(keyName) != null) {
             return;
         }
 
@@ -17621,13 +18145,13 @@ public final class JdbcUtil {
      *
      *     // Custom query methods
      *     @Query("SELECT * FROM users WHERE email = ?")
-     *     Optional<User> findByEmail(String email) throws SQLException;
+     *     com.landawn.abacus.util.u.Optional<User> findByEmail(String email) throws SQLException;
      *
      *     @Query("SELECT * FROM users WHERE status = ? ORDER BY created_at DESC")
      *     List<User> findByStatus(String status) throws SQLException;
      *
      *     @Query("SELECT * FROM users WHERE age >= :minAge AND city = :city")
-     *     Stream<User> findByAgeAndCity(@Bind("minAge") int minAge, @Bind("city") String city);
+     *     com.landawn.abacus.util.stream.Stream<User> findByAgeAndCity(@Bind("minAge") int minAge, @Bind("city") String city);
      * }
      *
      * // Create and use the DAO
@@ -17638,7 +18162,7 @@ public final class JdbcUtil {
      * userDao.save(newUser);
      *
      * // Use custom query methods
-     * Optional<User> user = userDao.findByEmail("john@example.com");
+     * com.landawn.abacus.util.u.Optional<User> user = userDao.findByEmail("john@example.com");
      * if (user.isPresent()) {
      *     System.out.println("Found: " + user.get().getName());
      * }
@@ -17647,7 +18171,7 @@ public final class JdbcUtil {
      * List<User> activeUsers = userDao.findByStatus("ACTIVE");
      *
      * // Stream results for large datasets
-     * try (Stream<User> stream = userDao.findByAgeAndCity(25, "New York")) {
+     * try (com.landawn.abacus.util.stream.Stream<User> stream = userDao.findByAgeAndCity(25, "New York")) {
      *     long count = stream
      *         .filter(u -> u.getEmail().endsWith("@company.com"))
      *         .count();
@@ -17677,7 +18201,7 @@ public final class JdbcUtil {
      *     long countByStatus(String status) throws SQLException;
      *
      *     @Query("SELECT SUM(total_amount) FROM orders WHERE customer_id = ?")
-     *     Optional<BigDecimal> getTotalByCustomer(Long customerId) throws SQLException;
+     *     com.landawn.abacus.util.u.Optional<BigDecimal> getTotalByCustomer(Long customerId) throws SQLException;
      *
      *     // Complex joins (SQL defined externally in SQL mapper file)
      *     @Query(id = "findOrdersWithCustomerDetails")
@@ -17690,7 +18214,7 @@ public final class JdbcUtil {
      * long pendingCount = orderDao.countByStatus("PENDING");
      *
      * // Async operations (inherited from the DAO root interface)
-     * ContinuableFuture<Optional<Order>> future = orderDao.callAsync(dao -> dao.get(orderId));
+     * ContinuableFuture<com.landawn.abacus.util.u.Optional<Order>> future = orderDao.callAsync(dao -> dao.get(orderId));
      * future.thenRunAsync(order -> {
      *     order.ifPresent(o -> System.out.println("Order: " + o.getId()));
      * }).get();
@@ -18289,9 +18813,15 @@ public final class JdbcUtil {
 
                 paramKey = N.toJson(values);
             }
-        } catch (final Exception | NoClassDefFoundError e) {
+        } catch (final Exception | LinkageError e) {
             // Type discovery may resolve an optional class in the enclosing method's signature, even
             // when that class has no role in the current DAO call. A missing cache key only skips caching.
+            restoreInterruptIfInterrupted(e);
+            logSafely(() -> daoLogger.warn(e, "Failed to generate cache key. Skipping cache for method {}", fullClassMethodName));
+            return null;
+        } catch (final Error e) {
+            throw e;
+        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw) from argument toString()/serialization
             restoreInterruptIfInterrupted(e);
             logSafely(() -> daoLogger.warn(e, "Failed to generate cache key. Skipping cache for method {}", fullClassMethodName));
             return null;

@@ -83,7 +83,7 @@ import com.landawn.abacus.util.Throwables;
  * <p>This class implements {@link AutoCloseable}; {@link #close()} simply delegates to
  * {@link #rollbackIfNotCommitted()}, making it safe to use in a try-with-resources block. The status is
  * {@link Status#ACTIVE} until the transaction is marked rollback-only ({@link Status#MARKED_ROLLBACK}: a nested scope rolled
- * back or was never completed, or its isolation level could not be restored) or the outermost scope completes, and then
+ * back or was never completed, or the driver could not restore isolation during nested scope entry or exit) or the outermost scope completes, and then
  * {@link Status#COMMITTED} or {@link Status#ROLLED_BACK}, or {@link Status#FAILED_ROLLBACK} if the outermost rollback fails
  * (for a transaction participating in a Spring-managed one: if the Spring transaction can't be marked rollback-only). A
  * failed database commit is rolled back automatically, so the status after a failed {@code commit()} is
@@ -314,13 +314,16 @@ import com.landawn.abacus.util.Throwables;
  * Spring clears the rollback-only flag on a nested rollback. Older Spring versions report only the full
  * transaction outcome. See {@link SpringTransactionTracker} for use with multiple transaction managers.</p>
  *
- * <p>With synchronization disabled on the owner, the participating scope keeps its own actions. It runs them
- * when its outermost scope successfully marks the owner rollback-only. Committing that scope releases the
- * actions even if Spring later rolls back. For {@code PROPAGATION_NESTED}, the execution listener protects
- * IDs assigned before the current nested scope when the participant rolls back inside it, including
- * from another manager's savepoint callback. If a listener prevents Spring from reporting whether
- * a nested scope began, restoration can wait for that manager's completion. Without synchronization,
- * manual savepoints and a rollback initiated by Spring alone cannot restore IDs.</p>
+ * <p>With synchronization disabled on the owner, each participating scope keeps its own local actions. It runs them
+ * when its outermost scope successfully marks the owner rollback-only. Committing that scope releases its local
+ * actions even if Spring later rolls back the enclosing or nested transaction. For {@code PROPAGATION_NESTED}
+ * managed by a tracked transaction manager, the execution listener marks open participating scopes (including scopes
+ * opened inside the nested transaction or during another manager's {@code savepoint()} callback): it protects IDs
+ * assigned before the nested scope when the participant rolls back inside it, and if Spring itself rolls back the
+ * nested savepoint while a participating scope remains open, restores that scope's IDs assigned since the savepoint
+ * once the savepoint rollback succeeds. If a listener prevents Spring from reporting whether a nested scope began,
+ * restoration can wait for that manager's completion. Without synchronization, full outer rollbacks initiated by
+ * Spring alone, manual savepoints, and actions from already-committed participating scopes cannot restore IDs.</p>
  *
  * <p>If marking the owner fails, IDs follow Spring's outcome when synchronization is enabled. Otherwise
  * they stay on the entities. A failing action is logged and the remaining actions still run. A completion
@@ -1049,13 +1052,16 @@ public final class SqlTransaction implements AutoCloseable {
      * then {@link Status#FAILED_ROLLBACK}).</p>
      *
      * <p>For a transaction participating in a Spring-managed transaction, the outermost rollback issues no database
-     * {@code ROLLBACK}; it marks the Spring transaction rollback-only and releases the connection to Spring. If the Spring
-     * transaction cannot be marked (no connection holder is bound to the data source any more, a JPA transaction that owns
-     * the connection refuses the mark or can no longer be identified, the completion of the Spring transaction has started so
-     * that the mark can't change its outcome any more, see {@link #commit()}, or the mark throws), the rollback fails with an
-     * {@link IllegalStateException} (or the mark's own failure), the status becomes {@link Status#FAILED_ROLLBACK} (Spring
-     * may still commit the work), and the in-memory changes tied to the work (such as generated IDs written back to
-     * entities) are not undone but left to the Spring transaction's outcome.</p>
+     * {@code ROLLBACK}; it marks the Spring transaction rollback-only and releases the connection to Spring (if Spring
+     * currently runs another transaction on the data source, such as {@code REQUIRES_NEW}, or none, such as
+     * {@code NOT_SUPPORTED}, it marks the suspended transaction's connection holder for {@code DataSourceTransactionManager}
+     * or {@code JdbcTransactionManager} and leaves its connection to it). If the Spring transaction cannot be marked (it has
+     * completed, it is suspended and exposes the connection through a handle of its own such as JPA, a JPA transaction that
+     * owns the connection refuses the mark or can no longer be identified, the completion of the Spring transaction has
+     * started so that the mark can't change its outcome any more, see {@link #commit()}, or the mark throws), the rollback
+     * fails with an {@link IllegalStateException} (or the mark's own failure), the status becomes
+     * {@link Status#FAILED_ROLLBACK} (Spring may still commit the work), and the in-memory changes tied to the work (such as
+     * generated IDs written back to entities) are not undone but left to the Spring transaction's outcome.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1342,11 +1348,11 @@ public final class SqlTransaction implements AutoCloseable {
             return contexts == null ? null : contexts.get(ds);
         }
 
-        void forEachParticipantLog(final SpringTransactionOwners.Owner owner, final Consumer<RollbackActionLog> action) {
+        void forEachParticipantLog(final SpringTransactionOwners.Owner owner, final boolean createIfAbsent, final Consumer<RollbackActionLog> action) {
             final IdentityHashMap<javax.sql.DataSource, TransactionContext> contexts = registrations.get();
             if (contexts != null) {
                 for (final TransactionContext head : contexts.values()) {
-                    head.forEachParticipantLog(owner, action);
+                    head.forEachParticipantLog(owner, createIfAbsent, action);
                 }
             }
         }

@@ -35,6 +35,8 @@ import java.lang.annotation.Target;
  * <ul>
  *   <li>The annotated field must be declared {@code static final String} on the DAO interface or one of
  *       its super-interfaces (or in a class nested directly within one of them).</li>
+ *   <li>The field's SQL value must be non-{@code null}, non-blank, and parseable SQL; a {@code null},
+ *       blank, or unparseable SQL string fails DAO initialization with {@code IllegalArgumentException}.</li>
  *   <li>The resolved id (either {@link #id()} when non-empty, or the field name) must be
  *       non-empty and must be a valid Java identifier (all registered query ids are validated
  *       against Java-identifier syntax, so punctuated ids like {@code soft-delete.byId} are rejected).</li>

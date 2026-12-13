@@ -26,17 +26,20 @@ import java.lang.annotation.Target;
  * companion to {@link MergedById} for queries that join multiple tables and want to populate
  * nested entity properties from columns whose aliases use a short prefix.
  *
- * <p>The DAO proxy ({@code DaoImpl}) reads this annotation when building the row mapper for a
- * {@link Query @Query} method. For each column whose alias starts with {@code prefix.}, the
- * proxy strips the {@code prefix.} and then assigns the value to the corresponding nested
- * property on the target object.</p>
+ * <p>The DAO proxy ({@code DaoImpl}) reads this annotation when building the row mapper for an
+ * abstract query {@link Query @Query} method. This annotation applies only to abstract query
+ * {@code @Query} methods; declaring it on an {@code INSERT}/{@code UPDATE}/{@code DELETE} statement
+ * or a {@code default} method is rejected at DAO initialization. For each column whose alias starts
+ * with {@code prefix.}, the proxy strips the {@code prefix.} and then assigns the value to the
+ * corresponding nested property on the target object.</p>
  *
  * <p>The method's {@code QueryOperation} must be one of {@code QueryOperation.DEFAULT}, {@code QueryOperation.findFirst},
  * {@code QueryOperation.findOnlyOne}, {@code QueryOperation.list}, {@code QueryOperation.query}, or {@code QueryOperation.stream}.
  * The supported return types are {@link com.landawn.abacus.util.u.Optional} (see below; {@code java.util.Optional} is
  * rejected on DAO methods with {@code UnsupportedOperationException}), {@code List}/{@code Collection}/{@code Iterable}
  * (including {@code ImmutableCollection}), or Abacus {@code Stream} whose (concrete, non-wildcard) element type
- * is the entity type, {@code Dataset}, the entity type (or a subtype) itself, and the return shapes
+ * is the entity type, an entity subtype (for example {@code List<UserSub>} or {@code Optional<UserSub>}), or a
+ * supertype; {@code Dataset}; the entity type (or a subtype) itself; and the return shapes
  * of a method that also carries {@link MappedByKey @MappedByKey} or {@link MergedById @MergedById}.</p>
  *
  * <p>Each row of such an {@code Optional}/{@code List}/{@code Collection}/{@code Stream} method is mapped into the
@@ -46,26 +49,26 @@ import java.lang.annotation.Target;
  * every call with {@code IllegalArgumentException}. Only a {@code @MappedByKey}/{@code @MergedById} method, which merges
  * the rows into the DAO's entity class, returns entities for a declared supertype.</p>
  *
- * <p>A {@code u.Optional} return is mapped as an entity row (and the mapping applied) only with
- * {@code QueryOperation.findFirst} or {@code QueryOperation.findOnlyOne}, or with {@code QueryOperation.DEFAULT} when the
- * method name starts with neither {@code queryForSingle} nor {@code queryForUnique}. A {@code QueryOperation.DEFAULT}
- * method named {@code queryForSingle...}/{@code queryForUnique...} passes the check below but reads the first column as
- * a single value, as {@code queryForSingleNonNull}/{@code queryForUniqueNonNull} do, and the mapping is ignored. With
- * {@code QueryOperation.list}, {@code QueryOperation.query} or {@code QueryOperation.stream}, a {@code u.Optional}
- * return type is rejected at DAO initialization with {@code UnsupportedOperationException}, as on any
- * {@link Query @Query} method.</p>
+ * <p>A {@code u.Optional} return is supported only with {@code QueryOperation.findFirst} or
+ * {@code QueryOperation.findOnlyOne}, or with {@code QueryOperation.DEFAULT} when the method name starts with
+ * neither {@code queryForSingle} nor {@code queryForUnique}. Methods that dispatch as single-column scalar
+ * queries (such as {@code QueryOperation.DEFAULT} methods named {@code queryForSingle...} or
+ * {@code queryForUnique...}), methods returning {@code u.Nullable}, and methods returning {@code Map} without
+ * {@link MappedByKey @MappedByKey} are not supported and fail fast at DAO initialization with
+ * {@code IllegalArgumentException}. With {@code QueryOperation.list}, {@code QueryOperation.query}, or
+ * {@code QueryOperation.stream}, a {@code u.Optional} return type is rejected at DAO initialization with
+ * {@code UnsupportedOperationException}, as on any {@link Query @Query} method.</p>
  *
- * <p>DAO initialization fails with {@code IllegalArgumentException} if the {@code QueryOperation} is another one, or if
- * the return type is none of: a {@code Dataset}, the entity type or a subtype, the return type of a
- * {@code @MappedByKey}/{@code @MergedById} method, or a parameterized type whose first type argument is a concrete
- * (non-wildcard) entity type or supertype. Only that first type argument is checked, so other parameterized shapes with
- * such an argument (for example {@code u.Nullable<User>}, read as a single value, or {@code Map<User, ?>} without
- * {@code @MappedByKey}) pass the check, but are not supported: the mapping may be ignored for them. A
- * {@code Dataset}-returning method additionally requires {@code fetchColumnByEntityClass = true} (via
- * {@link FetchColumnByEntityClass} or {@code DaoConfig}) — without it the mapping would be silently ignored, so DAO
- * initialization fails as well. It also fails with {@code IllegalArgumentException} if the field name of an entry names
- * no property of the class the rows are mapped into (see {@link #value()}). An empty {@link #value()} maps nothing and
- * is not checked.</p>
+ * <p>DAO initialization fails with {@code IllegalArgumentException} if the {@code QueryOperation} is another one,
+ * if the method dispatches as a {@code queryForSingle*}/{@code queryForUnique*} scalar query, or if the return type
+ * is none of: a {@code Dataset}, the entity type or a subtype, the return type of a
+ * {@code @MappedByKey}/{@code @MergedById} method, or a supported container ({@code u.Optional},
+ * {@code List}/{@code Collection}/{@code Iterable}, or Abacus {@code Stream}) whose element type is a concrete
+ * (non-wildcard) entity type, entity subtype, or supertype. A {@code Dataset}-returning method additionally requires
+ * {@code fetchColumnByEntityClass = true} (via {@link FetchColumnByEntityClass} or {@code DaoConfig}) — without it
+ * the mapping would be silently ignored, so DAO initialization fails as well. It also fails with
+ * {@code IllegalArgumentException} if the field name of an entry names no property of the class the rows are mapped
+ * into (see {@link #value()}). An empty {@link #value()} maps nothing and is not checked.</p>
  *
  * <p><b>Usage Examples:</b></p>
  *
@@ -104,7 +107,7 @@ import java.lang.annotation.Target;
  */
 @Documented
 @Retention(RetentionPolicy.RUNTIME)
-@Target(value = { ElementType.METHOD })
+@Target(ElementType.METHOD)
 public @interface PrefixFieldMapping {
 
     /**

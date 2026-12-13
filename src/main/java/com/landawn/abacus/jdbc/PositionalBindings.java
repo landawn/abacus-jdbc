@@ -57,9 +57,10 @@ final class PositionalBindings {
             add(null, null);
         } else {
             // Homogeneous IN lists only need one runtime type lookup.
-            if (value.getClass() != lastClass) {
-                lastClass = value.getClass();
+            final Class<?> cls = value.getClass();
+            if (cls != lastClass) {
                 lastType = JdbcUtil.runtimeParameterType(value);
+                lastClass = cls;
             }
             add(value, lastType);
         }
@@ -69,15 +70,27 @@ final class PositionalBindings {
     void add(final Object value, final Type<?> type) throws SQLException {
         // The handler belongs to this position. Replacing it with the value's runtime type
         // would discard property conversions and change the way a typed null is sent.
-        final Type<Object> handler = (Type<Object>) type;
-        final boolean stream = JdbcUtil.usesBuiltInStreamBinding(value, handler);
+        // WHY unwrap built-in holders here: holder-wrapped InputStream/Reader values (e.g., Optional<InputStream>,
+        // Holder<Reader>, or Optional<Object> holding a stream) must be unwrapped before usesBuiltInStreamBinding
+        // and PendingBindings.add so repeated positional streams are buffered and replayed consistently.
+        final Object boundValue;
+        final Type<Object> handler;
+        if (value != null && type != null) {
+            final Jdbc.UnwrappedParameter unwrapped = Jdbc.unwrapBuiltInHolder(value, type);
+            boundValue = unwrapped.value();
+            handler = unwrapped.type();
+        } else {
+            boundValue = value;
+            handler = (Type<Object>) type;
+        }
+        final boolean stream = JdbcUtil.usesBuiltInStreamBinding(boundValue, handler);
         if (pending == null && !stream) {
-            bind(next++, value, handler);
+            bind(next++, boundValue, handler);
         } else {
             if (pending == null) {
                 pending = new AbstractQuery.PendingBindings<>(this::bind, this::bufferInput);
             }
-            pending.add(next++, value, handler, stream);
+            pending.add(next++, boundValue, handler, stream);
         }
     }
 
@@ -108,12 +121,14 @@ final class PositionalBindings {
                 statement.setDouble(next++, value);
             }
         } else if (values instanceof final String[] strings) {
-            // A pending stream defers the list. Keep the declared String handler even for a null item.
-            final Type<String> stringType = pending == null ? null : Type.of(String.class);
-            for (final String value : strings) {
-                if (pending == null) {
+            if (pending == null) {
+                for (final String value : strings) {
                     statement.setString(next++, value);
-                } else {
+                }
+            } else {
+                // A pending stream defers the list. Keep the declared String handler even for a null item.
+                final Type<String> stringType = Type.of(String.class);
+                for (final String value : strings) {
                     add(value, stringType);
                 }
             }

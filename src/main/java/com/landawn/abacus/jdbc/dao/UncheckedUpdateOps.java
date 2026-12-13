@@ -20,7 +20,6 @@ import java.util.Map;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.UncheckedSQLException;
-import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.N;
@@ -34,7 +33,7 @@ import com.landawn.abacus.util.N;
  * @see UpdateOps
  * @see UncheckedDao
  */
-@SuppressWarnings({ "RedundantThrows", "resource" })
+@SuppressWarnings("RedundantThrows")
 @Beta
 sealed interface UncheckedUpdateOps<T, TD extends UncheckedDaoBase<T, TD>> extends UpdateOps<T, TD>, UncheckedDaoBase<T, TD>
         permits UncheckedDao, UncheckedCrudUpdateOps {
@@ -47,6 +46,7 @@ sealed interface UncheckedUpdateOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      * @return the number of records updated
      * @throws IllegalArgumentException if {@code propName} is {@code null} or blank, or if {@code cond} is {@code null}
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, preparing, binding, or executing the statement
+     * @see #update(Map, Condition)
      * @see <a href="Dao.html#update(java.lang.String,java.lang.Object,com.landawn.abacus.query.condition.Condition)">Example for Dao.update</a>
      */
     @Override
@@ -99,8 +99,8 @@ sealed interface UncheckedUpdateOps<T, TD extends UncheckedDaoBase<T, TD>> exten
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotNull(cond, cs.cond);
 
-        @SuppressWarnings("deprecation")
-        final Collection<String> propNamesToUpdate = JdbcUtil.getUpdatePropNames(targetEntityClass());
+        // WHY: fall back to entity.getClass() when targetEntityClass() is null (e.g., hand-implemented/mock DAOs).
+        final Collection<String> propNamesToUpdate = DaoUtil.updatePropNames(this, entity);
 
         return update(entity, propNamesToUpdate, cond);
     }

@@ -138,6 +138,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
+     * @throws ArithmeticException if the matching row count exceeds the range of an {@code int}
      */
     int count(final Condition cond) throws IllegalArgumentException, UncheckedSQLException, SQLException;
 
@@ -1400,7 +1401,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
         N.checkArgNotNull(cond, cs.cond);
         N.checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return list(N.asList(singleSelectPropName), cond, rowMapper);
+        return list(List.of(singleSelectPropName), cond, rowMapper);
     }
 
     /**
@@ -1433,7 +1434,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
         N.checkArgNotNull(rowFilter, cs.rowFilter);
         N.checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return list(N.asList(singleSelectPropName), cond, rowFilter, rowMapper);
+        return list(List.of(singleSelectPropName), cond, rowFilter, rowMapper);
     }
 
     /**
@@ -1658,7 +1659,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
         N.checkArgNotNull(cond, cs.cond);
         N.checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return stream(N.asList(singleSelectPropName), cond, rowMapper);
+        return stream(List.of(singleSelectPropName), cond, rowMapper);
     }
 
     /**
@@ -1683,7 +1684,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
         N.checkArgNotNull(rowFilter, cs.rowFilter);
         N.checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return stream(N.asList(singleSelectPropName), cond, rowFilter, rowMapper);
+        return stream(List.of(singleSelectPropName), cond, rowFilter, rowMapper);
     }
 
     /**
@@ -1730,6 +1731,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a paginated Stream with custom result extraction.
+     * Uses the same outer {@code ORDER BY} and literal-predicate rules as
+     * {@link #paginate(Condition, int, Jdbc.BiParametersSetter)}.
      * The parameter setter must advance the query. Each query is closed before its page is delivered,
      * so extracted results must be usable after the result set closes. The first {@code null}, empty array
      * (including a primitive array), or empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}
@@ -1762,6 +1765,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a paginated Stream with bi-function result extraction.
+     * Uses the same outer {@code ORDER BY} and literal-predicate rules as
+     * {@link #paginate(Condition, int, Jdbc.BiParametersSetter)}.
      * The extractor receives both ResultSet and column labels for each page.
      * The parameter setter must advance the query. Each query is closed before its page is delivered,
      * so extracted results must be usable after the result set closes. The first {@code null}, empty array
@@ -1795,6 +1800,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a paginated Stream with selected properties as Dataset pages.
+     * Uses the same outer {@code ORDER BY} and literal-predicate rules as
+     * {@link #paginate(Condition, int, Jdbc.BiParametersSetter)}.
      * Only specified properties are included in each page.
      * The parameter setter must advance the query. No offset is added automatically. Each query is closed
      * before its page is delivered, and the first empty {@code Dataset} ends the stream without being emitted.
@@ -1824,6 +1831,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a paginated Stream of selected properties with custom extraction.
+     * Uses the same outer {@code ORDER BY} and literal-predicate rules as
+     * {@link #paginate(Condition, int, Jdbc.BiParametersSetter)}.
      * The parameter setter must advance the query. Each query is closed before its page is delivered,
      * so extracted results must be usable after the result set closes. The first {@code null}, empty array
      * (including a primitive array), or empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}
@@ -1860,6 +1869,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a paginated Stream with bi-function extraction for selected properties.
+     * Uses the same outer {@code ORDER BY} and literal-predicate rules as
+     * {@link #paginate(Condition, int, Jdbc.BiParametersSetter)}.
      * The parameter setter must advance the query. Each query is closed before its page is delivered,
      * so extracted results must be usable after the result set closes. The first {@code null}, empty array
      * (including a primitive array), or empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}
@@ -2107,14 +2118,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
      */
-    @SuppressWarnings("deprecation")
     @Beta
     default void foreach(final Collection<String> selectPropNames, final Condition cond, final Consumer<DisposableObjArray> rowConsumer)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
         N.checkArgNotNull(cond, cs.cond);
         N.checkArgNotNull(rowConsumer, cs.rowConsumer);
 
-        forEach(selectPropNames, cond, Jdbc.RowConsumer.forDisposableObjArray(targetEntityClass(), rowConsumer));
+        forEach(selectPropNames, cond, DaoUtil.disposableRowConsumer(this, rowConsumer));
     }
 
     /**
@@ -2141,14 +2151,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
      */
-    @SuppressWarnings("deprecation")
     @Beta
     default void foreach(final Condition cond, final Consumer<DisposableObjArray> rowConsumer)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
         N.checkArgNotNull(cond, cs.cond);
         N.checkArgNotNull(rowConsumer, cs.rowConsumer);
 
-        forEach(cond, Jdbc.RowConsumer.forDisposableObjArray(targetEntityClass(), rowConsumer));
+        forEach(cond, DaoUtil.disposableRowConsumer(this, rowConsumer));
     }
 
 }

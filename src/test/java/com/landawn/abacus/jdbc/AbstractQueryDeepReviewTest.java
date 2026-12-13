@@ -45,14 +45,20 @@ class AbstractQueryDeepReviewTest extends AbstractQueryTestSupport {
         }
     }
 
+    @SuppressWarnings("unchecked")
     @Test
-    public void testStaticSetsAreUnmodifiableAndPopulated() {
-        assertTrue(AbstractQuery.stmtParameterClasses.contains(int.class));
-        assertTrue(AbstractQuery.stmtParameterClasses.contains(Integer.class));
-        assertTrue(AbstractQuery.stmtParameterClasses.contains(byte[].class));
-        assertTrue(AbstractQuery.stmtParameterClasses.contains(Integer[].class));
-        assertFalse(AbstractQuery.stmtParameterClasses.contains(Object.class));
-        assertThrows(UnsupportedOperationException.class, () -> AbstractQuery.stmtParameterClasses.add(Object.class));
+    public void testStaticSetsAreUnmodifiableAndPopulated() throws Exception {
+        final java.lang.reflect.Field field = AbstractQuery.class.getDeclaredField("stmtParameterClasses");
+        assertTrue(java.lang.reflect.Modifier.isPrivate(field.getModifiers()));
+        field.setAccessible(true);
+        final java.util.Set<Class<?>> stmtParameterClasses = (java.util.Set<Class<?>>) field.get(null);
+
+        assertFalse(stmtParameterClasses.contains(int.class));
+        assertTrue(stmtParameterClasses.contains(Integer.class));
+        assertTrue(stmtParameterClasses.contains(byte[].class));
+        assertFalse(stmtParameterClasses.contains(Integer[].class));
+        assertFalse(stmtParameterClasses.contains(Object.class));
+        assertThrows(UnsupportedOperationException.class, () -> stmtParameterClasses.add(Object.class));
         assertThrows(UnsupportedOperationException.class, () -> AbstractQuery.VALID_SQL_TYPES.add(999999));
     }
 

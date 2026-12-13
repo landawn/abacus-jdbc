@@ -317,10 +317,37 @@ public class SqlIdentifierUtilTest extends TestBase {
         assertEquals("COLUMN_NAME", SqlIdentifierUtil.renderStoredIdentifier("COLUMN_NAME", "\"", 1));
         assertEquals("column_name", SqlIdentifierUtil.renderStoredIdentifier("column_name", "`", -1));
         assertEquals("MixedCase", SqlIdentifierUtil.renderStoredIdentifier("MixedCase", "[", 0));
-        assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderStoredIdentifier("MixedCase", "\"", 1));
+        final IllegalArgumentException disabledFailure = assertThrows(IllegalArgumentException.class,
+                () -> SqlIdentifierUtil.renderStoredIdentifier("MixedCase", "\"", 1));
+        assertTrue(disabledFailure.getMessage().contains("Identifier quoting is disabled"), disabledFailure.getMessage());
         assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderStoredIdentifier("MixedCase", "\"", -1));
         assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderStoredIdentifier("a.b", "\"", 0));
         assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderStoredIdentifier("USER", "\"", 1));
+
+        // Even when quoting is enabled, a null quote (database does not support quoting) must still enforce
+        // unquotedIdentifierCase instead of silently rendering an identifier that folds to a different stored case.
+        try (var policy = mockStatic(SqlIdentifierUtil.class, Answers.CALLS_REAL_METHODS)) {
+            policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+
+            assertEquals("COLUMN_NAME", SqlIdentifierUtil.renderStoredIdentifier("COLUMN_NAME", null, 1));
+            assertEquals("column_name", SqlIdentifierUtil.renderStoredIdentifier("column_name", null, -1));
+            assertEquals("MixedCase", SqlIdentifierUtil.renderStoredIdentifier("MixedCase", null, 0));
+
+            final IllegalArgumentException upperFailure = assertThrows(IllegalArgumentException.class,
+                    () -> SqlIdentifierUtil.renderStoredIdentifier("MixedCase", null, 1));
+            assertTrue(upperFailure.getMessage().contains("Database does not support quoting identifier"), upperFailure.getMessage());
+
+            final IllegalArgumentException lowerFailure = assertThrows(IllegalArgumentException.class,
+                    () -> SqlIdentifierUtil.renderStoredIdentifier("MixedCase", null, -1));
+            assertTrue(lowerFailure.getMessage().contains("Database does not support quoting identifier"), lowerFailure.getMessage());
+        }
+    }
+
+    @Test
+    public void isDelimitedIdentifierUsesSameControlCharStrippingAsStartsWithDelimiter() {
+        final String controlPrefixed = "\u0001\"owner_id\"\u0002";
+        assertTrue(SqlIdentifierUtil.startsWithIdentifierDelimiter(controlPrefixed));
+        assertTrue(SqlIdentifierUtil.isDelimitedIdentifier(controlPrefixed));
     }
 
     @ParameterizedTest(name = "identifier={0}, quote={1}, invalid parameter={2}")

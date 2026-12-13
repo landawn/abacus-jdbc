@@ -15,13 +15,16 @@
  */
 package com.landawn.abacus.jdbc;
 
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.IOUtil;
@@ -43,8 +46,17 @@ final class JdbcWorkerFactory implements ThreadFactory {
     }
 
     static AsyncExecutor newAsyncExecutor() {
-        final ThreadPoolExecutor pool = new ThreadPoolExecutor(Math.max(64, IOUtil.CPU_CORES * 8), Math.max(128, IOUtil.CPU_CORES * 16), 180L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>());
+        // WHY elastic queue with corePoolSize = 1 and maximumPoolSize = maxThreadNum:
+        // - With a plain LinkedBlockingQueue and high corePoolSize, ThreadPoolExecutor spawns a new core worker
+        //   on every sequential submission even when idle workers exist (accumulating up to 128-256 idle threads).
+        // - With a plain LinkedBlockingQueue and low corePoolSize, maximumPoolSize is never reached.
+        // - ElasticTaskQueue hands off to an idle worker whenever one is available (reusing 1 thread under sequential
+        //   traffic), scales immediately up to maxThreadNum when concurrent blocking JDBC tasks exceed active workers,
+        //   queues unboundedly once at maxThreadNum, and retires all idle workers after 180 seconds.
+        final int maxThreadNum = Math.max(128, IOUtil.CPU_CORES * 16);
+        final ElasticTaskQueue queue = new ElasticTaskQueue();
+        final ElasticThreadPoolExecutor pool = new ElasticThreadPoolExecutor(1, maxThreadNum, 180L, TimeUnit.SECONDS, queue);
+        queue.bind(pool);
         pool.allowCoreThreadTimeOut(true);
         final AsyncExecutor executor = new AsyncExecutor(pool);
         pool.setThreadFactory(new JdbcWorkerFactory("abacus-async-jdbc-", "abacus-async-jdbc-shutdown-hook", () -> {
@@ -53,6 +65,93 @@ final class JdbcWorkerFactory implements ThreadFactory {
             shutdown(pool, shutdownTimeoutMillis());
         }));
         return executor;
+    }
+
+    private static final class ElasticThreadPoolExecutor extends ThreadPoolExecutor {
+        private final AtomicInteger submittedTasks = new AtomicInteger();
+
+        ElasticThreadPoolExecutor(final int corePoolSize, final int maximumPoolSize, final long keepAliveTime, final TimeUnit unit,
+                final ElasticTaskQueue workQueue) {
+            super(corePoolSize, maximumPoolSize, keepAliveTime, unit, workQueue);
+        }
+
+        int submittedTaskCount() {
+            return submittedTasks.get();
+        }
+
+        @Override
+        public void execute(final Runnable command) {
+            submittedTasks.incrementAndGet();
+            try {
+                super.execute(command);
+            } catch (final RejectedExecutionException ex) {
+                if (isShutdown()) {
+                    submittedTasks.decrementAndGet();
+                    throw ex;
+                }
+                // Concurrent submissions may race past ElasticTaskQueue.offer() just as maximumPoolSize is reached.
+                // Enqueue unconditionally so bursts above maximumPoolSize wait in the queue instead of rejecting.
+                final ElasticTaskQueue queue = (ElasticTaskQueue) getQueue();
+                if (!queue.forceOffer(command)) {
+                    submittedTasks.decrementAndGet();
+                    throw ex;
+                }
+                if (isShutdown() && remove(command)) {
+                    submittedTasks.decrementAndGet();
+                    throw ex;
+                }
+                if (getPoolSize() == 0) {
+                    prestartCoreThread();
+                }
+            } catch (final Throwable t) {
+                submittedTasks.decrementAndGet();
+                throw t;
+            }
+        }
+
+        @Override
+        protected void afterExecute(final Runnable r, final Throwable t) {
+            submittedTasks.decrementAndGet();
+            super.afterExecute(r, t);
+        }
+
+        @Override
+        public List<Runnable> shutdownNow() {
+            final List<Runnable> drained = super.shutdownNow();
+            if (!drained.isEmpty()) {
+                submittedTasks.addAndGet(-drained.size());
+            }
+            return drained;
+        }
+    }
+
+    private static final class ElasticTaskQueue extends LinkedBlockingQueue<Runnable> {
+        private static final long serialVersionUID = 1L;
+        private volatile ElasticThreadPoolExecutor pool;
+
+        void bind(final ElasticThreadPoolExecutor executor) {
+            pool = executor;
+        }
+
+        boolean forceOffer(final Runnable task) {
+            return super.offer(task);
+        }
+
+        @Override
+        public boolean offer(final Runnable task) {
+            final ElasticThreadPoolExecutor executor = pool;
+            if (executor == null) {
+                return super.offer(task);
+            }
+            final int currentPoolSize = executor.getPoolSize();
+            if (executor.submittedTaskCount() <= currentPoolSize) {
+                return super.offer(task);
+            }
+            if (currentPoolSize < executor.getMaximumPoolSize()) {
+                return false;
+            }
+            return super.offer(task);
+        }
     }
 
     static ScheduledExecutorService newLockScheduler() {
@@ -69,13 +168,14 @@ final class JdbcWorkerFactory implements ThreadFactory {
         final ThreadFactory factory = builder.priority(Thread.NORM_PRIORITY).inheritInheritableThreadLocals(false).factory();
         final ClassLoader loader = JdbcWorkerFactory.class.getClassLoader();
 
-        return runnable -> {
-            // Before JDK 24 a new thread also retained the protection domains on the caller's stack.
-            // Limit that inherited access context to this library.
-            final Thread thread = java.security.AccessController.doPrivileged((java.security.PrivilegedAction<Thread>) () -> factory.newThread(runnable));
+        return runnable -> java.security.AccessController.doPrivileged((java.security.PrivilegedAction<Thread>) () -> {
+            // Before JDK 24 a new thread also retained the protection domains on the caller's stack, and
+            // setting its context class loader requires RuntimePermission("setContextClassLoader").
+            // Limit both to this library's protection domain.
+            final Thread thread = factory.newThread(runnable);
             thread.setContextClassLoader(loader);
             return thread;
-        };
+        });
     }
 
     @Override

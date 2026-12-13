@@ -17,16 +17,18 @@ package com.landawn.abacus.jdbc.dao;
 
 import java.sql.SQLException;
 import java.util.Collection;
+import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.List;
+
+import javax.sql.DataSource;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.exception.UncheckedSQLException;
-import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.SqlTransaction;
+import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Throwables;
 
@@ -313,11 +315,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             return deleteJoinEntities(entity, N.firstOrNullIfEmpty(joinEntityPropNames));
         }
 
-        // Every name is checked before the scope begins: an invalid one failed once the deletes of the names before it had run
-        // in the scope, whose failure then marked the caller's transaction rollback-only.
-        JoinEntityReadOps.checkJoinEntityPropNames(this, joinEntityPropNames);
-
+        // Deduplicate before checking so repeated property names are validated once in first-seen order.
         final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
+        JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
 
         if (distinctPropNames.size() == 1) {
             return deleteJoinEntities(entity, N.firstOrNullIfEmpty(distinctPropNames));
@@ -427,10 +427,11 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         restored. A task's own {@code InterruptedException} also restores the caller's interrupt status if the executor
      *         ran the task on that thread. An earlier failure or a task {@code Error} takes precedence and carries the
      *         interruption as a suppressed failure.
-     * @throws UncheckedSQLException if, inside a transaction, beginning or completing the scope the deletes of several properties
-     *         run in fails (see {@link #deleteJoinEntities(Object, Collection)})
+     * @throws UncheckedSQLException if, inside a transaction, acquiring a required database connection outside Spring
+     *         (or through an unchecked DAO that translates SQL causes), or beginning or completing the transaction scope,
+     *         fails (see {@link #deleteJoinEntities(Object, Collection)})
      * @throws SQLException if acquiring a database connection, or preparing, binding, or executing a DELETE statement, fails in a
-     *         delete task
+     *         delete task (or inside a transaction)
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws ArithmeticException if the total deleted-row count overflows an {@code int}
@@ -449,25 +450,33 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             return 0;
         }
 
-        // In a transaction on the DAO's data source, as the sequential overload (which checks every name first): the deletes run
-        // one after another on the calling thread, in the transaction, and stop at the first failure (several of them in one
-        // nested scope, whose failure marks the transaction rollback-only). WHY: on the executor's threads, each delete ran outside
-        // the transaction, on a connection of its own, and committed on its own, whatever the transaction's outcome; a task could
-        // also wait on the transaction's locks.
-        if (JoinTasks.isInTransaction(this)) {
-            return deleteJoinEntities(entity, joinEntityPropNames);
-        }
-
-        // Every name is checked before any task runs: an invalid one failed in its own task, after the tasks of the names before
-        // it had run (and committed their deletes).
-        JoinEntityReadOps.checkJoinEntityPropNames(this, joinEntityPropNames);
-
+        // WHY: validate property names and join keys BEFORE consulting JoinTasks.isInTransaction(this)
+        // so invalid arguments fail fast with IllegalArgumentException instead of touching dataSource()
+        // or transaction state first, and before submitting any task to executor.
         final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
-
-        // WHY on the calling thread, before any task is submitted (the sequential overload checks them before its scope begins):
-        // a disallowed null/default key of one join property was rejected only in that property's task, after the tasks of the
-        // other properties had deleted (and committed) their rows.
+        JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
         DaoUtil.checkJoinKeys(this, distinctPropNames, entity);
+
+        // In a transaction on the DAO's data source, resolve dataSource() ONCE and pin it across the
+        // sequential delete(s) so a dynamically routed dataSource() cannot switch to another database
+        // and escape the caller's transaction.
+        final JoinTasks.TransactionState txState = JoinTasks.transactionState(this);
+        if (txState.inTransaction()) {
+            if (distinctPropNames.size() == 1) {
+                final String propName = N.firstOrNullIfEmpty(distinctPropNames);
+                if (txState.dao() != null && txState.dataSource() != null) {
+                    return DaoUtil.withPinnedDataSource(txState.dao(), txState.dataSource(), () -> deleteJoinEntities(entity, propName));
+                }
+
+                return deleteJoinEntities(entity, propName);
+            }
+
+            if (txState.dao() != null && txState.dataSource() != null) {
+                return deleteInTransaction(txState.dao(), txState.dataSource(), distinctPropNames, name -> deleteJoinEntities(entity, name));
+            }
+
+            return deleteInTransaction(distinctPropNames, name -> deleteJoinEntities(entity, name));
+        }
 
         return JoinTasks.delete(this, distinctPropNames, executor, name -> deleteJoinEntities(entity, name));
     }
@@ -505,29 +514,28 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
     default int deleteJoinEntities(final Collection<T> entities, final Collection<String> joinEntityPropNames)
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, SQLException, ArithmeticException {
         if (N.isEmpty(joinEntityPropNames)) {
+            if (N.notEmpty(entities)) {
+                DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+            }
             return 0;
         }
+
+        final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
 
         if (N.isEmpty(entities)) {
             // The names are checked also with no entities, as the single-name overload does: an invalid one passed unchecked
             // when there was nothing to delete.
-            JoinEntityReadOps.checkJoinEntityPropNames(this, joinEntityPropNames);
+            JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
             return 0;
         }
-
-        if (joinEntityPropNames.size() == 1) {
-            return deleteJoinEntities(entities, N.firstOrNullIfEmpty(joinEntityPropNames));
-        }
-
-        // Every name is checked before the scope begins: an invalid one failed once the deletes of the names before it had run
-        // in the scope, whose failure then marked the caller's transaction rollback-only.
-        JoinEntityReadOps.checkJoinEntityPropNames(this, joinEntityPropNames);
-
-        final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
 
         if (distinctPropNames.size() == 1) {
             return deleteJoinEntities(entities, N.firstOrNullIfEmpty(distinctPropNames));
         }
+
+        // Every name is checked before the scope begins: an invalid one failed once the deletes of the names before it had run
+        // in the scope, whose failure then marked the caller's transaction rollback-only.
+        JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
 
         // Before the scope begins, as the names are: a null element, or a disallowed null/default join key, was rejected by the
         // first delete inside the scope, whose failure then marked the caller's transaction rollback-only.
@@ -635,10 +643,11 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         restored. A task's own {@code InterruptedException} also restores the caller's interrupt status if the executor
      *         ran the task on that thread. An earlier failure or a task {@code Error} takes precedence and carries the
      *         interruption as a suppressed failure.
-     * @throws UncheckedSQLException if, inside a transaction, beginning or completing the scope the deletes of several properties
-     *         run in fails (see {@link #deleteJoinEntities(Collection, Collection)})
+     * @throws UncheckedSQLException if, inside a transaction, acquiring a required database connection outside Spring
+     *         (or through an unchecked DAO that translates SQL causes), or beginning or completing the transaction scope,
+     *         fails (see {@link #deleteJoinEntities(Collection, Collection)})
      * @throws SQLException if acquiring a database connection, starting or completing an internally required transaction, or preparing,
-     *         binding, or executing a DELETE statement fails in a delete task
+     *         binding, or executing a DELETE statement fails in a delete task (or inside a transaction)
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws ArithmeticException if the total deleted-row count overflows an {@code int}
@@ -654,41 +663,45 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         N.checkArgNotNull(executor, cs.executor);
 
         if (N.isEmpty(joinEntityPropNames)) {
+            if (N.notEmpty(entities)) {
+                DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+            }
             return 0;
         }
+
+        // WHY: validate property names, non-null elements, and join keys BEFORE consulting
+        // JoinTasks.isInTransaction(this) so invalid arguments fail fast without touching dataSource()
+        // or transaction state first, and before submitting any task to executor.
+        final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
+        JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
 
         if (N.isEmpty(entities)) {
-            // The names are checked also with no entities, as the single-name overload does: an invalid one passed unchecked
-            // when there was nothing to delete.
-            JoinEntityReadOps.checkJoinEntityPropNames(this, joinEntityPropNames);
             return 0;
         }
 
-        // In a transaction on the DAO's data source, as the sequential overload (which checks every name first): the deletes run
-        // one after another on the calling thread, in the transaction, and stop at the first failure (several of them in one
-        // nested scope, whose failure marks the transaction rollback-only). WHY: on the executor's threads, each delete ran outside
-        // the transaction, on a connection of its own, and committed on its own, whatever the transaction's outcome; a task could
-        // also wait on the transaction's locks.
-        if (JoinTasks.isInTransaction(this)) {
-            return deleteJoinEntities(entities, joinEntityPropNames);
-        }
-
-        // Every name is checked before any task runs: an invalid one failed in its own task, after the tasks of the names before
-        // it had run (and committed their deletes).
-        JoinEntityReadOps.checkJoinEntityPropNames(this, joinEntityPropNames);
-
-        // WHY on the calling thread, before any task is submitted (the sequential overload rejects a null element before any
-        // statement runs): each task rejected it on its own, so one task per join property was submitted only to fail, the
-        // exception carried the rejections of the other tasks as suppressed duplicates, and an executor refusing a task
-        // replaced the documented IllegalArgumentException with its RejectedExecutionException.
         DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
-
-        final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
-
-        // WHY on the calling thread, before any task is submitted (the sequential overload checks them before its scope begins):
-        // a disallowed null/default key of one join property was rejected only in that property's task, after the tasks of the
-        // other properties had deleted (and committed) their rows.
         DaoUtil.checkAllJoinKeys(this, distinctPropNames, entities);
+
+        // In a transaction on the DAO's data source, resolve dataSource() ONCE and pin it across the
+        // sequential delete(s) so a dynamically routed dataSource() cannot switch to another database
+        // and escape the caller's transaction.
+        final JoinTasks.TransactionState txState = JoinTasks.transactionState(this);
+        if (txState.inTransaction()) {
+            if (distinctPropNames.size() == 1) {
+                final String propName = N.firstOrNullIfEmpty(distinctPropNames);
+                if (txState.dao() != null && txState.dataSource() != null) {
+                    return DaoUtil.withPinnedDataSource(txState.dao(), txState.dataSource(), () -> deleteJoinEntities(entities, propName));
+                }
+
+                return deleteJoinEntities(entities, propName);
+            }
+
+            if (txState.dao() != null && txState.dataSource() != null) {
+                return deleteInTransaction(txState.dao(), txState.dataSource(), distinctPropNames, name -> deleteJoinEntities(entities, name));
+            }
+
+            return deleteInTransaction(distinctPropNames, name -> deleteJoinEntities(entities, name));
+        }
 
         return JoinTasks.delete(this, distinctPropNames, executor, name -> deleteJoinEntities(entities, name));
     }
@@ -820,10 +833,11 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         restored. A task's own {@code InterruptedException} also restores the caller's interrupt status if the executor
      *         ran the task on that thread. An earlier failure or a task {@code Error} takes precedence and carries the
      *         interruption as a suppressed failure.
-     * @throws UncheckedSQLException if, inside a transaction, beginning or completing the scope the deletes of several properties
-     *         run in fails (see {@link #deleteJoinEntities(Object, Collection)})
+     * @throws UncheckedSQLException if, inside a transaction, acquiring a required database connection outside Spring
+     *         (or through an unchecked DAO that translates SQL causes), or beginning or completing the transaction scope,
+     *         fails (see {@link #deleteJoinEntities(Object, Collection)})
      * @throws SQLException if acquiring a database connection, or preparing, binding, or executing a DELETE statement, fails in a
-     *         delete task
+     *         delete task (or inside a transaction)
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws ArithmeticException if the total deleted-row count overflows an {@code int}
@@ -878,12 +892,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             return 0;
         }
 
-        // Rejected here, before any statement runs (as the Executor overload does before any task): the overload called below
-        // checks it again for several join properties, leaves it to the delete of a single one (which has a message of its
-        // own), and returns without any check for an entity class without a @JoinedBy property (only a DAO double has one:
-        // JdbcUtil.createDao rejects a join-helper DAO whose entity has no join property).
-        DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
-
+        // deleteJoinEntities validates non-null elements even when the entity class has no @JoinedBy properties.
         return deleteJoinEntities(entities, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet());
     }
 
@@ -977,10 +986,11 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         restored. A task's own {@code InterruptedException} also restores the caller's interrupt status if the executor
      *         ran the task on that thread. An earlier failure or a task {@code Error} takes precedence and carries the
      *         interruption as a suppressed failure.
-     * @throws UncheckedSQLException if, inside a transaction, beginning or completing the scope the deletes of several properties
-     *         run in fails (see {@link #deleteJoinEntities(Collection, Collection)})
+     * @throws UncheckedSQLException if, inside a transaction, acquiring a required database connection outside Spring
+     *         (or through an unchecked DAO that translates SQL causes), or beginning or completing the transaction scope,
+     *         fails (see {@link #deleteJoinEntities(Collection, Collection)})
      * @throws SQLException if acquiring a database connection, starting or completing an internally required transaction, or preparing,
-     *         binding, or executing a DELETE statement fails in a delete task
+     *         binding, or executing a DELETE statement fails in a delete task (or inside a transaction)
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws ArithmeticException if the total deleted-row count overflows an {@code int}
@@ -998,25 +1008,32 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             return 0;
         }
 
-        // Rejected here, on the calling thread, before any task is submitted. The overload called below checks it again after the
-        // names, but not for an entity class without a @JoinedBy property (only a DAO double has one: JdbcUtil.createDao rejects
-        // a join-helper DAO whose entity has no join property).
-        DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
-
+        // deleteJoinEntities validates non-null elements even when the entity class has no @JoinedBy properties.
         return deleteJoinEntities(entities, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet(), executor);
     }
 
     // Callers validate every key before opening this scope. A failed nested scope marks its outer
     // transaction rollback-only, which would be surprising for an input validation error.
     private int deleteInTransaction(final Collection<String> names, final Throwables.ToIntFunction<String, SQLException> delete) throws SQLException {
-        final SqlTransaction transaction = JdbcUtil.beginTransaction(DaoUtil.getReadOps(this).dataSource());
+        final DaoBase<?, ?> readOps = DaoUtil.getReadOps(this);
+        return deleteInTransaction(readOps, readOps.dataSource(), names, delete);
+    }
+
+    private int deleteInTransaction(final DaoBase<?, ?> readOps, final DataSource ds, final Collection<String> names,
+            final Throwables.ToIntFunction<String, SQLException> delete) throws SQLException {
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(ds);
         Throwable failure = null;
 
         try {
-            int count = 0;
-            for (final String name : names) {
-                count = Math.addExact(count, delete.applyAsInt(name));
-            }
+            // WHY: pin the transaction's DataSource across all property deletes so a dynamically
+            // routed dataSource() cannot switch targets mid-transaction.
+            final int count = DaoUtil.withPinnedDataSource(readOps, ds, () -> {
+                int deleted = 0;
+                for (final String name : names) {
+                    deleted = Math.addExact(deleted, delete.applyAsInt(name));
+                }
+                return deleted;
+            });
 
             transaction.commit();
             return count;

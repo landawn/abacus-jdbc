@@ -22,9 +22,10 @@ import com.landawn.abacus.jdbc.annotation.NonDBOperation;
 
 /**
  * Sealed accessor root shared by the join-entity read and delete capabilities
- * ({@link JoinEntityReadOps} and {@link JoinEntityDeleteOps}). It declares only the internal accessor
- * methods ({@code targetDaoInterface()}, {@code targetEntityClass()}, {@code targetTableName()},
- * {@code executor()}) used by those interfaces.
+ * ({@link JoinEntityHelper}, {@link ReadOnlyJoinEntityHelper}, and their CRUD and unchecked
+ * variants). It declares only the internal accessor methods ({@code targetDaoInterface()},
+ * {@code targetEntityClass()}, {@code targetTableName()}, {@code executor()}) used by join
+ * entity operations.
  *
  * <p>When associating loaded rows with source entities, {@link java.math.BigDecimal} join keys
  * compare by numeric value. For example, {@code 1.0} and {@code 1.00} match. Arrays, text builders and
@@ -40,17 +41,34 @@ import com.landawn.abacus.jdbc.annotation.NonDBOperation;
  * uncommitted changes. They also stay on that thread when transaction ownership cannot be determined.
  * If the ownership check reports an interruption of the caller, its interrupt status is restored.</p>
  *
- * <p>Parallel joins wait for started actions to finish, even if a later submission fails or the
- * executor cancels a running task. Cancellation cannot undo a completed database write. A supplied
- * executor must run or explicitly reject each task, or cancel its future. Silently discarding
- * queued work can leave the caller waiting indefinitely.</p>
+ * <p><b>Streams and Connection Holding:</b> Join-loading {@code stream(...)} methods are lazily
+ * evaluated and keep the parent query cursor's connection open while per-batch join queries execute.
+ * Outside a transaction, ensure the connection pool can supply at least two concurrent connections
+ * (or more if parallel join loading is enabled); inside a transaction, the JDBC driver must support
+ * issuing nested join queries on the same connection while the outer {@code ResultSet} is open.
+ * Always close the returned stream (for example, via {@code try-with-resources}).</p>
+ *
+ * <p><b>Parallel Loading Thread Safety:</b> Do not mutate the target entity instances or the input
+ * collection concurrently while parallel join loads are in flight. Parallel joins wait for started
+ * actions to finish, even if a later submission fails or the executor cancels a running task.
+ * Cancellation cannot undo a completed database write. A supplied executor must run or explicitly
+ * reject each task, or cancel its future. Silently discarding queued work can leave the caller
+ * waiting indefinitely.</p>
+ *
+ * <p><b>Spring Connection Acquisition Failures:</b> Under Spring-managed data sources, connection
+ * acquisition failures may throw Spring's {@code CannotGetJdbcConnectionException}. Checked join
+ * operations propagate it directly (as do unchecked operations when the failure has no
+ * {@link java.sql.SQLException} cause or occurs while starting a transaction); unchecked join
+ * read/delete operations unwrap {@link java.sql.SQLException}-caused acquisition failures into
+ * {@link com.landawn.abacus.exception.UncheckedSQLException}.</p>
  *
  * @param <T> the entity type managed by this DAO
  * @param <TD> the self-referencing DAO type
  *
- * @see JoinEntityReadOps
- * @see JoinEntityDeleteOps
  * @see JoinEntityHelper
+ * @see ReadOnlyJoinEntityHelper
+ * @see CrudJoinEntityHelper
+ * @see UncheckedJoinEntityHelper
  */
 public sealed interface JoinEntityBase<T, TD extends DaoBase<T, TD>> permits JoinEntityReadOps, JoinEntityDeleteOps {
     /**

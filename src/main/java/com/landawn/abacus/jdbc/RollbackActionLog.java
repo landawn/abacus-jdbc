@@ -128,7 +128,14 @@ final class RollbackActionLog {
         return mark;
     }
 
-    /** Several local participants in the same transaction can share one pending decision. */
+    /** Adds a per-log mark backed by a shared cross-manager reservation decision. */
+    SavepointMark mark(final SavepointReservation reservation) {
+        final SavepointMark mark = new SavepointMark(reservation);
+        addMark(mark);
+        return mark;
+    }
+
+    /** Appends a mark to this log, purging obsolete entries when needed. */
     void addMark(final SavepointMark mark) {
         // Purged here too: a transaction that loops over nested scopes without inserting anything only adds marks, which grew
         // without limit, as the purge ran only when an action was added.
@@ -140,6 +147,10 @@ final class RollbackActionLog {
 
     /** A completed nested status and its JDBC savepoint may both remain reachable. Neither protects earlier actions. */
     void releaseMark(final Object scope) {
+        if (marks == 0 || scope == null) {
+            return;
+        }
+
         for (int i = entries.size() - 1; i >= 0; i--) {
             if (entries.get(i).action() instanceof final SavepointMark mark && (mark.isFor(scope) || mark.belongsTo(scope))) {
                 mark.discard();
@@ -207,39 +218,72 @@ final class RollbackActionLog {
 
     /** A tracked owner sees each savepoint. A missing mark can belong to another owner's log. */
     boolean runNewestFirstSinceKnownMark(final Object savepoint, final Consumer<? super Throwable> failureHandler) {
-        return runNewestFirstSinceKnownMark(savepoint, false, failureHandler);
-    }
-
-    boolean runNewestFirstSinceKnownMark(final Object savepoint, final boolean matchScope, final Consumer<? super Throwable> failureHandler) {
         if (marks == 0) {
             return false;
         }
 
         for (int i = entries.size() - 1; i >= 0; i--) {
-            if (entries.get(i).action() instanceof final SavepointMark mark
-                    && (mark.isFor(savepoint) || matchScope && mark.active && mark.belongsTo(savepoint))) {
-                // WHY: the mark was removed with the actions, so a second rollback to the same (programmatic) savepoint found no
-                // mark and ran every remaining action, including those of work before the savepoint, whose rows survive.
-                final List<Entry> since = entries.subList(i + 1, entries.size());
-                // Detach the suffix before invoking callbacks, which may append actions or roll back again.
-                // Copy and count marks in one pass, avoiding the intermediate array of a sublist copy.
-                final ArrayList<Entry> toRun = new ArrayList<>(since.size());
-
-                for (final Entry entry : since) {
-                    toRun.add(entry);
-                    if (entry.action() instanceof SavepointMark) {
-                        marks--; // marks of savepoints created after it (released or rolled back with it)
-                    }
+            if (entries.get(i).action() instanceof final SavepointMark mark && mark.isFor(savepoint)) {
+                // WHY skip detachAndRunAfter when bound to a tracked PROPAGATION_NESTED scope: Spring triggers
+                // TransactionSynchronization.savepointRollback() BEFORE Connection.rollback(savepoint). Running
+                // rollback actions here would erase IDs of rows that survive if the JDBC rollback fails, and
+                // would miss rows inserted by lower-precedence savepointRollback callbacks that the JDBC rollback
+                // then discards. SpringTransactionTracker.afterRollback() calls completeNestedRollback() once the
+                // database savepoint rollback has actually succeeded. Manual (unscoped) savepoints have no
+                // afterRollback callback and still run here (retaining the mark for repeated rollbacks).
+                if (!mark.isBoundToNestedScope()) {
+                    detachAndRunAfter(i, failureHandler);
                 }
-
-                since.clear();
-                run(toRun, failureHandler);
 
                 return true;
             }
         }
 
         return false;
+    }
+
+    /**
+     * Completes a {@code PROPAGATION_NESTED} savepoint rollback after Spring confirms the database savepoint rollback
+     * succeeded, detaching and running all actions registered after the savepoint mark (including any registered by
+     * lower-precedence {@code savepointRollback} synchronizations before JDBC rolled back the savepoint) and discarding
+     * the mark.
+     *
+     * @param scope the nested transaction execution status whose savepoint rolled back
+     * @param failureHandler receives the failure of each action that throws
+     */
+    void completeNestedRollback(final Object scope, final Consumer<? super Throwable> failureHandler) {
+        if (marks == 0 || scope == null) {
+            return;
+        }
+
+        for (int i = entries.size() - 1; i >= 0; i--) {
+            if (entries.get(i).action() instanceof final SavepointMark mark && (mark.isFor(scope) || (mark.isActive() && mark.belongsTo(scope)))) {
+                try {
+                    detachAndRunAfter(i, failureHandler);
+                } finally {
+                    mark.discard();
+                }
+
+                return;
+            }
+        }
+    }
+
+    private void detachAndRunAfter(final int markIndex, final Consumer<? super Throwable> failureHandler) {
+        final List<Entry> since = entries.subList(markIndex + 1, entries.size());
+        // Detach the suffix before invoking callbacks, which may append actions or roll back again.
+        // Copy and count marks in one pass, avoiding the intermediate array of a sublist copy.
+        final ArrayList<Entry> toRun = new ArrayList<>(since.size());
+
+        for (final Entry entry : since) {
+            toRun.add(entry);
+            if (entry.action() instanceof SavepointMark) {
+                marks--; // marks of savepoints created after it (released or rolled back with it)
+            }
+        }
+
+        since.clear();
+        run(toRun, failureHandler);
     }
 
     /**
@@ -261,11 +305,16 @@ final class RollbackActionLog {
      * @param failureHandler receives the failure of each action that throws
      */
     void runNewestFirstSinceNewestMark(final Object tag, final Consumer<? super Throwable> failureHandler) {
+        if (marks == 0) {
+            runNewestFirst(tag, failureHandler);
+            return;
+        }
+
         for (int i = entries.size() - 1; i >= 0; i--) {
             // A savepoint callback can mark its owner rollback-only before the nested begin has
             // returned. Even an unconfirmed mark must protect earlier rows that may still commit.
             if (entries.get(i).action() instanceof final SavepointMark mark && !mark.isObsolete()) {
-                if (!mark.active && tag == null) {
+                if (!mark.isActive() && tag == null) {
                     // A participant with local actions detaches this log permanently on rollback. If a
                     // listener aborted begin and this was another manager's savepoint, finish the rollback
                     // when that reservation is cancelled. Synchronized logs still follow the owner's outcome.
@@ -348,31 +397,117 @@ final class RollbackActionLog {
     }
 
     /**
-     * The position of a savepoint among the actions (see {@link #mark(Object)}); running it does nothing. The savepoint is
-     * held weakly: Spring's transaction status drops it when the savepoint is released or rolled back to, and the JDBC
-     * drivers do not retain their savepoint objects, so a collected savepoint is one no rollback can name any more.
+     * Shared pending-to-confirmed/cancelled decision for a provisional cross-manager savepoint boundary on an
+     * unsynchronized owner. Each participant log creates its own {@link SavepointMark} referencing this decision
+     * so completing or releasing one participant's mark never invalidates sibling participants' marks.
+     *
+     * <p>The nested scope is held weakly, and any deferred cancellation callbacks are cleared on confirmation or
+     * cancellation so a resolved reservation retains no application objects.</p>
      */
-    static final class SavepointMark implements Runnable {
-        private final WeakReference<Object> savepointRef;
-        private WeakReference<Object> nestedScope;
-        private boolean active;
+    static final class SavepointReservation {
+        private final WeakReference<Object> scopeRef;
+        private boolean confirmed;
+        private boolean cancelled;
         private List<Runnable> cancellations;
 
-        SavepointMark(final Object savepoint, final boolean active) {
-            savepointRef = new WeakReference<>(N.checkArgNotNull(savepoint, cs.savepoint));
-            this.active = active;
+        SavepointReservation(final Object scope) {
+            scopeRef = new WeakReference<>(N.checkArgNotNull(scope, cs.savepoint));
         }
 
-        private void onCancellation(final Runnable action) {
+        void confirm() {
+            if (!cancelled) {
+                confirmed = true;
+                cancellations = null;
+            }
+        }
+
+        void cancel() {
+            cancelled = true;
+            scopeRef.clear();
+            if (cancellations != null) {
+                final List<Runnable> pending = cancellations;
+                cancellations = null;
+                Throwable failure = null;
+                for (final Runnable cancellation : pending) {
+                    try {
+                        cancellation.run();
+                    } catch (final Throwable e) { //NOSONAR
+                        failure = JdbcFailures.withSuppressed(failure, e);
+                    }
+                }
+                if (failure != null) {
+                    throw JdbcFailures.rethrow(failure);
+                }
+            }
+        }
+
+        void onCancellation(final Runnable action) {
             if (cancellations == null) {
                 cancellations = new ArrayList<>(1);
             }
             cancellations.add(action);
         }
 
-        /** Removes an unused reservation without changing any later positions in the log. */
+        boolean isConfirmed() {
+            return confirmed && !cancelled;
+        }
+
+        boolean isCancelled() {
+            return cancelled;
+        }
+
+        boolean isObsolete() {
+            return cancelled || scopeRef.refersTo(null);
+        }
+
+        boolean isFor(final Object scope) {
+            return !cancelled && scope != null && scopeRef.refersTo(scope);
+        }
+    }
+
+    /**
+     * The position of a savepoint among the actions (see {@link #mark(Object)}); running it does nothing. The savepoint is
+     * held weakly: Spring's transaction status drops it when the savepoint is released or rolled back to, and the JDBC
+     * drivers do not retain their savepoint objects, so a collected savepoint is one no rollback can name any more.
+     */
+    static final class SavepointMark implements Runnable {
+        private final WeakReference<Object> savepointRef;
+        private final SavepointReservation reservation;
+        private WeakReference<Object> nestedScope;
+        private boolean active;
+        private boolean discarded;
+        private List<Runnable> cancellations;
+
+        SavepointMark(final Object savepoint, final boolean active) {
+            savepointRef = new WeakReference<>(N.checkArgNotNull(savepoint, cs.savepoint));
+            reservation = null;
+            this.active = active;
+        }
+
+        /** Creates a per-log mark following a shared cross-manager {@link SavepointReservation}. */
+        SavepointMark(final SavepointReservation reservation) {
+            this.reservation = N.checkArgNotNull(reservation, "reservation");
+            savepointRef = null;
+            active = false;
+        }
+
+        private void onCancellation(final Runnable action) {
+            if (reservation != null) {
+                reservation.onCancellation(action);
+                return;
+            }
+            if (cancellations == null) {
+                cancellations = new ArrayList<>(1);
+            }
+            cancellations.add(action);
+        }
+
+        /** Removes this mark without changing any later positions in the log or invalidating sibling logs' marks. */
         void discard() {
-            savepointRef.clear();
+            discarded = true;
+            if (savepointRef != null) {
+                savepointRef.clear();
+            }
             nestedScope = null;
             if (cancellations != null) {
                 final List<Runnable> pending = cancellations;
@@ -397,8 +532,17 @@ final class RollbackActionLog {
             nestedScope = scope;
         }
 
+        private boolean isActive() {
+            return !discarded && (reservation != null ? reservation.isConfirmed() : active);
+        }
+
         private boolean belongsTo(final Object scope) {
-            return scope != null && nestedScope != null && nestedScope.refersTo(scope);
+            return !discarded && scope != null && ((reservation != null && reservation.isFor(scope)) || (nestedScope != null && nestedScope.refersTo(scope)));
+        }
+
+        /** Whether this mark belongs to a live tracked {@code PROPAGATION_NESTED} scope whose rollback completes in {@code afterRollback}. */
+        private boolean isBoundToNestedScope() {
+            return !discarded && ((reservation != null && !reservation.isObsolete()) || (nestedScope != null && !nestedScope.refersTo(null)));
         }
 
         // A null target means no other log needs this boundary.
@@ -422,7 +566,13 @@ final class RollbackActionLog {
          * @return {@code true} if this mark was recorded for it
          */
         boolean isFor(final Object savepoint) {
-            return active && savepoint != null && savepointRef.refersTo(savepoint);
+            if (discarded || savepoint == null) {
+                return false;
+            }
+            if (reservation != null) {
+                return reservation.isConfirmed() && reservation.isFor(savepoint);
+            }
+            return active && savepointRef.refersTo(savepoint);
         }
 
         /**
@@ -432,6 +582,12 @@ final class RollbackActionLog {
          * @return {@code true} if this mark can be dropped
          */
         boolean isObsolete() {
+            if (discarded) {
+                return true;
+            }
+            if (reservation != null) {
+                return reservation.isObsolete();
+            }
             // A provisional cross-manager reservation cannot be confirmed after its begin
             // status has been collected. A confirmed savepoint still follows its JDBC identity.
             return savepointRef.refersTo(null) || (!active && nestedScope != null && nestedScope.refersTo(null));
@@ -444,10 +600,10 @@ final class RollbackActionLog {
      * transaction it runs in rolls back, those rows no longer exist. Register the action with the transaction before the
      * insert first writes an ID (a generated one before the statement runs, or the database's keys after it), and record the
      * values each write leaves ({@link IdSnapshot#recordWrittenValues()}). The entities are only weakly referenced: an entity
-     * that nothing references any more needs no restore. Both snapshots copy arrays recursively, including
-     * {@link java.util.Date} values (also JDBC dates, times and timestamps), {@link Calendar}, {@link StringBuilder},
-     * {@link StringBuffer}, {@link AtomicInteger}, {@link AtomicLong} and {@link AtomicBoolean}. Arrays must be acyclic.
-     * Other ID values, including elements of object arrays, must be immutable.
+     * that nothing references any more needs no restore. Both snapshots copy arrays recursively and copy supported mutable ID
+     * types ({@link java.util.Date}, including JDBC dates, times and timestamps; {@link Calendar}; {@link StringBuilder};
+     * {@link StringBuffer}; exact {@link AtomicInteger}, {@link AtomicLong} and {@link AtomicBoolean}). Arrays must be acyclic.
+     * Other ID values, including elements of object arrays that are not among those copied types, must be immutable.
      *
      * @param entities the entities whose ID values are captured
      * @param idPropNameList the ID property names of the entity class
@@ -509,6 +665,26 @@ final class RollbackActionLog {
             }
         }
 
+        private IdSnapshot(final PropInfo[] idPropInfos, final WeakReference<?>[] entityRefs, final Object[] idValues) {
+            this.idPropInfos = idPropInfos;
+            this.entityRefs = entityRefs;
+            this.idValues = idValues;
+        }
+
+        /**
+         * Returns an independent snapshot holding the same captured initial ID values without re-invoking entity getters.
+         * Mutable {@link #writtenValues} tracking and GC slot-clearing stay isolated between the two snapshots.
+         *
+         * @return a fresh snapshot sharing the captured initial ID values
+         */
+        IdSnapshot copyInitialValues() {
+            final Object[] copiedValues = new Object[idValues.length];
+            for (int i = 0; i < idValues.length; i++) {
+                copiedValues[i] = copyIdValue(idValues[i]);
+            }
+            return new IdSnapshot(idPropInfos, entityRefs.clone(), copiedValues);
+        }
+
         private void readIdValues(final Object entity, final Object[] target, final int offset) {
             for (int j = 0; j < idPropInfos.length; j++) {
                 target[offset + j] = copyIdValue(idPropInfos[j].getPropValue(entity));
@@ -559,6 +735,11 @@ final class RollbackActionLog {
                 return true;
             } else if (current == null || saved == null) {
                 return false;
+            } else if (saved instanceof java.util.Date && current instanceof java.util.Date) {
+                // WHY exact class check: java.sql.Timestamp.equals(java.util.Date) is asymmetric
+                // (Date.equals(Timestamp) returns true for equal millis while Timestamp.equals(Date) returns false),
+                // and a subtype change is a distinct ID value.
+                return saved.getClass() == current.getClass() && saved.equals(current);
             } else if (saved instanceof final StringBuilder text && current instanceof final StringBuilder other) {
                 return text.compareTo(other) == 0;
             } else if (saved instanceof final StringBuffer text && current instanceof final StringBuffer other) {
@@ -591,7 +772,13 @@ final class RollbackActionLog {
         private boolean purgeCollectedEntities() {
             boolean empty = true;
             for (int i = 0; i < entityRefs.length; i++) {
-                if (entityRefs[i].refersTo(null)) {
+                final WeakReference<?> ref = entityRefs[i];
+                if (ref == null) {
+                    continue;
+                }
+                if (ref.refersTo(null)) {
+                    // Drop the cleared WeakReference slot as well as both ID value copies for collected entities.
+                    entityRefs[i] = null;
                     // One live entity used to retain both copies of every other key, including large binary IDs.
                     final int offset = i * idPropInfos.length;
                     Arrays.fill(idValues, offset, offset + idPropInfos.length, null);
@@ -621,7 +808,8 @@ final class RollbackActionLog {
             Throwable firstFailure = null;
 
             for (int i = 0; i < entityRefs.length; i++) {
-                final Object entity = entityRefs[i].get();
+                final WeakReference<?> ref = entityRefs[i];
+                final Object entity = ref == null ? null : ref.get();
 
                 if (entity != null) {
                     try {
@@ -657,7 +845,8 @@ final class RollbackActionLog {
             Throwable firstFailure = null;
 
             for (int i = 0; i < entityRefs.length; i++) {
-                final Object entity = entityRefs[i].get();
+                final WeakReference<?> ref = entityRefs[i];
+                final Object entity = ref == null ? null : ref.get();
 
                 if (entity == null) {
                     continue;

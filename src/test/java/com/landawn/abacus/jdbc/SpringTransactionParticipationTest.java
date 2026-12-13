@@ -2307,11 +2307,11 @@ class SpringTransactionParticipationTest extends TestBase {
     @Test
     void markUnboundSpringTransactionRollbackOnly_failsForACompletedOrJpaTransaction() {
         final ConnectionHolder completed = new ConnectionHolder(Mockito.mock(Connection.class)); // not transaction-active
-        assertThrows(IllegalStateException.class, () -> JdbcUtil.markUnboundSpringTransactionRollbackOnly(completed));
+        assertThrows(IllegalStateException.class, () -> JdbcUtil.markUnboundSpringTransactionRollbackOnly(dataSourceA, completed));
         assertFalse(completed.isRollbackOnly());
 
         final ConnectionHolder jpa = new ConnectionHolder(() -> Mockito.mock(Connection.class));
-        assertThrows(IllegalStateException.class, () -> JdbcUtil.markUnboundSpringTransactionRollbackOnly(jpa));
+        assertThrows(IllegalStateException.class, () -> JdbcUtil.markUnboundSpringTransactionRollbackOnly(dataSourceA, jpa));
     }
 
     // Round 14 review: an action registered to run after the commit from an afterCommit callback was lost: once this library's

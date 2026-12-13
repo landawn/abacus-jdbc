@@ -22,14 +22,13 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  * (throwing {@link UncheckedSQLException}) plus the full unchecked
  * join capability (load + delete).
  *
- * <p>Composed of the read side ({@link UncheckedCrudJoinEntityReadOps}) and the base
- * {@link UncheckedJoinEntityHelper}. Read-only unchecked CRUD DAOs mix in only
- * {@link UncheckedCrudJoinEntityReadOps} (via {@link UncheckedReadOnlyCrudJoinEntityHelper}).</p>
+ * <p>Combines unchecked id-based join reads with {@link UncheckedJoinEntityHelper}. Read-only
+ * unchecked CRUD DAOs mix in only the read side via {@link UncheckedReadOnlyCrudJoinEntityHelper}.</p>
  *
  * @param <T> the entity type that this helper manages
  * @param <ID> the ID type of the entity
  * @param <TD> the self-referencing DAO interface type, bounded by {@link UncheckedCrudDao}, that owns this helper
- * @see UncheckedCrudJoinEntityReadOps
+ * @see UncheckedReadOnlyCrudJoinEntityHelper
  * @see UncheckedJoinEntityHelper
  * @see CrudJoinEntityHelper
  * @see com.landawn.abacus.annotation.JoinedBy

@@ -694,7 +694,8 @@ public class UncheckedCrudDaoTest extends TestBase {
         IdAnnotatedEntity entity = new IdAnnotatedEntity();
         entity.setId(1L);
 
-        Mockito.doReturn(List.of()).when(dao).batchGet(ArgumentMatchers.anyCollection(), ArgumentMatchers.anyCollection(), ArgumentMatchers.eq(5));
+        // batchRefresh queries batches directly via list(selectPropNames, condition) rather than batchGet.
+        Mockito.doReturn(List.of()).when(dao).list(ArgumentMatchers.anyCollection(), ArgumentMatchers.any(Condition.class));
 
         assertEquals(0, dao.batchRefresh(List.of(entity), List.of("name"), 5));
     }
@@ -710,7 +711,7 @@ public class UncheckedCrudDaoTest extends TestBase {
         dbEntity.setId(1L);
         dbEntity.setName("fresh");
 
-        Mockito.doReturn(List.of(dbEntity)).when(dao).batchGet(ArgumentMatchers.anyCollection(), ArgumentMatchers.anyCollection(), ArgumentMatchers.eq(5));
+        Mockito.doReturn(List.of(dbEntity)).when(dao).list(ArgumentMatchers.anyCollection(), ArgumentMatchers.any(Condition.class));
 
         assertEquals(1, dao.batchRefresh(List.of(entity), List.of("name"), 5));
         assertEquals("fresh", entity.getName());
@@ -726,7 +727,7 @@ public class UncheckedCrudDaoTest extends TestBase {
         IdAnnotatedEntity dbEntity = new IdAnnotatedEntity();
         dbEntity.setId(1L);
 
-        Mockito.doReturn(List.of(dbEntity)).when(dao).batchGet(ArgumentMatchers.anyCollection(), ArgumentMatchers.anyCollection(), ArgumentMatchers.eq(5));
+        Mockito.doReturn(List.of(dbEntity)).when(dao).list(ArgumentMatchers.anyCollection(), ArgumentMatchers.any(Condition.class));
 
         assertEquals(1, dao.batchRefresh(List.of(entity), List.of("name"), 5));
         assertNull(entity.getName());

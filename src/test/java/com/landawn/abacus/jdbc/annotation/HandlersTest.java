@@ -16,6 +16,7 @@ import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.Beta;
 
 public class HandlersTest extends TestBase {
 
@@ -45,6 +46,14 @@ public class HandlersTest extends TestBase {
     @Test
     public void testValueReturnType() throws Exception {
         assertEquals(Handler[].class, Handlers.class.getMethod("value").getReturnType());
+    }
+
+    @Test
+    public void testBetaAnnotation() throws Exception {
+        try (var in = Handlers.class.getResourceAsStream(Handlers.class.getSimpleName() + ".class")) {
+            assertNotNull(in);
+            assertTrue(new String(in.readAllBytes(), java.nio.charset.StandardCharsets.ISO_8859_1).contains("Lcom/landawn/abacus/annotation/Beta;"));
+        }
     }
 
     @Test

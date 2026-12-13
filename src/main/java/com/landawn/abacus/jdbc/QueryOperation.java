@@ -249,7 +249,7 @@ public enum QueryOperation {
     queryAll,
 
     /**
-     * Retrieves all {@code ResultSet}s from a stored procedure call as {@code Stream}s.
+     * Retrieves all {@code ResultSet}s from a stored procedure call as a lazy {@code Stream}.
      * Result sets are discovered and processed lazily, one at a time.
      *
      * <p>With the standard DAO return type {@code com.landawn.abacus.util.stream.Stream<Dataset>}, each individual result set is
@@ -328,7 +328,10 @@ public enum QueryOperation {
      * This is particularly relevant for bulk operations on large tables. A DAO method may return
      * {@code long}/{@code Long}, {@code int}/{@code Integer} (with an exact-range check),
      * {@code boolean}/{@code Boolean} ({@code true} when the count is positive), or {@code void}.
-     * As with {@link #update}, declaring it on a plain {@code SELECT} fails DAO creation.</p>
+     * Note: {@code INSERT} statements are always dispatched to the dedicated insert path, which
+     * returns the generated key(s) (or {@code void}), not an affected-row count &mdash; this operation
+     * does not apply to them. As with {@link #update}, declaring it on a plain {@code SELECT} fails DAO
+     * creation.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

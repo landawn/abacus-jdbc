@@ -169,7 +169,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      *
      * <p>A {@code null} match value is matched with {@code IS NULL}, so an existing row holding {@code NULL} in that
      * column is found and updated; the by-id lookups never match a {@code null} id component (see
-     * <i>{@code null} key values</i> in the {@linkplain CrudDao class documentation}).</p>
+     * <i>{@code null} key values</i> in the {@linkplain CrudDao class documentation}). When an existing row is
+     * updated, the stored values of the matched properties are preserved (matching {@link #batchUpsert(Collection, Collection)}).</p>
      *
      * <p>Inside a transaction, the lookup and the write run in one transaction scope, as {@link #upsert(Object, Condition)}
      * describes.</p>
@@ -191,7 +192,7 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * @throws UncheckedSQLException if direct connection acquisition or transaction management fails with a SQL error.
      *         Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if looking up an existing row or executing the required INSERT or UPDATE statement fails
-     * @throws DuplicateResultException if more than one record matches the specified {@code matchPropNames}
+     * @throws DuplicateResultException if more than one record matches the specified {@code matchPropNames} or is affected by the update
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in (see
      *         {@link #upsert(Object, Condition)})
      * @throws UnsupportedOperationException if no existing row is found,
@@ -233,7 +234,7 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * @throws UncheckedSQLException if direct connection acquisition or transaction management fails with a SQL error.
      *         Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if looking up an existing row or executing the required INSERT or UPDATE statement fails
-     * @throws DuplicateResultException if more than one record matches the specified condition
+     * @throws DuplicateResultException if more than one record matches the specified condition or is affected by the update
      * @throws IllegalStateException if the DAO cannot participate in a Spring transaction, for example due to
      *         a missing {@link com.landawn.abacus.jdbc.SpringTransactionTracker}. See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
      * @throws UnsupportedOperationException if no existing row is found,
@@ -276,8 +277,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      *         {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled, its ID is not set and
      *         {@link #generateId()} has not been overridden; or if an existing row is updated and the loaded class is an immutable bean
      */
-    default List<T> batchUpsert(final Collection<? extends T> entities)
-            throws IllegalArgumentException, UncheckedSQLException, SQLException, IllegalStateException, UnsupportedOperationException {
+    default List<T> batchUpsert(final Collection<? extends T> entities) throws IllegalArgumentException, UncheckedSQLException, SQLException,
+            IllegalStateException, DuplicateResultException, UnsupportedOperationException {
         return batchUpsert(entities, JdbcUtil.DEFAULT_BATCH_SIZE);
     }
 
@@ -312,11 +313,23 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      *         {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled, its ID is not set and
      *         {@link #generateId()} has not been overridden; or if an existing row is updated and the loaded class is an immutable bean
      */
-    default List<T> batchUpsert(final Collection<? extends T> entities, final int batchSize)
-            throws IllegalArgumentException, UncheckedSQLException, SQLException, IllegalStateException, UnsupportedOperationException {
-        // Snapshot a non-list once so validation and delegation see the same order. Overrides receive the original List.
-        final Collection<? extends T> input = entities == null || entities instanceof List ? entities : new ArrayList<>(entities);
-        final T first = N.notEmpty(input) ? DaoUtil.checkEntitiesNotNullAndGetFirst(input) : null;
+    default List<T> batchUpsert(final Collection<? extends T> entities, final int batchSize) throws IllegalArgumentException, UncheckedSQLException,
+            SQLException, IllegalStateException, DuplicateResultException, UnsupportedOperationException {
+        // Snapshot a non-list once (validating non-null in the same pass) so validation and delegation
+        // see the same order without copying or scanning twice. Overrides receive the original List.
+        final Collection<? extends T> input;
+        final T first;
+        if (N.isEmpty(entities)) {
+            input = entities;
+            first = null;
+        } else if (entities instanceof List) {
+            input = entities;
+            first = DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+        } else {
+            final BatchUpsert.ValidatedBatchList<T> snapshot = BatchUpsert.ValidatedBatchList.copyAndValidate(entities);
+            input = snapshot;
+            first = snapshot.isEmpty() ? null : snapshot.getFirst();
+        }
 
         N.checkArgPositive(batchSize, cs.batchSize);
 
@@ -368,8 +381,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      *         {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled, its ID is not set and
      *         {@link #generateId()} has not been overridden; or if an existing row is updated and the loaded class is an immutable bean
      */
-    default List<T> batchUpsert(final Collection<? extends T> entities, final Collection<String> matchPropNames)
-            throws IllegalArgumentException, UncheckedSQLException, SQLException, IllegalStateException, UnsupportedOperationException {
+    default List<T> batchUpsert(final Collection<? extends T> entities, final Collection<String> matchPropNames) throws IllegalArgumentException,
+            UncheckedSQLException, SQLException, IllegalStateException, DuplicateResultException, UnsupportedOperationException {
         return batchUpsert(entities, matchPropNames, JdbcUtil.DEFAULT_BATCH_SIZE);
     }
 
@@ -437,7 +450,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      *         {@link #generateId()} has not been overridden; or if an existing row is updated and the loaded class is an immutable bean
      */
     default List<T> batchUpsert(final Collection<? extends T> entities, final Collection<String> matchPropNames, final int batchSize)
-            throws IllegalArgumentException, UncheckedSQLException, SQLException, IllegalStateException, UnsupportedOperationException {
+            throws IllegalArgumentException, UncheckedSQLException, SQLException, IllegalStateException, DuplicateResultException,
+            UnsupportedOperationException {
         return BatchUpsert.execute(this, entities, matchPropNames, batchSize);
     }
 }
