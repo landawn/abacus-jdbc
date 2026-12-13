@@ -16,8 +16,6 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 
-import javax.tools.ToolProvider;
-
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -57,9 +55,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         final Path source = directory.resolve("OrderHistory.java");
         Files.writeString(source, code, StandardCharsets.UTF_8);
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
     }
 
@@ -84,9 +81,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         final Path source = directory.resolve("OrderHistory.java");
         Files.writeString(source, code, StandardCharsets.UTF_8);
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
     }
 
@@ -112,9 +108,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         final Path source = directory.resolve("OrderHistory.java");
         Files.writeString(source, code, StandardCharsets.UTF_8);
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
     }
 
@@ -394,9 +389,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
             final Path source = directory.resolve("PaddedTable.java");
             final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
             Files.writeString(source, code, StandardCharsets.UTF_8);
-            final int exitCode = ToolProvider.getSystemJavaCompiler()
-                    .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                            "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+            final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                    "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
             assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
 
             try (java.net.URLClassLoader loader = new java.net.URLClassLoader(new java.net.URL[] { directory.toUri().toURL() }, getClass().getClassLoader())) {
@@ -423,9 +417,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         final Path source = directory.resolve("OrderHistory.java");
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
         Files.writeString(source, code, StandardCharsets.UTF_8);
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
     }
 
@@ -459,9 +452,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         final Path source = directory.resolve("OrderHistory.java");
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
         Files.writeString(source, code, StandardCharsets.UTF_8);
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
     }
 
@@ -493,9 +485,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
             final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
             Files.writeString(source, code, StandardCharsets.UTF_8);
             diagnostics.reset();
-            final int exitCode = ToolProvider.getSystemJavaCompiler()
-                    .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                            "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+            final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                    "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
             assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
         }
     }
@@ -528,9 +519,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         final Path source = directory.resolve("OrderHistory.java");
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
         Files.writeString(source, code, StandardCharsets.UTF_8);
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
     }
 
@@ -548,9 +538,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
         Files.writeString(source, code, StandardCharsets.UTF_8);
 
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
         assertFalse(JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, null).contains("NonUpdatable"));
     }
@@ -585,9 +574,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         final Path source = directory.resolve("OrderHistory.java");
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
         Files.writeString(source, code, StandardCharsets.UTF_8);
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
     }
 
@@ -636,9 +624,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         final Path source = directory.resolve("OrderHistory.java");
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
         Files.writeString(source, code, StandardCharsets.UTF_8);
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
     }
 
@@ -681,9 +668,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         final Path source = directory.resolve("OrderHistory.java");
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
         Files.writeString(source, code, StandardCharsets.UTF_8);
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
     }
 
@@ -712,9 +698,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         final Path source = directory.resolve("OrderHistory.java");
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
         Files.writeString(source, code, StandardCharsets.UTF_8);
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
     }
 
@@ -740,9 +725,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         final Path source = directory.resolve("OrderHistory.java");
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
         Files.writeString(source, code, StandardCharsets.UTF_8);
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
     }
 
@@ -791,7 +775,7 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
             args.add(source.toString());
         }
 
-        final int exitCode = ToolProvider.getSystemJavaCompiler().run(null, diagnostics, diagnostics, args.toArray(String[]::new));
+        final int exitCode = TestJavaCompiler.run(diagnostics, args.toArray(String[]::new));
         assertEquals(0, exitCode, diagnostics.toString(StandardCharsets.UTF_8));
     }
 
@@ -910,9 +894,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         final Path source = directory.resolve(className + ".java");
         Files.writeString(source, code, StandardCharsets.UTF_8);
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
 
         try (java.net.URLClassLoader loader = new java.net.URLClassLoader(new java.net.URL[] { directory.toUri().toURL() },

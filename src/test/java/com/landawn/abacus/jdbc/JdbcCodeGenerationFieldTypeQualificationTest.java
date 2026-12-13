@@ -22,8 +22,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
-import javax.tools.ToolProvider;
-
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -85,7 +83,7 @@ class JdbcCodeGenerationFieldTypeQualificationTest extends JdbcCodeGenerationUti
         }
 
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        final int exitCode = ToolProvider.getSystemJavaCompiler().run(null, diagnostics, diagnostics, args.toArray(new String[0]));
+        final int exitCode = TestJavaCompiler.run(diagnostics, args.toArray(new String[0]));
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
 
         final URLClassLoader loader = new URLClassLoader(new URL[] { out.toUri().toURL() },
@@ -619,8 +617,7 @@ class JdbcCodeGenerationFieldTypeQualificationTest extends JdbcCodeGenerationUti
                 StandardCharsets.UTF_8);
 
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        assertEquals(0,
-                ToolProvider.getSystemJavaCompiler().run(null, diagnostics, diagnostics, "-proc:none", "-d", out.toString(), marker.toString(), dup.toString()),
+        assertEquals(0, TestJavaCompiler.run(diagnostics, "-proc:none", "-d", out.toString(), marker.toString(), dup.toString()),
                 () -> diagnostics.toString(StandardCharsets.UTF_8));
 
         final Path dupClass = out.resolve("tu/Dup.class");

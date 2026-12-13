@@ -16,8 +16,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-import javax.tools.ToolProvider;
-
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -136,7 +134,7 @@ public class JoinInfoClassLoaderTest extends TestBase {
         }
 
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        final int exitCode = ToolProvider.getSystemJavaCompiler().run(null, diagnostics, diagnostics, args.toArray(new String[0]));
+        final int exitCode = TestJavaCompiler.run(diagnostics, args.toArray(new String[0]));
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8));
 
         isolatedLoader = new URLClassLoader(new URL[] { classesDir.toUri().toURL() }, JoinInfoClassLoaderTest.class.getClassLoader());

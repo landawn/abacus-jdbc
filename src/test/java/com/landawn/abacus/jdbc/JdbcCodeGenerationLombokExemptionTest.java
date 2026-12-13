@@ -12,8 +12,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
-import javax.tools.ToolProvider;
-
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -69,9 +67,8 @@ class JdbcCodeGenerationLombokExemptionTest extends JdbcCodeGenerationUtilTestSu
         final Path source = directory.resolve("OrderHistory.java");
         Files.writeString(source, code, StandardCharsets.UTF_8);
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         final String output = diagnostics.toString(StandardCharsets.UTF_8);
 
         if (exitCode == 0) {

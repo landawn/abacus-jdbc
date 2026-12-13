@@ -11,8 +11,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
 
-import javax.tools.ToolProvider;
-
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -40,9 +38,8 @@ class JdbcCodeGenerationSelfQualifiedSpacingTest extends JdbcCodeGenerationUtilT
         final Path source = directory.resolve(className + ".java");
         Files.writeString(source, code, StandardCharsets.UTF_8);
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
     }
 

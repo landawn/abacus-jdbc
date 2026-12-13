@@ -17,8 +17,6 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
-import javax.tools.ToolProvider;
-
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
@@ -125,8 +123,7 @@ class DaoCacheJsonChildLoaderEnumTest {
         Files.writeString(file, SOURCE);
 
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-proc:none", "-d", classesDir.toString(), file.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-proc:none", "-d", classesDir.toString(), file.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8));
 
         isolatedLoader = new URLClassLoader(new URL[] { classesDir.toUri().toURL() }, DaoCacheJsonChildLoaderEnumTest.class.getClassLoader());

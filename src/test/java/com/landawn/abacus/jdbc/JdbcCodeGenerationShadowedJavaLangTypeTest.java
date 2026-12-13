@@ -15,8 +15,6 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 
-import javax.tools.ToolProvider;
-
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -66,7 +64,7 @@ class JdbcCodeGenerationShadowedJavaLangTypeTest extends JdbcCodeGenerationUtilT
         }
 
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        final int exitCode = ToolProvider.getSystemJavaCompiler().run(null, diagnostics, diagnostics, args.toArray(new String[0]));
+        final int exitCode = TestJavaCompiler.run(diagnostics, args.toArray(new String[0]));
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
 
         final URLClassLoader loader = new URLClassLoader(new URL[] { out.toUri().toURL() }, JdbcCodeGenerationShadowedJavaLangTypeTest.class.getClassLoader());

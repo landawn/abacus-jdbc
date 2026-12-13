@@ -25,7 +25,6 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.sql.DataSource;
-import javax.tools.ToolProvider;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -265,8 +264,7 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
                 StandardCharsets.UTF_8);
 
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-d", dir.toString(), tableSrc.toString(), outerSrc.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-d", dir.toString(), tableSrc.toString(), outerSrc.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8));
 
         try (URLClassLoader loader = new URLClassLoader(new URL[] { dir.toUri().toURL() }, getClass().getClassLoader())) {

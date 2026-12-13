@@ -12,8 +12,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
-import javax.tools.ToolProvider;
-
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -66,9 +64,8 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
         final Path source = directory.resolve("OrderHistory.java");
         Files.writeString(source, code, StandardCharsets.UTF_8);
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
         final String output = diagnostics.toString(StandardCharsets.UTF_8);
 
         if (exitCode == 0) {
@@ -410,7 +407,7 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
         }
 
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        final int exitCode = ToolProvider.getSystemJavaCompiler().run(null, diagnostics, diagnostics, args.toArray(new String[0]));
+        final int exitCode = TestJavaCompiler.run(diagnostics, args.toArray(new String[0]));
 
         return exitCode == 0 ? "" : diagnostics.toString(StandardCharsets.UTF_8);
     }

@@ -4,6 +4,7 @@
 /nul
 /report/
 /.claude/
+/javac.*.args
 /scripts/review_2026-06-25/
 /scripts/review_2026-06-26/
 /scripts/review_2026-06-26b/

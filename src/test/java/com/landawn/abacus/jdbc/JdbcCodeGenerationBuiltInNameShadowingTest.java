@@ -22,8 +22,6 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 
-import javax.tools.ToolProvider;
-
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -100,9 +98,8 @@ class JdbcCodeGenerationBuiltInNameShadowingTest extends TestBase {
         Files.writeString(source, code, StandardCharsets.UTF_8);
 
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        final int exitCode = ToolProvider.getSystemJavaCompiler()
-                .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                        "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", out.toString(), source.toString());
+        final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", out.toString(), source.toString());
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
 
         final URLClassLoader loader = new URLClassLoader(new URL[] { out.toUri().toURL() }, JdbcCodeGenerationBuiltInNameShadowingTest.class.getClassLoader());

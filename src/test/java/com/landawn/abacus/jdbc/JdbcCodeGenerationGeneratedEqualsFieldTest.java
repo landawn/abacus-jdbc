@@ -15,8 +15,6 @@ import java.sql.Types;
 import java.util.ArrayList;
 import java.util.List;
 
-import javax.tools.ToolProvider;
-
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -85,7 +83,7 @@ class JdbcCodeGenerationGeneratedEqualsFieldTest extends JdbcCodeGenerationUtilT
         }
 
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
-        final int exitCode = ToolProvider.getSystemJavaCompiler().run(null, diagnostics, diagnostics, args.toArray(new String[0]));
+        final int exitCode = TestJavaCompiler.run(diagnostics, args.toArray(new String[0]));
         assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
         assertTrue(Files.exists(directory.resolve("out/com/landawn/abacus/jdbc/OrderHistory$OrderHistoryBuilder.class")), "Lombok builder generated");
     }
