@@ -21,13 +21,13 @@ import java.util.List;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.UncheckedSQLException;
-import com.landawn.abacus.jdbc.annotation.NonDBOperation;
 import com.landawn.abacus.jdbc.Jdbc;
 import com.landawn.abacus.jdbc.JdbcUtil;
+import com.landawn.abacus.jdbc.annotation.NonDBOperation;
 
 /**
  * Insert capability of {@link CrudDao}: generated-ID extraction and generation, plus
- * {@code insert}/{@code batchInsert} returning generated ids.
+ * {@code insert}/{@code batchInsert} returning generated IDs.
  * Extends {@link InsertOps}.
  *
  * <p><b>{@code insert} vs {@code save}:</b> {@code insert}/{@code batchInsert} return the inserted IDs
@@ -50,35 +50,31 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * registered with its transaction manager before that transaction began, or the call fails with
  * {@code IllegalStateException}): Spring commits the work, and a failure marks Spring's transaction rollback-only.</p>
  *
- * <p><b>Rollback of an enclosing transaction:</b> when an insert runs inside an enclosing transaction - a
- * {@code JdbcUtil} transaction it joins, or a Spring-managed transaction it participates in - the ID values the entities
- * had before the insert are put back if that transaction is rolled back, so that the entities do not keep the IDs of rows
- * that no longer exist. Outside any transaction, a database-generated key written back after the statement executed is
- * kept; an ID generated in the application ({@code DaoConfig.callGenerateIdForInsertIfIdNotSet()}) is put back only if
- * the statement never executed, or if the own transaction of a multi-row {@code batchInsert} does not commit (it could not
- * begin, or it is rolled back after a failure: no row remains then). A Spring-managed transaction's rollback is observed
- * through Spring's transaction synchronization, which is enabled by default: with a transaction manager that runs without
- * it ({@code SYNCHRONIZATION_NEVER}), the IDs of a successful insert are kept if Spring rolls back afterwards. And Spring
- * exposes the synchronization of the innermost Spring-managed transaction on the thread only: an insert on the data source
- * of an enclosing transaction while a transaction of another transaction manager runs inside it has its IDs follow the
- * inner transaction's outcome. If the inner transaction rolls back while the enclosing one commits, the IDs are put back
- * although the rows exist, so inserting such an entity again would duplicate its row; if the inner one commits while the
- * enclosing one rolls back, the IDs are kept although the rows are gone. A rollback of the insert's own {@code JdbcUtil}
- * transaction marks the enclosing transaction rollback-only and puts the IDs back correctly: right away for the inserts of
- * work that can only roll back, at completion for the rest. Inside a savepoint scope ({@code PROPAGATION_NESTED}) that is
- * the IDs of the inserts since the newest open savepoint, whose scope the mark dooms; the IDs of the enclosing
- * transaction's earlier inserts follow its outcome, since Spring's rollback to the savepoint clears the mark (with
- * {@code DataSourceTransactionManager} or {@code JdbcTransactionManager}; a {@code JpaTransactionManager}'s JPA transaction
- * stays marked) and the enclosing transaction may still commit their rows (Spring reports no savepoint release, so the mark of a nested scope
- * that already committed lingers until its savepoint object is garbage collected, which meanwhile only defers the restore
- * of the IDs registered before it to the transaction's completion). A rollback to a savepoint
- * ({@code PROPAGATION_NESTED}, or a programmatic savepoint) puts back the IDs of the inserts since that savepoint and leaves
- * the earlier ones to the enclosing transaction's outcome; this needs Spring 6.2 or later, which reports savepoints to its
- * transaction synchronizations (with an older Spring, the IDs of an insert in a rolled-back nested transaction are kept
- * although its rows are gone, and those a participating rollback would put back right away follow the transaction's outcome
- * instead). Spring reports a rollback to a savepoint before performing it and does not report its
- * failure: if rolling back to the savepoint fails and the application catches that and commits the transaction, the IDs
- * since the savepoint have been put back although their rows are committed.</p>
+ * <p><b>Rollback of an enclosing transaction.</b> When the transaction rolls back, the DAO attempts to restore
+ * the original ID on each entity that still has the value written by the insert. An application change made
+ * after the insert takes precedence. Without an enclosing transaction, a failure during ID generation, binding
+ * or execution restores application-generated IDs. If a batch starts its own transaction, a key-reading failure
+ * also rolls it back and restores those IDs. For a single auto-committed statement, a key-reading failure leaves
+ * application-generated IDs intact because the insert may already have committed.</p>
+ *
+ * <p>Spring reports rollback through transaction synchronization, enabled by default. Register a
+ * {@link com.landawn.abacus.jdbc.SpringTransactionTracker} with each transaction manager before starting work.
+ * Then the ID follows the transaction owning the connection even while a different manager runs an inner
+ * transaction. Without tracking, a direct insert can observe only the innermost transaction's callbacks, so
+ * its ID can diverge from the stored row. With synchronization disabled, a successful insert keeps its ID
+ * even if Spring later rolls back. A participating scope that marks its transaction rollback-only can still
+ * restore its own changes.</p>
+ *
+ * <p>On Spring 6.2 or later, rolling back to a savepoint restores the IDs assigned since that savepoint. Marking
+ * a participating transaction rollback-only restores IDs since the newest open savepoint immediately. Earlier
+ * inserts can still commit if Spring clears the JDBC rollback-only flag during a nested rollback. The tracker
+ * retires the savepoint when Spring reports successful nested completion. Retaining a released manual savepoint
+ * can delay restoration of earlier IDs until transaction completion. Spring reports rollback before attempting it.
+ * If that attempt fails, the IDs have already been restored. Older Spring versions report only the enclosing
+ * outcome, so a savepoint rollback on its own leaves the IDs unchanged. With multiple managers, prefer
+ * {@code PROPAGATION_NESTED}. Create a manual
+ * savepoint while its own manager controls synchronization, as explained by
+ * {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.</p>
  *
  * @param <T> entity type
  * @param <ID> id type
@@ -92,9 +88,10 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      * Returns a {@link Jdbc.BiRowMapper} that extracts an ID from generated-key rows returned by an insert.
      * Override this method when the framework's default ID extraction strategy is not suitable.
      *
-     * <p>The default implementation returns {@code null}, which selects the default extractor (the one registered with
-     * {@link JdbcUtil#setIdExtractorForDao(Class, Jdbc.BiRowMapper)}, if any, otherwise the built-in one). A non-null
-     * extractor returned here takes precedence over a registered one. This method is called the first time an insert
+     * <p>Returning {@code null} selects the built-in extractor or, for {@link CrudDao} and {@link UncheckedCrudDao},
+     * one registered with {@link JdbcUtil#setIdExtractorForDao(Class, Jdbc.BiRowMapper)} before creating the DAO.
+     * Override this method to customize extraction on a {@link NonUpdateCrudDao} or {@link UncheckedNonUpdateCrudDao}.
+     * A non-null result takes precedence over any registration. This method is called the first time an insert
      * needs an extractor, and its result is then reused for the life of the DAO instance. A custom {@code @Query}
      * INSERT into another table reads that table's key independently of this extractor, including when an entity supplies
      * its parameters. Such an INSERT does not write that table's generated key onto the input entity.</p>
@@ -136,8 +133,9 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
 
     /**
      * Inserts the specified entity into the database and returns its ID.
-     * All insertable properties of the entity are included in the INSERT statement; the ID property is included only when
-     * it has been set (i.e., is not the default value), allowing the database to generate it otherwise.
+     * Omits unset ID columns when there are other insertable properties, allowing the database to generate the ID.
+     * A null or numeric zero ID is unset. A composite ID is unset only when all its components are unset.
+     * If client-side generation is enabled, the DAO checks the ID again after calling {@link #generateId()}.
      *
      * <p>If the database generates the ID (for example via an auto-increment column), the generated
      * ID is retrieved, written back to the entity's ID property (where applicable) and returned. If the
@@ -157,8 +155,8 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *         and the entity's ID is not set, but {@link #generateId()} has not been overridden
      * @throws IllegalStateException if the ownership of a Spring connection holder bound to the data source cannot be determined (the
      *         insert registers the put-back of the entity's ID with a transaction enclosing it)
-     * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails, or if the auto-commit mode of the connection a
-     *         Spring-managed transaction bound to the data source cannot be read.
+     * @throws UncheckedSQLException if direct connection acquisition fails or the DAO cannot read auto-commit
+     *         on the connection bound to the data source.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an INSERT statement, or reading its generated keys fails
      */
@@ -166,7 +164,6 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
 
     /**
      * Inserts the specified entity with only the specified properties.
-     * This is useful when you want to insert an entity with only certain fields populated.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -177,21 +174,19 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      * }</pre>
      *
      * @param entity the entity to insert (must not be {@code null})
-     * @param propNamesToInsert the property names to include in the INSERT statement (must not be {@code null} or empty).
-     *                          Each name is resolved to a property of the DAO's entity class as leniently as a column
-     *                          label (ignoring case and underscores, or by the property's column name), and the statement is built
-     *                          and bound with that property: {@code "FIRST_NAME"} and {@code "firstname"} both name the property
-     *                          {@code firstName} and write its column.
+     * @param propNamesToInsert property or mapped column names to insert. Use one spelling of each property.
+     *         For example, {@code FIRST_NAME} and {@code firstname} both resolve to {@code firstName}
+     *         and write its mapped column.
      * @return the ID of the inserted entity (either database-generated or entity-provided)
-     * @throws IllegalArgumentException if {@code entity} is {@code null}, or if {@code propNamesToInsert} is {@code null} or empty, has a
-     *         {@code null} or blank element, or contains a name that is not a property of the DAO's entity class (a property declared
-     *         only by a subclass is rejected)
+     * @throws IllegalArgumentException if {@code entity} is {@code null}, or if {@code propNamesToInsert} is null, empty,
+     *         contains a null, blank or unknown name, or names the same property twice. Only properties
+     *         of the DAO's declared entity class are accepted.
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled,
      *         {@code propNamesToInsert} includes an ID property and the entity's ID is not set, but {@link #generateId()} has not been overridden
      * @throws IllegalStateException if the ownership of a Spring connection holder bound to the data source cannot be determined (the
      *         insert registers the put-back of the entity's ID with a transaction enclosing it)
-     * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails, or if the auto-commit mode of the connection a
-     *         Spring-managed transaction bound to the data source cannot be read.
+     * @throws UncheckedSQLException if direct connection acquisition fails or the DAO cannot read auto-commit
+     *         on the connection bound to the data source.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an INSERT statement, or reading its generated keys fails
      */
@@ -221,8 +216,8 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *         {@link NonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement
      * @throws IllegalStateException if the ownership of a Spring connection holder bound to the data source cannot be determined (the
      *         insert registers the put-back of the entity's ID with a transaction enclosing it)
-     * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails, or if the auto-commit mode of the connection a
-     *         Spring-managed transaction bound to the data source cannot be read.
+     * @throws UncheckedSQLException if direct connection acquisition fails or the DAO cannot read auto-commit
+     *         on the connection bound to the data source.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an INSERT statement, or reading its generated keys fails
      */
@@ -232,8 +227,14 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
     /**
      * Performs batch insert of multiple entities using the default batch size
      * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}).
-     * This method is more efficient than inserting entities one by one.
-     * As with {@link #insert(Object)}, the ID column is included for an entity only when its ID is set.
+     * As with {@link #insert(Object)}, an unset ID is omitted when there are other insertable properties.
+     *
+     * <p>After any client-side ID generation, the DAO groups consecutive entities by whether their IDs are set.
+     * It checks keys across all JDBC batches of each group. When a group has a non-default key and the
+     * counts match, every key keeps its position, including null or zero keys in other batches.
+     * A group keeps its current IDs if the driver returns no keys or only null or default keys. If the driver
+     * returns a non-default key but the key count differs from the group size, the DAO logs a warning and
+     * skips key assignment for that group only.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -245,24 +246,18 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      * }</pre>
      *
      * @param entities the collection of entities to insert
-     * @return the IDs of the inserted entities, in the same order as the input entities (database-generated keys, which are
-     *         also written back to the entities, or the IDs the entities already hold); an empty list if {@code entities} is
-     *         {@code null} or empty. If the driver returns generated keys (not all {@code null}/default) whose count differs
-     *         from the number of entities, a warning is logged, no key is written back and the entities' current IDs are returned,
-     *         in input order. For a composite ID, the entities' full IDs are returned after the generated keys are written back
-     *         (a driver may return only the database-generated column)
+     * @return the entities' IDs in input order after writing back generated keys, or an empty list if
+     *         {@code entities} is {@code null} or empty. For a composite ID, the full ID is returned even
+     *         when the driver supplies only the generated component.
      * @throws IllegalArgumentException if an element of {@code entities} is {@code null}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled
      *         and an entity's ID is not set, but {@link #generateId()} has not been overridden
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when the call opens a transaction scope: with more than one element, or with one whose overridden {@link #generateId()}
-     *         returned a default ID), the ownership of the Spring connection holder bound to the data source cannot be determined, or that
-     *         transaction exposes its connection through a handle of its own while no JPA transaction owning it can be identified (see
-     *         {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails, starting or completing an internally required transaction
-     *         fails, or if the auto-commit mode of the connection a Spring-managed transaction bound to the data source cannot be read.
-     *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
+     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
+     *         Spring transaction. A multi-row batch or a singleton whose generator leaves the ID unset
+     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     * @throws UncheckedSQLException if direct connection acquisition or transaction management fails due
+     *         to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an INSERT statement, or reading its generated keys fails
      */
     default List<ID> batchInsert(final Collection<? extends T> entities)
@@ -273,7 +268,14 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
     /**
      * Performs batch insert of multiple entities with a specified batch size.
      * Large collections will be processed in batches of the specified size.
-     * As with {@link #insert(Object)}, the ID column is included for an entity only when its ID is set.
+     * As with {@link #insert(Object)}, an unset ID is omitted when there are other insertable properties.
+     *
+     * <p>After any client-side ID generation, the DAO groups consecutive entities by whether their IDs are set.
+     * It checks keys across all JDBC batches of each group. When a group has a non-default key and the
+     * counts match, every key keeps its position, including null or zero keys in other batches.
+     * A group keeps its current IDs if the driver returns no keys or only null or default keys. If the driver
+     * returns a non-default key but the key count differs from the group size, the DAO logs a warning and
+     * skips key assignment for that group only.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -282,28 +284,21 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      * }</pre>
      *
      * @param entities the collection of entities to insert
-     * @param batchSize the number of entities to process in each batch. The operation will split
-     *                     large collections into chunks of this size for optimal performance.
-     *                     With more than one element, all of them run in one transaction, even if they fit in one batch.
-     * @return the IDs of the inserted entities, in the same order as the input entities (database-generated keys, which are
-     *         also written back to the entities, or the IDs the entities already hold); an empty list if {@code entities} is
-     *         {@code null} or empty. If the driver returns generated keys (not all {@code null}/default) whose count differs
-     *         from the number of entities, a warning is logged, no key is written back and the entities' current IDs are returned,
-     *         in input order. For a composite ID, the entities' full IDs are returned after the generated keys are written back
-     *         (a driver may return only the database-generated column)
+     * @param batchSize maximum number of entities per JDBC batch. All batches share one transaction
+     *         when the input contains more than one element.
+     * @return the entities' IDs in input order after writing back generated keys, or an empty list if
+     *         {@code entities} is {@code null} or empty. For a composite ID, the full ID is returned even
+     *         when the driver supplies only the generated component.
      * @throws IllegalArgumentException if {@code batchSize} is not positive,
-     *         if an element of {@code entities} is {@code null}
+     *         or if an element of {@code entities} is {@code null}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled
      *         and an entity's ID is not set, but {@link #generateId()} has not been overridden
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when the call opens a transaction scope: with more than one element, or with one whose overridden {@link #generateId()}
-     *         returned a default ID), the ownership of the Spring connection holder bound to the data source cannot be determined, or that
-     *         transaction exposes its connection through a handle of its own while no JPA transaction owning it can be identified (see
-     *         {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails, starting or completing an internally required transaction
-     *         fails, or if the auto-commit mode of the connection a Spring-managed transaction bound to the data source cannot be read.
-     *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
+     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
+     *         Spring transaction. A multi-row batch or a singleton whose generator leaves the ID unset
+     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     * @throws UncheckedSQLException if direct connection acquisition or transaction management fails due
+     *         to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an INSERT statement, or reading its generated keys fails
      */
     List<ID> batchInsert(final Collection<? extends T> entities, final int batchSize)
@@ -321,31 +316,26 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      * }</pre>
      *
      * @param entities the collection of entities to insert
-     * @param propNamesToInsert the property names to include in the INSERT statement (must not be {@code null} or empty).
-     *                          Each name is resolved to a property of the DAO's entity class as leniently as a column
-     *                          label (ignoring case and underscores, or by the property's column name), and the statement is built
-     *                          and bound with that property: {@code "FIRST_NAME"} and {@code "firstname"} both name the property
-     *                          {@code firstName} and write its column.
-     * @return the IDs of the inserted entities, in the same order as the input entities (database-generated keys, which are
+     * @param propNamesToInsert property or mapped column names to insert. Use one spelling of each property.
+     *         For example, {@code FIRST_NAME} and {@code firstname} both resolve to {@code firstName}
+     *         and write its mapped column.
+     * @return the IDs of the inserted entities, in input order (database-generated keys, which are
      *         also written back to the entities, or the IDs the entities already hold); an empty list if {@code entities} is
      *         {@code null} or empty. If the driver returns generated keys (not all {@code null}/default) whose count differs
      *         from the number of entities, a warning is logged, no key is written back and the entities' current IDs are returned,
      *         in input order. For a composite ID, the entities' full IDs are returned after the generated keys are written back
      *         (a driver may return only the database-generated column)
-     * @throws IllegalArgumentException if {@code propNamesToInsert} is {@code null} or empty or has a
-     *         {@code null} or blank element or a name that is not a property of the DAO's entity class (a property declared only by
-     *         a subclass is rejected; also when {@code entities} is {@code null}
-     *         or empty), or if an element of {@code entities} is {@code null}
+     * @throws IllegalArgumentException if {@code propNamesToInsert} is null or empty, names a property twice,
+     *         or contains a null, blank or unknown property of the DAO's declared entity class
+     *         (checked even when {@code entities} is null or empty), or if an element of {@code entities} is {@code null}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled,
      *         {@code propNamesToInsert} includes an ID property and an entity's ID is not set, but {@link #generateId()} has not been overridden
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when the call opens a transaction scope: with more than one element), the ownership of the Spring connection holder bound to
-     *         the data source cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction
-     *         owning it can be identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails, starting or completing an internally required transaction
-     *         fails, or if the auto-commit mode of the connection a Spring-managed transaction bound to the data source cannot be read.
-     *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
+     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
+     *         Spring transaction. A batch with multiple rows
+     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     * @throws UncheckedSQLException if direct connection acquisition or transaction management fails due
+     *         to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an INSERT statement, or reading its generated keys fails
      */
     default List<ID> batchInsert(final Collection<? extends T> entities, final Collection<String> propNamesToInsert)
@@ -365,34 +355,29 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      * }</pre>
      *
      * @param entities the collection of entities to insert
-     * @param propNamesToInsert the property names to include in the INSERT statement (must not be {@code null} or empty).
-     *                          Each name is resolved to a property of the DAO's entity class as leniently as a column
-     *                          label (ignoring case and underscores, or by the property's column name), and the statement is built
-     *                          and bound with that property: {@code "FIRST_NAME"} and {@code "firstname"} both name the property
-     *                          {@code firstName} and write its column.
-     * @param batchSize the number of entities to process in each batch. The operation will split
-     *                     large collections into chunks of this size for optimal performance.
-     *                     With more than one element, all of them run in one transaction, even if they fit in one batch.
-     * @return the IDs of the inserted entities, in the same order as the input entities (database-generated keys, which are
+     * @param propNamesToInsert property or mapped column names to insert. Use one spelling of each property.
+     *         For example, {@code FIRST_NAME} and {@code firstname} both resolve to {@code firstName}
+     *         and write its mapped column.
+     * @param batchSize maximum number of entities per JDBC batch. All batches share one transaction
+     *         when the input contains more than one element.
+     * @return the IDs of the inserted entities, in input order (database-generated keys, which are
      *         also written back to the entities, or the IDs the entities already hold); an empty list if {@code entities} is
      *         {@code null} or empty. If the driver returns generated keys (not all {@code null}/default) whose count differs
      *         from the number of entities, a warning is logged, no key is written back and the entities' current IDs are returned,
      *         in input order. For a composite ID, the entities' full IDs are returned after the generated keys are written back
      *         (a driver may return only the database-generated column)
-     * @throws IllegalArgumentException if {@code propNamesToInsert} is {@code null} or empty or has a
-     *         {@code null} or blank element or a name that is not a property of the DAO's entity class (a property declared only by
-     *         a subclass is rejected; also when {@code entities} is {@code null}
-     *         or empty), if {@code batchSize} is not positive, or if an element of {@code entities} is {@code null}
+     * @throws IllegalArgumentException if {@code propNamesToInsert} is null or empty, names a property twice,
+     *         or contains a null, blank or unknown property of the DAO's declared entity class
+     *         (checked even when {@code entities} is null or empty), if {@code batchSize} is not positive,
+     *         or if an element of {@code entities} is {@code null}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled,
      *         {@code propNamesToInsert} includes an ID property and an entity's ID is not set, but {@link #generateId()} has not been overridden
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when the call opens a transaction scope: with more than one element), the ownership of the Spring connection holder bound to
-     *         the data source cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction
-     *         owning it can be identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails, starting or completing an internally required transaction
-     *         fails, or if the auto-commit mode of the connection a Spring-managed transaction bound to the data source cannot be read.
-     *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
+     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
+     *         Spring transaction. A batch with multiple rows
+     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     * @throws UncheckedSQLException if direct connection acquisition or transaction management fails due
+     *         to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an INSERT statement, or reading its generated keys fails
      */
     List<ID> batchInsert(final Collection<? extends T> entities, final Collection<String> propNamesToInsert, final int batchSize)
@@ -414,7 +399,7 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *
      * @param namedInsertSql the named parameter SQL insert statement
      * @param entities the collection of entities whose properties will be bound to the named parameters
-     * @return the IDs of the inserted entities, in the same order as the input entities (database-generated keys, which are
+     * @return the IDs of the inserted entities, in input order (database-generated keys, which are
      *         also written back to the entities, or the IDs the entities already hold); an empty list if {@code entities} is
      *         {@code null} or empty. If the driver returns generated keys (not all {@code null}/default) whose count differs
      *         from the number of entities, a warning is logged, no key is written back and the entities' current IDs are returned,
@@ -424,19 +409,17 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *                                  or, for a non-empty {@code entities}, if {@code namedInsertSql} contains positional (unnamed) parameters,
      *                                  or if an element of {@code entities} has no property for a named parameter in
      *                                  {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
-     *         if an element of {@code entities} is {@code null}
+     *         or if an element of {@code entities} is {@code null}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertWithSqlIfIdNotSet()} is
      *         enabled and an entity's ID is not set, but {@link #generateId()} has not been overridden; or if this is a non-update DAO (such as a
      *         {@link NonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities}
      *         is {@code null} or empty)
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when the call opens a transaction scope: with more than one element), the ownership of the Spring connection holder bound to
-     *         the data source cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction
-     *         owning it can be identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails, starting or completing an internally required transaction
-     *         fails, or if the auto-commit mode of the connection a Spring-managed transaction bound to the data source cannot be read.
-     *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
+     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
+     *         Spring transaction. A batch with multiple rows
+     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     * @throws UncheckedSQLException if direct connection acquisition or transaction management fails due
+     *         to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an INSERT statement, or reading its generated keys fails
      */
     @Beta
@@ -447,7 +430,6 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
 
     /**
      * Performs batch insert using a custom named SQL statement with specified batch size.
-     * Combines custom SQL flexibility with batch processing efficiency.
      * Inserts nothing if {@code entities} is {@code null} or empty; only {@code namedInsertSql}, {@code batchSize} and, on a
      * non-update DAO, the statement kind are still validated then (the parameters of {@code namedInsertSql} are not parsed).
      *
@@ -461,10 +443,9 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *
      * @param namedInsertSql the named parameter SQL insert statement
      * @param entities the collection of entities whose properties will be bound to the named parameters
-     * @param batchSize the number of entities to process in each batch. The operation will split
-     *                     large collections into chunks of this size for optimal performance.
-     *                     With more than one element, all of them run in one transaction, even if they fit in one batch.
-     * @return the IDs of the inserted entities, in the same order as the input entities (database-generated keys, which are
+     * @param batchSize maximum number of entities per JDBC batch. All batches share one transaction
+     *         when the input contains more than one element.
+     * @return the IDs of the inserted entities, in input order (database-generated keys, which are
      *         also written back to the entities, or the IDs the entities already hold); an empty list if {@code entities} is
      *         {@code null} or empty. If the driver returns generated keys (not all {@code null}/default) whose count differs
      *         from the number of entities, a warning is logged, no key is written back and the entities' current IDs are returned,
@@ -474,19 +455,17 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *                                  or, for a non-empty {@code entities}, if {@code namedInsertSql} contains positional (unnamed) parameters,
      *                                  or if an element of {@code entities} has no property for a named parameter in
      *                                  {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
-     *         if an element of {@code entities} is {@code null}
+     *         or if an element of {@code entities} is {@code null}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertWithSqlIfIdNotSet()} is
      *         enabled and an entity's ID is not set, but {@link #generateId()} has not been overridden; or if this is a non-update DAO (such as a
      *         {@link NonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities}
      *         is {@code null} or empty)
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when the call opens a transaction scope: with more than one element), the ownership of the Spring connection holder bound to
-     *         the data source cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction
-     *         owning it can be identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails, starting or completing an internally required transaction
-     *         fails, or if the auto-commit mode of the connection a Spring-managed transaction bound to the data source cannot be read.
-     *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
+     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
+     *         Spring transaction. A batch with multiple rows
+     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     * @throws UncheckedSQLException if direct connection acquisition or transaction management fails due
+     *         to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an INSERT statement, or reading its generated keys fails
      */
     @Beta

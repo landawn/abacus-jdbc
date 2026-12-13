@@ -9,7 +9,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.verify;
 
 import java.sql.Connection;
+import java.sql.Driver;
+import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.List;
+import java.util.concurrent.Executors;
 
 import org.junit.jupiter.api.Test;
 
@@ -111,11 +115,93 @@ class JdbcUtilConnectionTest extends JdbcUtilTestSupport {
         assertDoesNotThrow(() -> JdbcUtil.releaseConnection(null, mockDataSource));
     }
 
-    //    @Test
-    //    public void testGetDBSequenceWithConfig() {
-    //        DBSequence seq = JdbcUtil.getDBSequence(mockDataSource, "seq_table", "seq_name", 1000L, 500);
-    //        assertNotNull(seq);
-    //    }
+    @Test
+    void driverRegistrationReusesExistingInstancesAndRecoversAfterDeregistration() throws Exception {
+        final RegistrationDriver existing = new RegistrationDriver();
+        DriverManager.registerDriver(existing);
+        try {
+            try (Connection connection = JdbcUtil.createConnection(RegistrationDriver.class, RegistrationDriver.URL, null, null)) {
+                assertNotNull(connection);
+                assertEquals(List.of(existing), registeredDrivers());
+            }
+
+            DriverManager.deregisterDriver(existing);
+            try (var executor = Executors.newFixedThreadPool(4)) {
+                final java.util.concurrent.Callable<Boolean> open = () -> {
+                    try (Connection connection = JdbcUtil.createConnection(RegistrationDriver.class, RegistrationDriver.URL, null, null)) {
+                        return connection != null;
+                    }
+                };
+                for (final var future : executor.invokeAll(List.of(open, open, open, open))) {
+                    assertTrue(future.get());
+                }
+            }
+
+            assertEquals(1, registeredDrivers().size());
+        } finally {
+            for (final Driver driver : registeredDrivers()) {
+                DriverManager.deregisterDriver(driver);
+            }
+        }
+    }
+
+    public static class SelfRegisteringDriver extends RegistrationDriver {
+        static int instances;
+        static {
+            try {
+                DriverManager.registerDriver(new SelfRegisteringDriver());
+            } catch (SQLException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
+        public SelfRegisteringDriver() {
+            instances++;
+        }
+    }
+
+    @Test
+    void initializationRegistersOnlyOneDriver() throws SQLException {
+        try (Connection connection = JdbcUtil.createConnection(SelfRegisteringDriver.class, RegistrationDriver.URL, null, null)) {
+            assertNotNull(connection);
+            assertEquals(1, SelfRegisteringDriver.instances);
+        } finally {
+            for (Driver driver : DriverManager.drivers().filter(d -> d.getClass() == SelfRegisteringDriver.class).toList()) {
+                DriverManager.deregisterDriver(driver);
+            }
+        }
+    }
+
+    public static class ChildDriver extends RegistrationDriver {
+        public static int instances;
+
+        public ChildDriver() {
+            instances++;
+        }
+    }
+
+    @Test
+    void invisibleDriverIsNeverRegisteredPerCall() throws Exception {
+        final String name = ChildDriver.class.getName();
+        final byte[] bytes;
+        try (var input = ChildDriver.class.getResourceAsStream("/" + name.replace('.', '/') + ".class")) {
+            bytes = input.readAllBytes();
+        }
+        final Class<? extends Driver> child = new ClassLoader(getClass().getClassLoader()) {
+            Class<?> define() {
+                return defineClass(name, bytes, 0, bytes.length);
+            }
+        }.define().asSubclass(Driver.class);
+        for (int i = 0; i < 2; i++) {
+            assertThrows(com.landawn.abacus.exception.UncheckedSQLException.class,
+                    () -> JdbcUtil.createConnection(child, "jdbc:unavailable-child-driver:test", null, null));
+        }
+        assertEquals(0, child.getField("instances").getInt(null));
+    }
+
+    private static List<Driver> registeredDrivers() {
+        return DriverManager.drivers().filter(driver -> driver.getClass() == RegistrationDriver.class).toList();
+    }
 
     @Test
     public void testCreateDBLock() {
@@ -129,19 +215,23 @@ class JdbcUtilConnectionTest extends JdbcUtilTestSupport {
     }
 
     /** A {@link java.sql.Driver} whose constructor always fails, used to exercise the registration-failure path. */
-    public static final class CtorThrowingDriver implements java.sql.Driver {
+    public static final class CtorThrowingDriver extends RegistrationDriver {
         public CtorThrowingDriver() {
             throw new RuntimeException("ABACUS_TEST_DRIVER_CTOR_BOOM");
         }
+    }
+
+    public static class RegistrationDriver implements Driver {
+        static final String URL = "jdbc:abacus-registration-test:db";
 
         @Override
         public Connection connect(String url, java.util.Properties info) {
-            return null;
+            return acceptsURL(url) ? org.mockito.Mockito.mock(Connection.class) : null;
         }
 
         @Override
         public boolean acceptsURL(String url) {
-            return false;
+            return URL.equals(url);
         }
 
         @Override

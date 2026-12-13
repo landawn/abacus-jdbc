@@ -37,6 +37,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import com.landawn.abacus.exception.UncheckedInterruptedException;
+
 /**
  * Interrupt-flag restoration where {@link JdbcUtil} suppresses an undeclared {@link InterruptedException} (connection
  * release, transaction rollback, the cleanup of a batch update, LOB {@code free()}), and the rollback to the probe savepoint
@@ -49,7 +51,86 @@ class JdbcUtilInterruptAndProbeCleanupTest extends JdbcUtilTestSupport {
         Thread.interrupted(); // a test that checks the interrupt flag must not leave it set for the next one
     }
 
+    @org.junit.jupiter.api.Test
+    void repeatedCloseInterruptionRemainsPrimaryWithoutSettingInterruptFlag() throws SQLException {
+        final var interruption = new com.landawn.abacus.exception.UncheckedInterruptedException(new InterruptedException());
+        doThrow(interruption).when(mockResultSet).close();
+        doThrow(interruption).when(mockStatement).close();
+        assertSame(interruption, assertThrows(interruption.getClass(), () -> JdbcUtil.close(mockResultSet, mockStatement)));
+        assertEquals(0, interruption.getSuppressed().length);
+        assertFalse(Thread.currentThread().isInterrupted());
+    }
+
+    @Test
+    void interruptedStatementCloseAfterFailedResultSetClosePreservesBothFailuresAndInterrupt() throws Exception {
+        final IllegalStateException failure = new IllegalStateException("result set close failed");
+        final InterruptedException interrupted = new InterruptedException("statement close interrupted");
+        doThrow(failure).when(mockResultSet).close();
+        doAnswer(invocation -> {
+            throw interrupted;
+        }).when(mockStatement).close();
+
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> JdbcUtil.close(mockResultSet, mockStatement)));
+        assertArrayEquals(new Throwable[] { interrupted }, failure.getSuppressed());
+        assertTrue(Thread.currentThread().isInterrupted());
+    }
+
+    @Test
+    void interruptedCloseAfterFailedConnectionLookupPreservesInterrupt() throws Exception {
+        final IllegalStateException failure = new IllegalStateException("connection lookup failed");
+        final InterruptedException interrupted = new InterruptedException("result set close interrupted");
+        when(mockResultSet.getStatement()).thenReturn(mockStatement);
+        when(mockStatement.getConnection()).thenThrow(failure);
+        doAnswer(invocation -> {
+            throw interrupted;
+        }).when(mockResultSet).close();
+
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> JdbcUtil.close(mockResultSet, true, true)));
+        assertArrayEquals(new Throwable[] { interrupted }, failure.getSuppressed());
+        assertTrue(Thread.currentThread().isInterrupted());
+        verify(mockStatement).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "prepared", "named", "callable" })
+    void failedConnectionHandlerSetupClosesStatementBeforeReleasingConnection(final String kind) throws Exception {
+        final IllegalStateException failure = new IllegalStateException("holder lookup failed");
+        final Statement stmt = "callable".equals(kind) ? mockCallableStatement : mockPreparedStatement;
+
+        try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            jdbcUtil.when(() -> JdbcUtil.createCloseHandler(mockConnection, mockDataSource)).thenThrow(failure);
+
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> {
+                switch (kind) {
+                    case "prepared" -> JdbcUtil.prepareQuery(mockDataSource, "SELECT 1");
+                    case "named" -> JdbcUtil.prepareNamedQuery(mockDataSource, "SELECT :id");
+                    case "callable" -> JdbcUtil.prepareCallableQuery(mockDataSource, "{call test()}");
+                    default -> throw new AssertionError(kind);
+                }
+            }));
+        }
+
+        final var order = Mockito.inOrder(stmt, mockConnection);
+        order.verify(stmt).close();
+        order.verify(mockConnection).close();
+    }
+
     // ---- releaseConnectionAfter
+
+    @Test
+    void transactionSetupFailureStaysPrimaryWhenReleasingConnectionFails() throws Exception {
+        final SQLException setup = new SQLException("failed to read auto-commit");
+        final AssertionError release = new AssertionError("failed to close");
+        when(mockConnection.getAutoCommit()).thenThrow(setup);
+        doThrow(release).when(mockConnection).close();
+
+        final var thrown = JdbcUtil.callIgnoringSpringTransaction(
+                () -> assertThrows(com.landawn.abacus.exception.UncheckedSQLException.class, () -> JdbcUtil.beginTransaction(mockDataSource)));
+
+        assertSame(setup, thrown.getCause());
+        assertArrayEquals(new Throwable[] { release }, thrown.getSuppressed());
+        assertFalse(JdbcUtil.isInTransaction(mockDataSource));
+    }
 
     // A failed DataSource operation whose connection close throws an undeclared InterruptedException: the operation's failure
     // stays primary and the interrupt request is not lost (closeQuietly logs the close failure and re-sets the flag). Outside
@@ -242,6 +323,24 @@ class JdbcUtilInterruptAndProbeCleanupTest extends JdbcUtilTestSupport {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void batchCleanupRethrowingTheBatchInterruptionLeavesItForTheCaller(final boolean rollbackFails) throws SQLException {
+        final UncheckedInterruptedException failure = new UncheckedInterruptedException(new InterruptedException());
+        trackAutoCommit(rollbackFails ? null : failure);
+        doThrow(failure).when(mockPreparedStatement).executeBatch();
+        if (rollbackFails) {
+            doThrow(failure).when(mockConnection).rollback();
+        }
+
+        assertSame(failure, assertThrows(UncheckedInterruptedException.class, () -> executeBatchUpdate(false)));
+        assertFalse(Thread.currentThread().isInterrupted());
+        assertEquals(0, failure.getSuppressed().length);
+        verify(mockConnection).rollback();
+        verify(mockConnection, Mockito.times(rollbackFails ? 0 : 1)).setAutoCommit(true);
+        verify(mockPreparedStatement).close();
+    }
+
     // BUG FIX: the cleanup of a failed batch attached an undeclared InterruptedException of the ROLLBACK (after the batch's or
     // the commit's failure), or of restoring auto-commit, to that failure, or logged it, with the interrupt flag left cleared:
     // the thread's interrupt request was lost.
@@ -413,6 +512,87 @@ class JdbcUtilInterruptAndProbeCleanupTest extends JdbcUtilTestSupport {
     }
 
     // ---- getSearchPathSchemas
+
+    @ParameterizedTest
+    @ValueSource(strings = { "product", "savepoint", "query", "free", "release", "ddl" })
+    void bestEffortMetadataOperationsKeepWrappedInterrupts(final String operation) throws SQLException {
+        final UncheckedInterruptedException interruption = new UncheckedInterruptedException(new InterruptedException(operation));
+        final Savepoint savepoint = postgreSqlInTransaction(mockStatement);
+        when(mockStatement.executeQuery("SELECT current_schemas(true)")).thenReturn(mockResultSet);
+
+        switch (operation) {
+            case "product" -> {
+                when(mockDatabaseMetaData.getDatabaseProductName()).thenThrow(interruption);
+                assertTrue(JdbcUtil.tableExists(mockConnection, "users"));
+                verify(mockConnection).releaseSavepoint(savepoint);
+            }
+            case "ddl" -> {
+                when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL").thenThrow(interruption);
+                when(mockPreparedStatement.execute()).thenThrow(new SQLException("missing table", "42P01")).thenReturn(false);
+                assertTrue(JdbcUtil.createTableIfNotExists(mockConnection, "users", "CREATE TABLE users (id INT)"));
+                // The missing-table probe and CREATE each own a savepoint.
+                verify(mockConnection, Mockito.times(2)).releaseSavepoint(savepoint);
+            }
+            case "savepoint" -> {
+                when(mockConnection.setSavepoint()).thenThrow(interruption);
+                assertTrue(JdbcUtil.tableExists(mockConnection, "users"));
+            }
+            case "query" -> {
+                when(mockStatement.executeQuery("SELECT current_schemas(true)")).thenThrow(interruption);
+                assertFalse(JdbcUtil.tableExists(mockConnection, "\"Some Table\""));
+                verify(mockConnection).rollback(savepoint);
+            }
+            case "free" -> {
+                final java.sql.Array array = mock(java.sql.Array.class);
+                when(mockResultSet.next()).thenReturn(true, false);
+                when(mockResultSet.getArray(1)).thenReturn(array);
+                doThrow(interruption).when(array).free();
+                assertFalse(JdbcUtil.tableExists(mockConnection, "\"Some Table\""));
+                verify(array).free();
+            }
+            case "release" -> {
+                doThrow(interruption).when(mockConnection).releaseSavepoint(savepoint);
+                assertTrue(JdbcUtil.tableExists(mockConnection, "users"));
+            }
+            default -> throw new AssertionError(operation);
+        }
+        assertTrue(Thread.currentThread().isInterrupted());
+    }
+
+    @Test
+    void unknownDriverCapabilityRetainsInterruptAndUsesKeepCurrentResult() throws SQLException {
+        when(mockStatement.getConnection()).thenReturn(mockConnection);
+        when(mockDatabaseMetaData.supportsMultipleOpenResults()).thenThrow(new UncheckedInterruptedException(new InterruptedException()));
+        when(mockStatement.getResultSet()).thenReturn(mockResultSet);
+        when(mockStatement.getUpdateCount()).thenReturn(-1);
+
+        final var results = JdbcUtil.iterateAllResultSets(mockStatement, true);
+        try (ResultSet current = results.next()) {
+            assertFalse(results.hasNext());
+            verify(mockStatement).getMoreResults(Statement.KEEP_CURRENT_RESULT);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            results.closeResource();
+        }
+    }
+
+    @Test
+    void inspectingSpringProxiesKeepsAnInterruptedLookupVisible() {
+        final var proxy = mock(org.springframework.jdbc.datasource.ConnectionProxy.class);
+        final var source = new org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy(mockDataSource);
+        when(proxy.getTargetConnection()).thenThrow(new UncheckedInterruptedException(new InterruptedException()));
+        JdbcUtil.detachAbortedSpringConnection(proxy, source);
+        assertTrue(Thread.currentThread().isInterrupted());
+    }
+
+    @Test
+    void dateConversionFallbackHandlesDisconnectedCursorsAndPreservesAnInterrupt() throws SQLException {
+        when(mockStatement.getConnection()).thenThrow(new SQLException("unavailable"));
+        assertTrue(JdbcUtil.checkDateType(mockStatement));
+        when(mockResultSet.getStatement()).thenThrow(new UncheckedInterruptedException(new InterruptedException()));
+        assertTrue(JdbcUtil.checkDateType(mockResultSet));
+        assertTrue(Thread.currentThread().isInterrupted());
+    }
 
     // An Error or undeclared checked exception of the PostgreSQL search-path query skipped the rollback to the probe savepoint,
     // leaving the caller's transaction aborted. It propagates as itself after the rollback now.

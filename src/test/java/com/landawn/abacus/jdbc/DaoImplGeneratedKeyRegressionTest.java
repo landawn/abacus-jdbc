@@ -2,15 +2,19 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import java.io.Serializable;
 import java.lang.reflect.Method;
@@ -20,19 +24,23 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.jdbc.DaoImplUpsertRegressionTest.IdentityRow;
 import com.landawn.abacus.jdbc.DaoImplUpsertRegressionTest.NullableRow;
 import com.landawn.abacus.jdbc.annotation.Bind;
@@ -42,6 +50,7 @@ import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.u.Optional;
 
+@Tag("integration")
 class DaoImplGeneratedKeyRegressionTest extends TestBase {
     private JdbcDataSource ds;
     private Connection keeper;
@@ -89,6 +98,9 @@ class DaoImplGeneratedKeyRegressionTest extends TestBase {
         @Query(value = "INSERT INTO identity_row(name) VALUES (?)", batch = true, collectionAsSingleParameter = true)
         List<Long> positionalBatch(List<String> names, int batchSize) throws SQLException;
 
+        @Query(value = "INSERT INTO identity_row(name) SELECT 'accepted' WHERE ? = 'yes'", batch = true, collectionAsSingleParameter = true)
+        List<Long> conditionalBatch(List<String> names, int batchSize) throws SQLException;
+
         @Query(value = "INSERT INTO identity_row(name) VALUES (:name)", batch = true)
         List<Long> namedBatch(List<Map<String, Object>> rows, int batchSize) throws SQLException;
 
@@ -114,6 +126,24 @@ class DaoImplGeneratedKeyRegressionTest extends TestBase {
     public interface QualifiedDao extends CrudDao<IdentityRow, Long, QualifiedDao> {
         @Query("INSERT INTO \"PUBLIC\" . \"IDENTITY_ROW\"(name) VALUES (?)")
         Long insertName(String name) throws SQLException;
+    }
+
+    public static class TextRow {
+        @Id
+        public String id;
+        public String name;
+    }
+
+    public interface TextRowDao extends CrudDao<TextRow, String, TextRowDao> {
+        @Query(value = "INSERT INTO text_row(name) VALUES (?)", batch = true, collectionAsSingleParameter = true)
+        List<Long> numericKeys(List<String> names, int batchSize) throws SQLException;
+    }
+
+    public interface DefaultKeysDao extends CrudDao<IdentityRow, Long, DefaultKeysDao> {
+        @Override
+        default Jdbc.BiRowMapper<Long> idExtractor() {
+            return (rs, labels) -> 0L;
+        }
     }
 
     public interface GeneratedColumnDao extends CrudDao<IdentityRow, Long, GeneratedColumnDao> {
@@ -189,6 +219,68 @@ class DaoImplGeneratedKeyRegressionTest extends TestBase {
     }
 
     public interface RecordAuditDao extends CrudDao<NullableRow, CompositeKey, RecordAuditDao>, AuditInserts {
+    }
+
+    public record RequiredKey(Long tenantId, Long rowId) {
+        public RequiredKey {
+            Objects.requireNonNull(tenantId);
+            Objects.requireNonNull(rowId);
+        }
+    }
+
+    public interface RequiredKeyDao extends CrudDao<NullableRow, RequiredKey, RequiredKeyDao> {
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void generatedCompositeIdsAreConstructedOnlyAfterTheDatabaseReturnsTheirComponents(final boolean batch) throws SQLException {
+        final RequiredKeyDao rows = requiredKeyDao();
+        final NullableRow first = new NullableRow();
+
+        if (batch) {
+            final NullableRow explicit = new NullableRow();
+            explicit.setTenantId(5L);
+            explicit.setRowId(42L);
+            final NullableRow last = new NullableRow();
+            last.setTenantId(0L);
+            assertEquals(List.of(new RequiredKey(7L, 1L), new RequiredKey(5L, 42L), new RequiredKey(7L, 2L)),
+                    rows.batchInsert(List.of(first, explicit, last), 2));
+            assertEquals(7L, last.getTenantId());
+            assertEquals(2L, last.getRowId());
+            assertEquals(1, count("nullable_row WHERE tenant_id = 5 AND row_id = 42"));
+        } else {
+            assertEquals(new RequiredKey(7L, 1L), rows.insert(first));
+        }
+
+        assertEquals(7L, first.getTenantId());
+        assertEquals(1L, first.getRowId());
+        assertEquals(batch ? 2 : 1, count("nullable_row WHERE tenant_id = 7"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void saveSelectsColumnsWithoutConstructingACompositeId(final boolean batch) throws SQLException {
+        final RequiredKeyDao rows = requiredKeyDao();
+        final NullableRow generated = new NullableRow();
+
+        if (batch) {
+            final NullableRow explicit = new NullableRow();
+            explicit.setTenantId(0L);
+            explicit.setRowId(42L);
+            rows.batchSave(List.of(generated, explicit), 2);
+            assertEquals(1, count("nullable_row WHERE tenant_id = 0 AND row_id = 42"));
+        } else {
+            rows.save(generated);
+        }
+
+        assertNull(generated.getTenantId());
+        assertNull(generated.getRowId());
+        assertEquals(1, count("nullable_row WHERE tenant_id = 7 AND row_id = 1"));
+    }
+
+    private RequiredKeyDao requiredKeyDao() throws SQLException {
+        execute("CREATE TABLE nullable_row(tenant_id BIGINT DEFAULT 7, row_id BIGINT GENERATED BY DEFAULT AS IDENTITY, match_key VARCHAR, payload VARCHAR)");
+        return JdbcUtil.createDao(RequiredKeyDao.class, ds);
     }
 
     public interface CustomKeyDao extends CrudDao<IdentityRow, Long, CustomKeyDao>, AuditInserts {
@@ -360,7 +452,7 @@ class DaoImplGeneratedKeyRegressionTest extends TestBase {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "unknown", "unsupported", "null" })
+    @ValueSource(strings = { "unknown", "unsupported", "unimplemented", "null" })
     void missingGenerationMetadataForAKnownPrimaryKeyFailsBeforeWriting(final String mode) throws SQLException {
         execute("CREATE TABLE supplied_key(code VARCHAR PRIMARY KEY, log_id BIGINT GENERATED ALWAYS AS IDENTITY, name VARCHAR)");
         final JdbcDataSource wrapped = spy(ds);
@@ -374,6 +466,9 @@ class DaoImplGeneratedKeyRegressionTest extends TestBase {
                 if (mode.equals("null")) {
                     // JDBC specifies a ResultSet, but tolerate non-conforming wrappers as for getPrimaryKeys.
                     return null;
+                }
+                if (mode.equals("unimplemented")) {
+                    throw new UnsupportedOperationException("generation flags unavailable");
                 }
                 final ResultSet columns = spy(realMetadata.getColumns(columnsCall.getArgument(0), columnsCall.getArgument(1), columnsCall.getArgument(2),
                         columnsCall.getArgument(3)));
@@ -395,7 +490,7 @@ class DaoImplGeneratedKeyRegressionTest extends TestBase {
     // Empty metadata is JDBC's unavailable result; also tolerate unsupported methods and non-conforming null results.
     // The fallback still requires one returned column, and failed multi-row batches must roll back.
     @ParameterizedTest
-    @ValueSource(strings = { "empty", "unsupported", "legacy", "null" })
+    @ValueSource(strings = { "empty", "unsupported", "legacy", "unimplemented", "0A000", "HYC00", "S1C00", "null" })
     void unavailablePrimaryKeyMetadataUsesOnlyUnambiguousDriverKeys(final String mode) throws SQLException {
         execute("CREATE TABLE fallback_row(log_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name VARCHAR)");
         final JdbcDataSource wrapped = spy(ds);
@@ -409,6 +504,8 @@ class DaoImplGeneratedKeyRegressionTest extends TestBase {
                 case "empty" -> realMetadata.getPrimaryKeys(realConnection.getCatalog(), "PUBLIC", "MISSING_METADATA_TABLE");
                 case "unsupported" -> throw new SQLFeatureNotSupportedException("primary-key metadata unavailable");
                 case "legacy" -> throw new AbstractMethodError("primary-key metadata unavailable");
+                case "unimplemented" -> throw new UnsupportedOperationException("primary-key metadata unavailable");
+                case "0A000", "HYC00", "S1C00" -> throw new SQLException("primary-key metadata unavailable", mode);
                 case "null" -> null;
                 default -> throw new AssertionError(mode);
             }).when(metadata).getPrimaryKeys(any(), any(), any());
@@ -428,6 +525,76 @@ class DaoImplGeneratedKeyRegressionTest extends TestBase {
         assertEquals(1L, count("other_row"));
         assertEquals(998L, rows.get(0).getId());
         assertEquals(999L, rows.get(1).getId());
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "COLUMN_NAME, , LOG_ID, false", "COLUMN_NAME, LOG_ID, '', false", "TABLE_CAT, current, ANOTHER_DB, false",
+            "TABLE_SCHEM, PUBLIC, ANOTHER_SCHEMA, false", "TABLE_NAME, OTHER_ROW, ANOTHER_TABLE, false", "COLUMN_NAME, LOG_ID, LOG_ID, true",
+            "TABLE_SCHEM, , PUBLIC, true", "TABLE_SCHEM, PUBLIC, , true", "TABLE_CAT, , current, true", "TABLE_CAT, current, , true" })
+    void primaryKeyRowsMustIdentifyOneColumnOnOneTable(final String field, final String first, final String second, final boolean valid) throws SQLException {
+        final JdbcDataSource wrapped = spy(ds);
+        final ResultSet rows = mock(ResultSet.class);
+        doReturn(true, true, false).when(rows).next();
+        doReturn("LOG_ID").when(rows).getString("COLUMN_NAME");
+        doReturn("OTHER_ROW").when(rows).getString("TABLE_NAME");
+        doReturn("current".equals(first) ? keeper.getCatalog() : first, "current".equals(second) ? keeper.getCatalog() : second).when(rows).getString(field);
+        doAnswer(call -> {
+            final Connection real = ds.getConnection();
+            final Connection connection = spy(real);
+            final DatabaseMetaData metadata = spy(real.getMetaData());
+            doReturn(metadata).when(connection).getMetaData();
+            doReturn(rows).when(metadata).getPrimaryKeys(any(), any(), any());
+            return connection;
+        }).when(wrapped).getConnection();
+
+        final KeyDao wrappedDao = JdbcUtil.createDao(KeyDao.class, wrapped);
+        if (valid) {
+            assertEquals(1L, wrappedDao.dynamic("other_row", "one"));
+            assertEquals(1L, count("other_row"));
+        } else {
+            // Detect contradictory metadata before the auto-committed INSERT. Its fallback keys are ambiguous.
+            assertThrows(SQLException.class, () -> wrappedDao.dynamic("other_row", "one"));
+            assertEquals(0L, count("other_row"));
+        }
+        verify(rows).close();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "keys, same", "keys, distinct", "keys, close", "keys, connection", "columns, same", "columns, distinct", "columns, close" })
+    void metadataFailuresDoNotHideTheOriginalErrorOrAllowWrites(final String step, final String mode) throws SQLException {
+        execute("CREATE TABLE fallback_row(log_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name VARCHAR)");
+        final JdbcDataSource wrapped = spy(ds);
+        final SQLException primary = new SQLException("metadata read", "08006");
+        final SQLException close = mode.equals("same") ? primary : new SQLFeatureNotSupportedException("cursor close");
+        final ResultSet rows = mock(ResultSet.class);
+        if (!mode.equals("close")) {
+            doThrow(primary).when(rows).next();
+        }
+        doThrow(close).when(rows).close();
+        doAnswer(call -> {
+            final Connection real = ds.getConnection();
+            final Connection connection = spy(real);
+            final DatabaseMetaData metadata = spy(real.getMetaData());
+            doReturn(metadata).when(connection).getMetaData();
+            if (mode.equals("connection")) {
+                doThrow(primary).when(metadata).getPrimaryKeys(any(), any(), any());
+            } else if (step.equals("keys")) {
+                doReturn(rows).when(metadata).getPrimaryKeys(any(), any(), any());
+            } else {
+                doReturn(rows).when(metadata).getColumns(any(), any(), any(), isNull());
+            }
+            return connection;
+        }).when(wrapped).getConnection();
+
+        final KeyDao fallback = JdbcUtil.createDao(KeyDao.class, wrapped);
+        final SQLException failure = assertThrows(SQLException.class, () -> fallback.dynamic("fallback_row", "one"));
+        final Throwable cause = step.equals("keys") ? failure : failure.getCause();
+        assertSame(mode.equals("close") ? close : primary, cause);
+        assertEquals(mode.equals("distinct") ? List.of(close) : List.of(), List.of(cause.getSuppressed()));
+        if (!mode.equals("connection")) {
+            verify(rows).close();
+        }
+        assertEquals(0L, count("fallback_row"));
     }
 
     // getPrimaryKeys takes a literal schema, but getColumns takes a schema pattern. Escaping only the latter must
@@ -454,6 +621,74 @@ class DaoImplGeneratedKeyRegressionTest extends TestBase {
         row.setId(id);
         row.setName("copy " + id);
         return row;
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "automatic, 1", "selected, 1", "sql, 1", "mixed, 1", "annotated, 1", "automatic, 3", "mixed, 3", "annotated, 3" })
+    void defaultKeyInOneChunkKeepsItsPositionAcrossTheWholeGroup(final String mode, final int batchSize) throws SQLException {
+        execute("ALTER TABLE identity_row ALTER COLUMN id BIGINT GENERATED BY DEFAULT AS IDENTITY(START WITH 0)");
+        final IdentityRow first = new IdentityRow();
+        first.setName("first");
+        final IdentityRow second = new IdentityRow();
+        second.setName("second");
+        final List<IdentityRow> rows = mode.equals("mixed") ? List.of(first, second, existingRow(42L)) : List.of(first, second);
+        final List<Long> expected = mode.equals("mixed") ? List.of(0L, 1L, 42L) : List.of(0L, 1L);
+
+        // A driver can legitimately return zero, e.g. at the beginning of an identity sequence.
+        final List<Long> keys = switch (mode) {
+            case "selected" -> dao.batchInsert(rows, List.of("name"), batchSize);
+            case "sql" -> dao.batchInsert("INSERT INTO identity_row(name) VALUES (:name)", rows, batchSize);
+            case "annotated" -> dao.copyBatch("identity_row", rows, batchSize);
+            default -> dao.batchInsert(rows, batchSize);
+        };
+        assertEquals(expected, keys);
+        assertEquals(expected, rows.stream().map(IdentityRow::getId).toList());
+        assertEquals(1L, count("identity_row WHERE id = 0 AND name = 'first'"));
+        assertEquals(1L, count("identity_row WHERE id = 1 AND name = 'second'"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 2 })
+    void allDefaultKeysKeepTheOriginalEntityIds(final int batchSize) throws SQLException {
+        final List<IdentityRow> rows = List.of(existingRow(100L), existingRow(200L));
+        final DefaultKeysDao defaults = JdbcUtil.createDao(DefaultKeysDao.class, ds);
+        assertEquals(List.of(100L, 200L), defaults.batchInsert(rows, List.of("name"), batchSize));
+        assertEquals(List.of(100L, 200L), rows.stream().map(IdentityRow::getId).toList());
+        assertEquals(2L, count("identity_row"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void rollbackRestoresEveryKeyIncludingAZeroInItsOwnChunk(final boolean annotated) throws SQLException {
+        execute("ALTER TABLE identity_row ALTER COLUMN id BIGINT GENERATED ALWAYS AS IDENTITY(START WITH 0)");
+        final List<IdentityRow> rows = List.of(new IdentityRow(), new IdentityRow());
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(ds);
+        try {
+            assertEquals(List.of(0L, 1L), annotated ? dao.copyBatch("identity_row", rows, 1) : dao.batchInsert(rows, 1));
+            assertEquals(List.of(0L, 1L), rows.stream().map(IdentityRow::getId).toList());
+        } finally {
+            transaction.rollback();
+        }
+        assertNull(rows.getFirst().getId());
+        assertNull(rows.getLast().getId());
+        assertEquals(0L, count("identity_row"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 2, 10 })
+    void scalarBatchKeysKeepNullAndZeroSlotsIfAnyKeyIsSet(final int batchSize) throws SQLException {
+        execute("CREATE TABLE text_row(log_id BIGINT GENERATED ALWAYS AS (CAST(name AS BIGINT)), name VARCHAR)");
+        final AuditInserts audit = auditDao(false);
+        assertEquals(Arrays.asList(null, 1L, 0L), audit.numericTextKeys(Arrays.asList(null, "1", "0"), batchSize));
+        assertEquals(List.of(), audit.numericTextKeys(Arrays.asList(null, "0"), batchSize));
+        assertEquals(5L, count("text_row"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 3 })
+    void aScalarBatchReturnsOnlyTheKeysActuallySuppliedByTheDriver(final int batchSize) throws SQLException {
+        assertEquals(List.of(1L, 2L), dao.conditionalBatch(List.of("yes", "no", "yes"), batchSize));
+        assertEquals(2L, count("identity_row"));
     }
 
     @Test
@@ -626,6 +861,16 @@ class DaoImplGeneratedKeyRegressionTest extends TestBase {
         final AuditInserts audit = auditDao(false);
         assertThrows(NumberFormatException.class, () -> audit.numericTextKeys(List.of("1", "not a number"), batchSize));
         assertEquals(0L, count("text_row"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 10 })
+    void scalarBatchKeyConversionForTheEntityTableAlsoPrecedesCommit(final int batchSize) throws SQLException {
+        execute("CREATE TABLE text_row(id VARCHAR GENERATED ALWAYS AS (name) PRIMARY KEY, name VARCHAR)");
+        final TextRowDao text = JdbcUtil.createDao(TextRowDao.class, ds);
+        assertThrows(NumberFormatException.class, () -> text.numericKeys(List.of("1", "not a number"), batchSize));
+        assertEquals(0L, count("text_row"));
+        assertEquals(List.of(2L, 3L), text.numericKeys(List.of("2", "3"), batchSize));
     }
 
     @Test

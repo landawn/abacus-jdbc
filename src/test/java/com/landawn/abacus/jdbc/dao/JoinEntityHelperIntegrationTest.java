@@ -353,6 +353,22 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
     }
 
     @Test
+    public void refreshRejectsRelationsEvenWhenTheCollectionIsEmpty() throws SQLException {
+        final JoinUser seeded = seedUser("Original", 12.5);
+        final CheckedJoinUserDao checked = JdbcUtil.createDao(CheckedJoinUserDao.class, ds);
+        for (final String relationship : List.of("orders", "profileByUserId")) {
+            final List<String> names = List.of("name", relationship);
+            assertThrows(IllegalArgumentException.class, () -> checked.refresh(seeded, names));
+            assertThrows(IllegalArgumentException.class, () -> userDao.batchRefresh(List.of(seeded), names));
+            assertThrows(IllegalArgumentException.class, () -> checked.batchRefresh(List.of(), names));
+        }
+
+        seeded.setName("stale");
+        assertTrue(userDao.refresh(seeded));
+        assertEquals("Original", seeded.getName());
+    }
+
+    @Test
     public void testEmptySourceSelectionPreservesAllDefaultProperties() throws SQLException {
         final JoinUser seeded = seedUser("All properties", 12.5);
         final CheckedJoinUserDao checkedDao = JdbcUtil.createDao(CheckedJoinUserDao.class, ds);
@@ -584,6 +600,13 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
         final List<JoinUser> usersExec = new ArrayList<>(List.of(userDao.getOrNull(u.getId())));
         userDao.loadAllJoinEntities(usersExec, DIRECT_EXECUTOR);
         assertEquals(2, usersExec.get(0).getOrders().size());
+    }
+
+    @Test
+    void conditionalMultiPropertyLoadRejectsNullBeforePopulatingAnyAssociation() {
+        final JoinUser fresh = userDao.getOrNull(seedUser("ValidateFirst", 5.0).getId());
+        assertThrows(IllegalArgumentException.class, () -> userDao.loadJoinEntitiesIfAbsent(java.util.Arrays.asList(fresh, null), JoinOrder.class, null));
+        org.junit.jupiter.api.Assertions.assertNull(fresh.getOrders());
     }
 
     // loadJoinEntitiesIfAbsent only loads when the property is currently null (single + collection + by class).

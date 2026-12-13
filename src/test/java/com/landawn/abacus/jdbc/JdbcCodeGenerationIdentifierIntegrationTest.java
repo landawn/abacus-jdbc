@@ -188,7 +188,7 @@ class JdbcCodeGenerationIdentifierIntegrationTest extends TestBase {
 
         @Test
         void everyStatementFamilyRejectsBareExpressionColumnNames() throws Exception {
-            for (final String name : List.of("ROWNUM", "CURRENT_PATH")) {
+            for (final String name : List.of("ROWNUM", "CURRENT_PATH", "UNKNOWN", "_ROWID_")) {
                 try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:codegen_review_expression_" + name, "sa", "");
                      Statement stmt = conn.createStatement()) {
                     stmt.execute("CREATE TABLE expression_values (id INT, \"" + name + "\" VARCHAR(80))");
@@ -208,7 +208,7 @@ class JdbcCodeGenerationIdentifierIntegrationTest extends TestBase {
 
         @Test
         void updateKeyPredicatesRejectBareExpressionsForPositionalAndNamedParameters() throws Exception {
-            for (final String name : List.of("ROWNUM", "CURRENT_PATH")) {
+            for (final String name : List.of("ROWNUM", "CURRENT_PATH", "UNKNOWN", "_ROWID_")) {
                 try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:codegen_review_expression_key_" + name, "sa", "");
                      Statement stmt = conn.createStatement()) {
                     stmt.execute("CREATE TABLE expression_keys (id INT, \"" + name + "\" VARCHAR(80), note VARCHAR(80))");

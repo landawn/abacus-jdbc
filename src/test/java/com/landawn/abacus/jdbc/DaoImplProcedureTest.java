@@ -7,6 +7,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.sql.Types;
 import java.util.List;
 
@@ -15,10 +16,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 import com.landawn.abacus.jdbc.annotation.Bind;
 import com.landawn.abacus.jdbc.annotation.OutParameter;
 import com.landawn.abacus.jdbc.annotation.Query;
+import com.landawn.abacus.jdbc.annotation.SqlFragment;
+import com.landawn.abacus.jdbc.annotation.SqlScript;
 import com.landawn.abacus.jdbc.dao.Dao;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Tuple.Tuple2;
@@ -150,6 +154,35 @@ class DaoImplProcedureTest extends JdbcUtilTestSupport {
         verify(mockConnection).close();
     }
 
+    interface MappedTimeDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, MappedTimeDao> {
+        @SqlScript(id = "mappedClock")
+        String MAPPED_CLOCK = "{call sample(:now, {other})}";
+
+        @Query(id = "mappedClock", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true, fragmentsContainNamedParameters = true)
+        Jdbc.OutParamResult mapped(@SqlFragment("other") String other) throws SQLException;
+
+        @Query(value = MAPPED_CLOCK, procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true, fragmentsContainNamedParameters = true)
+        Jdbc.OutParamResult inline(@SqlFragment("other") String other) throws SQLException;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void procedureFragmentsPreserveStaticAndDynamicTimeBindings(final boolean mapped) throws SQLException {
+        final MappedTimeDao calls = JdbcUtil.createDao(MappedTimeDao.class, mockDataSource);
+        if (mapped) {
+            calls.mapped(":sysTime");
+            verify(mockConnection).prepareCall("{call sample(?, ?)}");
+        } else {
+            calls.inline(":sysTime");
+            verify(mockConnection).prepareCall("{call sample(:now, :sysTime)}");
+        }
+
+        final ArgumentCaptor<Timestamp> now = ArgumentCaptor.forClass(Timestamp.class);
+        verify(mockCallableStatement).setTimestamp(org.mockito.ArgumentMatchers.eq("now"), now.capture());
+        verify(mockCallableStatement).setTimestamp("sysTime", now.getValue());
+        verify(mockCallableStatement).execute();
+    }
+
     @Test
     void listAllMapsScalarResultSets() throws SQLException {
         stubSingleStringResultSet();
@@ -272,8 +305,7 @@ class DaoImplProcedureTest extends JdbcUtilTestSupport {
         Jdbc.OutParamResult singleInput(int value) throws SQLException;
 
         @Query(value = "{call bind_values({column}, ?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
-        Jdbc.OutParamResult positionalWithFragment(@com.landawn.abacus.jdbc.annotation.SqlFragment("column") String column, int first, String second)
-                throws SQLException;
+        Jdbc.OutParamResult positionalWithFragment(@SqlFragment("column") String column, int first, String second) throws SQLException;
 
         @Query(value = "{call bind_values(?, ?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
         Jdbc.OutParamResult namedInputs(@Bind("left") int first, @Bind("right") String second) throws SQLException;

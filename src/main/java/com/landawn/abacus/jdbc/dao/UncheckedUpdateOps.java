@@ -19,7 +19,6 @@ import java.util.Collection;
 import java.util.Map;
 
 import com.landawn.abacus.annotation.Beta;
-import com.landawn.abacus.annotation.JoinedBy;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.cs;
@@ -40,86 +39,60 @@ import com.landawn.abacus.util.N;
 sealed interface UncheckedUpdateOps<T, TD extends UncheckedDaoBase<T, TD>> extends UpdateOps<T, TD>, UncheckedDaoBase<T, TD>
         permits UncheckedDao, UncheckedCrudUpdateOps {
     /**
-     * Updates a single property value for all records matching the condition.
+     * Updates a single property for all records matching the condition.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * int updated = userDao.update("status", "INACTIVE", Filters.lt("lastLogin", thirtyDaysAgo));
-     * }</pre>
-     *
-     * @param propName the property name to update
+     * @param propName the property or column to update. Recognized property aliases use the mapped column.
      * @param propValue the new value for the property
-     * @param cond the condition to match records to update
+     * @param cond the condition to match records
      * @return the number of records updated
      * @throws IllegalArgumentException if {@code propName} is {@code null} or blank, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing, binding, or executing an UPDATE statement fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, preparing, binding, or executing the statement
+     * @see <a href="Dao.html#update(java.lang.String,java.lang.Object,com.landawn.abacus.query.condition.Condition)">Example for Dao.update</a>
      */
     @Override
     default int update(final String propName, final Object propValue, final Condition cond) throws IllegalArgumentException, UncheckedSQLException {
         N.checkArgNotBlank(propName, cs.propName);
         N.checkArgNotNull(cond, cs.cond);
 
-        // Must stay mutable: a Jdbc.Handler (beforeInvoke) or an override of update(Map, ...) may add a column to the map (e.g. an
-        // audit timestamp), which an immutable map (such as Map.of) would reject with UnsupportedOperationException.
-        final Map<String, Object> updateProps = N.newHashMap(1);
-        updateProps.put(propName, propValue);
-
-        return update(updateProps, cond);
+        return update(DaoUtil.singleUpdate(propName, propValue), cond);
     }
 
     /**
      * Updates multiple properties for all records matching the condition.
-     * A value whose key names an entity property and which is {@code null} or an instance of that property's type is bound
-     * with the property's declared type (e.g. a custom {@code @Type} such as an enum stored as its ordinal), as an entity
-     * update binds it; other values are left to the query builder (bound by their runtime class, or rendered inline for a
-     * {@code Condition} such as an expression value).
-     * An {@code InputStream} or {@code Reader} given for a property without a type handler of its own (declared
-     * {@code Object}, {@code Closeable}, {@code AutoCloseable}, {@code Readable}, or a type variable bounded by one) is the
-     * exception: it is bound as a stream ({@code setBinaryStream}/{@code setCharacterStream}), as an entity update binds it; a
-     * custom {@code @Type} keeps its conversion.
+     * Keys that resolve to an entity property, including spelling variants such as {@code FIRST_NAME} for
+     * {@code firstName}, write the property's mapped column. Other keys are passed to the SQL builder as column names.
+     * A {@code Condition} value supplies a SQL expression. A null or type-compatible value uses the property's JDBC
+     * conversion, including custom {@code @Type} mappings. Other values bind by runtime type. An {@code InputStream}
+     * or {@code Reader} for a property using the default object handler binds as a binary or character stream.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Map<String, Object> updates = new HashMap<>();
-     * updates.put("status", "VERIFIED");
-     * updates.put("verifiedDate", new java.util.Date());
-     * int updated = userDao.update(updates, Filters.eq("pendingVerification", true));
-     * }</pre>
-     *
-     * @param updateProps a map of property names to their new values
-     * @param cond the condition to match records to update
+     * @param updateProps property or column names and the values to assign
+     * @param cond the condition to match records
      * @return the number of records updated
-     * @throws IllegalArgumentException if {@code updateProps} is {@code null} or empty or contains a {@code null} or blank key,
-     *                                  or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing, binding, or executing an UPDATE statement fails
+     * @throws IllegalArgumentException if {@code updateProps} is {@code null} or empty, contains a null or blank key,
+     *         assigns the same property more than once, or if {@code cond} is {@code null}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, preparing, binding, or executing the statement
+     * @see <a href="Dao.html#update(java.util.Map,com.landawn.abacus.query.condition.Condition)">Example for Dao.update</a>
      */
     @Override
     int update(final Map<String, Object> updateProps, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Updates all records matching the condition using all updatable properties from the entity.
+     * Updates records matching the condition using all updatable properties from the entity.
      * This updates every property of the entity that is considered updatable
      * (i.e., excluding {@code @ReadOnly}/{@code @ReadOnlyId}, {@code @NonUpdatable},
-     * {@link JoinedBy @JoinedBy}, etc.),
+     * {@link com.landawn.abacus.annotation.JoinedBy @JoinedBy}, etc.),
      * regardless of whether the value is {@code null}.
      *
      * <p><b>Note:</b> a plain (writable) {@code @Id} property is <i>not</i> excluded: its current value in
      * {@code entity} is written to every matched row, so an unset ID can overwrite the key with {@code null}
      * or a default value. Use {@link #update(Object, Collection, Condition)} to restrict the updated properties.</p>
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * User user = userDao.findOnlyOne(Filters.eq("email", email)).orElseThrow();
-     * user.setStatus("MIGRATED");
-     * user.setMigratedDate(new java.util.Date());
-     * int updated = userDao.update(user, Filters.eq("email", email));
-     * }</pre>
-     *
-     * @param entity the entity containing values to update
-     * @param cond the condition to match records to update
+     * @param entity the entity containing update values
+     * @param cond the condition to match records
      * @return the number of records updated
      * @throws IllegalArgumentException if {@code entity} or {@code cond} is {@code null}, or if the entity class has no updatable property
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing, binding, or executing an UPDATE statement fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, preparing, binding, or executing the statement
+     * @see <a href="Dao.html#update(java.lang.Object,com.landawn.abacus.query.condition.Condition)">Example for Dao.update</a>
      */
     @Override
     default int update(final T entity, final Condition cond) throws IllegalArgumentException, UncheckedSQLException {
@@ -133,37 +106,22 @@ sealed interface UncheckedUpdateOps<T, TD extends UncheckedDaoBase<T, TD>> exten
     }
 
     /**
-     * Updates records matching the condition with specified properties from the entity.
-     * Only the properties listed in {@code propNamesToUpdate} will be updated.
+     * Updates records with only the specified properties from the entity.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * User updates = new User();
-     * updates.setEmail("newemail@example.com");
-     * updates.setPhone("555-1234");
-     * updates.setAddress("123 Main St");   // This won't be updated
-     *
-     * int updated = userDao.update(
-     *     updates,
-     *     Arrays.asList("email", "phone"),  // Only update these fields
-     *     Filters.eq("id", 123)
-     * );
-     * }</pre>
-     *
-     * @param entity the entity containing values to update
-     * @param propNamesToUpdate the properties to update from the entity; an element that is a raw SET expression, such as
-     *                          {@code "score = score + 5"}, is used as the assignment itself, without a generated placeholder
-     *                          (property names in it are mapped to column names).
-     *                          Each property name is resolved to a property of the DAO's entity class as leniently as a column
-     *                          label (ignoring case and underscores, or by the property's column name), and the statement is built
-     *                          and bound with that property: {@code "FIRST_NAME"} and {@code "firstname"} both name the property
-     *                          {@code firstName} and write its column.
-     * @param cond the condition to match records to update
+     * @param entity the entity containing update values
+     * @param propNamesToUpdate the distinct property names to update; an element that is a raw SET expression, such as
+     *         {@code "score = score + 5"}, is used as the assignment itself, without a generated placeholder
+     *         (property names in it are mapped to column names).
+     *         Use one spelling of each mapped property or column. For example, {@code FIRST_NAME} and
+     *         {@code firstname} both refer to {@code firstName}. A raw assignment to a simple column
+     *         also counts as a write to that column. The SQL dialect determines how expressions are rendered.
+     * @param cond the condition to match records
      * @return the number of records updated
      * @throws IllegalArgumentException if {@code entity} is {@code null}, if {@code propNamesToUpdate} is {@code null} or empty,
-     *                                  if an element of {@code propNamesToUpdate} is {@code null} or blank, or, other than a raw
-     *                                  {@code col = expr} SET expression, names no property of the entity, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing, binding, or executing an UPDATE statement fails
+     *         if a target is repeated, null, blank or neither an entity property nor a raw SET expression,
+     *         or if {@code cond} is {@code null}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, preparing, binding, or executing the statement
+     * @see <a href="Dao.html#update(java.lang.Object,java.util.Collection,com.landawn.abacus.query.condition.Condition)">Example for Dao.update</a>
      */
     @Override
     int update(final T entity, final Collection<String> propNamesToUpdate, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;

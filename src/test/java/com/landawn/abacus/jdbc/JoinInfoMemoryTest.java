@@ -27,7 +27,9 @@ import com.landawn.abacus.jdbc.dao.JoinEntityHelperIntegrationTest;
 import com.landawn.abacus.jdbc.dao.UncheckedCrudDao;
 import com.landawn.abacus.jdbc.dao.UncheckedCrudJoinEntityHelper;
 import com.landawn.abacus.query.Dsl;
+import com.landawn.abacus.query.SqlDialect;
 import com.landawn.abacus.util.Tuple;
+import com.landawn.abacus.util.function.Function;
 
 @Tag("2025")
 class JoinInfoMemoryTest {
@@ -255,14 +257,11 @@ class JoinInfoMemoryTest {
         ds.setURL("jdbc:h2:mem:join_retention_" + System.nanoTime());
         final JoinEntityHelperIntegrationTest.JoinUserDao dao = JdbcUtil.createDao(JoinEntityHelperIntegrationTest.JoinUserDao.class, ds);
         final Map<String, JoinInfo> daoJoinInfo = JoinInfo.getEntityJoinInfo(dao.targetDaoInterface(), dao.targetEntityClass(), dao.targetTableName());
-        final Field plansField = JoinInfo.class.getDeclaredField("planDslPool");
-        plansField.setAccessible(true);
-
         assertFalse(daoJoinInfo.isEmpty());
         assertFalse(metadataPool().containsKey(Tuple.of(dao.targetDaoInterface(), dao.targetEntityClass(), dao.targetTableName())));
 
         for (final JoinInfo info : daoJoinInfo.values()) {
-            assertFalse(((Map<?, ?>) plansField.get(info)).isEmpty(), "DAO creation must build the plans of its dialect");
+            assertFalse(plansOf(info).isEmpty(), "DAO creation must build the plans of its dialect");
         }
 
         for (int i = 0; i < 2_048; i++) {
@@ -278,7 +277,6 @@ class JoinInfoMemoryTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
     void daoCreationFailsWhenItsJoinPlansCannotBeBuilt() throws Exception {
         final Class<JoinEntityHelperIntegrationTest.JoinUser> entityClass = JoinEntityHelperIntegrationTest.JoinUser.class;
         final String tableName = "join_user";
@@ -291,11 +289,11 @@ class JoinInfoMemoryTest {
         final JoinInfo failing = new ArrayList<>(joinInfo.values()).get(joinInfo.size() - 1);
         final Field builderField = JoinInfo.class.getDeclaredField("planBuilder");
         builderField.setAccessible(true);
-        final com.landawn.abacus.util.function.Consumer<Dsl> builder = (com.landawn.abacus.util.function.Consumer<Dsl>) builderField.get(failing);
+        final Object builder = builderField.get(failing);
         final JdbcDataSource ds = new JdbcDataSource();
         ds.setURL("jdbc:h2:mem:join_plan_failure_" + System.nanoTime());
 
-        builderField.set(failing, (com.landawn.abacus.util.function.Consumer<Dsl>) dsl -> {
+        builderField.set(failing, (Function<Dsl, Object>) dsl -> {
             throw new IllegalStateException("injected join plan failure");
         });
 
@@ -307,9 +305,7 @@ class JoinInfoMemoryTest {
             builderField.set(failing, builder);
         }
 
-        final Field plansField = JoinInfo.class.getDeclaredField("planDslPool");
-        plansField.setAccessible(true);
-        assertTrue(((Map<?, ?>) plansField.get(failing)).isEmpty(), "the failed build must not publish plans");
+        assertTrue(plansOf(failing).isEmpty(), "the failed build must not publish plans");
 
         // Once the plans can be built, creating the same DAO succeeds and publishes it.
         final PlanFailureUserDao dao = JdbcUtil.createDao(PlanFailureUserDao.class, ds);
@@ -318,7 +314,7 @@ class JoinInfoMemoryTest {
         assertTrue(registeredDaos().stream().anyMatch(it -> it == dao));
 
         for (final JoinInfo info : joinInfo.values()) {
-            assertFalse(((Map<?, ?>) plansField.get(info)).isEmpty());
+            assertFalse(plansOf(info).isEmpty());
         }
     }
 
@@ -329,7 +325,6 @@ class JoinInfoMemoryTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
     void invalidDaoIsRejectedBeforeItsJoinPlansAreBuilt() throws Exception {
         final Class<JoinEntityHelperIntegrationTest.JoinUser> entityClass = JoinEntityHelperIntegrationTest.JoinUser.class;
         final String tableName = "join_user";
@@ -344,7 +339,7 @@ class JoinInfoMemoryTest {
 
         for (final JoinInfo info : joinInfo.values()) {
             builders.put(info, builderField.get(info));
-            builderField.set(info, (com.landawn.abacus.util.function.Consumer<Dsl>) dsl -> {
+            builderField.set(info, (Function<Dsl, Object>) dsl -> {
                 builds.incrementAndGet();
                 throw new IllegalStateException("join plans must not be built for a DAO that fails validation");
             });
@@ -382,10 +377,7 @@ class JoinInfoMemoryTest {
     @Test
     void predefinedPlansAreLazyAndPublishedCompletelyUnderConcurrentUse() throws Exception {
         final JoinInfo info = new JoinInfo(JoinInfoTest.UserEntity.class, "lazy_plans", "orders", true);
-        final Field plansField = JoinInfo.class.getDeclaredField("planDslPool");
-        plansField.setAccessible(true);
-        final Map<?, ?> plans = (Map<?, ?>) plansField.get(info);
-        assertTrue(plans.isEmpty());
+        assertTrue(plansOf(info).isEmpty());
         final CountDownLatch start = new CountDownLatch(1);
 
         try (var executor = Executors.newFixedThreadPool(8)) {
@@ -407,9 +399,61 @@ class JoinInfoMemoryTest {
             }
         }
 
-        assertEquals(1, plans.size());
+        assertEquals(1, plansOf(info).size());
         info.selectSqlPlan(Dsl.PAC);
-        assertEquals(2, plans.size());
+        assertEquals(2, plansOf(info).size());
+    }
+
+    private static Map<?, ?> plansOf(final JoinInfo info) throws Exception {
+        final Field field = JoinInfo.class.getDeclaredField("plansByDialect");
+        field.setAccessible(true);
+        return (Map<?, ?>) field.get(info);
+    }
+
+    @Test
+    void positionalPlansIgnoreNamedParameterHandlers() throws Exception {
+        final JoinInfo info = new JoinInfo(JoinInfoTest.UserEntity.class, "parameter_handler", "orders", true);
+        final SqlDialect dialect = Dsl.PSC.sqlDialect().toBuilder().productInfo(SqlDialect.ProductInfo.of("H2", "2.5")).build();
+        final Dsl withHandler = Dsl.forDialect(dialect.toBuilder().namedParameterHandler((sql, name) -> {
+            throw new AssertionError("A positional join must never render a named parameter");
+        }).build());
+        final Dsl positional = Dsl.forDialect(dialect);
+
+        // Build with the callback first. All four plans and the selected-column paths must use positional SQL.
+        assertSame(info.selectSqlPlan(withHandler), info.selectSqlPlan(positional));
+        assertSame(info.batchSelectSqlPlan(withHandler), info.batchSelectSqlPlan(positional));
+        assertSame(info.deleteSqlPlan(withHandler), info.deleteSqlPlan(positional));
+        assertSame(info.batchDeleteSqlPlan(withHandler), info.batchDeleteSqlPlan(positional));
+        assertTrue(info.selectSqlPlan(withHandler)._1.apply(List.of("userId")).contains("?"));
+        assertTrue(info.batchSelectSqlPlan(withHandler)._1.apply(List.of("userId"), 2).contains("?, ?"));
+        assertTrue(info.deleteSqlPlan(withHandler)._1.contains("?"));
+        assertTrue(info.batchDeleteSqlPlan(withHandler)._1.apply(2).contains("?, ?"));
+        assertEquals(List.of(dialect), new ArrayList<>(plansOf(info).keySet()));
+    }
+
+    @Test
+    void boundedDialectPlansSurviveEvictionAndRebuildAllFourOperations() throws Exception {
+        final Field capacity = JoinInfo.class.getDeclaredField("MAX_CACHED_DIALECTS");
+        capacity.setAccessible(true);
+        final int limit = capacity.getInt(null);
+        final JoinInfo info = new JoinInfo(JoinInfoTest.UserEntity.class, "dialect_churn", "orders", true);
+        final var first = info.selectSqlPlan(Dsl.PSC);
+        final String expected = first._1.apply(null);
+
+        for (int i = 0; i < limit; i++) {
+            final SqlDialect dialect = Dsl.PSC.sqlDialect().toBuilder().productInfo(SqlDialect.ProductInfo.of("H2", "2." + i)).build();
+            final Dsl dsl = Dsl.forDialect(dialect);
+            assertSame(info.batchSelectSqlPlan(dsl), info.batchSelectSqlPlan(Dsl.forDialect(dialect)));
+        }
+
+        assertEquals(limit, plansOf(info).size());
+        assertFalse(plansOf(info).containsKey(Dsl.PSC.sqlDialect()));
+        assertEquals(expected, first._1.apply(null), "A plan already in use stays valid");
+        assertNotSame(first, info.selectSqlPlan(Dsl.PSC));
+        assertEquals(expected, info.selectSqlPlan(Dsl.PSC)._1.apply(null));
+        assertEquals(expected, info.batchSelectSqlPlan(Dsl.PSC)._1.apply(null, 1));
+        assertEquals(info.deleteSqlPlan(Dsl.PSC)._1, info.batchDeleteSqlPlan(Dsl.PSC)._1.apply(1));
+        assertEquals(limit, plansOf(info).size());
     }
 
     private static Map<?, ?> metadataPool() throws Exception {
@@ -431,9 +475,9 @@ class JoinInfoMemoryTest {
         final Object published = info.selectSqlPlan(Dsl.PSC);
         final Field builderField = JoinInfo.class.getDeclaredField("planBuilder");
         builderField.setAccessible(true);
-        final com.landawn.abacus.util.function.Consumer<Dsl> builder = (com.landawn.abacus.util.function.Consumer<Dsl>) builderField.get(info);
-        builderField.set(info, (com.landawn.abacus.util.function.Consumer<Dsl>) dsl -> {
-            builder.accept(dsl);
+        final Function<Dsl, ?> builder = (Function<Dsl, ?>) builderField.get(info);
+        builderField.set(info, (Function<Dsl, Object>) dsl -> {
+            builder.apply(dsl);
             throw new IllegalStateException("injected plan construction failure");
         });
 
@@ -441,13 +485,11 @@ class JoinInfoMemoryTest {
             assertThrows(IllegalStateException.class, () -> info.selectSqlPlan(Dsl.forDialect(Dsl.PAC.sqlDialect())));
         }
 
-        for (final String name : List.of("selectSqlBuilderAndParamSetterPool", "batchSelectSqlBuilderAndParamSetterPool", "deleteSqlAndParamSetterPool",
-                "batchDeleteSqlBuilderAndParamSetterPool", "planDslPool")) {
-            final Field field = JoinInfo.class.getDeclaredField(name);
-            field.setAccessible(true);
-            assertEquals(1, ((Map<?, ?>) field.get(info)).size(), name);
-        }
+        assertEquals(1, plansOf(info).size());
         assertSame(published, info.selectSqlPlan(Dsl.PSC));
+        builderField.set(info, builder);
+        assertSame(info.selectSqlPlan(Dsl.PAC), info.selectSqlPlan(Dsl.forDialect(Dsl.PAC.sqlDialect())));
+        assertEquals(2, plansOf(info).size());
     }
 }
 

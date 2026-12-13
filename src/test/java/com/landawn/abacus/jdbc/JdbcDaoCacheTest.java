@@ -21,7 +21,10 @@ import java.util.concurrent.ScheduledFuture;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.util.ImmutableList;
@@ -153,6 +156,24 @@ class JdbcDaoCacheTest extends JdbcTestSupport {
             release.invoke(null, failing, logger);
         } finally {
             failing.delegate.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void interruptedDiscardedCacheReleaseRestoresTheInterrupt(final boolean wrapped) throws Exception {
+        final Method release = DaoImpl.class.getDeclaredMethod("releaseDiscardedDaoCache", Jdbc.DaoCache.class, Logger.class);
+        release.setAccessible(true);
+        final Jdbc.DaoCache cache = org.mockito.Mockito.mock(Jdbc.DaoCache.class, org.mockito.Mockito.withSettings().extraInterfaces(AutoCloseable.class));
+        final InterruptedException interrupt = new InterruptedException("interrupted");
+        org.mockito.Mockito.doThrow(wrapped ? new UncheckedInterruptedException(interrupt) : interrupt).when((AutoCloseable) cache).close();
+
+        try {
+            release.invoke(null, cache, LoggerFactory.getLogger(JdbcDaoCacheTest.class));
+            assertTrue(Thread.interrupted());
+            verify((AutoCloseable) cache).close();
+        } finally {
+            Thread.interrupted();
         }
     }
 

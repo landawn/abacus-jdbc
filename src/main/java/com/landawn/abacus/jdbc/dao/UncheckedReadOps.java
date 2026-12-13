@@ -17,20 +17,16 @@ package com.landawn.abacus.jdbc.dao;
 
 import java.sql.SQLException;
 import java.util.Collection;
-import java.util.function.Consumer;
 import java.util.List;
+import java.util.function.Consumer;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.AbstractQuery;
-import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.jdbc.Jdbc;
-import com.landawn.abacus.jdbc.Jdbc.Columns.ColumnOne;
-import com.landawn.abacus.parser.ParserUtil;
-import com.landawn.abacus.parser.ParserUtil.PropInfo;
+import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.query.condition.Condition;
-import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
@@ -48,10 +44,12 @@ import com.landawn.abacus.util.u.OptionalShort;
 /**
  * Unchecked-exception read capability: the {@link ReadOps} operations re-declared to throw
  * {@link UncheckedSQLException} instead of {@link SQLException}.
+ * Selections use the same property mappings and result labels as {@link ReadOps}.
  *
  * <p><b>&#9888; Warning:</b> The caller owns streams returned by this API and must close them. Fetch
  * size is a driver hint, not a portable guarantee of cursor streaming or bounded memory use.
- * Database failures raised during lazy consumption are reported as unchecked SQL exceptions.</p>
+ * During acquisition, a Spring failure with an SQL cause is translated to {@link UncheckedSQLException}.
+ * Other Spring acquisition failures propagate unchanged.</p>
  *
  * <p><b>&#9888; Warning:</b> Callback overloads that expose {@link DisposableObjArray} may reuse the
  * same array for subsequent rows; copy it before retaining it. Results described as the "first"
@@ -67,38 +65,29 @@ import com.landawn.abacus.util.u.OptionalShort;
 sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends ReadOps<T, TD>, UncheckedDaoBase<T, TD>
         permits UncheckedCrudReadOps, UncheckedReadOnlyDao, UncheckedDao, UncheckedNonUpdateDao {
     /**
-     * Checks if any records exist that match the specified condition.
+     * Checks if at least one record exists that matches the specified condition.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * boolean hasActiveUsers = userDao.exists(Filters.eq("status", "ACTIVE"));
-     * }</pre>
-     *
-     * @param cond the condition to match
-     * @return {@code true} if at least one record is found, {@code false} otherwise
+     * @param cond the condition to check
+     * @return {@code true} if at least one matching record exists
      * @throws IllegalArgumentException if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see AbstractQuery#exists()
+     * @see <a href="Dao.html#exists(com.landawn.abacus.query.condition.Condition)">Example for Dao.exists</a>
      */
     @Override
     boolean exists(final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Checks if no records exist that match the specified condition.
-     * This is the logical opposite of {@link #exists(Condition)}.
+     * Returns {@code true} when no row matches the condition.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * boolean noInactiveUsers = userDao.notExists(Filters.eq("status", "INACTIVE"));
-     * }</pre>
-     *
-     * @param cond the condition to match
-     * @return {@code true} if no records are found, {@code false} if at least one record exists
+     * @param cond the condition to check
+     * @return {@code true} if no matching records exist
      * @throws IllegalArgumentException if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see #exists(Condition)
+     * @see <a href="Dao.html#notExists(com.landawn.abacus.query.condition.Condition)">Example for Dao.notExists</a>
      */
     @Beta
     @Override
@@ -113,94 +102,68 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * the first group is returned). Likewise, an outer {@code ORDER BY}, {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause
      * ending a literal expression condition (e.g. {@code Filters.expr(...)}, also wrapped in a {@code Where} or as the
      * {@code WHERE} of a {@code Criteria}) is removed, together with anything after it, unless the literal has its own outer
-     * {@code GROUP BY} or set operation; such
-     * keywords inside a subquery, a quoted literal or a comment are kept, and so is a literal whose quoting or nesting cannot be
-     * read unambiguously.
+     * {@code GROUP BY} or set operation. Such keywords
+     * inside a subquery, a quoted literal or a comment are kept, and so is a literal whose quoting or nesting cannot be
+     * read unambiguously. When the DAO dialect specifies MySQL or MariaDB, the check recognizes
+     * backslash escapes and {@code #} line comments. Two adjacent minus signs followed by a digit
+     * are arithmetic in these dialects.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * int activeUserCount = userDao.count(Filters.eq("status", "ACTIVE"));
-     * }</pre>
-     *
-     * @param cond the condition to match
+     * @param cond the condition for counting
      * @return the number of matching records, or {@code 0} if none match
      * @throws IllegalArgumentException if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
+     * @see <a href="Dao.html#count(com.landawn.abacus.query.condition.Condition)">Example for Dao.count</a>
      */
     @Override
     int count(final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Finds and returns the first record that matches the specified condition.
+     * Finds the first record that matches the specified condition.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<User> user = userDao.findFirst(Filters.eq("email", "john@example.com"));
-     * }</pre>
-     *
-     * @param cond the condition to match
-     * @return an Optional containing the first matching record, or empty if no match found
+     * @param cond the search condition
+     * @return an {@code Optional} containing the first matching entity, or an empty {@code Optional} if no record matches
      * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or selected result columns cannot be mapped to the entity type
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     *         or selected result columns cannot be mapped to the entity type
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
+     * @see <a href="Dao.html#findFirst(com.landawn.abacus.query.condition.Condition)">Example for Dao.findFirst</a>
      */
     @Override
     Optional<T> findFirst(final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Finds the first record matching the condition and maps it using the provided row mapper.
+     * Finds the first record matching the condition and maps it using the provided mapper.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<String> name = userDao.findFirst(
-     *     Filters.eq("id", 1),
-     *     rs -> rs.getString("firstName") + " " + rs.getString("lastName")
-     * );
-     * }</pre>
-     *
-     * @param <R> the result type
-     * @param cond the condition to match
-     * @param rowMapper the function to map the result set row to the desired type
-     * @return an Optional containing the mapped result, or empty if no match found
+     * @param <R> the result type after applying the mapping function
+     * @param cond the search condition
+     * @param rowMapper the function to map the result row
+     * @return an {@code Optional} containing the mapped result, or an empty {@code Optional} if no record matches
      * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
      * @throws NullPointerException if {@code rowMapper} returns {@code null} for the first matched record
-     *                              (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     *         (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     * @see <a href="Dao.html#findFirst(com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowMapper)">Example for Dao.findFirst</a>
      */
     @Override
     <R> Optional<R> findFirst(final Condition cond, final Jdbc.RowMapper<? extends R> rowMapper)
             throws IllegalArgumentException, UncheckedSQLException, NullPointerException;
 
     /**
-     * Finds the first record matching the condition and maps it using the provided bi-row mapper.
-     * The bi-row mapper receives both the result set and a list of column labels.
+     * Finds the first record matching the condition and maps it using a bi-function mapper.
+     * The mapper receives both the ResultSet and column labels.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<Map<String, Object>> result = userDao.findFirst(
-     *     Filters.eq("id", 1),
-     *     (rs, columnLabels) -> {
-     *         Map<String, Object> map = new HashMap<>();
-     *         for (String col : columnLabels) {
-     *             map.put(col, rs.getObject(col));
-     *         }
-     *         return map;
-     *     }
-     * );
-     * }</pre>
-     *
-     * @param <R> the result type
-     * @param cond the condition to match
-     * @param rowMapper the function to map the result set row with column labels
-     * @return an Optional containing the mapped result, or empty if no match found
+     * @param <R> the result type after applying the mapping function
+     * @param cond the search condition
+     * @param rowMapper the bi-function to map the result row
+     * @return an {@code Optional} containing the mapped result, or an empty {@code Optional} if no record matches
      * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
      * @throws NullPointerException if {@code rowMapper} returns {@code null} for the first matched record
-     *                              (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     *         (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     * @see <a href="Dao.html#findFirst(com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.BiRowMapper)">Example for Dao.findFirst</a>
      */
     @Override
     <R> Optional<R> findFirst(final Condition cond, final Jdbc.BiRowMapper<? extends R> rowMapper)
@@ -209,646 +172,491 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * Finds the first record matching the condition, selecting only the specified properties.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<User> user = userDao.findFirst(
-     *     Arrays.asList("id", "firstName", "email"),
-     *     Filters.eq("status", "ACTIVE")
-     * );
-     * }</pre>
-     *
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @return an Optional containing the first matching record, or empty if no match found
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @return an {@code Optional} containing the first matching entity, or an empty {@code Optional} if no record matches
      * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or selected result columns cannot be mapped to the entity type,
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     *         or selected result columns cannot be mapped to the entity type,
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
+     * @see <a href="Dao.html#findFirst(java.util.Collection,com.landawn.abacus.query.condition.Condition)">Example for Dao.findFirst</a>
      */
     @Override
     Optional<T> findFirst(final Collection<String> selectPropNames, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Finds the first record matching the condition with selected properties and maps it using the row mapper.
+     * Finds the first record with the specified properties and maps the result.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<String> email = userDao.findFirst(
-     *     Arrays.asList("email", "firstName"),
-     *     Filters.eq("id", 1),
-     *     rs -> rs.getString("email")
-     * );
-     * }</pre>
-     *
-     * @param <R> the result type
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @param rowMapper the function to map the result set row
-     * @return an Optional containing the mapped result, or empty if no match found
+     * @param <R> the result type after applying the mapping function
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @param rowMapper the function to map the result
+     * @return an {@code Optional} containing the mapped result, or an empty {@code Optional} if no record matches
      * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
      * @throws NullPointerException if {@code rowMapper} returns {@code null} for the first matched record
-     *                              (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     *         (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     * @see <a href="Dao.html#findFirst(java.util.Collection,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowMapper)">Example for Dao.findFirst</a>
      */
     @Override
     <R> Optional<R> findFirst(final Collection<String> selectPropNames, final Condition cond, final Jdbc.RowMapper<? extends R> rowMapper)
             throws IllegalArgumentException, UncheckedSQLException, NullPointerException;
 
     /**
-     * Finds the first record matching the condition with selected properties and maps it using the bi-row mapper.
+     * Finds the first record with the specified properties using a bi-function mapper.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<UserInfo> info = userDao.findFirst(
-     *     Arrays.asList("id", "firstName", "lastName"),
-     *     Filters.eq("email", "john@example.com"),
-     *     (rs, cols) -> new UserInfo(rs.getLong("id"), rs.getString("firstName"))
-     * );
-     * }</pre>
-     *
-     * @param <R> the result type
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @param rowMapper the function to map the result set row with column labels
-     * @return an Optional containing the mapped result, or empty if no match found
+     * @param <R> the result type after applying the mapping function
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @param rowMapper the bi-function to map the result
+     * @return an {@code Optional} containing the mapped result, or an empty {@code Optional} if no record matches
      * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
      * @throws NullPointerException if {@code rowMapper} returns {@code null} for the first matched record
-     *                              (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     *         (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     * @see <a href="Dao.html#findFirst(java.util.Collection,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.BiRowMapper)">Example for Dao.findFirst</a>
      */
     @Override
     <R> Optional<R> findFirst(final Collection<String> selectPropNames, final Condition cond, final Jdbc.BiRowMapper<? extends R> rowMapper)
             throws IllegalArgumentException, UncheckedSQLException, NullPointerException;
 
     /**
-     * Finds at most one record matching the condition. Throws {@code DuplicateResultException} if more than one record is found.
+     * Finds at most one record matching the condition, throwing an exception if multiple are found.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<User> user = userDao.findOnlyOne(Filters.eq("email", "unique@example.com"));
-     * }</pre>
-     *
-     * @param cond the condition to match
-     * @return an Optional containing the single matching record, or empty if no match found
+     * @param cond the search condition
+     * @return an {@code Optional} containing the single matching entity, or an empty {@code Optional} if no record matches
      * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or selected result columns cannot be mapped to the entity type
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     *         or selected result columns cannot be mapped to the entity type
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @throws DuplicateResultException if more than one record matches the condition
+     * @see <a href="Dao.html#findOnlyOne(com.landawn.abacus.query.condition.Condition)">Example for Dao.findOnlyOne</a>
      */
     @Override
     Optional<T> findOnlyOne(final Condition cond) throws IllegalArgumentException, UncheckedSQLException, DuplicateResultException;
 
     /**
-     * Finds at most one record matching the condition and maps it using the row mapper.
-     * Throws {@code DuplicateResultException} if more than one record is found.
+     * Finds at most one record and maps it, throwing an exception if multiple are found.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<String> name = userDao.findOnlyOne(
-     *     Filters.eq("email", "unique@example.com"),
-     *     rs -> rs.getString("firstName")
-     * );
-     * }</pre>
-     *
-     * @param <R> the result type
-     * @param cond the condition to match
-     * @param rowMapper the function to map the result set row
-     * @return an Optional containing the mapped result, or empty if no match found
+     * @param <R> the result type after applying the mapping function
+     * @param cond the search condition
+     * @param rowMapper the function to map the result
+     * @return an {@code Optional} containing the mapped result, or an empty {@code Optional} if no record matches
      * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
      * @throws DuplicateResultException if more than one record matches the condition
      * @throws NullPointerException if {@code rowMapper} returns {@code null} for the single matched record
-     *                              (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     *         (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     * @see <a href="Dao.html#findOnlyOne(com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowMapper)">Example for Dao.findOnlyOne</a>
      */
     @Override
     <R> Optional<R> findOnlyOne(final Condition cond, final Jdbc.RowMapper<? extends R> rowMapper)
             throws IllegalArgumentException, UncheckedSQLException, DuplicateResultException, NullPointerException;
 
     /**
-     * Finds at most one record matching the condition and maps it using the bi-row mapper.
-     * Throws {@code DuplicateResultException} if more than one record is found.
+     * Finds at most one record using a bi-function mapper, throwing an exception if multiple are found.
+     * The mapper receives both the ResultSet and column labels.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<UserDTO> user = userDao.findOnlyOne(
-     *     Filters.eq("id", 1),
-     *     (rs, cols) -> UserDTO.from(rs)
-     * );
-     * }</pre>
-     *
-     * @param <R> the result type
-     * @param cond the condition to match
-     * @param rowMapper the function to map the result set row with column labels
-     * @return an Optional containing the mapped result, or empty if no match found
+     * @param <R> the result type after applying the mapping function
+     * @param cond the search condition
+     * @param rowMapper the bi-function to map the result
+     * @return an {@code Optional} containing the mapped result, or an empty {@code Optional} if no record matches
      * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
      * @throws DuplicateResultException if more than one record matches the condition
      * @throws NullPointerException if {@code rowMapper} returns {@code null} for the single matched record
-     *                              (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     *         (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     * @see <a href="Dao.html#findOnlyOne(com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.BiRowMapper)">Example for Dao.findOnlyOne</a>
      */
     @Override
     <R> Optional<R> findOnlyOne(final Condition cond, final Jdbc.BiRowMapper<? extends R> rowMapper)
             throws IllegalArgumentException, UncheckedSQLException, DuplicateResultException, NullPointerException;
 
     /**
-     * Finds at most one record matching the condition, selecting only the specified properties.
-     * Throws {@code DuplicateResultException} if more than one record is found.
+     * Finds at most one record with the specified properties, throwing an exception if multiple are found.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<User> user = userDao.findOnlyOne(
-     *     Arrays.asList("id", "email"),
-     *     Filters.eq("username", "john_doe")
-     * );
-     * }</pre>
-     *
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @return an Optional containing the single matching record, or empty if no match found
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @return an {@code Optional} containing the single matching entity, or an empty {@code Optional} if no record matches
      * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or selected result columns cannot be mapped to the entity type,
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     *         or selected result columns cannot be mapped to the entity type,
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @throws DuplicateResultException if more than one record matches the condition
+     * @see <a href="Dao.html#findOnlyOne(java.util.Collection,com.landawn.abacus.query.condition.Condition)">Example for Dao.findOnlyOne</a>
      */
     @Override
     Optional<T> findOnlyOne(final Collection<String> selectPropNames, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, DuplicateResultException;
 
     /**
-     * Finds at most one record with selected properties and maps it using the row mapper.
-     * Throws {@code DuplicateResultException} if more than one record is found.
+     * Finds at most one record with the specified properties and maps it.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<Long> userId = userDao.findOnlyOne(
-     *     Arrays.asList("id"),
-     *     Filters.eq("email", "unique@example.com"),
-     *     rs -> rs.getLong("id")
-     * );
-     * }</pre>
-     *
-     * @param <R> the result type
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @param rowMapper the function to map the result set row
-     * @return an Optional containing the mapped result, or empty if no match found
+     * @param <R> the result type after applying the mapping function
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @param rowMapper the function to map the result
+     * @return an {@code Optional} containing the mapped result, or an empty {@code Optional} if no record matches
      * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
      * @throws DuplicateResultException if more than one record matches the condition
      * @throws NullPointerException if {@code rowMapper} returns {@code null} for the single matched record
-     *                              (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     *         (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     * @see <a href="Dao.html#findOnlyOne(java.util.Collection,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowMapper)">Example for Dao.findOnlyOne</a>
      */
     @Override
     <R> Optional<R> findOnlyOne(final Collection<String> selectPropNames, final Condition cond, final Jdbc.RowMapper<? extends R> rowMapper)
             throws IllegalArgumentException, UncheckedSQLException, DuplicateResultException, NullPointerException;
 
     /**
-     * Finds at most one record with selected properties and maps it using the bi-row mapper.
-     * Throws {@code DuplicateResultException} if more than one record is found.
+     * Finds at most one record with the specified properties using a bi-function mapper.
+     * Maximum flexibility with property selection, uniqueness, and custom mapping.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<UserSummary> summary = userDao.findOnlyOne(
-     *     Arrays.asList("id", "firstName", "lastName", "email"),
-     *     Filters.eq("username", "john_doe"),
-     *     (rs, cols) -> new UserSummary(rs)
-     * );
-     * }</pre>
-     *
-     * @param <R> the result type
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @param rowMapper the function to map the result set row with column labels
-     * @return an Optional containing the mapped result, or empty if no match found
+     * @param <R> the result type after applying the mapping function
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @param rowMapper the bi-function to map the result
+     * @return an {@code Optional} containing the mapped result, or an empty {@code Optional} if no record matches
      * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
      * @throws DuplicateResultException if more than one record matches the condition
      * @throws NullPointerException if {@code rowMapper} returns {@code null} for the single matched record
-     *                              (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     *         (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     * @see <a href="Dao.html#findOnlyOne(java.util.Collection,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.BiRowMapper)">Example for Dao.findOnlyOne</a>
      */
     @Override
     <R> Optional<R> findOnlyOne(final Collection<String> selectPropNames, final Condition cond, final Jdbc.BiRowMapper<? extends R> rowMapper)
             throws IllegalArgumentException, UncheckedSQLException, DuplicateResultException, NullPointerException;
 
     /**
-     * Returns an {@code OptionalBoolean} holding the value of a single boolean column for the first
-     * record matching the condition. Only the first matching record is read; any remaining matching
-     * records are ignored.
+     * Queries the value of a single boolean column for the first record matching the condition.
+     * Only the first matching record is read; any remaining matching records are ignored.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * OptionalBoolean isActive = userDao.queryForBoolean("isActive", Filters.eq("id", 1));
-     * if (isActive.isPresent() && isActive.getAsBoolean()) {
-     *     // User is active
-     * }
-     * }</pre>
-     *
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
      * @return an {@code OptionalBoolean} holding the selected value when at least one record matches,
      *         or an empty {@code OptionalBoolean} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code false}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code false}.
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see AbstractQuery#queryForBoolean()
+     * @see <a href="Dao.html#queryForBoolean(java.lang.String,com.landawn.abacus.query.condition.Condition)">Example for Dao.queryForBoolean</a>
      */
     @Override
     OptionalBoolean queryForBoolean(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns an {@code OptionalChar} holding the value of a single char column for the first record
-     * matching the condition. Only the first matching record is read; any remaining matching records
-     * are ignored.
+     * Queries the value of a single char column for the first record matching the condition.
+     * Only the first matching record is read; any remaining matching records are ignored.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * OptionalChar grade = userDao.queryForChar("grade", Filters.eq("studentId", 12345));
-     * }</pre>
-     *
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
      * @return an {@code OptionalChar} holding the selected value when at least one record matches,
      *         or an empty {@code OptionalChar} if no record matches the condition. A SQL {@code NULL}
      *         or empty-string value is returned as <i>present</i> holding the primitive default {@code (char) 0}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} with {@code Character.class} to distinguish SQL {@code NULL}
      *         or an empty string from a real {@code (char) 0}.
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see AbstractQuery#queryForChar()
+     * @see <a href="Dao.html#queryForChar(java.lang.String,com.landawn.abacus.query.condition.Condition)">Example for Dao.queryForChar</a>
      */
     @Override
     OptionalChar queryForChar(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns an {@code OptionalByte} holding the value of a single byte column for the first record
-     * matching the condition. Only the first matching record is read; any remaining matching records
-     * are ignored.
+     * Queries the value of a single byte column for the first record matching the condition.
+     * Only the first matching record is read; any remaining matching records are ignored.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * OptionalByte level = userDao.queryForByte("userLevel", Filters.eq("id", 1));
-     * }</pre>
-     *
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
      * @return an {@code OptionalByte} holding the selected value when at least one record matches,
      *         or an empty {@code OptionalByte} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0}.
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see AbstractQuery#queryForByte()
+     * @see <a href="Dao.html#queryForByte(java.lang.String,com.landawn.abacus.query.condition.Condition)">Example for Dao.queryForByte</a>
      */
     @Override
     OptionalByte queryForByte(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns an {@code OptionalShort} holding the value of a single short column for the first record
-     * matching the condition. Only the first matching record is read; any remaining matching records
-     * are ignored.
+     * Queries the value of a single short column for the first record matching the condition.
+     * Only the first matching record is read; any remaining matching records are ignored.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * OptionalShort age = userDao.queryForShort("age", Filters.eq("username", "john_doe"));
-     * }</pre>
-     *
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
      * @return an {@code OptionalShort} holding the selected value when at least one record matches,
      *         or an empty {@code OptionalShort} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0}.
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see AbstractQuery#queryForShort()
+     * @see <a href="Dao.html#queryForShort(java.lang.String,com.landawn.abacus.query.condition.Condition)">Example for Dao.queryForShort</a>
      */
     @Override
     OptionalShort queryForShort(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns an {@code OptionalInt} holding the value of a single int column for the first record
-     * matching the condition. Only the first matching record is read; any remaining matching records
-     * are ignored.
+     * Queries the value of a single int column for the first record matching the condition.
+     * Only the first matching record is read; any remaining matching records are ignored.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * OptionalInt count = userDao.queryForInt("loginCount", Filters.eq("email", "user@example.com"));
-     * }</pre>
-     *
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
      * @return an {@code OptionalInt} holding the selected value when at least one record matches,
      *         or an empty {@code OptionalInt} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0}.
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see AbstractQuery#queryForInt()
+     * @see <a href="Dao.html#queryForInt(java.lang.String,com.landawn.abacus.query.condition.Condition)">Example for Dao.queryForInt</a>
      */
     @Override
     OptionalInt queryForInt(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns an {@code OptionalLong} holding the value of a single long column for the first record
-     * matching the condition. Only the first matching record is read; any remaining matching records
-     * are ignored.
+     * Queries the value of a single long column for the first record matching the condition.
+     * Only the first matching record is read; any remaining matching records are ignored.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * OptionalLong totalBytes = userDao.queryForLong("totalStorageUsed", Filters.eq("id", 1));
-     * }</pre>
-     *
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
      * @return an {@code OptionalLong} holding the selected value when at least one record matches,
      *         or an empty {@code OptionalLong} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0L}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0L}.
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see AbstractQuery#queryForLong()
+     * @see <a href="Dao.html#queryForLong(java.lang.String,com.landawn.abacus.query.condition.Condition)">Example for Dao.queryForLong</a>
      */
     @Override
     OptionalLong queryForLong(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns an {@code OptionalFloat} holding the value of a single float column for the first record
-     * matching the condition. Only the first matching record is read; any remaining matching records
-     * are ignored.
+     * Queries the value of a single float column for the first record matching the condition.
+     * Only the first matching record is read; any remaining matching records are ignored.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * OptionalFloat rating = userDao.queryForFloat("averageRating", Filters.eq("productId", 100));
-     * }</pre>
-     *
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
      * @return an {@code OptionalFloat} holding the selected value when at least one record matches,
      *         or an empty {@code OptionalFloat} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0f}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0f}.
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see AbstractQuery#queryForFloat()
+     * @see <a href="Dao.html#queryForFloat(java.lang.String,com.landawn.abacus.query.condition.Condition)">Example for Dao.queryForFloat</a>
      */
     @Override
     OptionalFloat queryForFloat(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns an {@code OptionalDouble} holding the value of a single double column for the first record
-     * matching the condition. Only the first matching record is read; any remaining matching records
-     * are ignored.
+     * Queries the value of a single double column for the first record matching the condition.
+     * Only the first matching record is read; any remaining matching records are ignored.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * OptionalDouble balance = userDao.queryForDouble("accountBalance", Filters.eq("accountId", 12345));
-     * }</pre>
-     *
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
      * @return an {@code OptionalDouble} holding the selected value when at least one record matches,
      *         or an empty {@code OptionalDouble} if no record matches the condition. A SQL {@code NULL}
      *         value is returned as <i>present</i> holding the primitive default {@code 0d}; use
      *         {@link #queryForSingleValue(String, Condition, Class)} to distinguish SQL {@code NULL} from a real {@code 0d}.
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see AbstractQuery#queryForDouble()
+     * @see <a href="Dao.html#queryForDouble(java.lang.String,com.landawn.abacus.query.condition.Condition)">Example for Dao.queryForDouble</a>
      */
     @Override
     OptionalDouble queryForDouble(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a {@code Nullable<String>} holding the value of a single String column for the first
-     * record matching the condition. Only the first matching record is read; any remaining matching
-     * records are ignored.
+     * Queries the value of a single String column for the first record matching the condition.
+     * Only the first matching record is read; any remaining matching records are ignored.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Nullable<String> email = userDao.queryForString("email", Filters.eq("username", "john_doe"));
-     * if (email.isNotNull()) {
-     *     sendEmail(email.get());
-     * }
-     * }</pre>
-     *
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
      * @return a <i>present</i> {@code Nullable} holding the selected value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see AbstractQuery#queryForString()
+     * @see <a href="Dao.html#queryForString(java.lang.String,com.landawn.abacus.query.condition.Condition)">Example for Dao.queryForString</a>
      */
     @Override
     Nullable<String> queryForString(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a {@code Nullable<java.sql.Date>} holding the value of a single date column for the first
-     * record matching the condition. Only the first matching record is read; any remaining matching
-     * records are ignored.
+     * Queries the value of a single {@code java.sql.Date} column for the first record matching the condition.
+     * Only the first matching record is read; any remaining matching records are ignored.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Nullable<java.sql.Date> birthDate = userDao.queryForDate("birthDate", Filters.eq("id", 1));
-     * }</pre>
-     *
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
      * @return a <i>present</i> {@code Nullable} holding the selected value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see AbstractQuery#queryForDate()
+     * @see <a href="Dao.html#queryForDate(java.lang.String,com.landawn.abacus.query.condition.Condition)">Example for Dao.queryForDate</a>
      */
     @Override
     Nullable<java.sql.Date> queryForDate(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a {@code Nullable<java.sql.Time>} holding the value of a single time column for the first
-     * record matching the condition. Only the first matching record is read; any remaining matching
-     * records are ignored.
+     * Queries the value of a single {@code java.sql.Time} column for the first record matching the condition.
+     * Only the first matching record is read; any remaining matching records are ignored.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Nullable<java.sql.Time> startTime = userDao.queryForTime("workStartTime", Filters.eq("employeeId", 100));
-     * }</pre>
-     *
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
      * @return a <i>present</i> {@code Nullable} holding the selected value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see AbstractQuery#queryForTime()
+     * @see <a href="Dao.html#queryForTime(java.lang.String,com.landawn.abacus.query.condition.Condition)">Example for Dao.queryForTime</a>
      */
     @Override
     Nullable<java.sql.Time> queryForTime(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a {@code Nullable<java.sql.Timestamp>} holding the value of a single timestamp column for
-     * the first record matching the condition. Only the first matching record is read; any remaining
-     * matching records are ignored.
+     * Queries the value of a single {@code java.sql.Timestamp} column for the first record matching the condition.
+     * Only the first matching record is read; any remaining matching records are ignored.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Nullable<java.sql.Timestamp> lastLogin = userDao.queryForTimestamp("lastLoginTime", Filters.eq("username", "john_doe"));
-     * }</pre>
-     *
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
      * @return a <i>present</i> {@code Nullable} holding the selected value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see AbstractQuery#queryForTimestamp()
+     * @see <a href="Dao.html#queryForTimestamp(java.lang.String,com.landawn.abacus.query.condition.Condition)">Example for Dao.queryForTimestamp</a>
      */
     @Override
     Nullable<java.sql.Timestamp> queryForTimestamp(final String singleSelectPropName, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a {@code Nullable<byte[]>} holding the value of a single binary column for the first
-     * record matching the condition. Only the first matching record is read; any remaining matching
-     * records are ignored.
+     * Queries the value of a single byte-array column for the first record matching the condition.
+     * Only the first matching record is read; any remaining matching records are ignored.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Nullable<byte[]> avatar = userDao.queryForBytes("avatarImage", Filters.eq("userId", 1));
-     * }</pre>
-     *
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
      * @return a <i>present</i> {@code Nullable} holding the selected value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see AbstractQuery#queryForBytes()
+     * @see <a href="Dao.html#queryForBytes(java.lang.String,com.landawn.abacus.query.condition.Condition)">Example for Dao.queryForBytes</a>
      */
     @Override
     Nullable<byte[]> queryForBytes(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a {@code Nullable<V>} holding the value of a single column for the first record matching
-     * the condition, converted to the specified target type. Only the first matching record is read; any
-     * remaining matching records are ignored. The returned {@code Nullable} preserves the distinction
-     * between "no record matched" (empty) and "the matched value is SQL {@code NULL}" (present-but-null)
-     * for a non-primitive {@code targetValueType}; a primitive type such as {@code int.class} maps SQL
-     * {@code NULL} to its primitive default.
+     * Queries a single value of the specified type from one column for the first record matching the condition.
+     * Only the first matching record is read; any remaining matching records are ignored.
+     * The type handler for {@code targetValueType} determines how SQL {@code NULL} is represented.
+     * For example, {@code Integer.class} preserves it as a present {@code null} value, while {@code int.class}
+     * yields zero and {@code OptionalInt.class} yields an empty {@code OptionalInt}.
+     * An empty {@code Nullable} always means that no row matched.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Nullable<BigDecimal> price = userDao.queryForSingleValue("price", Filters.eq("productId", 100), BigDecimal.class);
-     * }</pre>
-     *
-     * @param <V> the target value type
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
-     * @param targetValueType the class of the target value type
+     * @param <V> the value type
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
+     * @param targetValueType the class of the target value type to convert the column value to
      * @return a <i>present</i> {@code Nullable} holding the converted value (possibly {@code null} for a
      *         SQL {@code NULL}) when at least one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code targetValueType} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @see AbstractQuery#queryForSingleValue(Class)
+     * @see <a href="Dao.html#queryForSingleValue(java.lang.String,com.landawn.abacus.query.condition.Condition,java.lang.Class)">Example for Dao.queryForSingleValue</a>
      */
     @Override
     <V> Nullable<V> queryForSingleValue(final String singleSelectPropName, final Condition cond, final Class<? extends V> targetValueType)
             throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns an {@code Optional} holding the non-null value of a single column for the first record
-     * matching the condition, converted to the specified target type. Only the first matching record is
-     * read; any remaining matching records are ignored. Unlike {@link #queryForSingleValue(String, Condition, Class)},
-     * a matched value that converts to {@code null} (including SQL {@code NULL} for a type that preserves null)
-     * throws {@link NullPointerException}. An empty {@code Optional} means no record matched.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<String> nickname = userDao.queryForSingleNonNull("nickname", Filters.eq("id", 1), String.class);
-     * }</pre>
+     * Queries a single non-null value of the specified type from one column for the first record matching the condition.
+     * Only the first matching record is read; any remaining matching records are ignored.
+     * Unlike {@link #queryForSingleValue(String, Condition, Class)}, a matched value that converts to
+     * {@code null} (including SQL {@code NULL} for a type that preserves null) throws {@link NullPointerException}.
+     * An empty {@code Optional} means no record matched.
      *
      * @param <V> the value type
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
-     * @param targetValueType the class of the target value type
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
+     * @param targetValueType the class of the target value type to convert the column value to
      * @return an {@code Optional} containing the converted non-null value when a record matches, or an empty
      *         {@code Optional} if no record matches the condition
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code targetValueType} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @throws NullPointerException if a record is found but the value converted to {@code targetValueType}
-     *                              is {@code null}
+     *         is {@code null}
      * @see AbstractQuery#queryForSingleNonNull(Class)
+     * @see <a href="Dao.html#queryForSingleNonNull(java.lang.String,com.landawn.abacus.query.condition.Condition,java.lang.Class)">Example for Dao.queryForSingleNonNull</a>
      */
     @Override
     <V> Optional<V> queryForSingleNonNull(final String singleSelectPropName, final Condition cond, final Class<? extends V> targetValueType)
             throws IllegalArgumentException, UncheckedSQLException, NullPointerException;
 
     /**
-     * Returns an {@code Optional} holding the non-null value of a single column for the first record
-     * matching the condition, mapped by the provided row mapper. Only the first matching record is read;
-     * any remaining matching records are ignored.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<UserStatus> status = userDao.queryForSingleNonNull(
-     *     "status",
-     *     Filters.eq("id", 1),
-     *     rs -> UserStatus.valueOf(rs.getString(1))
-     * );
-     * }</pre>
+     * Queries a single non-null value from one column for the first record matching the condition, mapping it with a custom row mapper.
+     * Only the first matching record is read; any remaining matching records are ignored.
      *
      * @param <V> the value type
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
-     * @param rowMapper the function to map the result set row
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
+     * @param rowMapper the function to map the selected value
      * @return an {@code Optional} containing the mapped value, or an empty {@code Optional} if no record
      *         matches the condition
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code rowMapper} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
      * @throws NullPointerException if {@code rowMapper} returns {@code null} for the matched record
-     *                              (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     *         (a {@code null} mapping result is not collapsed to an empty {@code Optional})
      * @see #queryForSingleNonNull(String, Condition, Class)
+     * @see <a href="Dao.html#queryForSingleNonNull(java.lang.String,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowMapper)">Example for Dao.queryForSingleNonNull</a>
      */
     @Beta
     @Override
@@ -856,96 +664,72 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
             throws IllegalArgumentException, UncheckedSQLException, NullPointerException;
 
     /**
-     * Returns a {@code Nullable<V>} holding the value of a single column for the unique record matching
-     * the condition, converted to the specified target type. Throws {@code DuplicateResultException} if
-     * more than one record matches. The returned {@code Nullable} preserves the distinction between
-     * "no record matched" (empty) and "the matched value is SQL {@code NULL}" (present-but-null) for a
-     * non-primitive {@code targetValueType}; a primitive type such as {@code int.class} maps SQL
-     * {@code NULL} to its primitive default.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Nullable<String> uniqueCode = userDao.queryForUniqueValue("code", Filters.eq("type", "ADMIN"), String.class);
-     * }</pre>
+     * Queries a unique single value of the specified type from one column, throwing if more than one record matches.
+     * The type handler for {@code targetValueType} determines how SQL {@code NULL} is represented.
+     * For example, {@code Integer.class} preserves it as a present {@code null} value, while {@code int.class}
+     * yields zero and {@code OptionalInt.class} yields an empty {@code OptionalInt}.
+     * An empty {@code Nullable} always means that no row matched.
      *
      * @param <V> the value type
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
-     * @param targetValueType the class of the target value type
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
+     * @param targetValueType the class of the target value type to convert the column value to
      * @return a <i>present</i> {@code Nullable} holding the converted value (possibly {@code null} for a
      *         SQL {@code NULL}) when exactly one record matches, or an empty {@code Nullable} if no record
      *         matches the condition
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code targetValueType} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @throws DuplicateResultException if more than one record matches the condition
      * @see AbstractQuery#queryForUniqueValue(Class)
+     * @see <a href="Dao.html#queryForUniqueValue(java.lang.String,com.landawn.abacus.query.condition.Condition,java.lang.Class)">Example for Dao.queryForUniqueValue</a>
      */
     @Override
     <V> Nullable<V> queryForUniqueValue(final String singleSelectPropName, final Condition cond, final Class<? extends V> targetValueType)
             throws IllegalArgumentException, UncheckedSQLException, DuplicateResultException;
 
     /**
-     * Returns an {@code Optional} holding the unique non-null value of a single column for the record
-     * matching the condition, converted to the specified target type. Throws {@code DuplicateResultException}
-     * if more than one record matches. A matched value that converts to {@code null} (including SQL {@code NULL}
-     * for a type that preserves null) throws {@link NullPointerException}. An empty {@code Optional} means no
-     * record matched.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<Integer> uniqueLevel = userDao.queryForUniqueNonNull(
-     *     "level",
-     *     Filters.eq("badge", "GOLD"),
-     *     Integer.class
-     * );
-     * }</pre>
+     * Queries a unique non-null single value of the specified type from one column, throwing if more than one record matches.
+     * Combines the uniqueness constraint with a non-null requirement. A matched value that converts to
+     * {@code null} (including SQL {@code NULL} for a type that preserves null) throws {@link NullPointerException}.
+     * An empty {@code Optional} means no record matched.
      *
      * @param <V> the value type
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
-     * @param targetValueType the class of the target value type
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
+     * @param targetValueType the class of the target value type to convert the column value to
      * @return an {@code Optional} containing the converted non-null value when a record matches, or an empty
      *         {@code Optional} if no record matches the condition
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code targetValueType} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
      * @throws DuplicateResultException if more than one record matches the condition
      * @throws NullPointerException if a record is found but the value converted to {@code targetValueType}
-     *                              is {@code null}
+     *         is {@code null}
      * @see AbstractQuery#queryForUniqueNonNull(Class)
+     * @see <a href="Dao.html#queryForUniqueNonNull(java.lang.String,com.landawn.abacus.query.condition.Condition,java.lang.Class)">Example for Dao.queryForUniqueNonNull</a>
      */
     @Override
     <V> Optional<V> queryForUniqueNonNull(final String singleSelectPropName, final Condition cond, final Class<? extends V> targetValueType)
             throws IllegalArgumentException, UncheckedSQLException, DuplicateResultException, NullPointerException;
 
     /**
-     * Returns an {@code Optional} holding the unique non-null value of a single column for the record
-     * matching the condition, mapped by the provided row mapper. Throws {@code DuplicateResultException}
-     * if more than one record matches.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Optional<Permission> permission = userDao.queryForUniqueNonNull(
-     *     "permissionData",
-     *     Filters.eq("roleId", 1),
-     *     rs -> Permission.parse(rs.getString(1))
-     * );
-     * }</pre>
+     * Queries a unique non-null value from one column using a custom row mapper, throwing if more than one record matches.
      *
      * @param <V> the value type
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
-     * @param rowMapper the function to map the result set row
+     * @param singleSelectPropName the name of the single property/column to select
+     * @param cond the search condition
+     * @param rowMapper the function to map the selected value
      * @return an {@code Optional} containing the unique mapped value, or an empty {@code Optional} if no record
      *         matches the condition
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code rowMapper} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
      * @throws DuplicateResultException if more than one record matches the condition
      * @throws NullPointerException if {@code rowMapper} returns {@code null} for the matched record
-     *                              (a {@code null} mapping result is not collapsed to an empty {@code Optional})
+     *         (a {@code null} mapping result is not collapsed to an empty {@code Optional})
      * @see #queryForUniqueNonNull(String, Condition, Class)
+     * @see <a href="Dao.html#queryForUniqueNonNull(java.lang.String,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowMapper)">Example for Dao.queryForUniqueNonNull</a>
      */
     @Beta
     @Override
@@ -953,184 +737,115 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
             throws IllegalArgumentException, UncheckedSQLException, DuplicateResultException, NullPointerException;
 
     /**
-     * Executes a query and returns the results as a Dataset containing all matching records.
+     * Executes a query and returns the results as a Dataset.
+     * A Dataset provides a flexible, column-oriented view of the results.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Dataset activeUsers = userDao.query(Filters.eq("status", "ACTIVE"));
-     * // Each row is exposed as a reusable DisposableObjArray; access column values by index.
-     * activeUsers.forEach(row -> System.out.println(row.get(0)));
-     * }</pre>
-     *
-     * @param cond the condition to match
+     * @param cond the search condition
      * @return a {@code Dataset} containing the query results; never {@code null} (an empty {@code Dataset} is
      *         returned when no record matches)
      * @throws IllegalArgumentException if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
+     * @see <a href="Dao.html#query(com.landawn.abacus.query.condition.Condition)">Example for Dao.query</a>
      */
     @Override
     Dataset query(final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Executes a query selecting only specified properties and returns the results as a Dataset.
+     * Executes a query for specific columns and returns results as a Dataset.
+     * Only the specified properties will be included in the result.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Dataset userEmails = userDao.query(
-     *     Arrays.asList("id", "email", "firstName"),
-     *     Filters.like("email", "%@company.com")
-     * );
-     * }</pre>
-     *
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @return a {@code Dataset} containing the selected properties of matching records; never {@code null}
-     *         (an empty {@code Dataset} is returned when no record matches)
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @return a {@code Dataset} containing the query results; never {@code null} (an empty {@code Dataset} is
+     *         returned when no record matches)
      * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
+     * @see <a href="Dao.html#query(java.util.Collection,com.landawn.abacus.query.condition.Condition)">Example for Dao.query</a>
      */
     @Override
     Dataset query(final Collection<String> selectPropNames, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Executes a query and processes the result set using the provided result extractor.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Map<Long, String> idToEmail = userDao.query(
-     *     Filters.eq("status", "ACTIVE"),
-     *     rs -> {
-     *         Map<Long, String> map = new HashMap<>();
-     *         while (rs.next()) {
-     *             map.put(rs.getLong("id"), rs.getString("email"));
-     *         }
-     *         return map;
-     *     }
-     * );
-     * }</pre>
+     * Executes a query and processes results with a custom result extractor.
+     * The ResultSet is passed to the extractor for custom processing.
      *
      * @param <R> the result type
-     * @param cond the condition to match
-     * @param resultExtractor the function to extract results from the ResultSet; it is responsible for iterating the
-     *                        {@code ResultSet} and must not save or hold a reference to it after returning
+     * @param cond the search condition
+     * @param resultExtractor function to process the ResultSet; it is responsible for iterating the
+     *         {@code ResultSet} and must not save or hold a reference to it after returning
      * @return the result produced by {@code resultExtractor} (may be {@code null} if the extractor returns {@code null})
      * @throws IllegalArgumentException if {@code cond} or {@code resultExtractor} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
      * @throws UnsupportedOperationException if {@code resultExtractor} returns a {@link java.sql.ResultSet}
+     * @see <a href="Dao.html#query(com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.ResultExtractor)">Example for Dao.query</a>
      */
     @Override
     <R> R query(final Condition cond, final Jdbc.ResultExtractor<? extends R> resultExtractor)
             throws IllegalArgumentException, UncheckedSQLException, UnsupportedOperationException;
 
     /**
-     * Executes a query with selected properties and processes the result set using the result extractor.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<String> names = userDao.query(
-     *     Arrays.asList("firstName", "lastName"),
-     *     Filters.eq("department", "IT"),
-     *     rs -> {
-     *         List<String> list = new ArrayList<>();
-     *         while (rs.next()) {
-     *             list.add(rs.getString("firstName") + " " + rs.getString("lastName"));
-     *         }
-     *         return list;
-     *     }
-     * );
-     * }</pre>
+     * Executes a query for specific columns with a custom result extractor.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @param resultExtractor the function to extract results from the ResultSet; it is responsible for iterating the
-     *                        {@code ResultSet} and must not save or hold a reference to it after returning
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @param resultExtractor function to process the ResultSet; it is responsible for iterating the
+     *         {@code ResultSet} and must not save or hold a reference to it after returning
      * @return the result produced by {@code resultExtractor} (may be {@code null} if the extractor returns {@code null})
      * @throws IllegalArgumentException if {@code cond} or {@code resultExtractor} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
      * @throws UnsupportedOperationException if {@code resultExtractor} returns a {@link java.sql.ResultSet}
+     * @see <a href="Dao.html#query(java.util.Collection,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.ResultExtractor)">Example for Dao.query</a>
      */
     @Override
     <R> R query(final Collection<String> selectPropNames, final Condition cond, final Jdbc.ResultExtractor<? extends R> resultExtractor)
             throws IllegalArgumentException, UncheckedSQLException, UnsupportedOperationException;
 
     /**
-     * Executes a query and processes the result set using the bi-result extractor that receives column labels.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<Map<String, Object>> results = userDao.query(
-     *     Filters.gt("createdDate", lastWeek),
-     *     (rs, columnLabels) -> {
-     *         List<Map<String, Object>> list = new ArrayList<>();
-     *         while (rs.next()) {
-     *             Map<String, Object> row = new HashMap<>();
-     *             for (String col : columnLabels) {
-     *                 row.put(col, rs.getObject(col));
-     *             }
-     *             list.add(row);
-     *         }
-     *         return list;
-     *     }
-     * );
-     * }</pre>
+     * Executes a query with a bi-function result extractor.
+     * The extractor receives both ResultSet and column labels.
      *
      * @param <R> the result type
-     * @param cond the condition to match
-     * @param resultExtractor the function to extract results with column labels; it receives the {@code ResultSet}
-     *                        and the list of column labels, and must not save or hold a reference to the
-     *                        {@code ResultSet} after returning
+     * @param cond the search condition
+     * @param resultExtractor bi-function to process the ResultSet; it receives the {@code ResultSet} and the
+     *         list of column labels, and must not save or hold a reference to the {@code ResultSet}
+     *         after returning
      * @return the result produced by {@code resultExtractor} (may be {@code null} if the extractor returns {@code null})
      * @throws IllegalArgumentException if {@code cond} or {@code resultExtractor} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
      * @throws UnsupportedOperationException if {@code resultExtractor} returns a {@link java.sql.ResultSet}
+     * @see <a href="Dao.html#query(com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.BiResultExtractor)">Example for Dao.query</a>
      */
     @Override
     <R> R query(final Condition cond, final Jdbc.BiResultExtractor<? extends R> resultExtractor)
             throws IllegalArgumentException, UncheckedSQLException, UnsupportedOperationException;
 
     /**
-     * Executes a query with selected properties and processes using the bi-result extractor.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * double avgAge = userDao.query(
-     *     Arrays.asList("age"),
-     *     Filters.eq("status", "ACTIVE"),
-     *     (rs, cols) -> {
-     *         double sum = 0;
-     *         int count = 0;
-     *         while (rs.next()) {
-     *             sum += rs.getDouble("age");
-     *             count++;
-     *         }
-     *         return count > 0 ? sum / count : 0;
-     *     }
-     * );
-     * }</pre>
+     * Executes a query for specific columns with a bi-function result extractor.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @param resultExtractor the function to extract results with column labels; it receives the {@code ResultSet}
-     *                        and the list of column labels, and must not save or hold a reference to the
-     *                        {@code ResultSet} after returning
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @param resultExtractor bi-function to process the ResultSet; it receives the {@code ResultSet} and the
+     *         list of column labels, and must not save or hold a reference to the {@code ResultSet}
+     *         after returning
      * @return the result produced by {@code resultExtractor} (may be {@code null} if the extractor returns {@code null})
      * @throws IllegalArgumentException if {@code cond} or {@code resultExtractor} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
      * @throws UnsupportedOperationException if {@code resultExtractor} returns a {@link java.sql.ResultSet}
+     * @see <a href="Dao.html#query(java.util.Collection,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.BiResultExtractor)">Example for Dao.query</a>
      */
     @Override
     <R> R query(final Collection<String> selectPropNames, final Condition cond, final Jdbc.BiResultExtractor<? extends R> resultExtractor)
@@ -1138,308 +853,220 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
 
     /**
      * Returns a list of all entities matching the specified condition.
+     * The results are eagerly loaded into memory.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<User> activeUsers = userDao.list(Filters.eq("status", "ACTIVE"));
-     * }</pre>
-     *
-     * @param cond the condition to match
+     * @param cond the search condition
      * @return a list of matching entities, or an empty list if none match
      * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or selected result columns cannot be mapped to the entity type
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     *         or selected result columns cannot be mapped to the entity type
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
+     * @see <a href="Dao.html#list(com.landawn.abacus.query.condition.Condition)">Example for Dao.list</a>
      */
     @Override
     List<T> list(final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a list of results mapped by the provided row mapper for records matching the condition.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<String> emails = userDao.list(
-     *     Filters.eq("newsletter", true),
-     *     rs -> rs.getString("email")
-     * );
-     * }</pre>
+     * Returns a list of results mapped by the provided row mapper.
+     * Each row is transformed by the mapper function.
      *
      * @param <R> the result type
-     * @param cond the condition to match
-     * @param rowMapper the function to map each result set row
+     * @param cond the search condition
+     * @param rowMapper function to map each row
      * @return a list of mapped results, or an empty list if no record matches the condition
      * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#list(com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowMapper)">Example for Dao.list</a>
      */
     @Override
     <R> List<R> list(final Condition cond, final Jdbc.RowMapper<? extends R> rowMapper) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a list of results mapped by the bi-row mapper for records matching the condition.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<UserDTO> users = userDao.list(
-     *     Filters.gt("score", 100),
-     *     (rs, cols) -> new UserDTO(rs.getLong("id"), rs.getString("name"))
-     * );
-     * }</pre>
+     * Returns a list of results mapped by a bi-function row mapper.
+     * The mapper receives both ResultSet and column labels for each row.
      *
      * @param <R> the result type
-     * @param cond the condition to match
-     * @param rowMapper the function to map each result set row with column labels
+     * @param cond the search condition
+     * @param rowMapper bi-function to map each row
      * @return a list of mapped results, or an empty list if no record matches the condition
      * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#list(com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.BiRowMapper)">Example for Dao.list</a>
      */
     @Override
     <R> List<R> list(final Condition cond, final Jdbc.BiRowMapper<? extends R> rowMapper) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a filtered list of results mapped by the row mapper for records matching the condition.
-     * Only rows that pass the row filter will be mapped and included in the result.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<User> premiumUsers = userDao.list(
-     *     Filters.eq("status", "ACTIVE"),
-     *     rs -> rs.getDouble("accountBalance") > 1000.0,  // row filter
-     *     rs -> userMapper.map(rs)                        // row mapper
-     * );
-     * }</pre>
+     * Returns a filtered list of results mapped by the row mapper.
+     * Only rows passing the filter are included in the result.
      *
      * @param <R> the result type
-     * @param cond the condition to match
-     * @param rowFilter the predicate to filter rows before mapping
-     * @param rowMapper the function to map filtered result set rows
+     * @param cond the search condition
+     * @param rowFilter predicate to filter rows
+     * @param rowMapper function to map filtered rows
      * @return a list of filtered and mapped results, or an empty list if no record matches or passes the filter
      * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#list(com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowFilter,com.landawn.abacus.jdbc.Jdbc.RowMapper)">Example for Dao.list</a>
      */
     @Override
     <R> List<R> list(final Condition cond, final Jdbc.RowFilter rowFilter, final Jdbc.RowMapper<? extends R> rowMapper)
             throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a filtered list using bi-row filter and bi-row mapper for records matching the condition.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<Account> accounts = userDao.list(
-     *     Filters.in("type", Arrays.asList("PREMIUM", "GOLD")),
-     *     (rs, cols) -> rs.getBoolean("verified"),                   // bi-row filter
-     *     (rs, cols) -> Account.fromResultSet(rs, cols)              // bi-row mapper
-     * );
-     * }</pre>
+     * Returns a filtered list using bi-function filter and mapper.
+     * Both filter and mapper receive ResultSet and column labels.
      *
      * @param <R> the result type
-     * @param cond the condition to match
-     * @param rowFilter the bi-predicate to filter rows with column labels
-     * @param rowMapper the function to map filtered rows with column labels
+     * @param cond the search condition
+     * @param rowFilter bi-predicate to filter rows
+     * @param rowMapper bi-function to map filtered rows
      * @return a list of filtered and mapped results, or an empty list if no record matches or passes the filter
      * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#list(com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.BiRowFilter,com.landawn.abacus.jdbc.Jdbc.BiRowMapper)">Example for Dao.list</a>
      */
     @Override
     <R> List<R> list(final Condition cond, final Jdbc.BiRowFilter rowFilter, final Jdbc.BiRowMapper<? extends R> rowMapper)
             throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a list of entities with only selected properties for records matching the condition.
+     * Returns a list of entities with only the specified properties populated.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<User> users = userDao.list(
-     *     Arrays.asList("id", "email", "firstName"),
-     *     Filters.like("email", "%@company.com")
-     * );
-     * }</pre>
-     *
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @return a list of entities with selected properties, or an empty list if no record matches the condition
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @return a list of partially loaded entities, or an empty list if no record matches the condition
      * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or selected result columns cannot be mapped to the entity type,
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     *         or selected result columns cannot be mapped to the entity type,
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
+     * @see <a href="Dao.html#list(java.util.Collection,com.landawn.abacus.query.condition.Condition)">Example for Dao.list</a>
      */
     @Override
     List<T> list(final Collection<String> selectPropNames, final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a list of mapped results with selected properties for records matching the condition.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<String> fullNames = userDao.list(
-     *     Arrays.asList("firstName", "lastName"),
-     *     Filters.eq("active", true),
-     *     rs -> rs.getString("firstName") + " " + rs.getString("lastName")
-     * );
-     * }</pre>
+     * Returns a list of selected properties mapped by the row mapper.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @param rowMapper the function to map each result set row
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @param rowMapper function to map each row
      * @return a list of mapped results, or an empty list if no record matches the condition
      * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#list(java.util.Collection,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowMapper)">Example for Dao.list</a>
      */
     @Override
     <R> List<R> list(final Collection<String> selectPropNames, final Condition cond, final Jdbc.RowMapper<? extends R> rowMapper)
             throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a list of mapped results using bi-row mapper with selected properties.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<UserInfo> infos = userDao.list(
-     *     Arrays.asList("id", "email", "createdDate"),
-     *     Filters.between("createdDate", startDate, endDate),
-     *     (rs, cols) -> new UserInfo(rs)
-     * );
-     * }</pre>
+     * Returns a list of selected properties mapped by a bi-function mapper.
+     * The mapper receives column labels for the selected properties.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @param rowMapper the function to map each row with column labels
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @param rowMapper bi-function to map each row
      * @return a list of mapped results, or an empty list if no record matches the condition
      * @throws IllegalArgumentException if {@code cond} or {@code rowMapper} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#list(java.util.Collection,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.BiRowMapper)">Example for Dao.list</a>
      */
     @Override
     <R> List<R> list(final Collection<String> selectPropNames, final Condition cond, final Jdbc.BiRowMapper<? extends R> rowMapper)
             throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a filtered and mapped list with selected properties for records matching the condition.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<PremiumUser> premiumUsers = userDao.list(
-     *     Arrays.asList("id", "email", "membershipLevel"),
-     *     Filters.eq("status", "ACTIVE"),
-     *     rs -> rs.getInt("membershipLevel") >= 3,          // filter
-     *     rs -> new PremiumUser(rs)                         // mapper
-     * );
-     * }</pre>
+     * Returns a filtered list of selected properties mapped by the row mapper.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @param rowFilter the predicate to filter rows before mapping
-     * @param rowMapper the function to map filtered rows
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @param rowFilter predicate to filter rows
+     * @param rowMapper function to map filtered rows
      * @return a list of filtered and mapped results, or an empty list if no record matches or passes the filter
      * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#list(java.util.Collection,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowFilter,com.landawn.abacus.jdbc.Jdbc.RowMapper)">Example for Dao.list</a>
      */
     @Override
     <R> List<R> list(final Collection<String> selectPropNames, final Condition cond, final Jdbc.RowFilter rowFilter,
             final Jdbc.RowMapper<? extends R> rowMapper) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a filtered and mapped list using bi-filters and bi-mappers with selected properties.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<ValidatedUser> users = userDao.list(
-     *     Arrays.asList("id", "email", "validated", "score"),
-     *     Filters.isNotNull("email"),
-     *     (rs, cols) -> rs.getBoolean("validated") && rs.getInt("score") > 50,
-     *     (rs, cols) -> ValidatedUser.create(rs, cols)
-     * );
-     * }</pre>
+     * Returns a filtered list with bi-function filter and mapper for selected properties.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @param rowFilter the bi-predicate to filter rows with column labels
-     * @param rowMapper the function to map filtered rows with column labels
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @param rowFilter bi-predicate to filter rows
+     * @param rowMapper bi-function to map filtered rows
      * @return a list of filtered and mapped results, or an empty list if no record matches or passes the filter
      * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowMapper} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#list(java.util.Collection,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.BiRowFilter,com.landawn.abacus.jdbc.Jdbc.BiRowMapper)">Example for Dao.list</a>
      */
     @Override
     <R> List<R> list(final Collection<String> selectPropNames, final Condition cond, final Jdbc.BiRowFilter rowFilter,
             final Jdbc.BiRowMapper<? extends R> rowMapper) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Returns a list of values for a single property from records matching the condition.
-     * This is a convenience method for selecting a single column; the property type is
-     * automatically detected and used for mapping: when {@code singleSelectPropName} names a property of the entity
-     * class (or its column), each value is read with that property's type, so a SQL {@code NULL} of a primitive property
-     * is read as its default (e.g. {@code 0}); any other name, such as an expression, is read with
-     * {@link com.landawn.abacus.jdbc.JdbcUtil#getColumnValue(java.sql.ResultSet, int)}.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<String> emails = userDao.list("email", Filters.eq("newsletter", true));
-     * }</pre>
+     * Returns a list of values from a single property/column.
+     * A mapped property or column uses the property's JDBC type, including the default for a primitive
+     * property when the value is SQL {@code NULL}. Other selections, such as expressions, use
+     * {@link com.landawn.abacus.jdbc.JdbcUtil#getColumnValue(java.sql.ResultSet, int)}. The inferred
+     * type {@code R} must match the returned values. It does not request a conversion.
      *
      * @param <R> the result type
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
-     * @return a list of values for the specified property, or an empty list if no record matches the condition
+     * @param singleSelectPropName the single property to select
+     * @param cond the search condition
+     * @return a list of property values, or an empty list if no record matches the condition
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
+     * @see <a href="Dao.html#list(java.lang.String,com.landawn.abacus.query.condition.Condition)">Example for Dao.list</a>
      */
     @Override
     default <R> List<R> list(final String singleSelectPropName, final Condition cond) throws IllegalArgumentException, UncheckedSQLException {
         N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
         N.checkArgNotNull(cond, cs.cond);
 
-        @SuppressWarnings("deprecation")
-        final PropInfo propInfo = ParserUtil.getBeanInfo(targetEntityClass()).getPropInfo(singleSelectPropName);
-        final Jdbc.RowMapper<? extends R> rowMapper = propInfo == null ? ColumnOne.getObject() : ColumnOne.get((Type<R>) propInfo.dbType);
-
-        // Dispatches through the three-argument single-property overload, as 4.10.0 did, so that an override of that
-        // overload (a default method of the DAO interface) or a handler bound to it also applies to this call.
-        return list(singleSelectPropName, cond, rowMapper);
+        // Keep dispatch through the mapper overload so DAO overrides and handlers see the call.
+        return list(singleSelectPropName, cond, DaoUtil.columnMapper(this, singleSelectPropName));
     }
 
     /**
-     * Returns a list of mapped values for a single property from records matching the condition.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<UserStatus> statuses = userDao.list(
-     *     "statusCode",
-     *     Filters.eq("active", true),
-     *     rs -> UserStatus.fromCode(rs.getString(1))
-     * );
-     * }</pre>
+     * Returns a list of single property values mapped by the row mapper.
      *
      * @param <R> the result type
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
-     * @param rowMapper the function to map the single column value
+     * @param singleSelectPropName the single property to select
+     * @param cond the search condition
+     * @param rowMapper function to map the property value
      * @return a list of mapped values, or an empty list if no record matches the condition
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond} or {@code rowMapper} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#list(java.lang.String,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowMapper)">Example for Dao.list</a>
      */
     @Override
     default <R> List<R> list(final String singleSelectPropName, final Condition cond, final Jdbc.RowMapper<? extends R> rowMapper)
@@ -1452,28 +1079,20 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
     }
 
     /**
-     * Returns a filtered list of mapped values for a single property from records matching the condition.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<BigDecimal> highPrices = userDao.list(
-     *     "price",
-     *     Filters.eq("category", "PREMIUM"),
-     *     rs -> rs.getBigDecimal(1).compareTo(threshold) > 0,  // filter
-     *     rs -> rs.getBigDecimal(1)                            // mapper
-     * );
-     * }</pre>
+     * Returns a filtered list of single property values.
+     * Only values passing the filter are included.
      *
      * @param <R> the result type
-     * @param singleSelectPropName the single property name to select
-     * @param cond the condition to match
-     * @param rowFilter the predicate to filter rows before mapping
-     * @param rowMapper the function to map filtered values
+     * @param singleSelectPropName the single property to select
+     * @param cond the search condition
+     * @param rowFilter predicate to filter values
+     * @param rowMapper function to map filtered values
      * @return a list of filtered and mapped values, or an empty list if no record matches or passes the filter
      * @throws IllegalArgumentException if {@code singleSelectPropName} is {@code null} or blank, or if {@code cond}, {@code rowFilter}, or {@code rowMapper} is
-     *                                  {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     *         {@code null}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#list(java.lang.String,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowFilter,com.landawn.abacus.jdbc.Jdbc.RowMapper)">Example for Dao.list</a>
      */
     @Override
     default <R> List<R> list(final String singleSelectPropName, final Condition cond, final Jdbc.RowFilter rowFilter,
@@ -1487,229 +1106,156 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
     }
 
     /**
-     * Iterates through all records matching the condition and processes each row with the row consumer.
-     * This method is useful for processing large result sets without loading all data into memory.
+     * Iterates over query results, applying the row consumer to each row.
+     * Rows are passed directly to the callback. JDBC drivers can still buffer rows internally.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * userDao.forEach(
-     *     Filters.eq("status", "PENDING"),
-     *     rs -> sendNotification(rs.getString("email"))
-     * );
-     * }</pre>
-     *
-     * @param cond the condition to match
-     * @param rowConsumer the consumer to process each result set row
+     * @param cond the search condition
+     * @param rowConsumer consumer to process each row
      * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#forEach(com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowConsumer)">Example for Dao.forEach</a>
      */
     @Override
     void forEach(final Condition cond, final Jdbc.RowConsumer rowConsumer) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Iterates through records using a bi-row consumer that receives column labels.
+     * Iterates over results with a bi-consumer receiving ResultSet and column labels.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * userDao.forEach(
-     *     Filters.like("email", "%@oldDomain.com"),
-     *     (rs, cols) -> {
-     *         System.out.println("Processing user: " + rs.getString("id"));
-     *         updateEmail(rs.getString("email"));
-     *     }
-     * );
-     * }</pre>
-     *
-     * @param cond the condition to match
-     * @param rowConsumer the bi-consumer to process each row with column labels
+     * @param cond the search condition
+     * @param rowConsumer bi-consumer to process each row
      * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#forEach(com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.BiRowConsumer)">Example for Dao.forEach</a>
      */
     @Override
     void forEach(final Condition cond, final Jdbc.BiRowConsumer rowConsumer) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Iterates through filtered records matching the condition.
-     * Only rows that pass the filter will be processed by the consumer.
+     * Iterates over filtered results, processing only rows that pass the filter.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * userDao.forEach(
-     *     Filters.isNotNull("lastLogin"),
-     *     rs -> rs.getTimestamp("lastLogin").after(cutoffDate),  // filter
-     *     rs -> archiveUser(rs.getLong("id"))                    // consumer
-     * );
-     * }</pre>
-     *
-     * @param cond the condition to match
-     * @param rowFilter the predicate to filter rows
-     * @param rowConsumer the consumer to process filtered rows
+     * @param cond the search condition
+     * @param rowFilter predicate to filter rows
+     * @param rowConsumer consumer for filtered rows
      * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowConsumer} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#forEach(com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowFilter,com.landawn.abacus.jdbc.Jdbc.RowConsumer)">Example for Dao.forEach</a>
      */
     @Override
     void forEach(final Condition cond, final Jdbc.RowFilter rowFilter, final Jdbc.RowConsumer rowConsumer)
             throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Iterates through filtered records using bi-row filter and bi-row consumer.
+     * Iterates over filtered results with bi-function filter and consumer.
+     * Both receive ResultSet and column labels.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * userDao.forEach(
-     *     Filters.in("status", Arrays.asList("ACTIVE", "PENDING")),
-     *     (rs, cols) -> isEligibleForPromotion(rs),             // bi-filter
-     *     (rs, cols) -> sendPromotionEmail(rs, cols)            // bi-consumer
-     * );
-     * }</pre>
-     *
-     * @param cond the condition to match
-     * @param rowFilter the bi-predicate to filter rows with column labels
-     * @param rowConsumer the bi-consumer to process filtered rows with column labels
+     * @param cond the search condition
+     * @param rowFilter bi-predicate to filter rows
+     * @param rowConsumer bi-consumer for filtered rows
      * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowConsumer} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#forEach(com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.BiRowFilter,com.landawn.abacus.jdbc.Jdbc.BiRowConsumer)">Example for Dao.forEach</a>
      */
     @Override
     void forEach(final Condition cond, final Jdbc.BiRowFilter rowFilter, final Jdbc.BiRowConsumer rowConsumer)
             throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Iterates through records with selected properties matching the condition.
+     * Iterates over selected properties, applying the consumer to each row.
+     * Only specified properties are retrieved and processed.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * userDao.forEach(
-     *     Arrays.asList("id", "email", "firstName"),
-     *     Filters.eq("newsletter", true),
-     *     rs -> sendNewsletter(rs.getString("email"), rs.getString("firstName"))
-     * );
-     * }</pre>
-     *
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @param rowConsumer the consumer to process each row
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @param rowConsumer consumer to process each row
      * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#forEach(java.util.Collection,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowConsumer)">Example for Dao.forEach</a>
      */
     @Override
     void forEach(final Collection<String> selectPropNames, final Condition cond, final Jdbc.RowConsumer rowConsumer)
             throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Iterates through records with selected properties using a bi-row consumer.
+     * Iterates over selected properties with a bi-consumer.
+     * The consumer receives column labels for the selected properties.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * userDao.forEach(
-     *     Arrays.asList("id", "data"),
-     *     Filters.eq("needsProcessing", true),
-     *     (rs, cols) -> processUserData(rs, cols)
-     * );
-     * }</pre>
-     *
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @param rowConsumer the bi-consumer to process each row with column labels
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @param rowConsumer bi-consumer to process each row
      * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#forEach(java.util.Collection,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.BiRowConsumer)">Example for Dao.forEach</a>
      */
     @Override
     void forEach(final Collection<String> selectPropNames, final Condition cond, final Jdbc.BiRowConsumer rowConsumer)
             throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Iterates through filtered records with selected properties.
+     * Iterates over filtered results of selected properties.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * userDao.forEach(
-     *     Arrays.asList("id", "score", "level"),
-     *     Filters.gt("score", 0),
-     *     rs -> rs.getInt("level") >= 5,                       // filter
-     *     rs -> grantAchievement(rs.getLong("id"))             // consumer
-     * );
-     * }</pre>
-     *
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @param rowFilter the predicate to filter rows
-     * @param rowConsumer the consumer to process filtered rows
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @param rowFilter predicate to filter rows
+     * @param rowConsumer consumer for filtered rows
      * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowConsumer} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#forEach(java.util.Collection,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.RowFilter,com.landawn.abacus.jdbc.Jdbc.RowConsumer)">Example for Dao.forEach</a>
      */
     @Override
     void forEach(final Collection<String> selectPropNames, final Condition cond, final Jdbc.RowFilter rowFilter, final Jdbc.RowConsumer rowConsumer)
             throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Iterates through filtered records with selected properties using bi-row filter and consumer.
+     * Iterates over filtered results of selected properties with a bi-function filter and consumer.
+     * Both the filter and the consumer receive the ResultSet and column labels.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * userDao.forEach(
-     *     Arrays.asList("id", "email", "preferences"),
-     *     Filters.eq("active", true),
-     *     (rs, cols) -> shouldReceiveNotification(rs.getString("preferences")),
-     *     (rs, cols) -> queueNotification(rs.getLong("id"), rs.getString("email"))
-     * );
-     * }</pre>
-     *
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @param rowFilter the bi-predicate to filter rows with column labels
-     * @param rowConsumer the bi-consumer to process filtered rows with column labels
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @param rowFilter bi-predicate to filter rows
+     * @param rowConsumer bi-consumer for filtered rows
      * @throws IllegalArgumentException if {@code cond}, {@code rowFilter}, or {@code rowConsumer} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails, or a supplied JDBC callback throws {@link SQLException}
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         reading the result or invoking the JDBC callback
+     * @see <a href="Dao.html#forEach(java.util.Collection,com.landawn.abacus.query.condition.Condition,com.landawn.abacus.jdbc.Jdbc.BiRowFilter,com.landawn.abacus.jdbc.Jdbc.BiRowConsumer)">Example for Dao.forEach</a>
      */
     @Override
     void forEach(final Collection<String> selectPropNames, final Condition cond, final Jdbc.BiRowFilter rowFilter, final Jdbc.BiRowConsumer rowConsumer)
             throws IllegalArgumentException, UncheckedSQLException;
 
     /**
-     * Processes each record with selected properties using a consumer that receives a {@link DisposableObjArray}.
+     * Iterates over results using a disposable object array consumer.
      * The array is reused for each row to minimize object allocation. A column whose label names a property of the
      * entity class (or its column) is read with that property's type, any other column with
      * {@link com.landawn.abacus.jdbc.JdbcUtil#getColumnValue(java.sql.ResultSet, int)}.
      *
-     * <p><b>WARNING:</b> Do not store or cache the array parameter passed to the consumer, as it is
-     * reused for every row. Process the values immediately within the consumer.</p>
+     * <p><b>WARNING:</b> Do not store or cache the array parameter as it is reused for every row.</p>
      *
      * <p>A {@link RuntimeException} thrown by {@code rowConsumer} propagates to the caller and ends the
      * iteration; the statement and result set are still closed.</p>
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * userDao.foreach(
-     *     Arrays.asList("id", "email", "status"),
-     *     Filters.eq("needsVerification", true),
-     *     arr -> verifyUser((Long) arr.get(0), (String) arr.get(1))
-     * );
-     * }</pre>
-     *
-     * @param selectPropNames the properties (columns) to select, or {@code null} or empty to select all non-joining entity properties
-     *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition to match
-     * @param rowConsumer the consumer that receives the reusable row data as a {@link DisposableObjArray}
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
+     *         (must not contain {@code null} or blank elements)
+     * @param cond the search condition
+     * @param rowConsumer consumer that receives reusable row array
      * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     *         or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
+     * @see <a href="Dao.html#foreach(java.util.Collection,com.landawn.abacus.query.condition.Condition,java.util.function.Consumer)">Example for Dao.foreach</a>
      */
     @SuppressWarnings("deprecation")
     @Beta
@@ -1723,30 +1269,21 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
     }
 
     /**
-     * Processes each record matching the condition using a consumer that receives a {@link DisposableObjArray}.
-     * Convenience overload that selects all properties; the values are read as by
-     * {@link #foreach(Collection, Condition, Consumer)}. The array is reused for each row to minimize
-     * object allocation.
+     * Iterates over all results using a disposable object array consumer.
+     * Uses the default mapped columns and the same conversion rules as
+     * {@link #foreach(Collection, Condition, Consumer)}.
      *
-     * <p><b>WARNING:</b> Do not store or cache the array parameter passed to the consumer, as it is
-     * reused for every row. Process the values immediately within the consumer.</p>
+     * <p><b>WARNING:</b> Do not store or cache the array parameter as it is reused for every row.</p>
      *
      * <p>A {@link RuntimeException} thrown by {@code rowConsumer} propagates to the caller and ends the
      * iteration; the statement and result set are still closed.</p>
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * userDao.foreach(
-     *     Filters.between("age", 18, 65),
-     *     arr -> processEligibleUser(arr)
-     * );
-     * }</pre>
-     *
-     * @param cond the condition to match
-     * @param rowConsumer the consumer that receives the reusable row data as a {@link DisposableObjArray}
+     * @param cond the search condition
+     * @param rowConsumer consumer that receives reusable row array
      * @throws IllegalArgumentException if {@code cond} or {@code rowConsumer} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing or executing the SELECT statement, binding its parameters, or reading
-     *         its result fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
+     *         or reading the result
+     * @see <a href="Dao.html#foreach(com.landawn.abacus.query.condition.Condition,java.util.function.Consumer)">Example for Dao.foreach</a>
      */
     @SuppressWarnings("deprecation")
     @Beta

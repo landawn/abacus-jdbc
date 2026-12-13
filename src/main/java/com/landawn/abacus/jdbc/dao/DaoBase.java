@@ -23,36 +23,32 @@ import java.util.concurrent.RejectedExecutionException;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.exception.UncheckedSQLException;
-import com.landawn.abacus.jdbc.annotation.NonDBOperation;
-import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.NamedQuery;
 import com.landawn.abacus.jdbc.PreparedQuery;
-import com.landawn.abacus.query.condition.Condition;
+import com.landawn.abacus.jdbc.annotation.NonDBOperation;
+import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.ParsedSql;
 import com.landawn.abacus.query.SqlMapper;
+import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Throwables;
 
 /**
- * Infrastructure root of the DAO capability hierarchy: the shared accessors
- * ({@code dataSource()}, {@code sqlMapper()}, {@code targetEntityClass()}, {@code targetTableName()},
- * {@code executor()}) and the {@code prepareQuery}/{@code prepareNamedQuery}
- * statement builders that every read and write capability relies on.
+ * Provides the data source, SQL mapper, executor and statement factories shared by all DAO variants.
+ * Operations on entities are defined by {@link ReadOps}, {@link InsertOps}, {@link UpdateOps} and {@link DeleteOps}.
  *
- * <p>Contains no actual database read or write operation; those live in {@link ReadOps}, {@link InsertOps},
- * {@link UpdateOps} and {@link DeleteOps}, which all extend this interface.</p>
+ * <p>Use try-with-resources for prepared queries, including those that are abandoned before execution.
+ * Statement preparation and configuration can throw {@link SQLException}. Direct connection acquisition
+ * can throw {@link UncheckedSQLException}, and Spring can throw {@code CannotGetJdbcConnectionException}.
+ * Unchecked DAOs translate SQL failures, including SQL causes of Spring acquisition failures.</p>
  *
- * <p>Statement creation and configuration expose checked {@link SQLException}s. Acquiring a connection
- * from the data source can fail with {@link UncheckedSQLException} before
- * a statement is created; connection acquisition through Spring instead propagates {@code CannotGetJdbcConnectionException}.
- * The unchecked hierarchy translates the checked failures as well.</p>
- *
- * <p>Asynchronous DAO actions are exposed through {@link #callAsync(Throwables.Function)} and
- * {@link #runAsync(Throwables.Consumer)}. Their returned futures should be observed so execution
- * failures are not silently discarded.</p>
+ * <p>{@link #callAsync(Throwables.Function)} and {@link #runAsync(Throwables.Consumer)} submit work to
+ * the configured executor. Observe the returned futures to detect failures. A transaction belongs to the
+ * executing thread. If the executor runs an action inline, that action participates in the caller's
+ * transaction. Actions on worker threads do not inherit it.</p>
  *
  * @param <T> the entity type managed by this DAO
  * @param <TD> the self-referencing DAO type
@@ -170,7 +166,7 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
 
     /**
      * Creates a SELECT query based on the specified condition.
-     * All columns from the entity table will be selected.
+     * Selects the entity's mapped non-join properties.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -196,7 +192,9 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
 
     /**
      * Creates a SELECT query for specific columns based on the specified condition.
-     * Only the specified properties will be included in the SELECT clause.
+     * The projection follows the requested order. A recognized alternate spelling such as
+     * {@code USERID} for {@code userId} selects the mapped column and retains {@code USERID}
+     * as its result label. SQL expressions keep their own aliases.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -225,13 +223,11 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
 
     /**
      * Creates a PreparedQuery optimized for queries that return large result sets.
-     * Sets forward-fetch and fetch-size hints.
-     *
-     * <p>The fetch direction is set to forward, and the fetch size is raised to
-     * {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET} only if the statement's current fetch size is smaller and not
-     * negative: a larger preset fetch size, or a negative one (MySQL Connector/J's {@code Integer.MIN_VALUE}, which streams
-     * rows one at a time), is kept. The fetch direction and fetch size set here are restored when the query closes.
-     * Actual buffering and cursor use depend on the JDBC driver.</p>
+     * Requests forward fetching when supported. The preferred fetch size is
+     * {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET}, capped at the statement's row limit
+     * when that limit is known and positive. This hint raises smaller nonnegative fetch sizes and preserves
+     * larger sizes and negative driver settings such as MySQL's {@code Integer.MIN_VALUE}.
+     * Changed settings are restored on close. Actual buffering and cursor use depend on the JDBC driver.
      *
      * @param sql the SQL query string
      * @return a PreparedQuery configured for large results
@@ -252,13 +248,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
 
     /**
      * Creates a SELECT query optimized for large result sets based on the specified condition.
-     * All columns will be selected with forward-fetch and fetch-size hints.
-     *
-     * <p>The fetch direction is set to forward, and the fetch size is raised to
-     * {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET} only if the statement's current fetch size is smaller and not
-     * negative: a larger preset fetch size, or a negative one (MySQL Connector/J's {@code Integer.MIN_VALUE}, which streams
-     * rows one at a time), is kept. The fetch direction and fetch size set here are restored when the query closes.
-     * Actual buffering and cursor use depend on the JDBC driver.</p>
+     * Selects the entity's mapped non-join properties with the fetch hints and restoration behavior of
+     * {@link #prepareQueryForLargeResult(String)}.
      *
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
@@ -277,13 +268,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
 
     /**
      * Creates a SELECT query for specific columns optimized for large result sets.
-     * Combines column selection with forward-fetch and fetch-size hints.
-     *
-     * <p>The fetch direction is set to forward, and the fetch size is raised to
-     * {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET} only if the statement's current fetch size is smaller and not
-     * negative: a larger preset fetch size, or a negative one (MySQL Connector/J's {@code Integer.MIN_VALUE}, which streams
-     * rows one at a time), is kept. The fetch direction and fetch size set here are restored when the query closes.
-     * Actual buffering and cursor use depend on the JDBC driver.</p>
+     * Selects the requested properties with the fetch hints and restoration behavior of
+     * {@link #prepareQueryForLargeResult(String)}.
      *
      * @param selectPropNames the property names to select, or {@code null} or empty to select all non-joining entity properties
      *                        (must not contain {@code null} or blank elements)
@@ -300,7 +286,7 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
     @NonDBOperation
     default PreparedQuery prepareQueryForLargeResult(final Collection<String> selectPropNames, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        return DaoUtil.configureForLargeResult(prepareQuery(selectPropNames, cond));
+        return prepareQuery(selectPropNames, cond).configureForLargeResult();
     }
 
     /**
@@ -358,7 +344,7 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
 
     /**
      * Creates a named SELECT query based on the specified condition.
-     * All columns will be selected using named parameter syntax.
+     * Selects the entity's mapped non-join properties using named parameters.
      *
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
@@ -378,6 +364,7 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
     /**
      * Creates a named SELECT query for specific columns based on the specified condition.
      * Generates a named-parameter query with the selected columns and the supplied condition appended.
+     * Column mapping, order and result labels follow {@link #prepareQuery(Collection, Condition)}.
      *
      * @param selectPropNames the property names to select, or {@code null} or empty to select all non-joining entity properties
      *                        (must not contain {@code null} or blank elements)
@@ -398,13 +385,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
 
     /**
      * Creates a NamedQuery optimized for large result sets.
-     * Sets forward-fetch and fetch-size hints.
-     *
-     * <p>The fetch direction is set to forward, and the fetch size is raised to
-     * {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET} only if the statement's current fetch size is smaller and not
-     * negative: a larger preset fetch size, or a negative one (MySQL Connector/J's {@code Integer.MIN_VALUE}, which streams
-     * rows one at a time), is kept. The fetch direction and fetch size set here are restored when the query closes.
-     * Actual buffering and cursor use depend on the JDBC driver.</p>
+     * Uses named parameters with the fetch hints and restoration behavior of
+     * {@link #prepareQueryForLargeResult(String)}.
      *
      * @param namedSql the named SQL query string
      * @return a NamedQuery configured for large results
@@ -426,13 +408,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
 
     /**
      * Creates a NamedQuery from pre-parsed SQL optimized for large result sets.
-     * Sets forward-fetch and fetch-size hints.
-     *
-     * <p>The fetch direction is set to forward, and the fetch size is raised to
-     * {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET} only if the statement's current fetch size is smaller and not
-     * negative: a larger preset fetch size, or a negative one (MySQL Connector/J's {@code Integer.MIN_VALUE}, which streams
-     * rows one at a time), is kept. The fetch direction and fetch size set here are restored when the query closes.
-     * Actual buffering and cursor use depend on the JDBC driver.</p>
+     * Uses pre-parsed named parameters with the fetch hints and restoration behavior of
+     * {@link #prepareQueryForLargeResult(String)}.
      *
      * @param namedSql the pre-parsed named query
      * @return a NamedQuery configured for large results
@@ -453,13 +430,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
 
     /**
      * Creates a named SELECT query optimized for large result sets based on condition.
-     * All columns will be selected with forward-fetch and fetch-size hints.
-     *
-     * <p>The fetch direction is set to forward, and the fetch size is raised to
-     * {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET} only if the statement's current fetch size is smaller and not
-     * negative: a larger preset fetch size, or a negative one (MySQL Connector/J's {@code Integer.MIN_VALUE}, which streams
-     * rows one at a time), is kept. The fetch direction and fetch size set here are restored when the query closes.
-     * Actual buffering and cursor use depend on the JDBC driver.</p>
+     * Selects the entity's mapped non-join properties with the fetch hints and restoration behavior of
+     * {@link #prepareQueryForLargeResult(String)}.
      *
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
@@ -478,13 +450,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
 
     /**
      * Creates a named SELECT query for specific columns optimized for large result sets.
-     * Combines column selection with forward-fetch and fetch-size hints and named parameters.
-     *
-     * <p>The fetch direction is set to forward, and the fetch size is raised to
-     * {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET} only if the statement's current fetch size is smaller and not
-     * negative: a larger preset fetch size, or a negative one (MySQL Connector/J's {@code Integer.MIN_VALUE}, which streams
-     * rows one at a time), is kept. The fetch direction and fetch size set here are restored when the query closes.
-     * Actual buffering and cursor use depend on the JDBC driver.</p>
+     * Selects the requested properties with the fetch hints and restoration behavior of
+     * {@link #prepareQueryForLargeResult(String)}.
      *
      * @param selectPropNames the property names to select, or {@code null} or empty to select all non-joining entity properties
      *                        (must not contain {@code null} or blank elements)
@@ -502,13 +469,13 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
     @NonDBOperation
     default NamedQuery prepareNamedQueryForLargeResult(final Collection<String> selectPropNames, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        return DaoUtil.configureForLargeResult(prepareNamedQuery(selectPropNames, cond));
+        return prepareNamedQuery(selectPropNames, cond).configureForLargeResult();
     }
 
     /**
      * Executes an asynchronous database operation using the default executor.
-     * The operation runs in a separate thread and returns a ContinuableFuture.
-     * Note: Transactions started in the current thread are NOT propagated to the async operation.
+     * The action uses the transaction of the executing thread. A direct executor runs it on the
+     * caller's thread, while a worker thread receives no transaction from the caller.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -544,8 +511,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
 
     /**
      * Executes an asynchronous database operation using the specified executor.
-     * Provides control over which thread pool executes the operation.
-     * Note: Transactions started in the current thread are NOT propagated to the async operation.
+     * An executor may run this action inline, in the caller's transaction. A worker thread
+     * does not inherit that transaction.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -580,15 +547,14 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
         N.checkArgNotNull(sqlAction, cs.sqlAction);
         N.checkArgNotNull(executor, cs.executor);
 
-        final TD dao = (TD) this;
-
-        return ContinuableFuture.call(() -> sqlAction.apply(dao), executor);
+        return ContinuableFuture.call(() -> sqlAction.apply(self()), executor);
     }
 
     /**
      * Executes an asynchronous database operation without a result value using the default executor.
      * The returned future should still be observed so database failures are not silently discarded.
-     * Note: Transactions started in the current thread are NOT propagated to the async operation.
+     * The action uses the transaction of the executing thread. A direct executor runs it on the
+     * caller's thread, while a worker thread receives no transaction from the caller.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -619,9 +585,9 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
     }
 
     /**
-     * Executes an asynchronous database operation without return value using specified executor.
-     * Combines async execution with custom thread pool management.
-     * Note: Transactions started in the current thread are NOT propagated to the async operation.
+     * Submits a database action without a result to the specified executor.
+     * An executor may run this action inline, in the caller's transaction. A worker thread
+     * does not inherit that transaction.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -660,9 +626,13 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
         N.checkArgNotNull(sqlAction, cs.sqlAction);
         N.checkArgNotNull(executor, cs.executor);
 
-        final TD dao = (TD) this;
+        return ContinuableFuture.run(() -> sqlAction.accept(self()), executor);
+    }
 
-        return ContinuableFuture.run(() -> sqlAction.accept(dao), executor);
+    // TD denotes the concrete DAO interface implemented by this instance.
+    @SuppressWarnings("unchecked")
+    private TD self() {
+        return (TD) this;
     }
 
 }

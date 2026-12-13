@@ -9,6 +9,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -18,6 +19,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import org.h2.jdbcx.JdbcDataSource;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
@@ -25,6 +28,8 @@ import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.NonColumn;
+import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.query.condition.Condition;
@@ -82,30 +87,25 @@ public class CrudReadOpsTest extends TestBase {
     // batchGet/count(ids) de-duplicate composite ids by the declared id properties their condition matches on: an EntityId key,
     // a Map entry or a bean property beyond them does not make two ids of one row distinct; values compare by content.
     @Test
-    public void testDeclaredIdValuesKey_ComparesTheDeclaredIdPropertiesOnly() {
-        final List<String> idPropNames = List.of("tenantId", "rowId");
+    public void testLookupIdsCompareOnlyDeclaredIdProperties() {
+        final List<String> names = List.of("tenantId", "rowId");
+        final EntityId key = EntityId.of("tenantId", 1L, "rowId", 2L);
+        final EntityId extra = EntityId.of("rowId", 2L, "tenantId", 1L, "name", "ignored");
+        final EntityId other = EntityId.of("tenantId", 1L, "rowId", 3L);
 
-        assertEquals(CrudReadOps.declaredIdValuesKey(EntityId.of("tenantId", 1L, "rowId", 2L), idPropNames),
-                CrudReadOps.declaredIdValuesKey(EntityId.of("rowId", 2L, "tenantId", 1L, "name", "ignored"), idPropNames));
-        assertEquals(CrudReadOps.declaredIdValuesKey(Map.of("tenantId", 1L, "rowId", 2L), idPropNames),
-                CrudReadOps.declaredIdValuesKey(Map.of("tenantId", 1L, "rowId", 2L, "name", "ignored"), idPropNames));
-        assertEquals(CrudReadOps.declaredIdValuesKey(new RowKey(1L, 2L, "a"), idPropNames),
-                CrudReadOps.declaredIdValuesKey(new RowKey(1L, 2L, "b"), idPropNames));
-        assertEquals(CrudReadOps.declaredIdValuesKey(new RowKey(1L, 2L, "a"), idPropNames),
-                CrudReadOps.declaredIdValuesKey(Map.of("tenantId", 1L, "rowId", 2L), idPropNames));
-        assertEquals(CrudReadOps.declaredIdValuesKey(new RowKeyRecord(1L, new byte[] { 7 }, "a"), idPropNames),
-                CrudReadOps.declaredIdValuesKey(new RowKeyRecord(1L, new byte[] { 7 }, "b"), idPropNames), "array components compare by content");
+        assertEquals(1, DaoUtil.distinctIds(List.of(key, extra), names, null).size());
+        assertEquals(2, DaoUtil.distinctIds(List.of(key, other), names, null).size());
 
-        assertFalse(CrudReadOps.declaredIdValuesKey(EntityId.of("tenantId", 1L, "rowId", 2L), idPropNames)
-                .equals(CrudReadOps.declaredIdValuesKey(EntityId.of("tenantId", 1L, "rowId", 3L), idPropNames)));
-        assertFalse(CrudReadOps.declaredIdValuesKey(new RowKey(1L, 2L, "a"), idPropNames)
-                .equals(CrudReadOps.declaredIdValuesKey(new RowKey(1L, null, "a"), idPropNames)));
+        final List<Map<String, Object>> maps = List.of(Map.of("tenantId", 1L, "rowId", 2L), Map.of("tenantId", 1L, "rowId", 2L, "name", "ignored"));
+        final List<RowKey> beans = Arrays.asList(new RowKey(1L, 2L, "a"), new RowKey(1L, 2L, "b"), null, new RowKey(1L, null, "c"));
+        final List<RowKeyRecord> records = List.of(new RowKeyRecord(1L, new byte[] { 7 }, "a"), new RowKeyRecord(1L, new byte[] { 7 }, "b"));
+        assertEquals(1, DaoUtil.distinctIds(records, names, null).size(), "array components compare by content");
 
-        // Null and other elements are returned as they are: an invalid one is rejected by DaoUtil.checkCompositeIds before the
-        // de-duplication, a null Map/bean id is skipped by DaoUtil.idsToCondition.
-        assertSame(null, CrudReadOps.declaredIdValuesKey(null, idPropNames));
-        final Object other = "1-2";
-        assertSame(other, CrudReadOps.declaredIdValuesKey(other, idPropNames));
+        for (final List<?> ids : List.of(maps, beans)) {
+            final DaoUtil.LookupIds lookup = DaoUtil.distinctIds(ids, names, null);
+            assertEquals(1, lookup.size());
+            assertEquals(List.of(1L, 2L), lookup.condition(0, 1).parameters());
+        }
     }
 
     interface IdAnnotatedCrudDao extends CrudDao<IdAnnotatedEntity, Long, IdAnnotatedCrudDao> {
@@ -291,6 +291,19 @@ public class CrudReadOpsTest extends TestBase {
         final Set<Long> ids = new LinkedHashSet<>(Arrays.asList(30L, 10L, 20L));
 
         assertEquals(List.of(30L, 10L, 20L), idsOf(dao.batchGet(ids, null, 10)));
+    }
+
+    @Test
+    public void batchGetPreservesDistinctRowsInOneBatchAndSkipsTheirRepeatsInLaterBatches() throws SQLException {
+        final IdAnnotatedCrudDao dao = newDao();
+        final IdAnnotatedEntity first = new IdAnnotatedEntity(1L);
+        final IdAnnotatedEntity second = new IdAnnotatedEntity(1L);
+        final IdAnnotatedEntity last = new IdAnnotatedEntity(4L);
+        Mockito.doReturn(List.of(first, second), List.of(new IdAnnotatedEntity(1L), last))
+                .when(dao)
+                .list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+
+        assertEquals(List.of(first, second, last), dao.batchGet(List.of(1L, 2L, 3L, 4L), 2));
     }
 
     @Test
@@ -894,6 +907,47 @@ public class CrudReadOpsTest extends TestBase {
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
     @Test
+    public void testBatchGetAndCountBindTheValuesUsedForDeduplication() throws SQLException {
+        final CompositeIdCrudDao dao = Mockito.mock(CompositeIdCrudDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(CompositeIdEntity.class).when(dao).targetEntityClass();
+        final Map<String, Object> changingId = Mockito.mock(Map.class);
+        when(changingId.get("tenantId")).thenReturn(1L, 3L, 5L);
+        when(changingId.get("rowId")).thenReturn(2L, 4L, 6L);
+        final List ids = List.of(changingId);
+
+        dao.batchGet(ids, null, 1);
+        dao.count(ids);
+
+        final ArgumentCaptor<Condition> conditions = ArgumentCaptor.forClass(Condition.class);
+        verify(dao).list(ArgumentMatchers.<Collection<String>> isNull(), conditions.capture());
+        assertEquals(List.of(1L, 2L), idParams(conditions.getValue()));
+        verify(dao).count(conditions.capture());
+        assertEquals(List.of(3L, 4L), idParams(conditions.getValue()));
+        verify(changingId, Mockito.times(2)).get("tenantId");
+        verify(changingId, Mockito.times(2)).get("rowId");
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    @Test
+    public void testBatchGetAndCount_ReadIncompleteCompositeIdOncePerCall() throws SQLException {
+        final CompositeIdCrudDao dao = Mockito.mock(CompositeIdCrudDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(CompositeIdEntity.class).when(dao).targetEntityClass();
+        final Map<String, Object> incomplete = Mockito.mock(Map.class);
+        when(incomplete.get("tenantId")).thenReturn(1L);
+        final List ids = List.of(incomplete, Map.of("tenantId", 2L));
+
+        assertTrue(dao.batchGet(ids, null, 1).isEmpty());
+        verify(incomplete).get("tenantId");
+        verify(incomplete).get("rowId");
+        assertEquals(0, dao.count(ids));
+        verify(incomplete, Mockito.times(2)).get("tenantId");
+        verify(incomplete, Mockito.times(2)).get("rowId");
+        verify(dao, never()).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+        verify(dao, never()).count(ArgumentMatchers.any(Condition.class));
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    @Test
     public void testBatchGet_CompositeIds_DropsIncompleteIdsBeforeChunkingAndDuplicateCheck() throws SQLException {
         final CompositeIdCrudDao dao = Mockito.mock(CompositeIdCrudDao.class, Mockito.CALLS_REAL_METHODS);
         Mockito.doReturn(CompositeIdEntity.class).when(dao).targetEntityClass();
@@ -917,6 +971,103 @@ public class CrudReadOpsTest extends TestBase {
                 .list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
         final List oneMatchableOneIncomplete = Arrays.asList(Map.of("tenantId", 1L, "rowId", 2L), Map.of("tenantId", 9L));
         assertThrows(DuplicateResultException.class, () -> dao.batchGet(oneMatchableOneIncomplete, null, 2));
+    }
+
+    @lombok.Data
+    @Table(value = "refresh_row", nonColumnFields = { "note" })
+    public static class RefreshRow {
+        @Id
+        private Long id;
+        private String label;
+        private String note;
+        @NonColumn
+        private String display;
+    }
+
+    interface RefreshDao extends ReadOnlyCrudDao<RefreshRow, Long, RefreshDao> {
+    }
+
+    interface UncheckedRefreshDao extends UncheckedReadOnlyCrudDao<RefreshRow, Long, UncheckedRefreshDao> {
+    }
+
+    interface WritableRowDao extends CrudDao<RefreshRow, Long, WritableRowDao> {
+    }
+
+    @Test
+    @Tag("integration")
+    void upsertsRejectMatchPropertiesExcludedFromTheLoadedRow() throws SQLException {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:excluded_match_" + System.nanoTime());
+        try (Connection connection = ds.getConnection()) {
+            // Even a physical column cannot serve as a match key if the DAO omits it from every loaded row.
+            JdbcUtil.executeUpdate(connection, "CREATE TABLE refresh_row(id BIGINT PRIMARY KEY, label VARCHAR(64), note VARCHAR(64), display VARCHAR(64))");
+            JdbcUtil.executeUpdate(connection, "INSERT INTO refresh_row VALUES (1, 'initial', 'local', 'unsaved')");
+            final WritableRowDao dao = JdbcUtil.createDao(WritableRowDao.class, ds);
+            final RefreshRow row = new RefreshRow();
+            row.setLabel("replacement");
+            row.setNote("local");
+            row.setDisplay("unsaved");
+            for (final String excluded : List.of("note", "DISPLAY")) {
+                final List<String> match = List.of(excluded);
+                assertThrows(IllegalArgumentException.class, () -> dao.batchUpsert(List.of(), match));
+                assertThrows(IllegalArgumentException.class, () -> dao.batchUpsert(List.of(row), match));
+                assertThrows(IllegalArgumentException.class, () -> dao.upsert(row, match));
+            }
+            assertEquals("initial", dao.getOrNull(1L).getLabel());
+        }
+    }
+
+    @Test
+    @Tag("integration")
+    public void refreshRejectsExplicitlyExcludedColumnsEvenWithoutRows() throws SQLException {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:refresh_columns_" + System.nanoTime());
+        try (Connection connection = ds.getConnection()) {
+            JdbcUtil.executeUpdate(connection, "CREATE TABLE refresh_row (id BIGINT PRIMARY KEY, label VARCHAR(64))");
+            JdbcUtil.executeUpdate(connection, "INSERT INTO refresh_row VALUES (1, 'fresh')");
+
+            final RefreshDao checked = JdbcUtil.createDao(RefreshDao.class, ds);
+            final UncheckedRefreshDao unchecked = JdbcUtil.createDao(UncheckedRefreshDao.class, ds);
+            for (final CrudReadOps<RefreshRow, Long, ?> dao : List.of(checked, unchecked)) {
+                final RefreshRow target = new RefreshRow();
+                target.setId(1L);
+                target.setNote("local");
+                target.setDisplay("unsaved");
+                assertTrue(dao.refresh(target));
+                assertEquals("fresh", target.getLabel());
+                assertEquals("local", target.getNote());
+                assertEquals("unsaved", target.getDisplay());
+
+                for (final String excluded : List.of("note", "DISPLAY")) {
+                    final List<String> names = List.of("label", excluded);
+                    assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(List.of(), names, 1));
+                    assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(List.of(target), names, 1));
+                    assertThrows(IllegalArgumentException.class, () -> dao.refresh(target, names));
+                }
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    public void refreshSelectsEachResolvedPropertyOnceWhenTheIdWasAlreadyRequested() throws SQLException {
+        final IdAnnotatedCrudDao dao = newDao();
+        final IdAnnotatedEntity target = new IdAnnotatedEntity(1L);
+        final IdAnnotatedEntity row = new IdAnnotatedEntity(1L);
+        row.setName("changed");
+        final List<String> names = List.of("NAME", "id", "name", "ID");
+        Mockito.doReturn(row).when(dao).getOrNull(ArgumentMatchers.eq(1L), ArgumentMatchers.<Collection<String>> any());
+        Mockito.doReturn(List.of(row)).when(dao).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+
+        assertTrue(dao.refresh(target, names));
+        assertEquals(1, dao.batchRefresh(List.of(target), names, 10));
+
+        final ArgumentCaptor<Collection<String>> selected = ArgumentCaptor.forClass(Collection.class);
+        verify(dao).getOrNull(ArgumentMatchers.eq(1L), selected.capture());
+        verify(dao).list(selected.capture(), ArgumentMatchers.any(Condition.class));
+        for (final Collection<String> projection : selected.getAllValues()) {
+            assertEquals(List.of("name", "id"), List.copyOf(projection));
+        }
     }
 
     // refresh/batchRefresh resolve a property-name spelling the bean info accepts to the canonical name (selected and merged

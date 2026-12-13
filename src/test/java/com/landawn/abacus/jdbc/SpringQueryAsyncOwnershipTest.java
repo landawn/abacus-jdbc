@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import javax.sql.DataSource;
 import org.h2.jdbcx.JdbcDataSource;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -32,6 +33,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 import com.landawn.abacus.TestBase;
 
+@Tag("integration")
 class SpringQueryAsyncOwnershipTest extends TestBase {
     static Stream<Arguments> queries() {
         return Stream.of("prepared", "named", "callable", "largePrepared", "largeNamed")
@@ -148,8 +150,10 @@ class SpringQueryAsyncOwnershipTest extends TestBase {
                 final Connection c = JdbcUtil.getConnection(proxy);
                 try (PreparedQuery query = (connectionOverload ? JdbcUtil.prepareQuery(c, "SELECT 1") : JdbcUtil.prepareQuery(proxy, "SELECT 1"))
                         .closeAfterExecution(false)) {
-                    query.runAsync(q -> {
-                    }).get(10, TimeUnit.SECONDS);
+                    final AtomicBoolean invoked = new AtomicBoolean();
+                    query.runAsync(q -> invoked.set(q == query)).get(10, TimeUnit.SECONDS);
+                    assertTrue(invoked.get(), "The callback should run with the same query through either overload");
+                    assertFalse(query.isClosed);
                 } finally {
                     JdbcUtil.releaseConnection(c, proxy);
                 }

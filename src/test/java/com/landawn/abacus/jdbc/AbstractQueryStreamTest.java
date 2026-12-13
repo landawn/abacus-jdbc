@@ -344,7 +344,7 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
         verify(preparedStatement, never()).close();
     }
 
-    // foreach(Class, Consumer<DisposableObjArray>) delegates to forEach(RowConsumer) (L8686-8689)
+    // foreach(Class, Consumer<DisposableObjArray>) delegates to forEach(RowConsumer).
     @Test
     public void testForeach_WithEntityClassAndConsumer() throws SQLException {
         final ResultSet rs = Mockito.mock(ResultSet.class);
@@ -356,7 +356,8 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
 
         // No rows, so the consumer must never be invoked and the delegation must not throw.
         final boolean[] consumed = { false };
-        assertDoesNotThrow(() -> query.foreach(String.class, arr -> consumed[0] = true));
+        assertDoesNotThrow(() -> query.foreach(AbstractQueryInvalidClassArgumentCloseTest.DatasetRow.class, arr -> consumed[0] = true));
+        verify(preparedStatement).executeQuery();
         assertFalse(consumed[0]);
     }
 

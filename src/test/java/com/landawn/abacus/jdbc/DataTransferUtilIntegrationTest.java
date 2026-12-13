@@ -1,5 +1,6 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -17,6 +18,7 @@ import java.time.Duration;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.sql.DataSource;
 
@@ -60,7 +62,8 @@ public class DataTransferUtilIntegrationTest extends TestBase {
 
     @AfterAll
     public void dropDb() throws SQLException {
-        try (Connection conn = ds.getConnection();
+        try (com.zaxxer.hikari.HikariDataSource pool = (com.zaxxer.hikari.HikariDataSource) ds;
+             Connection conn = pool.getConnection();
              Statement st = conn.createStatement()) {
             st.execute("DROP TABLE IF EXISTS copy_src");
             st.execute("DROP TABLE IF EXISTS copy_tgt");
@@ -248,6 +251,19 @@ public class DataTransferUtilIntegrationTest extends TestBase {
             assertTrue(rs.next());
             assertEquals("Alice", rs.getString(1));
         }
+    }
+
+    @Test
+    void loggingFailureDoesNotReportAnAlreadyCommittedImportAsFailed() throws SQLException {
+        final AtomicInteger failures = new AtomicInteger();
+        FailingLogAppender.withLoggerFailingOn(DataTransferUtil.class, "Imported CSV data rows", failures, () -> {
+            final long imported = assertDoesNotThrow(() -> DataTransferUtil.importCsvFrom(new java.io.StringReader("id,name,amount\n1,Alice,3.5"))
+                    .parameterSetter((query, row) -> query.setLong(1, Long.parseLong(row[0])).setString(2, row[1]).setDouble(3, Double.parseDouble(row[2])))
+                    .to(ds, CSV_INSERT_SQL));
+            assertEquals(1, imported);
+        });
+        assertEquals(1, failures.get());
+        assertEquals("Alice", nameOf(1));
     }
 
     // BUG FIX: exportCsv writes a value containing a line break as one quoted field spanning lines; importCsv read one

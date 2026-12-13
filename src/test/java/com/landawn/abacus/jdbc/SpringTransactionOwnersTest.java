@@ -13,8 +13,14 @@ import static org.mockito.Mockito.mock;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.List;
 
+import javax.sql.DataSource;
+
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.Logger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -477,14 +483,16 @@ class SpringTransactionOwnersTest extends TestBase {
 
         // Each round leaves two transactions unresolved for a moment, and each logs its warning: 40,000 console lines made
         // the test take seconds. Quietened for the loop only (the tests' log4j2 configuration logs this package at debug).
-        final String loggerName = SpringTransactionOwners.class.getName();
-        final org.apache.logging.log4j.Level level = org.apache.logging.log4j.LogManager.getLogger(loggerName).getLevel();
-        org.apache.logging.log4j.core.config.Configurator.setLevel(loggerName, org.apache.logging.log4j.Level.ERROR);
-        completer.start();
+        // Change the logger directly. Configurator.setLevel creates a named LoggerConfig that survives
+        // restoring an inherited level and can prevent the next test from installing its own appender.
+        final Logger logger = (Logger) LogManager.getLogger(SpringTransactionOwners.class);
+        final Level level = logger.getLevel();
 
         int rejected = 0;
 
         try {
+            logger.setLevel(Level.ERROR);
+            completer.start();
             for (int round = 0; round < rounds; round++) {
                 final SpringTransactionOwners.Owner a = began(new Object(), new Object());
                 a.cacheWrite("bulk_race_table");
@@ -510,9 +518,9 @@ class SpringTransactionOwnersTest extends TestBase {
                 b.completed();
             }
         } finally {
+            logger.setLevel(level);
             completer.interrupt();
             completer.join(10_000);
-            org.apache.logging.log4j.core.config.Configurator.setLevel(loggerName, level);
         }
 
         assertNull(completerFailure.get());
@@ -576,6 +584,61 @@ class SpringTransactionOwnersTest extends TestBase {
         ended.set(true);
         assertTrue(owner.isDeciding());
         assertFalse(owner.isCompleted(), "no clean report");
+    }
+
+    @Test
+    void aMissingReportDropsOnlyTheEndedParticipantsWhileResumingTheirOwner() throws SQLException {
+        final var tracker = new SpringTransactionTracker();
+        final var registry = SqlTransaction.CreatedBy.JDBC_UTIL;
+        final DataSource ds = mock(DataSource.class);
+
+        try {
+            final var outer = suspendParticipant(ds, tracker);
+            final var middle = suspendParticipant(ds, tracker);
+            final var inner = suspendParticipant(ds, tracker);
+
+            // Simulate a transaction manager that ended a status without notifying its listeners.
+            // Lookup has to unlink a stale entry even below a suspended, still-live participant.
+            middle.status.setCompleted();
+            TransactionSynchronizationManager.bindResource(ds, outer.holder);
+            assertSame(outer.context, TransactionContext.getTransaction(ds, registry));
+            assertSame(inner.context, registry.current(ds));
+
+            TransactionSynchronizationManager.unbindResource(ds);
+            TransactionSynchronizationManager.bindResource(ds, inner.holder);
+            assertSame(inner.context, TransactionContext.getTransaction(ds, registry));
+            inner.status.setCompleted();
+            assertNull(TransactionContext.getTransaction(ds, registry), "a completed holder can still be bound");
+            assertSame(outer.context, registry.current(ds), "the suspended owner is the only participant left");
+
+            TransactionSynchronizationManager.unbindResource(ds);
+            TransactionSynchronizationManager.bindResource(ds, outer.holder);
+            assertSame(outer.context, TransactionContext.getTransaction(ds, registry));
+            outer.status.setCompleted();
+            assertNull(TransactionContext.getTransaction(ds, registry));
+            assertNull(registry.current(ds));
+        } finally {
+            registry.replace(ds, null);
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds);
+        }
+    }
+
+    private record Participant(DefaultTransactionStatus status, ConnectionHolder holder, TransactionContext context) {
+    }
+
+    private static Participant suspendParticipant(final DataSource ds, final SpringTransactionTracker tracker) throws SQLException {
+        final var holder = new ConnectionHolder(mock(Connection.class), true);
+        final var status = newStatus(transactionObject(holder), true);
+        TransactionSynchronizationManager.bindResource(ds, holder);
+        try {
+            tracker.afterBegin(status, null);
+            final var context = new TransactionContext(ds, holder.getConnection(), IsolationLevel.DEFAULT, SqlTransaction.CreatedBy.JDBC_UTIL, false, true);
+            context.enterScope(IsolationLevel.DEFAULT);
+            TransactionContext.putTransaction(context);
+            return new Participant(status, holder, context);
+        } finally {
+            TransactionSynchronizationManager.unbindResource(ds);
+        }
     }
 
     // External review (efficiency): the completion check runs for every cache read of a table a pending transaction wrote. It
@@ -684,6 +747,104 @@ class SpringTransactionOwnersTest extends TestBase {
         mapField.setAccessible(true);
 
         return ((java.util.Map<?, ?>) mapField.get(registry)).values().stream().anyMatch(value -> value == owner);
+    }
+
+    @Test
+    void failedWarningCannotReplaceTheTransactionFailureOrPreventRecovery() {
+        final var owner = began(new Object(), new Object());
+        final var failures = new java.util.concurrent.atomic.AtomicInteger();
+        try {
+            owner.cacheWrite("example");
+            FailingLogAppender.withLoggerFailingOn(SpringTransactionOwners.class, "no confirmed settlement", failures,
+                    () -> owner.uncertain(new SQLException("commit failed")));
+
+            assertEquals(1, failures.get());
+            assertEquals("java.sql.SQLException: commit failed", recordOf(owner.id()).failure());
+            assertTrue(SpringTransactionTracker.confirmSettled(owner.id()));
+        } finally {
+            owner.completed();
+        }
+    }
+
+    @Test
+    void exceptionMessageIsReadOutsideTheOwnerMonitorAndCannotBreakCompletion() {
+        final var owner = began(new Object(), new Object());
+        final var failure = new RuntimeException() {
+            @Override
+            public String getMessage() {
+                assertFalse(Thread.holdsLock(owner));
+                throw new IllegalStateException("message unavailable");
+            }
+        };
+
+        try {
+            owner.cacheWrite("example");
+            owner.uncertain(failure);
+            assertEquals(failure.getClass().getName(), recordOf(owner.id()).failure());
+            assertTrue(SpringTransactionTracker.confirmSettled(owner.id()));
+        } finally {
+            owner.completed();
+        }
+    }
+
+    @Test
+    void aFailureReportedAfterCleanCompletionDoesNotReadExceptionDetails() {
+        final var owner = began(new Object(), new Object());
+        owner.completed();
+        owner.uncertain(new RuntimeException() {
+            @Override
+            public String getMessage() {
+                throw new AssertionError("Late failure after completion");
+            }
+        });
+        assertTrue(owner.isCompleted());
+    }
+
+    @Test
+    void truncatingADiagnosticDoesNotSplitASupplementaryCharacter() {
+        final int limit = SpringTransactionOwners.MAX_FAILURE_MESSAGE_LENGTH;
+        final String prefix = "a".repeat(limit - 1);
+        final String message = prefix + "\ud83d\ude00" + "x".repeat(1000);
+
+        assertEquals("java.sql.SQLException: " + prefix + "...", SpringTransactionOwners.describe(new SQLException(message)));
+    }
+
+    @Test
+    void bulkConfirmationUsesOnlyTheIdsItValidated() {
+        final var verified = began(new Object(), new Object());
+        final var other = began(new Object(), new Object());
+        try {
+            verified.cacheWrite("example");
+            other.cacheWrite("example");
+            verified.uncertain();
+            other.uncertain();
+
+            // A weakly consistent collection can expose different IDs on a second pass.
+            final List<Long> ids = new java.util.AbstractList<>() {
+                private boolean first = true;
+
+                @Override
+                public int size() {
+                    return 1;
+                }
+
+                @Override
+                public Long get(final int index) {
+                    java.util.Objects.checkIndex(index, size());
+                    if (first) {
+                        first = false;
+                        return verified.id();
+                    }
+                    return other.id();
+                }
+            };
+
+            assertEquals(List.of(verified.id()), SpringTransactionTracker.confirmSettled(ids));
+            assertFalse(other.isCompleted());
+        } finally {
+            verified.completed();
+            other.completed();
+        }
     }
 
     /** Records a tracked transaction that is never reported ended by its status, with no name. */

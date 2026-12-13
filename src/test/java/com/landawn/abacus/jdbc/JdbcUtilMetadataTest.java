@@ -37,6 +37,21 @@ import com.landawn.abacus.query.SqlDialect.ProductInfo;
 
 class JdbcUtilMetadataTest extends JdbcUtilTestSupport {
 
+    @ParameterizedTest
+    @ValueSource(strings = { "USER", "user" })
+    void eachDistinctMetadataSpellingIsRequestedOnlyOnce(final String table) throws SQLException {
+        when(mockConnection.getSchema()).thenReturn("current");
+        // A keyword cannot be probed with an unquoted SELECT. Both lookups exhaust the metadata variants.
+        assertFalse(JdbcUtil.tableExists(mockConnection, table));
+        assertThrows(SQLException.class, () -> JdbcUtil.getColumnNames(mockConnection, table));
+
+        for (final String spelling : List.of("USER", "user")) {
+            verify(mockDatabaseMetaData).getTables(null, "current", spelling, null);
+            verify(mockDatabaseMetaData).getColumns(null, "current", spelling, null);
+        }
+        verify(mockConnection, never()).prepareStatement(anyString());
+    }
+
     // An unqualified name is looked up in the current schema only (case variants included). The former all-schemas rows
     // ("MIXED," / "mixed,") were removed: see unqualifiedTableOnlyInAnotherSchemaIsLeftToTheProbe.
     @ParameterizedTest(name = "table={0}, schema={1}")

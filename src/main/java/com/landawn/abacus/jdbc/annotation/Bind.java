@@ -40,10 +40,17 @@ import java.lang.annotation.Target;
  * automatically from a single <b>unannotated</b> bean parameter (see below). If an intermediate value on
  * such a path is {@code null}, the parameter is bound to SQL {@code NULL}; a token that does not resolve to
  * a property path of the bean fails the call with {@code IllegalArgumentException} when the parameters
- * are bound. A binding name absent from static SQL fails DAO initialization with
- * {@code IllegalArgumentException} unless
- * {@link Query#fragmentsContainNamedParameters()} is enabled, in which case the name may be
- * supplied by an SQL fragment and is checked when binding the expanded query.</p>
+ * are bound. A binding name absent from static named SQL fails DAO creation with
+ * {@code IllegalArgumentException} unless {@link Query#fragmentsContainNamedParameters()} is enabled
+ * and the method accepts SQL fragments. In that case, a regular query with explicit bindings checks
+ * the names against the expanded SQL before acquiring a connection. Batch rows and stored procedures
+ * follow their own binding rules (see {@link #value()}).</p>
+ *
+ * <p>With the built-in stream bindings, repeated uses of one {@link java.io.InputStream} or
+ * {@link java.io.Reader} in a call are buffered once. Each SQL occurrence or named procedure
+ * input receives an independent copy, including when distinct {@code @Bind} arguments share
+ * the input. A single use passes the input directly to the driver. The caller owns the original
+ * stream or reader and must close it.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -66,11 +73,11 @@ import java.lang.annotation.Target;
  * }
  * }</pre>
  *
- * <p>When the method has a single bean/record/{@code Map}/{@code EntityId} parameter, named placeholders are bound directly
- * to its properties or keys without {@code @Bind}. When there are multiple statement parameters in a named query,
- * each must carry an {@code @Bind} (a {@link SqlFragment @SqlFragment} or {@link SqlFragmentList @SqlFragmentList}
- * parameter supplies SQL text, not a statement parameter, and needs none; {@link BindList @BindList} is not
- * supported on a named query):</p>
+ * <p>For a single unannotated bean, record, {@code Map} or {@code EntityId}, the proxy reads named
+ * values from properties or keys. With multiple statement arguments in a named query, give each
+ * its own {@code @Bind}. A {@link SqlFragment @SqlFragment} or {@link SqlFragmentList @SqlFragmentList}
+ * supplies SQL text. Combining either with {@code @Bind} on the same parameter fails DAO creation
+ * with {@code UnsupportedOperationException}. Supply any named values in separate parameters.</p>
  * <pre>{@code
  * // Single bean parameter: properties auto-bound, no @Bind required
  * @Query("INSERT INTO users (name, email, age) VALUES (:name, :email, :age)")
@@ -86,7 +93,7 @@ import java.lang.annotation.Target;
  *   <li>Use descriptive parameter names for clarity</li>
  *   <li>Be consistent with naming conventions</li>
  *   <li>Consider using explicit names for better refactoring support</li>
- *   <li>For collections, use {@link BindList} instead</li>
+ *   <li>For variable-length lists in positional SQL, use {@link BindList}</li>
  *   <li>For dynamic SQL structure, use {@link SqlFragment} instead</li>
  * </ul>
  *
@@ -103,9 +110,8 @@ public @interface Bind {
      * Specifies the named-parameter token (the part after {@code :}) that this method parameter
      * should be bound to in the SQL.
      *
-     * <p>An explicit value is normally required: when a named-query method has more than one
-     * statement parameter, every such parameter must carry an {@code @Bind} with a non-empty
-     * {@code value} that matches a named parameter in the SQL verbatim.
+     * <p>When a named-query method has more than one statement parameter, each one must carry
+     * an {@code @Bind} with a nonblank {@code value} that matches a named parameter in the SQL verbatim.
      * (A single bean/record/{@code Map}/{@code EntityId} parameter is auto-bound by property or key names without any {@code @Bind}.)</p>
      *
      * <p>The parameter is referenced in SQL using colon notation: {@code :paramName}</p>
@@ -121,30 +127,23 @@ public @interface Bind {
      * List<Order> findOrders(@Bind("customerId") Long customerId, @Bind("orderStatus") String status) throws SQLException;
      * }</pre>
      *
-     * <p><b>Empty value:</b> an empty {@code value} (the default) is effectively invalid and fails
-     * DAO initialization (batch methods aside, see below), but the exception type depends on which check the
-     * method reaches first. An empty name matches no named parameter, so a named query whose {@code @Bind}
-     * names are verified against the
-     * static SQL reports {@code IllegalArgumentException}; the binding setup that rejects an empty
-     * {@code @Bind} name outright reports {@code UnsupportedOperationException}, and is the only check left
-     * for a positional stored-procedure call or when {@link Query#fragmentsContainNamedParameters()} defers
-     * the static-SQL check. On a non-procedure positional query any {@code @Bind} at all &mdash; empty or
-     * not &mdash; is rejected with {@code UnsupportedOperationException}. On a stored procedure,
-     * {@code @Bind} is all-or-nothing:
-     * either give <i>every</i> statement parameter a non-empty {@code @Bind} name, or omit {@code @Bind}
-     * from all of them for purely positional binding &mdash; an empty-valued {@code @Bind}, or one present
-     * on only some of the parameters, fails DAO initialization with {@code UnsupportedOperationException}.
-     * (This differs from {@code @SqlFragment}/{@code @BindList}, where an empty value falls back to the
-     * method parameter name &mdash; which requires compiling with the {@code -parameters} flag.)</p>
+     * <p><b>Blank names.</b> An empty (default) or whitespace-only name fails DAO creation, except for
+     * the batch case below. A name absent from static named SQL fails with {@code IllegalArgumentException}.
+     * If {@link Query#fragmentsContainNamedParameters()} defers the SQL check, a blank name still fails
+     * with {@code UnsupportedOperationException}. Only {@link SqlFragment}, {@link SqlFragmentList} and
+     * {@link BindList} can fall back to the Java parameter name when compiled with {@code -parameters}.
+     * Positional queries other than stored procedures reject any {@code @Bind} with
+     * {@code UnsupportedOperationException}.</p>
      *
-     * <p><b>Non-empty value:</b> on a named query a name that does not appear in the static SQL fails DAO
-     * initialization with {@code IllegalArgumentException}, while two parameters bound to the same name, or
-     * a named parameter of the SQL left unbound (the reserved system-time parameters excepted when
-     * {@link Query#injectCurrentTimeParameters()} is enabled), fail with
-     * {@code UnsupportedOperationException}. A stored-procedure call with {@code ?} placeholders skips all three
-     * static-SQL checks and forwards {@code @Bind} names directly to the JDBC driver; when the procedure SQL
-     * itself uses {@code :name} markers, only the first check runs while the last two are skipped (since unbound
-     * markers may be {@code OUT} parameters registered by name through {@link OutParameter @OutParameter}).</p>
+     * <p><b>Named queries.</b> Duplicate bindings and unbound named markers fail with
+     * {@code UnsupportedOperationException}. The proxy supplies the reserved system-time parameters
+     * when {@link Query#injectCurrentTimeParameters()} is enabled.</p>
+     *
+     * <p><b>Stored procedures.</b> Give every input a distinct, nonblank name or omit {@code @Bind}
+     * from all inputs. Mixing the two forms fails DAO creation with {@code UnsupportedOperationException}.
+     * With {@code ?} placeholders the JDBC driver resolves the names. With {@code :name} markers, each
+     * binding must match a marker in the SQL. A marker can be left unbound for an {@code OUT} parameter
+     * registered through {@link OutParameter @OutParameter}.</p>
      *
      * <p><b>Batch methods:</b> the elements of the {@code Collection} parameter of a
      * {@link Query#batch() batch} method supply the statement parameters, so an {@code @Bind} on it is not

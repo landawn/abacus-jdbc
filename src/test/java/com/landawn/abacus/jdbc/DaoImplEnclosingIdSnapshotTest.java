@@ -3,6 +3,7 @@ package com.landawn.abacus.jdbc;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -16,6 +17,7 @@ import java.sql.SQLException;
 import java.util.List;
 
 import org.h2.jdbcx.JdbcDataSource;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
@@ -26,6 +28,7 @@ import com.landawn.abacus.parser.ParserUtil.PropInfo;
  * with ID accessors that pass a checked exception through that the entity's getter or setter throws without declaring it
  * (Kotlin, through {@code @AccessFieldByMethod}; a sneaky throw), as the reflectasm-backed property accessor does.
  */
+@Tag("base-test")
 class DaoImplEnclosingIdSnapshotTest {
 
     // A getter's undeclared checked exception while the values a failed write left were recorded escaped the
@@ -48,6 +51,25 @@ class DaoImplEnclosingIdSnapshotTest {
             holder.getterFailure = null;
         } finally {
             tran.rollbackIfNotCommitted();
+        }
+    }
+
+    @Test
+    void afterFailedWrite_doesNotHideAFatalGetterFailure() throws Exception {
+        final Holder holder = new Holder();
+        final JdbcDataSource dataSource = dataSource();
+
+        try (SqlTransaction ignored = JdbcUtil.beginTransaction(dataSource)) {
+            final Object snapshot = snapshot(dataSource, holder);
+            invoke(snapshot, "beforeWrite");
+            holder.getterFailure = new StackOverflowError("getter failed");
+            final SQLException writeFailure = new SQLException("write failed");
+
+            final InvocationTargetException failure = assertThrows(InvocationTargetException.class, () -> invoke(snapshot, "afterFailedWrite", writeFailure));
+
+            assertSame(holder.getterFailure, failure.getCause());
+            assertArrayEquals(new Throwable[] { writeFailure }, failure.getCause().getSuppressed());
+            holder.getterFailure = null;
         }
     }
 
@@ -146,6 +168,6 @@ class DaoImplEnclosingIdSnapshotTest {
 
     private static final class Holder {
         private Object id;
-        private Exception getterFailure;
+        private Throwable getterFailure;
     }
 }

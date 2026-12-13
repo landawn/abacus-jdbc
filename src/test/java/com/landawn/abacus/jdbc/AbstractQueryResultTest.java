@@ -26,12 +26,15 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Throwables;
+import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.OptionalBoolean;
 import com.landawn.abacus.util.u.OptionalByte;
 import com.landawn.abacus.util.u.OptionalChar;
@@ -42,6 +45,51 @@ import com.landawn.abacus.util.u.OptionalLong;
 import com.landawn.abacus.util.u.OptionalShort;
 
 class AbstractQueryResultTest extends AbstractQueryTestSupport {
+
+    @ParameterizedTest
+    @ValueSource(strings = { "integer", "decimal", "date", "time", "timestamp", "bytes", "string", "type" })
+    void emptyResultDiffersFromASqlNullAndBothCursorsAreClosed(final String kind) throws SQLException {
+        final ResultSet empty = Mockito.mock(ResultSet.class);
+        final ResultSet nullRow = Mockito.mock(ResultSet.class);
+        when(preparedStatement.executeQuery()).thenReturn(empty, nullRow);
+        when(nullRow.next()).thenReturn(true, false);
+        when(nullRow.wasNull()).thenReturn(true);
+        final Throwables.Function<TestQuery, Nullable<?>, SQLException> read = switch (kind) {
+            case "integer" -> TestQuery::queryForBigInteger;
+            case "decimal" -> TestQuery::queryForBigDecimal;
+            case "date" -> TestQuery::queryForDate;
+            case "time" -> TestQuery::queryForTime;
+            case "timestamp" -> TestQuery::queryForTimestamp;
+            case "bytes" -> TestQuery::queryForBytes;
+            case "string" -> TestQuery::queryForString;
+            case "type" -> q -> q.queryForSingleValue(Type.of(String.class));
+            default -> throw new AssertionError(kind);
+        };
+        try (TestQuery reusable = query.closeAfterExecution(false)) {
+            assertTrue(read.apply(reusable).isEmpty());
+            verify(empty).close();
+            final Nullable<?> value = read.apply(reusable);
+            assertTrue(value.isPresent());
+            assertNull(value.get());
+            verify(nullRow).close();
+            verify(preparedStatement, never()).close();
+        }
+    }
+
+    @Test
+    void nonNullScalarAllowsNoResultButRejectsANullRowAndClosesBothCursors() throws SQLException {
+        final ResultSet empty = Mockito.mock(ResultSet.class);
+        final ResultSet nullRow = Mockito.mock(ResultSet.class);
+        when(preparedStatement.executeQuery()).thenReturn(empty, nullRow);
+        when(nullRow.next()).thenReturn(true, false);
+        try (TestQuery reusable = query.closeAfterExecution(false)) {
+            assertTrue(reusable.queryForSingleNonNull(Type.of(String.class)).isEmpty());
+            verify(empty).close();
+            assertThrows(NullPointerException.class, () -> reusable.queryForSingleNonNull(Type.of(String.class)));
+            verify(nullRow).close();
+            verify(preparedStatement, never()).close();
+        }
+    }
 
     // queryForBoolean() — SQL NULL maps to a PRESENT OptionalBoolean.of(false), not empty().
     @Tag("2025")
@@ -631,6 +679,19 @@ class AbstractQueryResultTest extends AbstractQueryTestSupport {
     public void testList_WithLimit_NullTargetType_ThrowsIllegalArgumentException() {
         final IllegalArgumentException iae = assertThrows(IllegalArgumentException.class, () -> query.list((Class<?>) null, 10));
         assertTrue(iae.getMessage().contains("targetType"));
+    }
+
+    @Test
+    void listWithZeroLimitClosesTheResultWithoutReadingRowsOrMetadata() throws SQLException {
+        final ResultSet rs = Mockito.mock(ResultSet.class);
+        when(preparedStatement.executeQuery()).thenReturn(rs);
+
+        assertTrue(query.list((row, labels) -> true, (row, labels) -> row.getString(1), 0).isEmpty());
+
+        verify(rs, never()).next();
+        verify(rs, never()).getMetaData();
+        verify(rs).close();
+        verify(preparedStatement).close();
     }
 
     @Test

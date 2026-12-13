@@ -24,8 +24,12 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -36,6 +40,89 @@ import com.landawn.abacus.util.Throwables;
 @Tag("integration")
 @Tag("2025")
 class DataTransferBatchFailureIntegrationTest {
+
+    @Test
+    void setterValidationLeavesTheTargetReusableForEveryTransferSource() throws SQLException {
+        final Dataset rows = Dataset.rows(List.of("id"), new Object[][] { { 1 }, { 2 } });
+        final List<Throwables.Consumer<PreparedStatement, SQLException>> transfers = List
+                .of(stmt -> DataTransferUtil.importFrom(rows).parameterSetter((query, row) -> {
+                    if ((Integer) row[0] == 2) {
+                        query.setParameters((Collection<?>) null);
+                    }
+                    query.setInt(1, (Integer) row[0]);
+                }).to(stmt), stmt -> DataTransferUtil.importFrom(List.of(1, 2).iterator()).parameterSetter((query, id) -> {
+                    if (id == 2) {
+                        query.setTimestamp(1, LocalDateTime.MAX);
+                    }
+                    query.setInt(1, id);
+                }).to(stmt), stmt -> DataTransferUtil.importCsvFrom(new StringReader("id\n1\n2\n")).parameterSetter((query, row) -> {
+                    if ("2".equals(row[0])) {
+                        query.setTimestamp(1, Instant.MAX);
+                    }
+                    query.setInt(1, Integer.parseInt(row[0]));
+                }).to(stmt), stmt -> {
+                    try (PreparedStatement source = stmt.getConnection().prepareStatement("VALUES (1), (2)")) {
+                        DataTransferUtil.copyFrom(source).parameterSetter((query, row) -> {
+                            if (row.getInt(1) == 2) {
+                                query.setParameters((Collection<?>) null);
+                            }
+                            query.setInt(1, row.getInt(1));
+                        }).to(stmt);
+                    }
+                });
+
+        assertAll(transfers.stream().map(transfer -> () -> assertStatementReusableAfterFailure(IllegalArgumentException.class, transfer)));
+    }
+
+    @Test
+    void transferClosesAnInternallyPreparedStatementOnceAfterBindingFailure() throws SQLException {
+        final Connection conn = mock(Connection.class);
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final String sql = "INSERT INTO transferred VALUES (?)";
+        when(conn.prepareStatement(sql)).thenReturn(stmt);
+        final SQLException cleanup = new SQLException("statement close failed");
+        doThrow(cleanup).when(stmt).close();
+
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.importFrom(List.of(Instant.EPOCH, Instant.MAX).iterator())
+                        .parameterSetter((query, instant) -> query.setTimestamp(1, instant))
+                        .to(conn, sql));
+
+        assertArrayEquals(new Throwable[] { cleanup }, failure.getSuppressed());
+        verify(stmt).clearBatch();
+        verify(stmt).close();
+        verify(conn, never()).close();
+    }
+
+    @Test
+    void transferClosesItsBindingQueryAndRestoresStatementSettingsOnSuccessAndFailure() throws SQLException {
+        final AtomicInteger closed = new AtomicInteger();
+        try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:");
+             Statement setup = conn.createStatement()) {
+            setup.execute("CREATE TABLE transferred (id INT)");
+            try (PreparedStatement stmt = conn.prepareStatement("INSERT INTO transferred VALUES (?)")) {
+                stmt.setFetchSize(7);
+                DataTransferUtil.importFrom(List.of(1).iterator()).parameterSetter((query, id) -> {
+                    query.onClose(closed::incrementAndGet).setFetchSize(2).setInt(1, id);
+                }).to(stmt);
+                assertEquals(1, closed.get());
+                assertEquals(7, stmt.getFetchSize());
+
+                final IllegalStateException failure = new IllegalStateException("failed setter");
+                assertSame(failure,
+                        assertThrows(IllegalStateException.class, () -> DataTransferUtil.importFrom(List.of(2).iterator()).parameterSetter((query, id) -> {
+                            query.onClose(() -> {
+                                closed.incrementAndGet();
+                                throw failure;
+                            }).setFetchSize(3);
+                            throw failure;
+                        }).to(stmt)));
+                assertEquals(2, closed.get());
+                assertEquals(7, stmt.getFetchSize());
+                assertFalse(stmt.isClosed());
+            }
+        }
+    }
 
     @Test
     void failedDatasetFilterDiscardsQueuedRows() throws SQLException {
@@ -394,12 +481,18 @@ class DataTransferBatchFailureIntegrationTest {
 
     private static void assertStatementReusable(final Throwable failure, final Throwables.Consumer<PreparedStatement, SQLException> transfer)
             throws SQLException {
+        assertSame(failure, assertStatementReusableAfterFailure(failure.getClass(), transfer));
+    }
+
+    private static Throwable assertStatementReusableAfterFailure(final Class<? extends Throwable> failureType,
+            final Throwables.Consumer<PreparedStatement, SQLException> transfer) throws SQLException {
         try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:");
              Statement setup = conn.createStatement()) {
             setup.execute("CREATE TABLE transferred (id INT)");
 
+            final Throwable failure;
             try (PreparedStatement stmt = conn.prepareStatement("INSERT INTO transferred VALUES (?)")) {
-                assertSame(failure, assertThrows(failure.getClass(), () -> transfer.accept(stmt)));
+                failure = assertThrows(failureType, () -> transfer.accept(stmt));
                 assertFalse(stmt.isClosed());
                 assertArrayEquals(new int[0], stmt.executeBatch(), "A failed transfer must not leave rows queued on the caller's statement");
 
@@ -413,6 +506,7 @@ class DataTransferBatchFailureIntegrationTest {
                 assertEquals(3, rows.getInt(1));
                 assertFalse(rows.next());
             }
+            return failure;
         }
     }
 }

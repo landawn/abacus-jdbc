@@ -200,6 +200,15 @@ class JdbcCodeGenerationJavaNamedFieldTest extends JdbcCodeGenerationUtilTestSup
                 new FieldMapping("created_at", "data", byte[].class));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void generatedDollarFieldsDoNotProduceTwoNoArgConstructors(final boolean builder, @TempDir final Path directory) throws IOException {
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                EntityCodeConfig.builder().className("OrderHistory").fieldNameConverter((table, column) -> "$" + column).generateBuilder(builder).build());
+        assertTrue(code.contains("    private String $status;"), code);
+        assertEquals("", compile(directory, code), code);
+    }
+
     // BUG FIX: a member type named java obscures the package java throughout the class body (JLS 6.4.2), as a class named
     // java does: Lombok's @java.lang.SuppressWarnings on the methods it generates did not compile. It is rejected now.
     @Test

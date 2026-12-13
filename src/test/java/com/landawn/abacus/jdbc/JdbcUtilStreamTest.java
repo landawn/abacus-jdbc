@@ -46,6 +46,22 @@ import com.landawn.abacus.util.stream.Stream;
 class JdbcUtilStreamTest extends JdbcUtilTestSupport {
 
     @Test
+    void arrayPagesStopBeforeTheFirstEmptyArray() throws SQLException {
+        doThrow(new java.sql.SQLFeatureNotSupportedException()).when(mockPreparedStatement).setFetchDirection(ResultSet.FETCH_FORWARD);
+        when(mockResultSet.next()).thenReturn(true, false);
+        final Jdbc.ResultExtractor<int[]> extractor = rs -> rs.next() ? new int[] { 7 } : new int[0];
+
+        // Bound the stream so a regression cannot leave the test querying empty pages forever.
+        final List<int[]> pages = JdbcUtil.queryByPage(mockConnection, "SELECT 7", 1, (query, previous) -> {
+        }, extractor).limit(3).toList();
+
+        assertEquals(1, pages.size());
+        assertEquals(7, pages.getFirst()[0]);
+        assertFalse(JdbcUtil.isNotEmptyResult(new String[0]));
+        assertTrue(JdbcUtil.isNotEmptyResult(new String[] { null }));
+    }
+
+    @Test
     public void testStream() throws SQLException {
         when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
         when(mockResultSet.next()).thenReturn(true, true, false);
@@ -115,6 +131,7 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         assertEquals(1, list.size());
     }
 
+    @Tag("integration")
     @Test
     public void testStreamWithColumnLabel_EarlierColumnNameDoesNotShadowTheLabel() throws SQLException {
         // Column 1's underlying name equals column 2's alias: the stream must read the column that getObject(label) reads.
@@ -652,6 +669,120 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         assertSame(failure, assertThrows(UncheckedSQLException.class, () -> rowIterator(mockResultSet, variant).count()).getCause());
         assertSame(failure, assertThrows(UncheckedSQLException.class, () -> rowIterator(mockResultSet, variant).advance(1)).getCause());
         verify(mockResultSet, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 2 })
+    void failedAdvanceDoesNotExposeTheLastSkippedRow(final int variant) throws SQLException {
+        final SQLException failure = new SQLException("fetch failed");
+        // One row has been prefetched. Skipping the next two moves once and then fails.
+        when(mockResultSet.getType()).thenReturn(ResultSet.TYPE_FORWARD_ONLY);
+        when(mockResultSet.next()).thenReturn(true, true).thenThrow(failure).thenReturn(true, false);
+        final ObjIteratorEx<Integer> iterator = rowIterator(mockResultSet, variant);
+
+        assertTrue(iterator.hasNext());
+        assertSame(failure, assertThrows(UncheckedSQLException.class, () -> iterator.advance(3)).getCause());
+        assertEquals(1, iterator.next());
+        assertFalse(iterator.hasNext(), "The row after the failure was the last row");
+        verify(mockResultSet, org.mockito.Mockito.times(5)).next();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 1, 2, 3 })
+    void nonPositiveAdvancesLeaveTheCursorUntouched(final int variant) throws SQLException {
+        final ObjIteratorEx<Integer> iterator = rowIterator(mockResultSet, variant);
+        iterator.advance(-1);
+        iterator.advance(0);
+
+        verify(mockResultSet, never()).next();
+        verify(mockResultSet, never()).getMetaData();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void filteredIteratorsAdvanceAndCountOnlyMatchingRows(final boolean withLabels) throws SQLException {
+        final AtomicInteger rowNumber = new AtomicInteger();
+        when(mockResultSet.next()).thenAnswer(call -> rowNumber.incrementAndGet() <= 6);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("id");
+        final ObjIteratorEx<Integer> iterator = withLabels
+                ? JdbcUtil.iterate(mockResultSet, (row, labels) -> rowNumber.get() % 2 == 0, (row, labels) -> rowNumber.get())
+                : JdbcUtil.iterate(mockResultSet, row -> rowNumber.get() % 2 == 0, row -> rowNumber.get(), null);
+
+        assertTrue(iterator.hasNext());
+        iterator.advance(1);
+        assertEquals(4, iterator.next());
+        assertEquals(1, iterator.count());
+        assertFalse(iterator.hasNext());
+        assertEquals(7, rowNumber.get());
+        verify(mockResultSet, org.mockito.Mockito.times(withLabels ? 1 : 0)).getMetaData();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void pageFailureSurvivesARepeatedCloseFailureEvenWithAutoCloseDisabled(final boolean autoClose) throws SQLException {
+        final IllegalStateException failure = new IllegalStateException("page");
+        try (Stream<List<Integer>> pages = JdbcUtil.queryByPage(mockDataSource, "select 1", 10, (query, previous) -> {
+            query.closeAfterExecution(autoClose);
+            query.onClose(() -> {
+                throw failure;
+            });
+        }, (Jdbc.ResultExtractor<List<Integer>>) rows -> {
+            throw failure;
+        })) {
+            assertSame(failure, assertThrows(IllegalStateException.class, pages::toList));
+            assertEquals(0, failure.getSuppressed().length);
+        }
+        verify(mockResultSet).close();
+        verify(mockPreparedStatement).close();
+        verify(mockConnection).close();
+    }
+
+    @Test
+    void pageCleanupPreservesSuppressedInterruptWithAutoCloseDisabled() throws SQLException {
+        final SQLException failure = new SQLException("page");
+        final InterruptedException interrupted = new InterruptedException("page close");
+        when(mockPreparedStatement.executeQuery()).thenThrow(failure);
+
+        try (Stream<Dataset> pages = JdbcUtil.queryByPage(mockConnection, "select 1", 10, (query, previous) -> {
+            query.closeAfterExecution(false);
+            query.onClose(() -> {
+                throw JdbcFailures.rethrow(interrupted);
+            });
+        })) {
+            assertSame(failure, assertThrows(UncheckedSQLException.class, pages::toList).getCause());
+            assertSame(interrupted, failure.getSuppressed()[0]);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+
+        verify(mockPreparedStatement).close();
+        verify(mockConnection, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void pagingOwnsTheQueryEvenWhenTheSetterDisablesAutoClose(final boolean fail) throws SQLException {
+        final SQLException failure = new SQLException("page failed");
+        if (fail) {
+            when(mockPreparedStatement.executeQuery()).thenThrow(failure);
+        }
+
+        try (Stream<List<Integer>> pages = JdbcUtil.queryByPage(mockDataSource, "select :id", 10, (query, previous) -> {
+            query.closeAfterExecution(false);
+            query.setInt(1, 12);
+        }, rows -> List.<Integer> of())) {
+            if (fail) {
+                assertSame(failure, assertThrows(UncheckedSQLException.class, pages::toList).getCause());
+            } else {
+                assertTrue(pages.toList().isEmpty());
+                verify(mockResultSet).close();
+            }
+        }
+
+        verify(mockPreparedStatement).close();
+        verify(mockConnection).close();
     }
 
     @ParameterizedTest(name = "dataSource={0}, named={1}, extractor={2}")

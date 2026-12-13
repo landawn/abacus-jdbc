@@ -30,6 +30,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
@@ -53,6 +54,7 @@ import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.jdbc.dao.Dao;
 import com.landawn.abacus.jdbc.dao.DaoBase;
 import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.query.SqlDialect;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.query.condition.Criteria;
 import com.landawn.abacus.query.condition.Limit;
@@ -68,6 +70,17 @@ import com.landawn.abacus.util.u.Optional;
 
 @Tag("2025")
 public class DaoImplTest extends TestBase {
+
+    @Test
+    void cacheBindingDiscoveryLeavesUserConditionsAlone() {
+        final Condition custom = mock(Condition.class);
+        Mockito.when(custom.operator()).thenReturn(Filters.eq("id", 1).operator());
+        final Object[] args = { custom, Filters.or(Filters.and(Filters.eq("id", 1), custom), Filters.in("id", List.of(2, 3))) };
+        Mockito.clearInvocations(custom);
+
+        assertSame(args, DaoImpl.cacheKeyArguments(args));
+        Mockito.verifyNoInteractions(custom);
+    }
 
     @Test
     public void testPaginateAcceptsStandaloneOrderByCondition() throws SQLException {
@@ -100,11 +113,22 @@ public class DaoImplTest extends TestBase {
         }
     }
 
-    // SqlParser.tokenize does not understand dollar quotes or nested block comments, so a parenthesis inside them
-    // unbalances its nesting count; the outer ORDER BY must still be recognized.
+    @ParameterizedTest
+    @ValueSource(strings = { "name = $$ ORDER BY id $$", "name = $tag$ ( ORDER BY id $tag$", "id > 0 /* outer /* nested */ ORDER BY id */",
+            "name = $$ ( $$ AND id IN (SELECT id FROM t ORDER BY id)" })
+    void paginateRejectsOrderingOnlyInsideAStringCommentOrSubquery(final String literal) throws SQLException {
+        final SpecializedTestEntityDao dao = postgresDao();
+        final SqlExpression expression = Filters.expr(literal);
+        for (final Condition cond : List.of(expression, Filters.where(expression), Criteria.builder().where(expression).build())) {
+            assertThrows(IllegalArgumentException.class, () -> dao.paginate(cond, 10, (q, prev) -> {
+            }), literal);
+        }
+    }
+
+    // A parenthesis inside a dollar quote or nested block comment must not hide a real outer ORDER BY.
     @Test
     public void testPaginateAcceptsOuterOrderByAfterTextTheTokenizerMisreads() throws SQLException {
-        final SpecializedTestEntityDao dao = DaoImpl.createDao(SpecializedTestEntityDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null);
+        final SpecializedTestEntityDao dao = postgresDao();
 
         for (final String literal : List.of("name = $$( $$ ORDER BY id", "name = $$) $$ ORDER BY id", "id > 0 /* /* */ ( */ ORDER BY id",
                 "id > 0 /* a /* ( */ ) */ ORDER BY id")) {
@@ -319,14 +343,14 @@ public class DaoImplTest extends TestBase {
         Optional<TestEntity> findMerged();
     }
 
-    interface ProcedureDao {
+    interface ProcedureDao extends Dao<TestEntity, ProcedureDao> {
         @Query(value = "call test_proc(?, ?)", procedure = true)
-        void callProc(@Bind("p1") String first, String second);
+        void callProc(@Bind("p1") String first, String second) throws SQLException;
     }
 
-    interface EmptyBindProcedureDao {
+    interface EmptyBindProcedureDao extends Dao<TestEntity, EmptyBindProcedureDao> {
         @Query(value = "call test_proc(?, ?)", procedure = true)
-        void callProc(@Bind("p1") String first, @Bind String second);
+        void callProc(@Bind("p1") String first, @Bind String second) throws SQLException;
     }
 
     interface SingleEmptyBindProcedureDao extends Dao<TestEntity, SingleEmptyBindProcedureDao> {
@@ -337,6 +361,11 @@ public class DaoImplTest extends TestBase {
     interface SingleEmptyBindNamedDao extends Dao<TestEntity, SingleEmptyBindNamedDao> {
         @Query("select * from test where name = :name")
         List<TestEntity> list(@Bind TestEntity parameters) throws SQLException;
+    }
+
+    interface SingleEmptyBindDynamicDao extends Dao<TestEntity, SingleEmptyBindDynamicDao> {
+        @Query(value = "select * from test where {condition}", fragmentsContainNamedParameters = true)
+        List<TestEntity> list(@Bind TestEntity parameters, @SqlFragment("condition") String condition) throws SQLException;
     }
 
     interface DisabledParametersSetterDao extends Dao<TestEntity, DisabledParametersSetterDao> {
@@ -456,6 +485,12 @@ public class DaoImplTest extends TestBase {
         @Query(value = "{call test_proc(?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
         @OutParameter(position = 0, sqlType = Types.INTEGER)
         Jdbc.OutParamResult call() throws SQLException;
+    }
+
+    interface BlankOutParameterNameDao extends Dao<TestEntity, BlankOutParameterNameDao> {
+        @Query(value = "{call test_proc(?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        @OutParameter(name = "  ", sqlType = Types.INTEGER)
+        Jdbc.OutParamResult run() throws SQLException;
     }
 
     interface DuplicateOutParameterNameDao extends Dao<TestEntity, DuplicateOutParameterNameDao> {
@@ -984,23 +1019,10 @@ public class DaoImplTest extends TestBase {
     }
 
     @Test
-    void testProcedureBindRequiresAllParamsBound() throws Exception {
-        Method daoMethod = ProcedureDao.class.getMethod("callProc", String.class, String.class);
-        DaoImpl.QueryInfo queryInfo = new DaoImpl.QueryInfo("call test_proc(?, ?)", null, 0, 0, false, 0, QueryOperation.DEFAULT, false, false, false, false,
-                true, false);
-
-        Method factory = DaoImpl.class.getDeclaredMethod("createParametersSetter", DaoImpl.QueryInfo.class, String.class, Method.class, Class[].class,
-                int.class, int.class, int[].class, boolean[].class, int.class);
-        factory.setAccessible(true);
-
-        int[] stmtParamIndexes = new int[] { 0, 1 };
-        boolean[] bindListParamFlags = new boolean[] { false, false };
-
-        InvocationTargetException ex = assertThrows(InvocationTargetException.class, () -> factory.invoke(null, queryInfo, "ProcedureDao.callProc", daoMethod,
-                daoMethod.getParameterTypes(), 2, 2, stmtParamIndexes, bindListParamFlags, 2));
-
-        assertTrue(ex.getCause() instanceof UnsupportedOperationException);
-        assertTrue(ex.getCause().getMessage().contains("either all procedure parameters must be bound"));
+    void testProcedureBindRequiresAllParamsBound() {
+        final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
+                () -> JdbcUtil.createDao(ProcedureDao.class, mockDataSourceForDaoCreation()));
+        assertTrue(ex.getMessage().contains("either all procedure parameters must be bound"), ex::getMessage);
     }
 
     // BUG FIX: a bare @Bind (empty value) among named procedure parameters used to pass DAO
@@ -1009,23 +1031,10 @@ public class DaoImplTest extends TestBase {
     // like the sibling all-or-none check above.
     @Test
     @Tag("2025")
-    void testProcedureBindRejectsEmptyBindNameAmongNamedOnes() throws Exception {
-        Method daoMethod = EmptyBindProcedureDao.class.getMethod("callProc", String.class, String.class);
-        DaoImpl.QueryInfo queryInfo = new DaoImpl.QueryInfo("call test_proc(?, ?)", null, 0, 0, false, 0, QueryOperation.DEFAULT, false, false, false, false,
-                true, false);
-
-        Method factory = DaoImpl.class.getDeclaredMethod("createParametersSetter", DaoImpl.QueryInfo.class, String.class, Method.class, Class[].class,
-                int.class, int.class, int[].class, boolean[].class, int.class);
-        factory.setAccessible(true);
-
-        int[] stmtParamIndexes = new int[] { 0, 1 };
-        boolean[] bindListParamFlags = new boolean[] { false, false };
-
-        InvocationTargetException ex = assertThrows(InvocationTargetException.class, () -> factory.invoke(null, queryInfo, "EmptyBindProcedureDao.callProc",
-                daoMethod, daoMethod.getParameterTypes(), 2, 2, stmtParamIndexes, bindListParamFlags, 2));
-
-        assertTrue(ex.getCause() instanceof UnsupportedOperationException);
-        assertTrue(ex.getCause().getMessage().contains("non-empty"));
+    void testProcedureBindRejectsEmptyBindNameAmongNamedOnes() {
+        final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
+                () -> JdbcUtil.createDao(EmptyBindProcedureDao.class, mockDataSourceForDaoCreation()));
+        assertTrue(ex.getMessage().contains("non-empty"), ex::getMessage);
     }
 
     @Test
@@ -1035,18 +1044,10 @@ public class DaoImplTest extends TestBase {
         assertThrows(IllegalArgumentException.class,
                 () -> DaoImpl.createDao(SingleEmptyBindNamedDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null));
 
-        final Method daoMethod = SingleEmptyBindNamedDao.class.getMethod("list", TestEntity.class);
-        final DaoImpl.QueryInfo queryInfo = new DaoImpl.QueryInfo("select * from test where name = :name", null, 0, 0, false, 0, QueryOperation.DEFAULT, false,
-                false, true, false, false, false);
-        final Method factory = DaoImpl.class.getDeclaredMethod("createParametersSetter", DaoImpl.QueryInfo.class, String.class, Method.class, Class[].class,
-                int.class, int.class, int[].class, boolean[].class, int.class);
-        factory.setAccessible(true);
-
-        final InvocationTargetException ex = assertThrows(InvocationTargetException.class, () -> factory.invoke(null, queryInfo, "SingleEmptyBindNamedDao.list",
-                daoMethod, daoMethod.getParameterTypes(), 1, 0, new int[] { 0 }, new boolean[] { false }, 1));
-
-        assertTrue(ex.getCause() instanceof UnsupportedOperationException);
-        assertTrue(ex.getCause().getMessage().contains("non-empty"));
+        // Dynamic names cannot be checked against the SQL template, but an empty name can never resolve.
+        final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
+                () -> JdbcUtil.createDao(SingleEmptyBindDynamicDao.class, mockDataSourceForDaoCreation()));
+        assertTrue(ex.getMessage().contains("non-empty"), ex::getMessage);
     }
 
     @Test
@@ -1556,7 +1557,6 @@ public class DaoImplTest extends TestBase {
         assertEquals(parsed, qi.parsedSql);
     }
 
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     @Test
     public void testQueryValueSqlMapperIdRetainsParsedSqlAndAttributes() throws Exception {
         final com.landawn.abacus.query.SqlMapper sqlMapper = mock(com.landawn.abacus.query.SqlMapper.class);
@@ -1565,13 +1565,9 @@ public class DaoImplTest extends TestBase {
         Mockito.when(sqlMapper.attributes("findByName"))
                 .thenReturn(com.landawn.abacus.util.ImmutableMap.wrap(Map.of(com.landawn.abacus.query.SqlMapper.TIMEOUT, "37",
                         com.landawn.abacus.query.SqlMapper.FETCH_SIZE, "41", com.landawn.abacus.query.SqlMapper.BATCH_SIZE, "43")));
-        final java.lang.reflect.Field field = DaoImpl.class.getDeclaredField("sqlAnnoMap");
-        field.setAccessible(true);
-        final java.util.function.BiFunction<java.lang.annotation.Annotation, com.landawn.abacus.query.SqlMapper, DaoImpl.QueryInfo> resolver = (java.util.function.BiFunction) ((Map) field
-                .get(null)).get(Query.class);
         final Query query = SqlMapperValueIdDao.class.getMethod("findByName").getAnnotation(Query.class);
 
-        final DaoImpl.QueryInfo queryInfo = resolver.apply(query, sqlMapper);
+        final DaoImpl.QueryInfo queryInfo = DaoImpl.resolveQuery(query, sqlMapper);
 
         assertSame(parsedSql, queryInfo.parsedSql);
         assertEquals(parsedSql.parameterizedSql(), queryInfo.sql);
@@ -2310,6 +2306,13 @@ public class DaoImplTest extends TestBase {
     }
 
     @Test
+    public void testCreateDao_RejectsBlankOutParameterName() throws SQLException {
+        final UnsupportedOperationException thrown = assertThrows(UnsupportedOperationException.class,
+                () -> DaoImpl.createDao(BlankOutParameterNameDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null));
+        assertTrue(thrown.getMessage().contains("@OutParameter name"));
+    }
+
+    @Test
     public void testCreateDao_RejectsDuplicateOutParameterName() throws SQLException {
         final UnsupportedOperationException thrown = assertThrows(UnsupportedOperationException.class,
                 () -> DaoImpl.createDao(DuplicateOutParameterNameDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null));
@@ -2749,8 +2752,12 @@ public class DaoImplTest extends TestBase {
         final TestEntity second = new TestEntity();
         second.setId(200L);
 
-        assertEquals(List.of(100L, 200L), dao.batchInsert(List.of(first, second), 10));
-        assertEquals(List.of(100L, 200L), dao.insertAll(List.of(first, second)));
+        final var warnings = new java.util.concurrent.atomic.AtomicInteger();
+        FailingLogAppender.withLoggerFailingOn(SingleIdInsertDao.class, "The size of returned id list", warnings, () -> {
+            assertEquals(List.of(100L, 200L), assertDoesNotThrow(() -> dao.batchInsert(List.of(first, second), 10)));
+            assertEquals(List.of(100L, 200L), assertDoesNotThrow(() -> dao.insertAll(List.of(first, second))));
+        });
+        assertEquals(2, warnings.get());
         assertEquals(100L, first.getId());
         assertEquals(200L, second.getId());
     }
@@ -2867,7 +2874,7 @@ public class DaoImplTest extends TestBase {
         final SQLException primaryFailure = new SQLException("setFetchDirection failed");
         final IllegalStateException closeFailure = new IllegalStateException("close failed");
 
-        org.mockito.Mockito.when(query.setFetchDirection(FetchDirection.FORWARD)).thenThrow(primaryFailure);
+        org.mockito.Mockito.doThrow(primaryFailure).when(query).configureDefaultFetchDirection();
         org.mockito.Mockito.doThrow(closeFailure).when(query).close();
 
         try (MockedStatic<JdbcUtil> jdbcUtil = org.mockito.Mockito.mockStatic(JdbcUtil.class)) {
@@ -2889,6 +2896,12 @@ public class DaoImplTest extends TestBase {
         isListQuery.setAccessible(true);
 
         assertFalse((Boolean) isListQuery.invoke(null, daoMethod, Map.of(), List.class, QueryOperation.DEFAULT, "IncompatibleRowMapperListDao.list"));
+    }
+
+    private static SpecializedTestEntityDao postgresDao() throws SQLException {
+        // Dollar quotes and nested block comments use PostgreSQL syntax. The shared mock reports MySQL.
+        return JdbcUtil.createDao(SpecializedTestEntityDao.class, mockDataSourceForDaoCreation(),
+                SqlDialect.builder().productInfo(SqlDialect.ProductInfo.of("PostgreSQL", "16")).build());
     }
 
     private static DataSource mockDataSourceForDaoCreation() throws SQLException {
@@ -2961,15 +2974,53 @@ public class DaoImplTest extends TestBase {
         for (final String literal : List.of("id IN (SELECT id FROM other_table ORDER BY id LIMIT 100) ORDER BY id",
                 "id IN (SELECT id FROM other_table FETCH FIRST 100 ROWS ONLY) ORDER BY id", "name = 'NO LIMIT ' ORDER BY id",
                 "id > 0 /* LIMIT 5 */ ORDER BY id")) {
-            final Condition limited = invokeHandleLimit(Filters.expr(literal), 5);
+            final SqlExpression expr = Filters.expr(literal);
+            for (final Condition cond : List.of(expr, Filters.where(expr), Criteria.builder().where(expr).build())) {
+                final Condition limited = invokeHandleLimit(cond, 5);
 
-            assertTrue(limited instanceof Criteria, literal);
-            assertEquals(5, ((Criteria) limited).limit().count(), literal);
+                assertTrue(limited instanceof Criteria, literal);
+                assertEquals(5, ((Criteria) limited).limit().count(), literal);
+            }
         }
 
         // A top-level limit clause spelled out in the literal is still preserved.
-        final SqlExpression ownLimit = Filters.expr("id IN (SELECT id FROM other_table) ORDER BY id LIMIT 10");
-        assertSame(ownLimit, invokeHandleLimit(ownLimit, 5));
+        for (final String clause : List.of("LIMIT 10", "OFFSET 2 ROWS", "FETCH FIRST 2 ROWS ONLY", "OFFSET 2 ROWS FETCH NEXT 4 ROWS ONLY")) {
+            final SqlExpression ownLimit = Filters.expr("id IN (SELECT id FROM other_table) ORDER BY id " + clause);
+            for (final Condition cond : List.of(ownLimit, Filters.where(ownLimit), Criteria.builder().where(ownLimit).build())) {
+                assertSame(cond, invokeHandleLimit(cond, 5), clause);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "name = $$ LIMIT 7 $$", "name = $tag$ ( OFFSET 7 $tag$", "name = $$ ( $$ AND id IN (SELECT id FROM x LIMIT 3)",
+            "id > 0 /* outer /* nested */ FETCH NEXT 2 ROWS ONLY */", "t . offset > 0", "t. limit = 3", "offset >= 1", "id = :limit", "id = #{offset}",
+            "id IN (SELECT id FROM x LIMIT 3) /* comment */", "offset IN (1, 2)", "limit IS NULL", "id = offset + 1", "id > 0 AND limit BETWEEN 1 AND 3",
+            "id = t.offset + ABS(1)", "[a]] LIMIT 7] > 0", "id IN (SELECT ARRAY[ARRAY[1]][1][1] LIMIT 1)" })
+    void paginationKeywordsOutsideAClauseDoNotSuppressThePageSize(final String predicate) throws Exception {
+        final SqlExpression expression = Filters.expr(predicate + " ORDER BY id");
+        for (final Condition cond : List.of(expression, Filters.where(expression), Criteria.builder().where(expression).build())) {
+            final Condition limited = invokeHandleLimit(cond, 2);
+            assertTrue(limited instanceof Criteria criteria && criteria.limit() != null && criteria.limit().count() == 2, predicate);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "offset DESC", "limit + 1", "t.offset", "[offset]] LIMIT 5]", "ARRAY[ARRAY[1]][1][1]" })
+    void sortExpressionsStillReceiveThePageSize(final String sort) throws Exception {
+        final Condition limited = invokeHandleLimit(Filters.expr("id > 0 ORDER BY " + sort), 2);
+        assertTrue(limited instanceof Criteria criteria && criteria.limit() != null && criteria.limit().count() == 2, sort);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "LIMIT :rows", "LIMIT ?", "LIMIT $1", "LIMIT #{rows}", "LIMIT ALL", "LIMIT (2 + 3)", "LIMIT -1", "OFFSET (2) ROWS",
+            "OFFSET @rows ROWS", "FETCH /* comment */ FIRST ROW ONLY", "LIMIT 3, 6", "LIMIT CAST(1 AS INTEGER)", "LIMIT ABS(1)", "OFFSET ABS(1) ROWS",
+            "LIMIT '1'", "LIMIT app.\"row_count\"(1)", "OFFSET dbo.page_start(1) ROWS" })
+    void pagingLeavesDialectSpecificOuterLimitsInPlace(final String clause) throws Exception {
+        final SqlExpression expression = Filters.expr("name = $$ ( $$ ORDER BY id " + clause);
+        for (final Condition cond : List.of(expression, Filters.where(expression), Criteria.builder().where(expression).build())) {
+            assertSame(cond, invokeHandleLimit(cond, 2), clause);
+        }
     }
 
     // An element of the property names to update is a raw SET expression only with an '=' outside quoted text, parentheses and
@@ -2996,7 +3047,10 @@ public class DaoImplTest extends TestBase {
                 { "id > 0 OFFSET 5 ROWS FETCH NEXT 5 ROWS ONLY", "id > 0" }, { "id > 0 FETCH FIRST 1 ROWS ONLY", "id > 0" }, { "id > 0 LIMIT ?", "id > 0" },
                 { "id > 0 LIMIT :limit", "id > 0" }, { "id > 0 LIMIT #{limit}", "id > 0" }, { "(a = 1 OR b = 2) ORDER BY id DESC LIMIT 5", "(a = 1 OR b = 2)" },
                 { "id > 0 /* note */ ORDER /* x */ BY id", "id > 0" }, { "id > 0 -- note\n ORDER BY id", "id > 0" },
-                { "name = 'it''s' ORDER BY id", "name = 'it''s'" },
+                { "name = 'it''s' ORDER BY id", "name = 'it''s'" }, { "id >= 1. ORDER BY id", "id >= 1." }, { "id >= 2. LIMIT 1", "id >= 2." },
+                { "id > 0 LIMIT ABS(1)", "id > 0" }, { "id > 0 OFFSET CAST(1 AS INTEGER) ROWS", "id > 0" },
+                { "offset IN (1, 2) ORDER BY id", "offset IN (1, 2)" }, { "id = limit + 1 ORDER BY id", "id = limit + 1" },
+                { "limit AND (id > 0) ORDER BY id", "limit AND (id > 0)" }, { "ARRAY[ARRAY[']']] IS NOT NULL ORDER BY id", "ARRAY[ARRAY[']']] IS NOT NULL" },
                 { "id IN (SELECT id FROM t ORDER BY id LIMIT 3) ORDER BY id", "id IN (SELECT id FROM t ORDER BY id LIMIT 3)" },
                 { "ROW_NUMBER() OVER (ORDER BY id) = 1 ORDER BY id", "ROW_NUMBER() OVER (ORDER BY id) = 1" },
                 { "name = $$a ORDER BY b$$ ORDER BY id", "name = $$a ORDER BY b$$" }, { "\"order\" = 1 ORDER BY id", "\"order\" = 1" } };
@@ -3012,7 +3066,8 @@ public class DaoImplTest extends TestBase {
         for (final String literal : List.of("id > 0", "id IN (SELECT id FROM t ORDER BY id LIMIT 3)", "name = 'x ORDER BY y LIMIT 1'",
                 "id > 0 /* ORDER BY id */", "id > 0 -- LIMIT 1", "offset > 0 AND t.limit = 2", "a = 1 GROUP BY a ORDER BY a LIMIT 1",
                 "a = 1 UNION SELECT 1 ORDER BY 1", "name = 'a\\' AND b = 'c' ORDER BY id", "id > 0 # ORDER BY id", "(id > 0 ORDER BY id",
-                "name = 'unterminated ORDER BY id", "id > 0 LIMIT", "id > 0 ORDER SIBLINGS BY id")) {
+                "name = 'unterminated ORDER BY id", "id > 0 ORDER BY id /* unfinished", "id > 0 ORDER BY id)", "id > 0 ORDER BY $tag$unfinished",
+                "id > 0 LIMIT #{count", "id > 0 LIMIT", "id > 0 ORDER SIBLINGS BY id")) {
             final SqlExpression expr = Filters.expr(literal);
             assertSame(expr, strip.invoke(null, expr), literal);
         }
@@ -3288,6 +3343,37 @@ public class DaoImplTest extends TestBase {
         assertTrue(invokeSameTable(identifierCaseConnection(false, false, false, true, "SALES"), "Sales.users", "Users"));
         assertFalse(invokeSameTable(identifierCaseConnection(false, false, false, true, "SALES"), "\"Sales\".users", "Users"));
         assertFalse(invokeSameTable(conn, "other.users", "users"));
+    }
+
+    // Some wrappers implement only one of the case capabilities. An exact part needs neither.
+    @Test
+    void tableMatchingChecksOnlyTheCaseRulesNeededForDifferingParts() throws Exception {
+        final Connection unquoted = identifierCaseConnection(false, false, false, true, "Sales");
+        Mockito.when(unquoted.getMetaData().supportsMixedCaseQuotedIdentifiers()).thenThrow(new java.sql.SQLFeatureNotSupportedException());
+        assertTrue(invokeSameTable(unquoted, "\"Sales\".users", "\"Sales\".USERS"));
+        assertFalse(invokeSameTable(unquoted, "\"Other\".users", "\"Sales\".USERS"));
+
+        final Connection quoted = identifierCaseConnection(false, false, true, false, "Sales");
+        Mockito.when(quoted.getMetaData().supportsMixedCaseIdentifiers()).thenThrow(new AbstractMethodError());
+        assertTrue(invokeSameTable(quoted, "Sales.\"users\"", "Sales.\"USERS\""));
+        assertFalse(invokeSameTable(quoted, "Other.\"users\"", "Sales.\"USERS\""));
+
+        final Connection h2 = identifierCaseConnection(true, false, false, true, "PUBLIC");
+        Mockito.when(h2.getMetaData().getDatabaseProductName()).thenReturn("H2");
+        Mockito.when(h2.getMetaData().supportsMixedCaseQuotedIdentifiers()).thenThrow(new java.sql.SQLFeatureNotSupportedException());
+        assertFalse(invokeSameTable(h2, "other.users", "users"));
+        assertFalse(invokeSameTable(h2, "OTHER.PUBLIC.USERS", "CLIENT.PUBLIC.USERS"));
+        assertFalse(invokeSameTable(h2, "\"client\".PUBLIC.USERS", "CLIENT.PUBLIC.USERS"));
+    }
+
+    @Test
+    void tableMatchingPropagatesFailuresOfTheRequiredCaseRule() throws Exception {
+        final Connection conn = identifierCaseConnection(false, false, false, false, "Sales");
+        final SQLException unavailable = new SQLException("connection lost");
+        Mockito.when(conn.getMetaData().supportsMixedCaseQuotedIdentifiers()).thenThrow(unavailable);
+        assertSame(unavailable, assertThrows(InvocationTargetException.class, () -> invokeSameTable(conn, "Sales.\"users\"", "Sales.USERS")).getCause());
+        Mockito.when(conn.getMetaData().supportsMixedCaseIdentifiers()).thenThrow(unavailable);
+        assertSame(unavailable, assertThrows(InvocationTargetException.class, () -> invokeSameTable(conn, "users", "USERS")).getCause());
     }
 
     // SQL Server's default (case-insensitive) collation: quoting does not make a part case-sensitive either.

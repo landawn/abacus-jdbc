@@ -25,6 +25,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
@@ -903,6 +904,7 @@ public class UncheckedCrudDaoTest extends TestBase {
 
         // The classification query finds only the "existing" row -> one update + one insert -> transactional path.
         Mockito.doReturn(List.of(dbEntity)).when(dao).list(ArgumentMatchers.any(Condition.class));
+        Mockito.doReturn(Optional.empty()).when(dao).findOnlyOne(ArgumentMatchers.any(Condition.class));
 
         final DataSource ds = Mockito.mock(DataSource.class);
         final Connection conn = Mockito.mock(Connection.class);
@@ -947,6 +949,7 @@ public class UncheckedCrudDaoTest extends TestBase {
         dbEntity.setName("existing");
 
         Mockito.doReturn(List.of(dbEntity)).when(dao).list(ArgumentMatchers.any(Condition.class));
+        Mockito.doReturn(Optional.empty()).when(dao).findOnlyOne(ArgumentMatchers.any(Condition.class));
         final DataSource dataSource = Mockito.mock(DataSource.class);
         final SqlTransaction tran = Mockito.mock(SqlTransaction.class);
         Mockito.doReturn(dataSource).when(dao).dataSource();
@@ -955,7 +958,9 @@ public class UncheckedCrudDaoTest extends TestBase {
         Mockito.doThrow(primary).when(dao).batchInsert(ArgumentMatchers.anyCollection(), ArgumentMatchers.anyInt());
         Mockito.doThrow(primary).when(tran).rollbackIfNotCommitted();
 
+        final var columns = JdbcUtil.getSelectPropNames(IdAnnotatedEntity.class);
         try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class)) {
+            jdbcUtil.when(() -> JdbcUtil.getSelectPropNames(IdAnnotatedEntity.class)).thenReturn(columns);
             jdbcUtil.when(() -> JdbcUtil.beginTransaction(dataSource)).thenReturn(tran);
 
             final IllegalStateException thrown = assertThrows(IllegalStateException.class,
@@ -983,6 +988,7 @@ public class UncheckedCrudDaoTest extends TestBase {
         dbEntity.setName("existing");
 
         Mockito.doReturn(List.of(dbEntity)).when(dao).list(ArgumentMatchers.any(Condition.class));
+        Mockito.doReturn(Optional.empty()).when(dao).findOnlyOne(ArgumentMatchers.any(Condition.class));
         final DataSource dataSource = Mockito.mock(DataSource.class);
         final SqlTransaction tran = Mockito.mock(SqlTransaction.class);
         Mockito.doReturn(dataSource).when(dao).dataSource();
@@ -996,7 +1002,9 @@ public class UncheckedCrudDaoTest extends TestBase {
             throw primary;
         }).when(dao).batchUpdate(ArgumentMatchers.anyCollection(), ArgumentMatchers.anyInt());
 
+        final var columns = JdbcUtil.getSelectPropNames(IdAnnotatedEntity.class);
         try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class)) {
+            jdbcUtil.when(() -> JdbcUtil.getSelectPropNames(IdAnnotatedEntity.class)).thenReturn(columns);
             jdbcUtil.when(() -> JdbcUtil.beginTransaction(dataSource)).thenReturn(tran);
 
             final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
@@ -1045,6 +1053,7 @@ public class UncheckedCrudDaoTest extends TestBase {
      */
     @Nested
     @TestInstance(Lifecycle.PER_CLASS)
+    @Tag("integration")
     public class BatchUpsertIntegration extends TestBase {
 
         private DataSource ds;

@@ -36,19 +36,14 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
         permits UncheckedDao, UncheckedNonUpdateDao, UncheckedCrudInsertOps {
     /**
      * Saves (inserts) the specified entity to the database.
-     * All insertable properties of the entity (i.e., excluding {@code @ReadOnly}, {@code @Transient}, etc.)
-     * are included in the INSERT statement. The ID property is included only when it has been set
-     * (i.e., is not the default value), allowing the database to generate it otherwise.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * User user = new User("John", "Doe");
-     * userDao.save(user);
-     * }</pre>
+     * Includes insertable properties and omits unset ID columns if there are other columns to insert.
+     * A null or numeric zero ID is unset. A composite ID is unset only when all components are unset.
+     * The DAO does not retrieve generated keys or modify the entity's ID.
      *
      * @param entity the entity to insert
      * @throws IllegalArgumentException if {@code entity} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing, binding, or executing an INSERT statement fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, preparing, binding, or executing the statement
+     * @see <a href="Dao.html#save(java.lang.Object)">Example for Dao.save</a>
      */
     @Override
     void save(final T entity) throws IllegalArgumentException, UncheckedSQLException;
@@ -57,22 +52,15 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      * Saves (inserts) the specified entity with only the specified properties.
      * Only the listed properties will be included in the INSERT statement.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * User user = new User("John", "Doe");
-     * userDao.save(user, Arrays.asList("firstName", "email"));
-     * }</pre>
-     *
      * @param entity the entity to insert
-     * @param propNamesToSave the property names to include in the INSERT (must not be {@code null} or empty).
-     *                          Each name is resolved to a property of the DAO's entity class as leniently as a column
-     *                          label (ignoring case and underscores, or by the property's column name), and the statement is built
-     *                          and bound with that property: {@code "FIRST_NAME"} and {@code "firstname"} both name the property
-     *                          {@code firstName} and write its column.
-     * @throws IllegalArgumentException if {@code entity} is {@code null}, or if {@code propNamesToSave} is {@code null} or empty, has a
-     *         {@code null} or blank element, or contains a name that is not a property of the DAO's entity class (a property declared
-     *         only by a subclass is rejected)
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing, binding, or executing an INSERT statement fails
+     * @param propNamesToSave property or mapped column names to insert. Use one spelling of each property.
+     *         For example, {@code FIRST_NAME} and {@code firstname} both resolve to {@code firstName}
+     *         and write its mapped column.
+     * @throws IllegalArgumentException if {@code entity} is {@code null}, or if {@code propNamesToSave} is null, empty,
+     *         contains a null, blank or unknown name, or names the same property twice. Only properties
+     *         of the DAO's declared entity class are accepted.
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, preparing, binding, or executing the statement
+     * @see <a href="Dao.html#save(java.lang.Object,java.util.Collection)">Example for Dao.save</a>
      */
     @Override
     void save(final T entity, final Collection<String> propNamesToSave) throws IllegalArgumentException, UncheckedSQLException;
@@ -81,22 +69,16 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      * Saves (inserts) the entity using a custom named INSERT SQL statement.
      * The SQL should use named parameters that match the entity properties.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * String sql = "INSERT INTO users (first_name, last_name) VALUES (:firstName, :lastName)";
-     * User user = new User("John", "Doe");
-     * userDao.save(sql, user);
-     * }</pre>
-     *
      * @param namedInsertSql the named INSERT SQL statement
      * @param entity the entity providing the parameter values
      * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null}, empty or blank, or if {@code entity} is {@code null},
-     *                                  or if {@code namedInsertSql} contains positional (unnamed) parameters,
-     *                                  or if {@code entity} has no property for a named parameter in {@code namedInsertSql}
-     *                                  other than the reserved {@code now}, {@code sysTime} and {@code sysDate}
-     * @throws UnsupportedOperationException if this is a non-update DAO (such as a {@link UncheckedNonUpdateDao}) and {@code namedInsertSql}
+     *         or if {@code namedInsertSql} contains positional (unnamed) parameters,
+     *         or if {@code entity} has no property for a named parameter in {@code namedInsertSql}
+     *         other than the reserved {@code now}, {@code sysTime} and {@code sysDate}
+     * @throws UnsupportedOperationException if this is a non-update DAO (such as a {@link NonUpdateDao}) and {@code namedInsertSql}
      *         is not a {@code SELECT} or {@code INSERT} statement
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing, binding, or executing an INSERT statement fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, preparing, binding, or executing the statement
+     * @see <a href="Dao.html#save(java.lang.String,java.lang.Object)">Example for Dao.save</a>
      */
     @Override
     void save(final String namedInsertSql, final T entity) throws IllegalArgumentException, UnsupportedOperationException, UncheckedSQLException;
@@ -104,30 +86,21 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
     /**
      * Batch saves (inserts) multiple entities using the default batch size.
      * More efficient than saving entities one by one.
-     * As with {@link #save(Object)}, the ID column is included for an entity only when its ID is set.
+     * As with {@link #save(Object)}, an unset ID is omitted unless it is the only insertable column.
      * Does nothing if {@code entities} is {@code null} or empty.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<User> users = Arrays.asList(
-     *     new User("John", "Doe"),
-     *     new User("Jane", "Smith")
-     * );
-     * userDao.batchSave(users);
-     * }</pre>
-     *
      * @param entities the collection of entities to insert
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when more than one element opens a transaction scope), the ownership of the Spring connection holder bound to the data source
-     *         cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction owning it can be
-     *         identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if acquiring a connection fails, starting or completing an internally required transaction fails, or preparing,
-     *         binding, or executing an INSERT statement fails. With more than one element, the transaction is begun first and a Spring
-     *         acquisition failure is not translated: it propagates as {@code CannotGetJdbcConnectionException} (see {@link UncheckedDao})
+     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
+     *         Spring transaction. A batch with multiple rows
+     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     * @throws UncheckedSQLException if a SQL error occurs during connection acquisition, statement execution or transaction
+     *         completion. Spring acquisition failures when opening a multi-element transaction propagate as
+     *         {@code CannotGetJdbcConnectionException}.
      * @throws IllegalArgumentException if an element of {@code entities} is {@code null} (checked for every element before any row is written),
      *         or a batch entity lacks a property required by the named SQL parameters
      * @see #batchSave(Collection, int)
+     * @see <a href="Dao.html#batchSave(java.util.Collection)">Example for Dao.batchSave</a>
      */
     @Override
     default void batchSave(final Collection<? extends T> entities) throws IllegalStateException, UncheckedSQLException, IllegalArgumentException {
@@ -137,30 +110,23 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
     /**
      * Batch saves (inserts) multiple entities with a specified batch size.
      * The entities are inserted in batches of the specified size for optimal performance.
-     * As with {@link #save(Object)}, the ID column is included for an entity only when its ID is set.
+     * As with {@link #save(Object)}, an unset ID is omitted unless it is the only insertable column.
      * Writes nothing if {@code entities} is {@code null} or empty (the other arguments are still validated).
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<User> users = getLargeUserList();
-     * userDao.batchSave(users, 1000);
-     * }</pre>
-     *
      * @param entities the collection of entities to insert
-     * @param batchSize the number of entities to process in each batch. The operation will split
-     *                     large collections into chunks of this size for optimal performance.
-     *                     With more than one element, all of them run in one transaction, even if they fit in one batch.
+     * @param batchSize maximum number of entities per JDBC batch. All batches share one transaction
+     *         when the input contains more than one element.
      * @throws IllegalArgumentException if {@code batchSize} is not positive,
      *         if an element of {@code entities} is {@code null} (checked for every element before any row is written),
      *         or a batch entity lacks a property required by the named SQL parameters
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when more than one element opens a transaction scope), the ownership of the Spring connection holder bound to the data source
-     *         cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction owning it can be
-     *         identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if acquiring a connection fails, starting or completing an internally required transaction fails, or preparing,
-     *         binding, or executing an INSERT statement fails. With more than one element, the transaction is begun first and a Spring
-     *         acquisition failure is not translated: it propagates as {@code CannotGetJdbcConnectionException} (see {@link UncheckedDao})
+     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
+     *         Spring transaction. A batch with multiple rows
+     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     * @throws UncheckedSQLException if a SQL error occurs during connection acquisition, statement execution or transaction
+     *         completion. Spring acquisition failures when opening a multi-element transaction propagate as
+     *         {@code CannotGetJdbcConnectionException}.
+     * @see <a href="Dao.html#batchSave(java.util.Collection,int)">Example for Dao.batchSave</a>
      */
     @Override
     void batchSave(final Collection<? extends T> entities, final int batchSize) throws IllegalArgumentException, IllegalStateException, UncheckedSQLException;
@@ -170,32 +136,23 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      * Only the listed properties will be included in the INSERT statements.
      * Writes nothing if {@code entities} is {@code null} or empty (the other arguments are still validated).
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<User> users = getUserList();
-     * userDao.batchSave(users, Arrays.asList("firstName", "email"));
-     * }</pre>
-     *
      * @param entities the collection of entities to insert
-     * @param propNamesToSave the property names to include in the INSERT (must not be {@code null} or empty).
-     *                          Each name is resolved to a property of the DAO's entity class as leniently as a column
-     *                          label (ignoring case and underscores, or by the property's column name), and the statement is built
-     *                          and bound with that property: {@code "FIRST_NAME"} and {@code "firstname"} both name the property
-     *                          {@code firstName} and write its column.
-     * @throws IllegalArgumentException if {@code propNamesToSave} is {@code null} or empty or has a
-     *         {@code null} or blank element or a name that is not a property of the DAO's entity class (a property declared only by
-     *         a subclass is rejected; also when {@code entities} is {@code null}
-     *         or empty),
+     * @param propNamesToSave property or mapped column names to insert. Use one spelling of each property.
+     *         For example, {@code FIRST_NAME} and {@code firstname} both resolve to {@code firstName}
+     *         and write its mapped column.
+     * @throws IllegalArgumentException if {@code propNamesToSave} is null or empty, names a property twice,
+     *         or contains a null, blank or unknown property of the DAO's declared entity class
+     *         (checked even when {@code entities} is null or empty),
      *         if an element of {@code entities} is {@code null} (checked for every element before any row is written),
      *         or a batch entity lacks a property required by the named SQL parameters
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when more than one element opens a transaction scope), the ownership of the Spring connection holder bound to the data source
-     *         cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction owning it can be
-     *         identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if acquiring a connection fails, starting or completing an internally required transaction fails, or preparing,
-     *         binding, or executing an INSERT statement fails. With more than one element, the transaction is begun first and a Spring
-     *         acquisition failure is not translated: it propagates as {@code CannotGetJdbcConnectionException} (see {@link UncheckedDao})
+     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
+     *         Spring transaction. A batch with multiple rows
+     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     * @throws UncheckedSQLException if a SQL error occurs during connection acquisition, statement execution or transaction
+     *         completion. Spring acquisition failures when opening a multi-element transaction propagate as
+     *         {@code CannotGetJdbcConnectionException}.
+     * @see <a href="Dao.html#batchSave(java.util.Collection,java.util.Collection)">Example for Dao.batchSave</a>
      */
     @Override
     default void batchSave(final Collection<? extends T> entities, final Collection<String> propNamesToSave)
@@ -208,35 +165,25 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      * Combines property selection with batch processing for optimal performance.
      * Writes nothing if {@code entities} is {@code null} or empty (the other arguments are still validated).
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<User> users = getLargeUserList();
-     * userDao.batchSave(users, Arrays.asList("firstName", "email"), 500);
-     * }</pre>
-     *
      * @param entities the collection of entities to insert
-     * @param propNamesToSave the property names to include (must not be {@code null} or empty).
-     *                          Each name is resolved to a property of the DAO's entity class as leniently as a column
-     *                          label (ignoring case and underscores, or by the property's column name), and the statement is built
-     *                          and bound with that property: {@code "FIRST_NAME"} and {@code "firstname"} both name the property
-     *                          {@code firstName} and write its column.
-     * @param batchSize the number of entities to process in each batch. The operation will split
-     *                     large collections into chunks of this size for optimal performance.
-     *                     With more than one element, all of them run in one transaction, even if they fit in one batch.
-     * @throws IllegalArgumentException if {@code propNamesToSave} is {@code null} or empty or has a
-     *         {@code null} or blank element or a name that is not a property of the DAO's entity class (a property declared only by
-     *         a subclass is rejected; also when {@code entities} is {@code null}
-     *         or empty), if {@code batchSize} is not positive,
+     * @param propNamesToSave property or mapped column names to insert. Use one spelling of each property.
+     *         For example, {@code FIRST_NAME} and {@code firstname} both resolve to {@code firstName}
+     *         and write its mapped column.
+     * @param batchSize maximum number of entities per JDBC batch. All batches share one transaction
+     *         when the input contains more than one element.
+     * @throws IllegalArgumentException if {@code propNamesToSave} is null or empty, names a property twice,
+     *         or contains a null, blank or unknown property of the DAO's declared entity class
+     *         (checked even when {@code entities} is null or empty), if {@code batchSize} is not positive,
      *         if an element of {@code entities} is {@code null} (checked for every element before any row is written),
      *         or a batch entity lacks a property required by the named SQL parameters
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when more than one element opens a transaction scope), the ownership of the Spring connection holder bound to the data source
-     *         cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction owning it can be
-     *         identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if acquiring a connection fails, starting or completing an internally required transaction fails, or preparing,
-     *         binding, or executing an INSERT statement fails. With more than one element, the transaction is begun first and a Spring
-     *         acquisition failure is not translated: it propagates as {@code CannotGetJdbcConnectionException} (see {@link UncheckedDao})
+     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
+     *         Spring transaction. A batch with multiple rows
+     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     * @throws UncheckedSQLException if a SQL error occurs during connection acquisition, statement execution or transaction
+     *         completion. Spring acquisition failures when opening a multi-element transaction propagate as
+     *         {@code CannotGetJdbcConnectionException}.
+     * @see <a href="Dao.html#batchSave(java.util.Collection,java.util.Collection,int)">Example for Dao.batchSave</a>
      */
     @Override
     void batchSave(final Collection<? extends T> entities, final Collection<String> propNamesToSave, final int batchSize)
@@ -248,30 +195,23 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      * Writes nothing if {@code entities} is {@code null} or empty; only {@code namedInsertSql} and, on a non-update DAO,
      * the statement kind are still validated then (the parameters of {@code namedInsertSql} are not parsed).
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * String sql = "INSERT INTO users (first_name, last_name) VALUES (:firstName, :lastName)";
-     * List<User> users = getUserList();
-     * userDao.batchSave(sql, users);
-     * }</pre>
-     *
      * @param namedInsertSql the named INSERT SQL statement
      * @param entities the entities providing parameter values
      * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null}, empty or blank,
-     *                                  or, for a non-empty {@code entities}, if {@code namedInsertSql} contains positional (unnamed) parameters,
-     *                                  or if an element of {@code entities} has no property for a named parameter in
-     *                                  {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
-     *                                  or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
-     * @throws UnsupportedOperationException if this is a non-update DAO (such as a {@link UncheckedNonUpdateDao}) and {@code namedInsertSql}
+     *         or, for a non-empty {@code entities}, if {@code namedInsertSql} contains positional (unnamed) parameters,
+     *         or if an element of {@code entities} has no property for a named parameter in
+     *         {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
+     *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
+     * @throws UnsupportedOperationException if this is a non-update DAO (such as a {@link NonUpdateDao}) and {@code namedInsertSql}
      *         is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities} is {@code null} or empty)
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when more than one element opens a transaction scope), the ownership of the Spring connection holder bound to the data source
-     *         cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction owning it can be
-     *         identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if acquiring a connection fails, starting or completing an internally required transaction fails, or preparing,
-     *         binding, or executing an INSERT statement fails. With more than one element, the transaction is begun first and a Spring
-     *         acquisition failure is not translated: it propagates as {@code CannotGetJdbcConnectionException} (see {@link UncheckedDao})
+     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
+     *         Spring transaction. A batch with multiple rows
+     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     * @throws UncheckedSQLException if a SQL error occurs during connection acquisition, statement execution or transaction
+     *         completion. Spring acquisition failures when opening a multi-element transaction propagate as
+     *         {@code CannotGetJdbcConnectionException}.
+     * @see <a href="Dao.html#batchSave(java.lang.String,java.util.Collection)">Example for Dao.batchSave</a>
      */
     @Beta
     @Override
@@ -286,33 +226,25 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      * Writes nothing if {@code entities} is {@code null} or empty; only {@code namedInsertSql}, {@code batchSize} and, on a non-update DAO,
      * the statement kind are still validated then (the parameters of {@code namedInsertSql} are not parsed).
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * String sql = "INSERT INTO users (first_name, last_name) VALUES (:firstName, :lastName)";
-     * List<User> users = getLargeUserList();
-     * userDao.batchSave(sql, users, 1000);
-     * }</pre>
-     *
      * @param namedInsertSql the named INSERT SQL statement
      * @param entities the entities providing parameter values
-     * @param batchSize the number of entities to process in each batch. The operation will split
-     *                     large collections into chunks of this size for optimal performance.
-     *                     With more than one element, all of them run in one transaction, even if they fit in one batch.
+     * @param batchSize maximum number of entities per JDBC batch. All batches share one transaction
+     *         when the input contains more than one element.
      * @throws IllegalArgumentException if {@code namedInsertSql} is {@code null}, empty or blank, or if {@code batchSize} is not positive,
-     *                                  or, for a non-empty {@code entities}, if {@code namedInsertSql} contains positional (unnamed) parameters,
-     *                                  or if an element of {@code entities} has no property for a named parameter in
-     *                                  {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
-     *                                  or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
-     * @throws UnsupportedOperationException if this is a non-update DAO (such as a {@link UncheckedNonUpdateDao}) and {@code namedInsertSql}
+     *         or, for a non-empty {@code entities}, if {@code namedInsertSql} contains positional (unnamed) parameters,
+     *         or if an element of {@code entities} has no property for a named parameter in
+     *         {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
+     *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
+     * @throws UnsupportedOperationException if this is a non-update DAO (such as a {@link NonUpdateDao}) and {@code namedInsertSql}
      *         is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities} is {@code null} or empty)
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when more than one element opens a transaction scope), the ownership of the Spring connection holder bound to the data source
-     *         cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction owning it can be
-     *         identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if acquiring a connection fails, starting or completing an internally required transaction fails, or preparing,
-     *         binding, or executing an INSERT statement fails. With more than one element, the transaction is begun first and a Spring
-     *         acquisition failure is not translated: it propagates as {@code CannotGetJdbcConnectionException} (see {@link UncheckedDao})
+     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
+     *         Spring transaction. A batch with multiple rows
+     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     * @throws UncheckedSQLException if a SQL error occurs during connection acquisition, statement execution or transaction
+     *         completion. Spring acquisition failures when opening a multi-element transaction propagate as
+     *         {@code CannotGetJdbcConnectionException}.
+     * @see <a href="Dao.html#batchSave(java.lang.String,java.util.Collection,int)">Example for Dao.batchSave</a>
      */
     @Beta
     @Override

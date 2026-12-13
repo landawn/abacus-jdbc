@@ -21,16 +21,14 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.List;
 
-import javax.sql.DataSource;
-
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.SqlTransaction;
-import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Throwables;
 
 /**
  * Delete-side view of {@link JoinEntityHelper}: declares the join-entity <i>delete</i> operations
@@ -103,25 +101,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             // DELETE was bound inside the scope, whose failure then marked the caller's transaction rollback-only.
             DaoUtil.checkJoinKeys(this, joinEntityPropNames, entity);
 
-            int result = 0;
-            final DataSource ds = DaoUtil.getReadOps(this).dataSource();
-            final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
-            Throwable failure = null;
-
-            try {
-                for (final String joinEntityPropName : joinEntityPropNames) {
-                    result = Math.addExact(result, deleteJoinEntities(entity, joinEntityPropName));
-                }
-
-                tran.commit();
-            } catch (final Throwable e) { //NOSONAR
-                failure = e;
-                throw e;
-            } finally {
-                DaoUtil.rollbackIfNotCommitted(tran, failure);
-            }
-
-            return result;
+            return deleteInTransaction(joinEntityPropNames, name -> deleteJoinEntities(entity, name));
         }
     }
 
@@ -179,25 +159,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
             DaoUtil.checkAllJoinKeys(this, joinEntityPropNames, entities);
 
-            int result = 0;
-            final DataSource ds = DaoUtil.getReadOps(this).dataSource();
-            final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
-            Throwable failure = null;
-
-            try {
-                for (final String joinEntityPropName : joinEntityPropNames) {
-                    result = Math.addExact(result, deleteJoinEntities(entities, joinEntityPropName));
-                }
-
-                tran.commit();
-            } catch (final Throwable e) { //NOSONAR
-                failure = e;
-                throw e;
-            } finally {
-                DaoUtil.rollbackIfNotCommitted(tran, failure);
-            }
-
-            return result;
+            return deleteInTransaction(joinEntityPropNames, name -> deleteJoinEntities(entities, name));
         }
     }
 
@@ -365,25 +327,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         // was bound inside the scope, whose failure then marked the caller's transaction rollback-only.
         DaoUtil.checkJoinKeys(this, distinctPropNames, entity);
 
-        int result = 0;
-        final DataSource ds = DaoUtil.getReadOps(this).dataSource();
-        final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
-        Throwable failure = null;
-
-        try {
-            for (final String joinEntityPropName : distinctPropNames) {
-                result = Math.addExact(result, deleteJoinEntities(entity, joinEntityPropName));
-            }
-
-            tran.commit();
-        } catch (final Throwable e) { //NOSONAR
-            failure = e;
-            throw e;
-        } finally {
-            DaoUtil.rollbackIfNotCommitted(tran, failure);
-        }
-
-        return result;
+        return deleteInTransaction(distinctPropNames, name -> deleteJoinEntities(entity, name));
     }
 
     /**
@@ -416,10 +360,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
      *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
      *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
-     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
-     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
-     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
-     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
+     *         restored. A task's own {@code InterruptedException} also restores the caller's interrupt status if the executor
+     *         ran the task on that thread. An earlier failure or a task {@code Error} takes precedence and carries the
+     *         interruption as a suppressed failure.
      * @throws UncheckedSQLException if {@code inParallel} is {@code false}, or the call runs inside a transaction (where the deletes run
      *         as with {@code inParallel} {@code false}), and acquiring a required database connection, or starting or completing an
      *         internally required transaction, fails; untranslated Spring acquisition failures propagate as
@@ -429,8 +372,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws ArithmeticException if the total deleted-row count overflows an {@code int}
-     * @deprecated when {@code inParallel} is {@code true}, outside a transaction the parallel deletes commit one by one, each on
-     *             a connection of its own; prefer {@link #deleteJoinEntities(Object, Collection)} for transactional behavior
+     * @see #deleteJoinEntities(Object, Collection)
+     * @deprecated with {@code inParallel} enabled, parallel deletes outside a transaction commit independently.
+     *             Use {@code deleteJoinEntities(Object, Collection)} to run the deletes in one transaction.
      */
     @Deprecated
     @Beta
@@ -480,10 +424,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
      *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
      *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
-     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
-     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
-     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
-     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
+     *         restored. A task's own {@code InterruptedException} also restores the caller's interrupt status if the executor
+     *         ran the task on that thread. An earlier failure or a task {@code Error} takes precedence and carries the
+     *         interruption as a suppressed failure.
      * @throws UncheckedSQLException if, inside a transaction, beginning or completing the scope the deletes of several properties
      *         run in fails (see {@link #deleteJoinEntities(Object, Collection)})
      * @throws SQLException if acquiring a database connection, or preparing, binding, or executing a DELETE statement, fails in a
@@ -491,8 +434,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws ArithmeticException if the total deleted-row count overflows an {@code int}
-     * @deprecated outside a transaction, the parallel deletes commit one by one, each on a connection of its own; prefer
-     *             {@link #deleteJoinEntities(Object, Collection)} for transactional behavior
+     * @see #deleteJoinEntities(Object, Collection)
+     * @deprecated parallel deletes outside a transaction commit independently.
+     *             Use {@code deleteJoinEntities(Object, Collection)} to run the deletes in one transaction.
      */
     @Deprecated
     @Beta
@@ -510,7 +454,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         // nested scope, whose failure marks the transaction rollback-only). WHY: on the executor's threads, each delete ran outside
         // the transaction, on a connection of its own, and committed on its own, whatever the transaction's outcome; a task could
         // also wait on the transaction's locks.
-        if (JoinEntityReadOps.isInTransaction(this)) {
+        if (JoinTasks.isInTransaction(this)) {
             return deleteJoinEntities(entity, joinEntityPropNames);
         }
 
@@ -525,10 +469,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         // other properties had deleted (and committed) their rows.
         DaoUtil.checkJoinKeys(this, distinctPropNames, entity);
 
-        final List<ContinuableFuture<Integer>> futures = JoinEntityReadOps.submitJoinTasks(distinctPropNames,
-                joinEntityPropName -> ContinuableFuture.call(() -> deleteJoinEntities(entity, joinEntityPropName), executor));
-
-        return DaoUtil.completeSum(futures);
+        return JoinTasks.delete(this, distinctPropNames, executor, name -> deleteJoinEntities(entity, name));
     }
 
     /**
@@ -593,25 +534,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
         DaoUtil.checkAllJoinKeys(this, distinctPropNames, entities);
 
-        int result = 0;
-        final DataSource ds = DaoUtil.getReadOps(this).dataSource();
-        final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
-        Throwable failure = null;
-
-        try {
-            for (final String joinEntityPropName : distinctPropNames) {
-                result = Math.addExact(result, deleteJoinEntities(entities, joinEntityPropName));
-            }
-
-            tran.commit();
-        } catch (final Throwable e) { //NOSONAR
-            failure = e;
-            throw e;
-        } finally {
-            DaoUtil.rollbackIfNotCommitted(tran, failure);
-        }
-
-        return result;
+        return deleteInTransaction(distinctPropNames, name -> deleteJoinEntities(entities, name));
     }
 
     /**
@@ -644,10 +567,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
      *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
      *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
-     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
-     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
-     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
-     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
+     *         restored. A task's own {@code InterruptedException} also restores the caller's interrupt status if the executor
+     *         ran the task on that thread. An earlier failure or a task {@code Error} takes precedence and carries the
+     *         interruption as a suppressed failure.
      * @throws UncheckedSQLException if {@code inParallel} is {@code false}, or the call runs inside a transaction (where the deletes run
      *         as with {@code inParallel} {@code false}), and acquiring a required database connection, or starting or completing an
      *         internally required transaction, fails; untranslated Spring acquisition failures propagate as
@@ -657,8 +579,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws ArithmeticException if the total deleted-row count overflows an {@code int}
-     * @deprecated when {@code inParallel} is {@code true}, outside a transaction the parallel deletes commit one by one, each on
-     *             a connection of its own; prefer {@link #deleteJoinEntities(Collection, Collection)} for transactional behavior
+     * @see #deleteJoinEntities(Collection, Collection)
+     * @deprecated with {@code inParallel} enabled, parallel deletes outside a transaction commit independently.
+     *             Use {@code deleteJoinEntities(Collection, Collection)} to run the deletes in one transaction.
      */
     @Deprecated
     @Beta
@@ -709,10 +632,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
      *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
      *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
-     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
-     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
-     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
-     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
+     *         restored. A task's own {@code InterruptedException} also restores the caller's interrupt status if the executor
+     *         ran the task on that thread. An earlier failure or a task {@code Error} takes precedence and carries the
+     *         interruption as a suppressed failure.
      * @throws UncheckedSQLException if, inside a transaction, beginning or completing the scope the deletes of several properties
      *         run in fails (see {@link #deleteJoinEntities(Collection, Collection)})
      * @throws SQLException if acquiring a database connection, starting or completing an internally required transaction, or preparing,
@@ -720,8 +642,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws ArithmeticException if the total deleted-row count overflows an {@code int}
-     * @deprecated outside a transaction, the parallel deletes commit one by one, each on a connection of its own; prefer
-     *             {@link #deleteJoinEntities(Collection, Collection)} for transactional behavior
+     * @see #deleteJoinEntities(Collection, Collection)
+     * @deprecated parallel deletes outside a transaction commit independently.
+     *             Use {@code deleteJoinEntities(Collection, Collection)} to run the deletes in one transaction.
      */
     @Deprecated
     @Beta
@@ -746,7 +669,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         // nested scope, whose failure marks the transaction rollback-only). WHY: on the executor's threads, each delete ran outside
         // the transaction, on a connection of its own, and committed on its own, whatever the transaction's outcome; a task could
         // also wait on the transaction's locks.
-        if (JoinEntityReadOps.isInTransaction(this)) {
+        if (JoinTasks.isInTransaction(this)) {
             return deleteJoinEntities(entities, joinEntityPropNames);
         }
 
@@ -767,10 +690,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         // other properties had deleted (and committed) their rows.
         DaoUtil.checkAllJoinKeys(this, distinctPropNames, entities);
 
-        final List<ContinuableFuture<Integer>> futures = JoinEntityReadOps.submitJoinTasks(distinctPropNames,
-                joinEntityPropName -> ContinuableFuture.call(() -> deleteJoinEntities(entities, joinEntityPropName), executor));
-
-        return DaoUtil.completeSum(futures);
+        return JoinTasks.delete(this, distinctPropNames, executor, name -> deleteJoinEntities(entities, name));
     }
 
     /**
@@ -835,10 +755,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
      *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
      *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
-     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
-     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
-     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
-     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
+     *         restored. A task's own {@code InterruptedException} also restores the caller's interrupt status if the executor
+     *         ran the task on that thread. An earlier failure or a task {@code Error} takes precedence and carries the
+     *         interruption as a suppressed failure.
      * @throws UncheckedSQLException if {@code inParallel} is {@code false}, or the call runs inside a transaction (where the deletes run
      *         as with {@code inParallel} {@code false}), and acquiring a required database connection, or starting or completing an
      *         internally required transaction, fails; untranslated Spring acquisition failures propagate as
@@ -848,8 +767,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws ArithmeticException if the total deleted-row count overflows an {@code int}
-     * @deprecated outside a transaction, the parallel deletes commit one by one, each on a connection of its own; prefer
-     *             {@link #deleteAllJoinEntities(Object)} for transactional behavior
+     * @see #deleteAllJoinEntities(Object)
+     * @deprecated parallel deletes outside a transaction commit independently.
+     *             Use {@code deleteAllJoinEntities(Object)} to run the deletes in one transaction.
      */
     @Deprecated
     @Beta
@@ -897,10 +817,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
      *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
      *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
-     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
-     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
-     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
-     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
+     *         restored. A task's own {@code InterruptedException} also restores the caller's interrupt status if the executor
+     *         ran the task on that thread. An earlier failure or a task {@code Error} takes precedence and carries the
+     *         interruption as a suppressed failure.
      * @throws UncheckedSQLException if, inside a transaction, beginning or completing the scope the deletes of several properties
      *         run in fails (see {@link #deleteJoinEntities(Object, Collection)})
      * @throws SQLException if acquiring a database connection, or preparing, binding, or executing a DELETE statement, fails in a
@@ -908,8 +827,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws ArithmeticException if the total deleted-row count overflows an {@code int}
-     * @deprecated outside a transaction, the parallel deletes commit one by one, each on a connection of its own; prefer
-     *             {@link #deleteAllJoinEntities(Object)} for transactional behavior
+     * @see #deleteAllJoinEntities(Object)
+     * @deprecated parallel deletes outside a transaction commit independently.
+     *             Use {@code deleteAllJoinEntities(Object)} to run the deletes in one transaction.
      */
     @Deprecated
     @Beta
@@ -993,10 +913,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
      *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
      *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
-     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
-     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
-     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
-     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
+     *         restored. A task's own {@code InterruptedException} also restores the caller's interrupt status if the executor
+     *         ran the task on that thread. An earlier failure or a task {@code Error} takes precedence and carries the
+     *         interruption as a suppressed failure.
      * @throws UncheckedSQLException if {@code inParallel} is {@code false}, or the call runs inside a transaction (where the deletes run
      *         as with {@code inParallel} {@code false}), and acquiring a required database connection, or starting or completing an
      *         internally required transaction, fails; untranslated Spring acquisition failures propagate as
@@ -1006,8 +925,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws ArithmeticException if the total deleted-row count overflows an {@code int}
-     * @deprecated outside a transaction, the parallel deletes commit one by one, each on a connection of its own; prefer
-     *             {@link #deleteAllJoinEntities(Collection)} for transactional behavior
+     * @see #deleteAllJoinEntities(Collection)
+     * @deprecated parallel deletes outside a transaction commit independently.
+     *             Use {@code deleteAllJoinEntities(Collection)} to run the deletes in one transaction.
      */
     @Deprecated
     @Beta
@@ -1054,10 +974,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel delete tasks to finish.
      *         The wait is not cut short: the exception is thrown only once every delete task has finished, so the deletes that
      *         succeeded are committed (outside a transaction) and their row count is lost; the thread's interrupt status is
-     *         restored. It is also thrown, without the interrupt status being set, when a delete task itself fails with an
-     *         {@code InterruptedException} (delete tasks run only outside a transaction). It is not thrown when a task awaited
-     *         before the interruption failed, or a task threw an {@code Error}: that failure is thrown instead, with the
-     *         interruption suppressed on it (the interrupt status being restored, or not, as above)
+     *         restored. A task's own {@code InterruptedException} also restores the caller's interrupt status if the executor
+     *         ran the task on that thread. An earlier failure or a task {@code Error} takes precedence and carries the
+     *         interruption as a suppressed failure.
      * @throws UncheckedSQLException if, inside a transaction, beginning or completing the scope the deletes of several properties
      *         run in fails (see {@link #deleteJoinEntities(Collection, Collection)})
      * @throws SQLException if acquiring a database connection, starting or completing an internally required transaction, or preparing,
@@ -1065,8 +984,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         (a task's Spring {@code CannotGetJdbcConnectionException} is reported as its {@code SQLException} cause; one with
      *         another cause propagates unconverted)
      * @throws ArithmeticException if the total deleted-row count overflows an {@code int}
-     * @deprecated outside a transaction, the parallel deletes commit one by one, each on a connection of its own; prefer
-     *             {@link #deleteAllJoinEntities(Collection)} for transactional behavior
+     * @see #deleteAllJoinEntities(Collection)
+     * @deprecated parallel deletes outside a transaction commit independently.
+     *             Use {@code deleteAllJoinEntities(Collection)} to run the deletes in one transaction.
      */
     @Deprecated
     @Beta
@@ -1084,5 +1004,27 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
 
         return deleteJoinEntities(entities, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet(), executor);
+    }
+
+    // Callers validate every key before opening this scope. A failed nested scope marks its outer
+    // transaction rollback-only, which would be surprising for an input validation error.
+    private int deleteInTransaction(final Collection<String> names, final Throwables.ToIntFunction<String, SQLException> delete) throws SQLException {
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(DaoUtil.getReadOps(this).dataSource());
+        Throwable failure = null;
+
+        try {
+            int count = 0;
+            for (final String name : names) {
+                count = Math.addExact(count, delete.applyAsInt(name));
+            }
+
+            transaction.commit();
+            return count;
+        } catch (final Throwable e) { //NOSONAR
+            failure = e;
+            throw e;
+        } finally {
+            DaoUtil.rollbackIfNotCommitted(transaction, failure);
+        }
     }
 }

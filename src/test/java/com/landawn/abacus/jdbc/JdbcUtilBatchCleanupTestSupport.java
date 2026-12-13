@@ -2,7 +2,6 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -21,24 +20,20 @@ import com.landawn.abacus.util.function.TriConsumer;
 
 abstract class JdbcUtilBatchCleanupTestSupport extends TestBase {
 
-    protected Field handlerField;
-
-    protected Object previousHandler;
+    private TriConsumer<String, Long, Long> previousHandler;
 
     protected SqlLogConfig previousLogConfig;
 
     @BeforeEach
-    void preserveLoggingConfiguration() throws ReflectiveOperationException {
-        handlerField = JdbcUtil.class.getDeclaredField("_sqlLogHandler");
-        handlerField.setAccessible(true);
-        previousHandler = handlerField.get(null);
+    void preserveLoggingConfiguration() {
+        previousHandler = JdbcUtil.getSqlLogHandler();
         previousLogConfig = JdbcUtil.sqlPerfLogThresholdMillis_TL.get();
         JdbcUtil.sqlPerfLogThresholdMillis_TL.set(new SqlLogConfig(-1, 128));
     }
 
     @AfterEach
-    void restoreLoggingConfiguration() throws IllegalAccessException {
-        handlerField.set(null, previousHandler);
+    void restoreLoggingConfiguration() {
+        JdbcUtilTestSupport.restoreSqlLogHandler(previousHandler);
         JdbcUtil.sqlPerfLogThresholdMillis_TL.set(previousLogConfig);
     }
 
@@ -106,7 +101,7 @@ abstract class JdbcUtilBatchCleanupTestSupport extends TestBase {
         final TriConsumer<String, Long, Long> handler = (sql, start, end) -> {
         };
         for (final boolean logging : new boolean[] { false, true }) {
-            handlerField.set(null, logging ? handler : null);
+            JdbcUtilTestSupport.restoreSqlLogHandler(logging ? handler : null);
             for (final boolean largeBatch : new boolean[] { false, true }) {
                 test.run(largeBatch);
             }

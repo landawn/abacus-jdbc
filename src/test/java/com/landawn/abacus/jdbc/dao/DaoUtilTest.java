@@ -3,6 +3,7 @@ package com.landawn.abacus.jdbc.dao;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -13,13 +14,20 @@ import static org.mockito.Mockito.verify;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 import org.springframework.jdbc.CannotGetJdbcConnectionException;
 
@@ -38,11 +46,171 @@ import com.landawn.abacus.query.condition.IsNull;
 import com.landawn.abacus.query.condition.Or;
 import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.EntityId;
-import com.landawn.abacus.util.Result;
 import com.landawn.abacus.util.Seid;
+import com.landawn.abacus.util.Tuple;
+import com.landawn.abacus.util.Wrapper;
 import com.landawn.abacus.util.function.Function;
 
 public class DaoUtilTest extends TestBase {
+
+    @Test
+    void missingKeyChecksDiscardEmptyRangesAndCheckBothSidesOfAHiddenMatch() throws SQLException {
+        final List<Integer> keys = java.util.stream.IntStream.range(0, 64).boxed().toList();
+        final List<Integer> probes = new ArrayList<>();
+        final List<Integer> hits = new ArrayList<>();
+
+        DaoUtil.verifyMissingKeys(keys, group -> {
+            probes.add(group.size());
+            return false;
+        }, hits::add);
+        assertEquals(List.of(64), probes);
+        assertTrue(hits.isEmpty());
+
+        // Two predicates in different halves can find the same stored row. A positive
+        // lookup on one side cannot be used to infer that the other side is empty.
+        probes.clear();
+        DaoUtil.verifyMissingKeys(keys, group -> {
+            probes.add(group.size());
+            return group.contains(7) || group.contains(47);
+        }, key -> {
+            if (key == 7 || key == 47) {
+                hits.add(key);
+            }
+        });
+        assertEquals(List.of(7, 47), hits);
+        assertTrue(probes.size() < keys.size() / 2);
+
+        DaoUtil.verifyMissingKeys(List.<Integer> of(), group -> {
+            throw new AssertionError("Unexpected lookup for empty input");
+        }, hits::add);
+        assertEquals(List.of(7, 47), hits);
+    }
+
+    @Test
+    void missingKeyChecksStopAtTheFirstSqlFailure() {
+        final SQLException cause = new SQLException("individual lookup");
+        final List<String> lookedUp = new ArrayList<>();
+        assertSame(cause, assertThrows(SQLException.class, () -> DaoUtil.verifyMissingKeys(List.of("first", "second"), group -> true, key -> {
+            lookedUp.add(key);
+            throw cause;
+        })));
+        assertEquals(List.of("first"), lookedUp);
+
+        assertSame(cause, assertThrows(SQLException.class, () -> DaoUtil.verifyMissingKeys(List.of("third", "fourth"), group -> {
+            throw cause;
+        }, lookedUp::add)));
+        assertEquals(List.of("first"), lookedUp);
+    }
+
+    @Test
+    void timestampPrecisionAndCollationNeedSqlConfirmationEvenForDifferentHints() {
+        for (final Class<?> type : List.of(java.sql.Timestamp.class, java.util.Date.class, java.util.GregorianCalendar.class, java.time.Instant.class,
+                java.time.OffsetDateTime.class, java.time.ZonedDateTime.class, java.time.LocalDateTime.class, java.time.LocalTime.class,
+                java.time.OffsetTime.class, String.class, StringBuilder.class, char.class, CharSequence.class)) {
+            assertTrue(DaoUtil.mayMatchOutsideHint(type), type.getName());
+            assertTrue(DaoUtil.mayHaveKeyAliases(type), type.getName());
+        }
+
+        // BigDecimal scale and the sign of floating-point zero already have lossless comparison hints.
+        for (final Class<?> type : List.of(java.math.BigDecimal.class, Double.class, float.class)) {
+            assertFalse(DaoUtil.mayMatchOutsideHint(type));
+            assertTrue(DaoUtil.mayHaveKeyAliases(type));
+        }
+
+        for (final Class<?> type : List.of(int.class, Long.class, java.util.UUID.class, byte[].class)) {
+            assertFalse(DaoUtil.mayMatchOutsideHint(type));
+            assertFalse(DaoUtil.mayHaveKeyAliases(type));
+        }
+    }
+
+    @Test
+    void extraTextHintsApplyOnlyToBatchesWithPotentiallyEquivalentSpellings() {
+        final var ascii = DaoUtil.matchHintForBatch(List.of("Y", "U"), false);
+        assertNotEquals(ascii.apply("Y"), ascii.apply("U"));
+
+        // Refresh, upsert and joins represent composite keys differently. The same
+        // hint must be used for all predicates and all rows in a single lookup.
+        for (final Object key : List.of(Seid.of("a", 1, "b", "\u00dc"), Tuple.of(1, "\u00fc"), Wrapper.of(new Object[] { 1, "U\u0308" }),
+                List.of(1, 2, 3, '\u00dc'))) {
+            final var hint = DaoUtil.matchHintForBatch(List.of(key, key), true);
+            assertEquals(hint.apply("Y"), hint.apply("\u00fc"));
+            assertEquals(hint.apply('y'), hint.apply("U\u0308"));
+            assertEquals(hint.apply(new StringBuilder("Y")), hint.apply(new StringBuffer("\u00dc")));
+            assertEquals(1L, hint.apply(1L));
+            assertNull(hint.apply(null));
+        }
+    }
+
+    @Test
+    void textHintsAgreeAcrossLatinAndUnicodeKeysAndCheckHashCollisions() {
+        final Object latin = DaoUtil.normalizedMatchCandidate("CA-F\u00c9 \u00e6\u00df");
+        final Object unicode = DaoUtil.normalizedMatchCandidate("cafe\u0301AeSS");
+        assertEquals(latin, unicode);
+        assertEquals(unicode, latin);
+        assertEquals(latin.hashCode(), unicode.hashCode());
+        assertEquals(latin, DaoUtil.normalizedMatchCandidate("cafeaess"));
+        assertEquals(DaoUtil.normalizedMatchCandidate("i"), DaoUtil.normalizedMatchCandidate('I'));
+
+        // Equal string hashes alone cannot make these spellings aliases.
+        final Object first = DaoUtil.normalizedMatchCandidate("an");
+        final Object second = DaoUtil.normalizedMatchCandidate("c0");
+        assertEquals(first.hashCode(), second.hashCode());
+        assertNotEquals(first, second);
+        final Map<Object, Integer> hints = Map.of(first, 1, second, 2);
+        assertEquals(1, hints.get(DaoUtil.normalizedMatchCandidate("A-N")));
+        assertEquals(2, hints.get(DaoUtil.normalizedMatchCandidate("C0")));
+    }
+
+    @Test
+    void textHintsIncludeCompatibilityFormsAndLatinLettersThatDoNotDecompose() {
+        for (final String alias : List.of("\u00d8", "\u00f8", "\u01ff", "\uff2f", "\u00ba")) {
+            final Object exact = DaoUtil.normalizedMatchCandidate("code-o");
+            final Object alternate = DaoUtil.normalizedMatchCandidate("code-" + alias);
+            assertEquals(exact, alternate, alias);
+            assertEquals(exact.hashCode(), alternate.hashCode(), alias);
+        }
+
+        final Object text = DaoUtil.normalizedMatchCandidate("DDHLL IJ 123");
+        final Object alternate = DaoUtil.normalizedMatchCandidate("\u00d0\u0111\u0127\u0142\u013f \u0133 \u2460\u00b2\u0663");
+        assertEquals(text, alternate);
+        assertEquals(text.hashCode(), alternate.hashCode());
+    }
+
+    @Test
+    void kanaHintsIncludeDifferencesInScriptWidthSizeAndVoicing() {
+        final Object full = DaoUtil.normalizedMatchCandidate("あいうえおつやゆよわかけ");
+        assertEquals(full, DaoUtil.normalizedMatchCandidate("ァィゥェォッャュョヮヵヶ"));
+        assertEquals(full, DaoUtil.normalizedMatchCandidate("ｱｲｳｴｵﾂﾔﾕﾖﾜｶﾞｹﾞ"));
+        assertNotEquals(full, DaoUtil.normalizedMatchCandidate("あいうえおつやゆよわかこ"));
+    }
+
+    @Test
+    void collidingTextHintsHaveAnOrderingConsistentWithFoldedEquality() {
+        // A HashMap can order a tree of equal-hash hints only when the key implements Comparable.
+        final Map<Object, Integer> ordered = new TreeMap<>();
+        final Map<Object, Integer> hashed = HashMap.newHashMap(256);
+        final int hash = "an".repeat(8).hashCode();
+        for (int i = 0; i < 256; i++) {
+            final StringBuilder text = new StringBuilder();
+            for (int bit = 0; bit < 8; bit++) {
+                text.append((i & (1 << bit)) == 0 ? "AN" : "C0");
+            }
+            final Object hint = DaoUtil.normalizedMatchCandidate(text.toString());
+            assertEquals(hash, hint.hashCode());
+            assertNull(ordered.put(hint, i));
+            assertNull(hashed.put(hint, i));
+        }
+
+        for (int i = 0; i < 256; i++) {
+            final StringBuilder alias = new StringBuilder();
+            for (int bit = 0; bit < 8; bit++) {
+                alias.append((i & (1 << bit)) == 0 ? "a\u0301n" : "c-0");
+            }
+            final Object hint = DaoUtil.normalizedMatchCandidate(alias.toString());
+            assertEquals(i, ordered.get(hint));
+            assertEquals(i, hashed.get(hint));
+        }
+    }
 
     @Test
     public void testPublicDaoInspectionRejectsNullArguments() {
@@ -130,7 +298,7 @@ public class DaoUtilTest extends TestBase {
         Mockito.when(conn.prepareStatement(Mockito.anyString())).thenReturn(stmt);
 
         try (com.landawn.abacus.jdbc.PreparedQuery pq = JdbcUtil.prepareQuery(conn, "SELECT 1")) {
-            assertSame(pq, DaoUtil.configureForLargeResult(pq));
+            assertSame(pq, pq.configureForLargeResult());
             verify(stmt).setFetchDirection(ResultSet.FETCH_FORWARD);
             verify(stmt).setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
         }
@@ -139,7 +307,7 @@ public class DaoUtilTest extends TestBase {
         fetchSize[0] = Integer.MIN_VALUE;
         Mockito.clearInvocations(stmt);
         try (com.landawn.abacus.jdbc.PreparedQuery pq = JdbcUtil.prepareQuery(conn, "SELECT 1")) {
-            DaoUtil.configureForLargeResult(pq);
+            pq.configureForLargeResult();
             verify(stmt, Mockito.never()).setFetchSize(Mockito.anyInt());
         }
     }
@@ -336,6 +504,22 @@ public class DaoUtilTest extends TestBase {
     }
 
     @Test
+    public void testIdExtractionRejectsUnknownPropertiesWhenPreparingAnExtractor() {
+        final BeanInfo info = ParserUtil.getBeanInfo(SimpleEntity.class);
+        for (final List<String> names : List.of(List.of("missing"), List.of("id", "missing"), Arrays.asList("id", null))) {
+            assertThrows(IllegalArgumentException.class, () -> DaoUtil.extractId(new SimpleEntity(), names, info));
+            assertThrows(IllegalArgumentException.class, () -> DaoUtil.createIdExtractor(names, info));
+        }
+    }
+
+    @Test
+    public void testRefreshProjectionPreservesOrderAndAppendsOnlyMissingIdProperties() {
+        final List<String> requested = List.of("name", "tenantId", "age");
+        assertEquals(List.of("name", "tenantId", "age", "rowId"), List.copyOf(DaoUtil.getRefreshSelectPropNames(requested, List.of("rowId", "tenantId"))));
+        assertSame(requested, DaoUtil.getRefreshSelectPropNames(requested, null));
+    }
+
+    @Test
     public void testGetRefreshSelectPropNames_ContainsAllIds() {
         Collection<String> propsToRefresh = Arrays.asList("id", "name");
         Collection<String> result = DaoUtil.getRefreshSelectPropNames(propsToRefresh, List.of("id"));
@@ -363,6 +547,11 @@ public class DaoUtilTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> DaoUtil.singlePropValuesToCondition("name", List.of(), null));
     }
 
+    private static Condition idsToCondition(final Collection<?> ids, final List<String> names, final BeanInfo entityInfo) {
+        final DaoUtil.LookupIds lookup = DaoUtil.distinctIds(ids, names, entityInfo);
+        return lookup.size() == 0 ? null : lookup.condition(0, lookup.size());
+    }
+
     // Filters.idToCond(EntityId) rendered one equality per key the id CONTAINS, so an EntityId lacking a declared id property
     // matched every row agreeing on the present ones. Every declared id property is rendered now; an id lacking one, or
     // holding null for one, matches no row (not IS NULL), and keys beyond the declared properties are ignored.
@@ -375,7 +564,7 @@ public class DaoUtilTest extends TestBase {
         final EntityId nullRowId = EntityId.of("tenantId", 1L, "rowId", null);
         final EntityId extraKey = EntityId.of("tenantId", 3L, "rowId", 4L, "name", "ignored");
 
-        final Condition cond = DaoUtil.idsToCondition(List.of(complete, lackingRowId, nullRowId, extraKey), idPropNames, true, false, null);
+        final Condition cond = idsToCondition(List.of(complete, lackingRowId, nullRowId, extraKey), idPropNames, null);
         assertTrue(cond instanceof Or);
         final List<Condition> branches = ((Or) cond).conditions();
         assertEquals(2, branches.size(), "the ids that can match a row, one AND branch each");
@@ -385,13 +574,13 @@ public class DaoUtilTest extends TestBase {
         assertEquals(List.of(3L, 4L), branches.get(1).parameters());
 
         // Only ids that can match no row: null (the callers skip the batch without a query), nothing is rendered as IS NULL.
-        assertNull(DaoUtil.idsToCondition(List.of(lackingRowId, nullRowId), idPropNames, true, false, null));
+        assertNull(idsToCondition(List.of(lackingRowId, nullRowId), idPropNames, null));
 
         // The documented rejections are kept: an empty batch, a null element, an EntityId with no keys, no declared id property.
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of(), idPropNames, true, false, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(Arrays.asList(complete, null), idPropNames, true, false, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of(Seid.of("Row")), idPropNames, true, false, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of(complete), List.of(), true, false, null));
+        assertThrows(IllegalArgumentException.class, () -> idsToCondition(List.of(), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> idsToCondition(Arrays.asList(complete, null), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> idsToCondition(List.of(Seid.of("Row")), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> idsToCondition(List.of(complete), List.of(), null));
     }
 
     @SuppressWarnings("deprecation")
@@ -488,8 +677,7 @@ public class DaoUtilTest extends TestBase {
         final Map<String, Object> nullRowIdMap = mapId("tenantId", 1L, "rowId", null);
         final Map<String, Object> extraKeyMap = mapId("tenantId", 3L, "rowId", 4L, "name", "ignored");
 
-        final Condition mapCond = DaoUtil.idsToCondition(Arrays.asList(completeMap, null, lackingRowIdMap, nullRowIdMap, extraKeyMap), idPropNames, false, true,
-                null);
+        final Condition mapCond = idsToCondition(Arrays.asList(completeMap, null, lackingRowIdMap, nullRowIdMap, extraKeyMap), idPropNames, null);
         assertTrue(mapCond instanceof Or);
         List<Condition> branches = ((Or) mapCond).conditions();
         assertEquals(2, branches.size(), "the ids that can match a row, one AND branch each; the null id is skipped");
@@ -498,15 +686,14 @@ public class DaoUtilTest extends TestBase {
         assertEquals(idPropNames, equalPropNames(branches.get(1)));
         assertEquals(List.of(3L, 4L), branches.get(1).parameters());
 
-        assertNull(DaoUtil.idsToCondition(List.of(lackingRowIdMap, nullRowIdMap), idPropNames, false, true, null));
+        assertNull(idsToCondition(List.of(lackingRowIdMap, nullRowIdMap), idPropNames, null));
 
         final RowKey completeKey = new RowKey(1L, 2L);
         final RowKey nullRowIdKey = new RowKey(1L, null);
         final RowKeyRecord nullTenantIdRecord = new RowKeyRecord(null, 2L, "ignored");
         final RowKeyRecord extraPropRecord = new RowKeyRecord(3L, 4L, "ignored");
 
-        final Condition beanCond = DaoUtil.idsToCondition(Arrays.asList(completeKey, null, nullRowIdKey, nullTenantIdRecord, extraPropRecord), idPropNames,
-                false, false, null);
+        final Condition beanCond = idsToCondition(Arrays.asList(completeKey, null, nullRowIdKey, nullTenantIdRecord, extraPropRecord), idPropNames, null);
         assertTrue(beanCond instanceof Or);
         branches = ((Or) beanCond).conditions();
         assertEquals(2, branches.size());
@@ -515,28 +702,26 @@ public class DaoUtilTest extends TestBase {
         assertEquals(idPropNames, equalPropNames(branches.get(1)));
         assertEquals(List.of(3L, 4L), branches.get(1).parameters());
 
-        assertNull(DaoUtil.idsToCondition(List.of(nullRowIdKey, nullTenantIdRecord), idPropNames, false, false, null));
+        assertNull(idsToCondition(List.of(nullRowIdKey, nullTenantIdRecord), idPropNames, null));
 
         // The documented rejections are kept: an empty batch, every element null, Maps and beans mixed, a bean lacking a
         // declared id property, a non-bean id, no declared id property.
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of(), idPropNames, false, false, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of(), idPropNames, false, true, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of(), List.of("id"), false, false, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(Arrays.asList(null, null), idPropNames, false, false, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(Arrays.asList(null, null), idPropNames, false, true, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of(completeKey, completeMap), idPropNames, false, false, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of(completeMap, completeKey), idPropNames, false, true, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of(new TenantOnlyKey(1L)), idPropNames, false, false, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of("1-2"), idPropNames, false, false, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of(completeKey), List.of(), false, false, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of(completeMap), List.of(), false, true, null));
+        assertThrows(IllegalArgumentException.class, () -> idsToCondition(List.of(), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> idsToCondition(List.of(), List.of("id"), null));
+        assertThrows(IllegalArgumentException.class, () -> idsToCondition(Arrays.asList(null, null), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> idsToCondition(List.of(completeKey, completeMap), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> idsToCondition(List.of(completeMap, completeKey), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> idsToCondition(List.of(new TenantOnlyKey(1L)), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> idsToCondition(List.of("1-2"), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> idsToCondition(List.of(completeKey), List.of(), null));
+        assertThrows(IllegalArgumentException.class, () -> idsToCondition(List.of(completeMap), List.of(), null));
     }
 
     @Test
     public void testIdsToCondition_NullIdPropNameListRejectedBeforeSingleIdShortcut() {
         // idPropNameList is validated before the single-id shortcut reads its size: an IAE, not an NPE.
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of(1L, 2L), null, false, false, null));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of(mapId("id", 1L)), null, false, true, null));
+        assertThrows(IllegalArgumentException.class, () -> idsToCondition(List.of(1L, 2L), null, null));
+        assertThrows(IllegalArgumentException.class, () -> idsToCondition(List.of(mapId("id", 1L)), null, null));
     }
 
     // The upsert match rejects a nested property path: Filters.allEqual read "inner.street" through the nested bean but rendered
@@ -600,10 +785,9 @@ public class DaoUtilTest extends TestBase {
         }
     }
 
-    // Production path of a single composite Map/bean/record id (batchGet/count chunk of one id); the former standalone
-    // compositeIdToCondition helper was unused by src/main and is gone.
+    // A composite lookup produces one AND branch per complete ID.
     private static Condition singleCompositeIdCondition(final Object id, final List<String> idPropNames, final BeanInfo entityInfo) {
-        final Condition cond = DaoUtil.idsToCondition(Arrays.asList(id), idPropNames, false, id instanceof Map, entityInfo);
+        final Condition cond = idsToCondition(Arrays.asList(id), idPropNames, entityInfo);
 
         if (cond == null) {
             return null;
@@ -643,91 +827,79 @@ public class DaoUtilTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> singleCompositeIdCondition(new RowKey(1L, 2L), List.of(), null));
     }
 
-    // checkCompositeIds validates every id BEFORE batchGet/count de-duplicate them. An invalid id (an empty EntityId, a bean
+    // distinctIds validates every id BEFORE batchGet/count de-duplicate them. An invalid id (an empty EntityId, a bean
     // whose class lacks a declared id property, a Map among beans) could share its de-duplication key with a valid one and
     // was then dropped silently, so whether it was rejected depended on its position in 'ids'.
     @Test
-    public void testCheckCompositeIds_RejectsInvalidIdsRegardlessOfOrder() {
+    public void testDistinctIds_RejectsInvalidIdsRegardlessOfOrder() {
         final List<String> idPropNames = List.of("tenantId", "rowId");
         final RowKey validKey = new RowKey(1L, 2L);
         final RowKeyRecord validRecord = new RowKeyRecord(3L, 4L, "ignored");
         final Map<String, Object> validMap = mapId("tenantId", 1L, "rowId", 2L);
         final EntityId validEntityId = EntityId.of("tenantId", 1L, "rowId", 2L);
 
-        // (e) valid ids pass in any order; null Map/bean elements are skipped and an incomplete id (lacking a declared id
+        // valid ids pass in any order; null Map/bean elements are skipped and an incomplete id (lacking a declared id
         // property or holding null for one) is not invalid: it matches no row.
-        assertDoesNotThrow(() -> DaoUtil.checkCompositeIds(List.of(validKey, validRecord, validKey), idPropNames, false, false));
-        assertDoesNotThrow(() -> DaoUtil.checkCompositeIds(Arrays.asList(null, validRecord, validKey, null), idPropNames, false, false));
-        assertDoesNotThrow(() -> DaoUtil.checkCompositeIds(List.of(new RowKey(1L, null), new RowKeyRecord(null, 4L, "x")), idPropNames, false, false));
-        assertDoesNotThrow(() -> DaoUtil.checkCompositeIds(Arrays.asList(null, validMap, mapId("tenantId", 1L), mapId()), idPropNames, false, true));
-        assertDoesNotThrow(() -> DaoUtil.checkCompositeIds(List.of(validEntityId, EntityId.of("tenantId", 1L)), idPropNames, true, false));
+        assertDoesNotThrow(() -> DaoUtil.distinctIds(List.of(validKey, validRecord, validKey), idPropNames, null));
+        assertDoesNotThrow(() -> DaoUtil.distinctIds(Arrays.asList(null, validRecord, validKey, null), idPropNames, null));
+        assertDoesNotThrow(() -> DaoUtil.distinctIds(List.of(new RowKey(1L, null), new RowKeyRecord(null, 4L, "x")), idPropNames, null));
+        assertDoesNotThrow(() -> DaoUtil.distinctIds(Arrays.asList(null, validMap, mapId("tenantId", 1L), mapId()), idPropNames, null));
+        assertDoesNotThrow(() -> DaoUtil.distinctIds(List.of(validEntityId, EntityId.of("tenantId", 1L)), idPropNames, null));
 
-        // (a) a bean whose class lacks a declared id property is rejected after a valid id of another class, as it is alone
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(List.of(new TenantOnlyKey(1L)), idPropNames, false, false));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(List.of(validKey, new TenantOnlyKey(1L)), idPropNames, false, false));
+        // a bean whose class lacks a declared id property is rejected after a valid id of another class, as it is alone
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(List.of(new TenantOnlyKey(1L)), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(List.of(validKey, new TenantOnlyKey(1L)), idPropNames, null));
         assertThrows(IllegalArgumentException.class,
-                () -> DaoUtil.checkCompositeIds(Arrays.asList(validRecord, null, validKey, new TenantOnlyKey(1L)), idPropNames, false, false));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(List.of(validKey, "1-2"), idPropNames, false, false));
+                () -> DaoUtil.distinctIds(Arrays.asList(validRecord, null, validKey, new TenantOnlyKey(1L)), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(List.of(validKey, "1-2"), idPropNames, null));
 
-        // (b) a Map after a valid bean, a bean after a valid Map
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(List.of(validKey, validMap), idPropNames, false, false));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(List.of(validRecord, validKey, validMap), idPropNames, false, false));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(List.of(validMap, validKey), idPropNames, false, true));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(Arrays.asList(null, validMap, validRecord), idPropNames, false, true));
+        // a Map after a valid bean, a bean after a valid Map
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(List.of(validKey, validMap), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(List.of(validRecord, validKey, validMap), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(List.of(validMap, validKey), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(Arrays.asList(null, validMap, validRecord), idPropNames, null));
 
-        // (c) an empty or null EntityId is rejected whatever its position
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(List.of(validEntityId, Seid.of("Row")), idPropNames, true, false));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(List.of(Seid.of("Row"), validEntityId), idPropNames, true, false));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(Arrays.asList(validEntityId, null), idPropNames, true, false));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(Arrays.asList(null, validEntityId), idPropNames, true, false));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(List.of(validEntityId, validKey), idPropNames, true, false));
+        // an empty or null EntityId is rejected whatever its position
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(List.of(validEntityId, Seid.of("Row")), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(List.of(Seid.of("Row"), validEntityId), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(Arrays.asList(validEntityId, null), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(Arrays.asList(null, validEntityId), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(List.of(validEntityId, validKey), idPropNames, null));
 
-        // (d) all-null Map/bean ids, no ids, no id property names
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(Arrays.asList(null, null), idPropNames, false, false));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(Arrays.asList(null, null), idPropNames, false, true));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(List.of(), idPropNames, false, false));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(List.of(), idPropNames, true, false));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(List.of(validKey), List.of(), false, false));
-        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(List.of(validEntityId), null, true, false));
+        // all-null Map/bean ids, no ids, no id property names
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(Arrays.asList(null, null), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(List.of(), idPropNames, null));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(List.of(validKey), List.of(), null));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(List.of(validEntityId), null, null));
     }
 
-    // BUG FIX: a Map or bean among EntityIds was rejected with a ClassCastException (the cast to EntityId), while an EntityId
-    // among Maps/beans was an IllegalArgumentException, so the exception type depended on which element came first. Both
-    // helpers now reject every mixed batch with an IllegalArgumentException, and the element of 'ids' is named 'id'.
     @Test
-    public void testCheckCompositeIdsAndIdsToCondition_EntityIdMixedWithMapOrBean_IllegalArgumentInEitherOrder() {
+    public void testDistinctIdsRejectsMixedCompositeIdsInEitherOrder() {
         final List<String> idPropNames = List.of("tenantId", "rowId");
         final EntityId entityId = EntityId.of("tenantId", 1L, "rowId", 2L);
         final RowKey bean = new RowKey(3L, 4L);
         final RowKeyRecord record = new RowKeyRecord(5L, 6L, "ignored");
         final Map<String, Object> map = mapId("tenantId", 7L, "rowId", 8L);
 
-        // EntityId first (isEntityId): used to be a ClassCastException.
         for (final Object other : List.of(bean, record, map)) {
-            final boolean isMap = other instanceof Map;
-
-            assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(List.of(entityId, other), idPropNames, true, false));
-            assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(Arrays.asList(null, entityId, other), idPropNames, true, false));
-            assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of(entityId, other), idPropNames, true, false, null));
-
-            // Map/bean first: an IllegalArgumentException already, and still one.
-            assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkCompositeIds(List.of(other, entityId), idPropNames, false, isMap));
-            assertThrows(IllegalArgumentException.class, () -> DaoUtil.idsToCondition(List.of(other, entityId), idPropNames, false, isMap, null));
+            assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(List.of(entityId, other), idPropNames, null));
+            assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(Arrays.asList(null, entityId, other), idPropNames, null));
+            assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(List.of(other, entityId), idPropNames, null));
         }
 
-        // The messages name the element of 'ids' ('id'), not a parameter 'entityId' that neither helper has.
+        // The messages identify the invalid element of 'ids'.
         final IllegalArgumentException nullId = assertThrows(IllegalArgumentException.class,
-                () -> DaoUtil.checkCompositeIds(Arrays.asList(entityId, null), idPropNames, true, false));
+                () -> DaoUtil.distinctIds(Arrays.asList(entityId, null), idPropNames, null));
         assertTrue(nullId.getMessage().contains("'id'"), nullId.getMessage());
         assertFalse(nullId.getMessage().contains("entityId"), nullId.getMessage());
 
         final IllegalArgumentException emptyId = assertThrows(IllegalArgumentException.class,
-                () -> DaoUtil.checkCompositeIds(List.of(entityId, Seid.of("Row")), idPropNames, true, false));
+                () -> DaoUtil.distinctIds(List.of(entityId, Seid.of("Row")), idPropNames, null));
         assertTrue(emptyId.getMessage().contains("'ids'"), emptyId.getMessage());
         assertFalse(emptyId.getMessage().contains("'entityId'"), emptyId.getMessage());
 
         final IllegalArgumentException mixed = assertThrows(IllegalArgumentException.class,
-                () -> DaoUtil.checkCompositeIds(List.of(entityId, bean), idPropNames, true, false));
+                () -> DaoUtil.distinctIds(List.of(entityId, bean), idPropNames, null));
         assertTrue(mixed.getMessage().contains("EntityId"), mixed.getMessage());
         assertTrue(mixed.getMessage().contains(RowKey.class.getName()), mixed.getMessage());
     }
@@ -770,21 +942,9 @@ public class DaoUtilTest extends TestBase {
         assertEquals(8, sum);
     }
 
-    @SuppressWarnings("unchecked")
     @Test
-    public void testUncheckedComplete_DrainsAllFuturesBeforeThrowing() {
-        final ContinuableFuture<Void> failed = Mockito.mock(ContinuableFuture.class);
-        final ContinuableFuture<Void> second = Mockito.mock(ContinuableFuture.class);
-        final Result<Void, Exception> failedResult = ContinuableFuture.<Void> run(() -> {
-            throw new SQLException("first");
-        }).getAsResult();
-        final Result<Void, Exception> secondResult = ContinuableFuture.completed((Void) null).getAsResult();
-        Mockito.when(failed.getAsResult()).thenReturn(failedResult);
-        Mockito.when(second.getAsResult()).thenReturn(secondResult);
-
-        assertThrows(UncheckedSQLException.class, () -> DaoUtil.uncheckedComplete(Arrays.asList(failed, second)));
-
-        verify(second).getAsResult();
+    public void testUncheckedComplete_DrainsAllFuturesBeforeThrowing() throws InterruptedException, ExecutionException {
+        assertFuturesDrained(true);
     }
 
     @Test
@@ -808,21 +968,31 @@ public class DaoUtilTest extends TestBase {
         assertEquals(6, sum);
     }
 
-    @SuppressWarnings("unchecked")
     @Test
-    public void testComplete_DrainsAllFuturesBeforeThrowing() {
-        final ContinuableFuture<Void> failed = Mockito.mock(ContinuableFuture.class);
-        final ContinuableFuture<Void> second = Mockito.mock(ContinuableFuture.class);
-        final Result<Void, Exception> failedResult = ContinuableFuture.<Void> run(() -> {
-            throw new SQLException("first");
-        }).getAsResult();
-        final Result<Void, Exception> secondResult = ContinuableFuture.completed((Void) null).getAsResult();
-        Mockito.when(failed.getAsResult()).thenReturn(failedResult);
-        Mockito.when(second.getAsResult()).thenReturn(secondResult);
+    public void testComplete_DrainsAllFuturesBeforeThrowing() throws InterruptedException, ExecutionException {
+        assertFuturesDrained(false);
+    }
 
-        assertThrows(SQLException.class, () -> DaoUtil.complete(Arrays.asList(failed, second)));
+    @SuppressWarnings("unchecked")
+    private static void assertFuturesDrained(final boolean unchecked) throws InterruptedException, ExecutionException {
+        final Future<Void> failed = Mockito.mock(Future.class);
+        final Future<Void> second = Mockito.mock(Future.class);
+        final SQLException sql = new SQLException("first");
+        final ExecutionException carrier = new ExecutionException(sql);
+        final IllegalStateException cleanup = new IllegalStateException("cleanup");
+        carrier.addSuppressed(cleanup);
+        Mockito.when(failed.get()).thenThrow(carrier);
 
-        verify(second).getAsResult();
+        // Use a real ContinuableFuture. Its getAsResult() strips the carrier's suppressed failures.
+        final List<ContinuableFuture<Void>> futures = List.of(ContinuableFuture.wrap(failed), ContinuableFuture.wrap(second));
+        if (unchecked) {
+            assertSame(sql, assertThrows(UncheckedSQLException.class, () -> DaoUtil.uncheckedComplete(futures)).getCause());
+        } else {
+            assertSame(sql, assertThrows(SQLException.class, () -> DaoUtil.complete(futures)));
+        }
+
+        verify(second).get();
+        assertEquals(List.of(cleanup), Arrays.asList(sql.getSuppressed()));
     }
 
     @Test
@@ -1465,6 +1635,246 @@ public class DaoUtilTest extends TestBase {
     }
 
     @Test
+    public void completionExceptionKeepsTaskErrorPrimaryAndPreservesWrapperFailures() {
+        for (final boolean unchecked : List.of(false, true)) {
+            final SQLException sqlFailure = new SQLException("first task");
+            final AssertionError error = new AssertionError("second task");
+            final Exception cleanup = new IllegalStateException("cleanup");
+            final CompletionException wrapper = new CompletionException(new java.lang.reflect.InvocationTargetException(error));
+            wrapper.addSuppressed(cleanup);
+            final List<ContinuableFuture<Void>> futures = List.of(ContinuableFuture.run(() -> {
+                throw sqlFailure;
+            }, Runnable::run), ContinuableFuture.run(() -> {
+                throw wrapper;
+            }, Runnable::run));
+
+            assertSame(error, assertThrows(AssertionError.class, () -> {
+                if (unchecked) {
+                    DaoUtil.uncheckedComplete(futures);
+                } else {
+                    DaoUtil.complete(futures);
+                }
+            }));
+            assertEquals(List.of(cleanup, sqlFailure), Arrays.asList(error.getSuppressed()));
+        }
+    }
+
+    @Test
+    public void completionExceptionExposesNestedSqlAndPreservesExistingUncheckedTranslation() {
+        final SQLException sqlFailure = new SQLException("worker");
+        final UncheckedSQLException unchecked = new UncheckedSQLException(sqlFailure);
+        final CompletionException wrapper = new CompletionException(new java.lang.reflect.UndeclaredThrowableException(unchecked));
+        final List<ContinuableFuture<Void>> futures = List.of(ContinuableFuture.run(() -> {
+            throw wrapper;
+        }, Runnable::run));
+
+        assertSame(sqlFailure, assertThrows(SQLException.class, () -> DaoUtil.complete(futures)));
+        assertSame(unchecked, assertThrows(UncheckedSQLException.class, () -> DaoUtil.uncheckedComplete(futures)));
+    }
+
+    @Test
+    public void duplicateCarriersOfOneFailureDoNotCreateCircularSuppression() {
+        final AssertionError error = new AssertionError("shared failure");
+        final IllegalStateException cleanup = new IllegalStateException("cleanup");
+        final java.lang.reflect.InvocationTargetException second = new java.lang.reflect.InvocationTargetException(error);
+        second.addSuppressed(cleanup);
+        final List<ContinuableFuture<Void>> futures = List.of(ContinuableFuture.run(() -> {
+            throw error;
+        }, Runnable::run), ContinuableFuture.run(() -> {
+            throw second;
+        }, Runnable::run));
+
+        assertSame(error, assertThrows(AssertionError.class, () -> DaoUtil.complete(futures)));
+        assertEquals(List.of(cleanup), Arrays.asList(error.getSuppressed()));
+        assertSame(error, DaoUtil.collectSubmittedTaskFailure(error, second));
+        assertEquals(List.of(cleanup), Arrays.asList(error.getSuppressed()));
+    }
+
+    @Test
+    public void completingTheSameFailedFuturesTwiceDoesNotAccumulateErrorCarriers() {
+        final LinkageError first = new LinkageError("first");
+        final AssertionError later = new AssertionError("later");
+        final List<ContinuableFuture<Void>> futures = List.of(ContinuableFuture.run(() -> {
+            throw first;
+        }, Runnable::run), ContinuableFuture.run(() -> {
+            throw later;
+        }, Runnable::run));
+        assertSame(first, assertThrows(LinkageError.class, () -> DaoUtil.complete(futures)));
+        assertSame(first, assertThrows(LinkageError.class, () -> DaoUtil.uncheckedComplete(futures)));
+        assertEquals(1, first.getSuppressed().length);
+        assertSame(later, taskFailureOf(first.getSuppressed()[0]));
+    }
+
+    @Test
+    public void repeatedSecondaryFailuresRetainOneReportAndAnyAdditionalCleanup() {
+        final SQLException primary = new SQLException("first");
+        final SQLException later = new SQLException("second");
+        final IllegalStateException cleanup = new IllegalStateException("cleanup");
+        final CompletionException wrapper = new CompletionException(later);
+        wrapper.addSuppressed(cleanup);
+        final ContinuableFuture<Void> first = ContinuableFuture.run(() -> {
+            throw primary;
+        }, Runnable::run);
+        final ContinuableFuture<Void> second = ContinuableFuture.run(() -> {
+            throw later;
+        }, Runnable::run);
+        final List<ContinuableFuture<Void>> futures = List.of(first, second, second, ContinuableFuture.run(() -> {
+            throw wrapper;
+        }, Runnable::run));
+
+        assertSame(primary, assertThrows(SQLException.class, () -> DaoUtil.complete(futures)));
+        assertSame(primary, assertThrows(UncheckedSQLException.class, () -> DaoUtil.uncheckedComplete(futures)).getCause());
+        assertEquals(List.of(later), Arrays.asList(primary.getSuppressed()));
+        assertEquals(List.of(cleanup), Arrays.asList(later.getSuppressed()));
+
+        final IllegalStateException rejected = new IllegalStateException("submission");
+        assertSame(rejected, DaoUtil.collectSubmittedTaskFailure(rejected, later));
+        assertSame(rejected, DaoUtil.collectSubmittedTaskFailure(rejected, later));
+        assertEquals(List.of(later), Arrays.asList(rejected.getSuppressed()));
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    public void nullFutureDoesNotLeaveLaterTasksRunning() throws InterruptedException, ExecutionException {
+        final Future<Void> later = Mockito.mock(Future.class);
+        final List<ContinuableFuture<Void>> futures = Arrays.asList(null, ContinuableFuture.wrap(later));
+
+        assertThrows(NullPointerException.class, () -> DaoUtil.complete(futures));
+        verify(later).get();
+    }
+
+    @Test
+    public void repeatedSqlFailureKeepsCleanupWithoutSuppressingItsOwnCarrier() {
+        for (final boolean direct : List.of(true, false)) {
+            final SQLException sql = new SQLException("connection unavailable");
+            final Exception first = direct ? sql : new RuntimeException(sql);
+            final Exception second = direct ? new UncheckedSQLException(sql) : new RuntimeException(sql);
+            final IllegalStateException cleanup = new IllegalStateException("cleanup");
+            second.addSuppressed(cleanup);
+
+            final List<ContinuableFuture<Void>> futures = List.of(ContinuableFuture.run(() -> {
+                throw first;
+            }, Runnable::run), ContinuableFuture.run(() -> {
+                throw second;
+            }, Runnable::run));
+
+            assertSame(sql, assertThrows(SQLException.class, () -> DaoUtil.complete(futures)));
+            assertEquals(List.of(cleanup), Arrays.asList(sql.getSuppressed()));
+        }
+    }
+
+    @Test
+    public void rejectionDoesNotSuppressAWrappedSqlFailureOnItsOwnCause() {
+        final SQLException sql = new SQLException("connection unavailable");
+        final UncheckedSQLException task = new UncheckedSQLException(sql);
+        final IllegalStateException cleanup = new IllegalStateException("task cleanup");
+        task.addSuppressed(cleanup);
+
+        assertSame(sql, DaoUtil.collectSubmittedTaskFailure(sql, new ExecutionException(task)));
+        assertSame(sql, DaoUtil.collectSubmittedTaskFailure(sql, new CompletionException(task)));
+        assertEquals(List.of(cleanup), Arrays.asList(sql.getSuppressed()));
+    }
+
+    @Test
+    public void repeatedSqlFailuresAfterRejectionRetainEachCleanupOnlyOnce() {
+        final IllegalStateException rejected = new IllegalStateException("submission");
+        final SQLException sql = new SQLException("connection unavailable");
+        final UncheckedSQLException task = new UncheckedSQLException(sql);
+        final IllegalStateException first = new IllegalStateException("task cleanup");
+        final IllegalStateException second = new IllegalStateException("carrier cleanup");
+        task.addSuppressed(first);
+        final CompletionException carrier = new CompletionException(task);
+        carrier.addSuppressed(second);
+
+        assertSame(rejected, DaoUtil.collectSubmittedTaskFailure(rejected, sql));
+        assertSame(rejected, DaoUtil.collectSubmittedTaskFailure(rejected, task));
+        assertSame(rejected, DaoUtil.collectSubmittedTaskFailure(rejected, new ExecutionException(carrier)));
+        assertEquals(List.of(sql), Arrays.asList(rejected.getSuppressed()));
+        assertEquals(List.of(first, second), Arrays.asList(sql.getSuppressed()));
+    }
+
+    @Test
+    public void failureOfSubmissionAndTaskCanCarryTheSameError() {
+        final AssertionError error = new AssertionError("task");
+        final CompletionException submission = new CompletionException(error);
+        final IllegalStateException cleanup = new IllegalStateException("submission cleanup");
+        submission.addSuppressed(cleanup);
+        final ExecutionException task = new ExecutionException(error);
+        final SQLException close = new SQLException("task cleanup");
+        task.addSuppressed(close);
+
+        assertSame(error, DaoUtil.collectSubmittedTaskFailure(submission, error));
+        assertSame(error, DaoUtil.collectSubmittedTaskFailure(submission, task));
+        assertSame(error, DaoUtil.collectSubmittedTaskFailure(submission, submission));
+        assertEquals(List.of(cleanup, close), Arrays.asList(error.getSuppressed()));
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    public void interruptedCallerReadsAnAlreadyFailedTaskOnlyOnce() throws InterruptedException, ExecutionException {
+        final Future<Void> failed = Mockito.mock(Future.class);
+        final InterruptedException worker = new InterruptedException("worker");
+        Mockito.when(failed.get()).thenThrow(new ExecutionException(worker));
+        final ContinuableFuture<Void> future = ContinuableFuture.wrap(failed);
+        Thread.currentThread().interrupt();
+        try {
+            assertSame(worker, assertThrows(UncheckedInterruptedException.class, () -> DaoUtil.complete(List.of(future))).getCause());
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        verify(failed).get();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void aSuppressedUncheckedInterruptionAffectsOnlyTheThreadThatRanTheTask(final boolean inline) {
+        final SQLException first = new SQLException("first");
+        final UncheckedInterruptedException later = new UncheckedInterruptedException(new InterruptedException("later"));
+        final List<ContinuableFuture<Void>> tasks = List.of(ContinuableFuture.run(() -> {
+            throw first;
+        }, Runnable::run), ContinuableFuture.run(() -> {
+            throw later;
+        }, Runnable::run));
+        try {
+            assertSame(first, assertThrows(SQLException.class, () -> DaoUtil.complete(tasks, inline)));
+            assertEquals(List.of(later), Arrays.asList(first.getSuppressed()));
+            assertEquals(inline, Thread.interrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    public void workerInterruptionWrappedByACompletionStageDoesNotInterruptTheCaller() {
+        final InterruptedException interrupted = new InterruptedException("worker");
+        final CompletionException completion = new CompletionException(interrupted);
+        try {
+            final UncheckedInterruptedException converted = assertThrows(UncheckedInterruptedException.class, () -> DaoUtil.uncheckedSql(() -> {
+                throw completion;
+            }));
+            assertSame(interrupted, converted.getCause());
+            assertFalse(Thread.currentThread().isInterrupted());
+
+            final ContinuableFuture<Void> task = ContinuableFuture.run(() -> {
+                throw completion;
+            }, Runnable::run);
+            assertThrows(UncheckedInterruptedException.class, () -> DaoUtil.complete(List.of(task), true));
+            assertFalse(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    public void completeSumChecksOnlyTheFinalTotalAfterAllTasksHaveCompleted() throws SQLException {
+        final List<ContinuableFuture<Integer>> counts = List.of(ContinuableFuture.completed(Integer.MAX_VALUE), ContinuableFuture.completed(2),
+                ContinuableFuture.completed(-3));
+        assertEquals(Integer.MAX_VALUE - 1, DaoUtil.completeSum(counts));
+        assertEquals(Integer.MAX_VALUE - 1, DaoUtil.uncheckedCompleteSum(counts));
+    }
+
+    @Test
     public void testCompleteSum_ThrowsOnOverflow() {
         final List<ContinuableFuture<Integer>> futures = Arrays.asList(ContinuableFuture.completed(Integer.MAX_VALUE), ContinuableFuture.completed(1));
 
@@ -1527,7 +1937,6 @@ public class DaoUtilTest extends TestBase {
         assertThrows(SQLException.class, () -> DaoUtil.complete(List.of(failed)));
     }
 
-    // CrudJoinEntityHelper without CrudDao — exercises the throw branch (line 277-278).
     interface OnlyCrudJoinHelper extends CrudJoinEntityHelper<Object, Long, TestCrudJoinDao> {
     }
 
@@ -1537,7 +1946,6 @@ public class DaoUtilTest extends TestBase {
         assertThrows(UnsupportedOperationException.class, () -> DaoUtil.getCrudReadOps(helper));
     }
 
-    // UncheckedCrudJoinEntityHelper without UncheckedCrudDao — exercises throw branch (line 386-387).
     interface OnlyUncheckedCrudJoinHelper extends UncheckedCrudJoinEntityHelper<Object, Long, TestUncheckedCrudJoinDao> {
     }
 
@@ -1547,7 +1955,6 @@ public class DaoUtilTest extends TestBase {
         assertThrows(UnsupportedOperationException.class, () -> DaoUtil.getCrudReadOps(helper));
     }
 
-    // uncheckedCompleteSum throws UncheckedSQLException when a future fails (line 493).
     @Test
     public void testUncheckedCompleteSum_FailureWraps() {
         final ContinuableFuture<Integer> failed = ContinuableFuture.call(() -> {
@@ -1556,7 +1963,6 @@ public class DaoUtilTest extends TestBase {
         assertThrows(UncheckedSQLException.class, () -> DaoUtil.uncheckedCompleteSum(List.of(failed)));
     }
 
-    // completeSum throws SQLException when a future fails (line 567).
     @Test
     public void testCompleteSum_FailureWraps() {
         final ContinuableFuture<Integer> failed = ContinuableFuture.call(() -> {
@@ -1565,14 +1971,11 @@ public class DaoUtilTest extends TestBase {
         assertThrows(SQLException.class, () -> DaoUtil.completeSum(List.of(failed)));
     }
 
-    // throwUncheckedSQLException with a direct SQLException — exercises line 402.
     @Test
     public void testThrowUncheckedSQLException_DirectSQLException() {
         final SQLException sql = new SQLException("direct");
         assertThrows(UncheckedSQLException.class, () -> DaoUtil.throwUncheckedSQLException.accept(sql));
     }
-
-    // getDaoPreparedQueryFunc — PSC, PAC, PLC, PSB code paths (lines 672-723).
 
     static final class DemoBean {
         private long id;
@@ -1594,91 +1997,6 @@ public class DaoUtilTest extends TestBase {
             this.name = name;
         }
     }
-
-    interface PscDao extends Dao<DemoBean, PscDao> {
-    }
-
-    interface PacDao extends Dao<DemoBean, PacDao> {
-    }
-
-    interface PlcDao extends Dao<DemoBean, PlcDao> {
-    }
-
-    interface PsbDao extends Dao<DemoBean, PsbDao> {
-    }
-
-    //    @Test
-    //    public void testGetDaoPreparedQueryFunc_Psc() {
-    //        final PscDao dao = Mockito.mock(PscDao.class);
-    //        Mockito.when(dao.targetEntityClass()).thenReturn((Class) DemoBean.class);
-    //        Mockito.when(dao.dsl()).thenReturn(PSC);
-    //
-    //        final var pair = DaoUtil.getDaoPreparedQueryFunc(dao);
-    //        assertNotNull(pair._1);
-    //        assertNotNull(pair._2);
-    //    }
-    //
-    //    @Test
-    //    public void testGetDaoPreparedQueryFunc_Pac() {
-    //        final PacDao dao = Mockito.mock(PacDao.class);
-    //        Mockito.when(dao.targetEntityClass()).thenReturn((Class) DemoBean.class);
-    //        Mockito.when(dao.dsl()).thenReturn(PAC);
-    //
-    //        final var pair = DaoUtil.getDaoPreparedQueryFunc(dao);
-    //        assertNotNull(pair._1);
-    //        assertNotNull(pair._2);
-    //    }
-    //
-    //    @Test
-    //    public void testGetDaoPreparedQueryFunc_Plc() {
-    //        final PlcDao dao = Mockito.mock(PlcDao.class);
-    //        Mockito.when(dao.targetEntityClass()).thenReturn((Class) DemoBean.class);
-    //        Mockito.when(dao.dsl()).thenReturn(PLC);
-    //
-    //        final var pair = DaoUtil.getDaoPreparedQueryFunc(dao);
-    //        assertNotNull(pair._1);
-    //        assertNotNull(pair._2);
-    //    }
-    //
-    //    @Test
-    //    public void testGetDaoPreparedQueryFunc_Psb() {
-    //        final PsbDao dao = Mockito.mock(PsbDao.class);
-    //        Mockito.when(dao.targetEntityClass()).thenReturn((Class) DemoBean.class);
-    //        Mockito.when(dao.dsl()).thenReturn(PSB);
-    //
-    //        final var pair = DaoUtil.getDaoPreparedQueryFunc(dao);
-    //        assertNotNull(pair._1);
-    //        assertNotNull(pair._2);
-    //    }
-    //
-    //    // PSC builder lambdas — apply() actually executes prepareQueryFunc / prepareNamedQueryFunc
-    //    // (lines 632-650, 652-670, 673-683).
-    //    @Test
-    //    public void testGetDaoPreparedQueryFunc_PscApply_BuildsRealSql() throws SQLException {
-    //        final PscDao dao = Mockito.mock(PscDao.class);
-    //        Mockito.when(dao.targetEntityClass()).thenReturn((Class) DemoBean.class);
-    //        Mockito.when(dao.dsl()).thenReturn(PSC);
-    //        final javax.sql.DataSource ds = Mockito.mock(javax.sql.DataSource.class);
-    //        final java.sql.Connection conn = Mockito.mock(java.sql.Connection.class);
-    //        final java.sql.PreparedStatement stmt = Mockito.mock(java.sql.PreparedStatement.class);
-    //        final java.sql.DatabaseMetaData md = Mockito.mock(java.sql.DatabaseMetaData.class);
-    //
-    //        Mockito.when(dao.dataSource()).thenReturn(ds);
-    //        Mockito.when(ds.getConnection()).thenReturn(conn);
-    //        Mockito.when(conn.getMetaData()).thenReturn(md);
-    //        Mockito.when(md.getDatabaseProductName()).thenReturn("MySQL");
-    //        Mockito.when(md.getDatabaseProductVersion()).thenReturn("8.0");
-    //        Mockito.when(conn.prepareStatement(Mockito.anyString())).thenReturn(stmt);
-    //
-    //        final var pair = DaoUtil.getDaoPreparedQueryFunc(dao);
-    //        final com.landawn.abacus.query.condition.Condition cond = com.landawn.abacus.query.Filters.eq("id", 1L);
-    //
-    //        final com.landawn.abacus.jdbc.PreparedQuery pq = pair._1.apply(null, cond);
-    //        assertNotNull(pq);
-    //
-    //        final com.landawn.abacus.jdbc.NamedQuery nq = pair._2.apply(null, cond);
-    //        assertNotNull(nq);
-    //    }
 
     @Test
     public void testGetRefreshSelectPropNamesNullInput() {

@@ -1,0 +1,273 @@
+/*
+ * Copyright (c) 2021, Haiyang Li.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.landawn.abacus.jdbc.dao;
+
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Function;
+
+import javax.sql.DataSource;
+
+import com.landawn.abacus.jdbc.JdbcUtil;
+import com.landawn.abacus.util.ContinuableFuture;
+import com.landawn.abacus.util.Throwables;
+
+/**
+ * Submits a group of join operations in encounter order. An executor can cancel a future while its
+ * JDBC action still runs, or start a task and then reject the submission. In either case the caller
+ * waits for every started action and receives its failures before regaining access to the entities.
+ *
+ * @param <R> the result type of one property operation
+ */
+final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
+    private final long callerId = Thread.currentThread().threadId();
+    private final Executor executor;
+    private final Throwables.Function<String, R, SQLException> action;
+    private final List<JoinAction> submitted = new ArrayList<>();
+    private boolean callerInterrupted;
+    private InterruptedException waitInterruption;
+    private JoinAction submitting;
+
+    private JoinTasks(final Executor executor, final Throwables.Function<String, R, SQLException> action) {
+        this.executor = executor;
+        this.action = action;
+    }
+
+    /** Loads properties on the calling thread when transaction participation may be required. */
+    static void load(final JoinEntityBase<?, ?> dao, final Collection<String> names, final Executor requested,
+            final Throwables.Consumer<String, SQLException> action) throws SQLException {
+        // A separate thread would miss uncommitted writes and could block on a connection held by this caller.
+        final Executor executor = isInTransaction(dao) ? DaoUtil.CALLING_THREAD : requested;
+        final JoinTasks<Void> tasks = new JoinTasks<>(executor, name -> {
+            action.accept(name);
+            return null;
+        });
+
+        try {
+            final List<ContinuableFuture<Void>> futures = submit(names, tasks);
+            if (dao instanceof UncheckedJoinEntityReadOps<?, ?>) {
+                DaoUtil.complete(futures, executor == DaoUtil.CALLING_THREAD, tasks, DaoUtil.throwUncheckedSQLException);
+            } else {
+                DaoUtil.complete(futures, executor == DaoUtil.CALLING_THREAD, tasks, DaoUtil.throwSQLExceptionAction);
+            }
+        } catch (final Throwable failure) {
+            tasks.finish(failure);
+            throw failure;
+        }
+    }
+
+    /** Runs validated, independent deletes outside a transaction and returns their total affected-row count. */
+    static int delete(final JoinEntityBase<?, ?> dao, final Collection<String> names, final Executor executor,
+            final Throwables.Function<String, Integer, SQLException> action) throws SQLException {
+        final JoinTasks<Integer> tasks = new JoinTasks<>(executor, action);
+        try {
+            final List<ContinuableFuture<Integer>> futures = submit(names, tasks);
+            return dao instanceof UncheckedJoinEntityDeleteOps<?, ?> ? DaoUtil.completeSum(futures, tasks, DaoUtil.throwUncheckedSQLException)
+                    : DaoUtil.completeSum(futures, tasks, DaoUtil.throwSQLExceptionAction);
+        } catch (final Throwable failure) {
+            tasks.finish(failure);
+            throw failure;
+        }
+    }
+
+    @Override
+    public ContinuableFuture<R> apply(final String name) {
+        submitting = new JoinAction(name);
+        submitted.add(submitting);
+        final ContinuableFuture<R> future = ContinuableFuture.call(submitting, executor);
+        submitting = null;
+        return future;
+    }
+
+    // FutureTask discards an action's exception if cancellation wins. Also, execute() can
+    // run a task and then throw, in which case the caller never receives its future.
+    private final class JoinAction implements Callable<R> {
+        private final String name;
+        private boolean running;
+        private boolean closed;
+        private Throwable failure;
+
+        private JoinAction(final String name) {
+            this.name = name;
+        }
+
+        @Override
+        public R call() throws SQLException {
+            synchronized (this) {
+                if (closed) {
+                    // An executor may have scheduled this task before throwing from execute().
+                    return null;
+                }
+                running = true;
+            }
+
+            try {
+                return action.apply(name);
+            } catch (final Throwable ex) {
+                failure = ex;
+                // A caller-runs executor can mix inline work with background tasks. Only the submitting
+                // thread ever reads or writes the flag. Defer restoration so later waits can finish.
+                if (Thread.currentThread().threadId() == callerId && DaoUtil.isLocalInterruption(ex)) {
+                    callerInterrupted = true;
+                }
+
+                throw ex;
+            } finally {
+                synchronized (this) {
+                    running = false;
+                    if (closed) {
+                        notifyAll();
+                    }
+                }
+            }
+        }
+
+        // FutureTask.cancel(false) can succeed during a JDBC call. Prevent a late start, or
+        // wait for this action itself before reading its failure and returning its entities.
+        private synchronized Throwable closeAndAwait() {
+            closed = true;
+            while (running) {
+                try {
+                    wait();
+                } catch (final InterruptedException e) {
+                    if (waitInterruption == null) {
+                        waitInterruption = e;
+                    }
+                }
+            }
+            return failure;
+        }
+    }
+
+    /** Retrieves the outcome that cancellation hid, before processing the next task. */
+    Throwable awaitAction(final int index) {
+        return submitted.get(index).closeAndAwait();
+    }
+
+    private void finish(final Throwable primary) {
+        Throwable failure = primary;
+        // If execute() threw after starting work, only the last submission has no future to drain.
+        if (submitting != null) {
+            callerInterrupted |= Thread.interrupted(); // a previous wait may have restored this interrupt
+            final Throwable unreported = submitting.closeAndAwait();
+            if (unreported != null) {
+                failure = DaoUtil.collectSubmittedTaskFailure(failure, unreported);
+            }
+        }
+        if (callerInterrupted || waitInterruption != null) {
+            Thread.currentThread().interrupt();
+        }
+        if (waitInterruption != null) {
+            failure = DaoUtil.collectSubmittedTaskFailure(failure, waitInterruption);
+        }
+
+        if (failure != primary && failure instanceof final Error error) {
+            throw error;
+        }
+    }
+
+    /** If transaction state is unavailable, stay on the calling thread and preserve an interrupted lookup. */
+    static boolean isInTransaction(final JoinEntityBase<?, ?> dao) {
+        final DataSource ds = dao instanceof final DaoBase<?, ?> daoBase ? daoBase.dataSource() : null;
+
+        try {
+            return ds == null || JdbcUtil.isInTransaction(ds);
+        } catch (final RuntimeException e) {
+            // The fallback consumes the exception. A proxy may have wrapped this thread's
+            // interruption, while an asynchronous failure belongs to the worker that reported it.
+            if (DaoUtil.isLocalInterruption(e)) {
+                Thread.currentThread().interrupt();
+            }
+            return true;
+        }
+    }
+
+    /**
+     * Submits one task per property in encounter order. If submission fails, drain the earlier tasks
+     * before propagating the failure so they cannot keep modifying the entities or deleting rows.
+     * A task error takes precedence over a rejection, as it does on normal completion.
+     *
+     * @param <R> the task result type
+     * @param names the properties to process
+     * @param taskSubmitter submits the task for a property
+     * @return all accepted futures in submission order
+     * @throws RejectedExecutionException if the executor rejects a task and no earlier task throws an error
+     */
+    static <R> List<ContinuableFuture<R>> submit(final Collection<String> names, final Function<? super String, ContinuableFuture<R>> taskSubmitter) {
+        final List<ContinuableFuture<R>> futures = new ArrayList<>(names.size());
+
+        try {
+            for (final String name : names) {
+                futures.add(taskSubmitter.apply(name));
+            }
+        } catch (final Throwable submitFailure) { // An executor may also throw an undeclared checked exception.
+            InterruptedException waitInterruption = null;
+            Throwable failure = submitFailure;
+            // Avoid capturing ? super String in Eclipse's instanceof check for cancelled join tasks.
+            final Function<?, ?> submitter = taskSubmitter;
+            int index = 0;
+
+            for (final ContinuableFuture<R> future : futures) {
+                while (true) {
+                    try {
+                        future.get();
+                        break;
+                    } catch (final InterruptedException e) {
+                        // Finish waiting and report the first interruption on whichever failure wins.
+                        // An accepted task may still throw an Error that outranks the rejection.
+                        if (waitInterruption == null) {
+                            waitInterruption = e;
+                        }
+                    } catch (final ExecutionException | RuntimeException e) { // Includes CancellationException.
+                        failure = DaoUtil.collectSubmittedTaskFailure(failure, e);
+                        if (e instanceof CancellationException && submitter instanceof final JoinTasks<?> joins) {
+                            final Throwable cancelled = joins.awaitAction(index);
+                            if (cancelled != null) {
+                                failure = DaoUtil.collectSubmittedTaskFailure(failure, cancelled);
+                            }
+                        }
+                        break;
+                    }
+                }
+                index++;
+            }
+
+            if (waitInterruption != null || DaoUtil.isLocalInterruption(submitFailure)) {
+                Thread.currentThread().interrupt();
+            }
+
+            if (waitInterruption != null) {
+                failure = DaoUtil.collectSubmittedTaskFailure(failure, waitInterruption);
+            }
+
+            if (failure instanceof final Error error) {
+                throw error;
+            }
+
+            // Only a task Error can replace the submission failure, so preserve its original type here.
+            throw submitFailure;
+        }
+
+        return futures;
+    }
+}

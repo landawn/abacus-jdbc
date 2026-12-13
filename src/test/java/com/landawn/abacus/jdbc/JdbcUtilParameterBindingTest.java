@@ -14,6 +14,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -23,7 +24,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
+import java.util.AbstractCollection;
+import java.util.AbstractList;
+import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Test;
@@ -32,8 +38,110 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.query.ParsedSql;
+import com.landawn.abacus.util.EntityId;
 
 class JdbcUtilParameterBindingTest extends JdbcUtilTestSupport {
+
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 1, 2 })
+    void positionalBindingReadsOnlyTheRequiredCollectionPrefix(final int count) throws SQLException {
+        final List<Integer> row = new AbstractList<>() {
+            @Override
+            public Integer get(final int index) {
+                assertTrue(index < count, "Read unused element " + index);
+                return index + 5;
+            }
+
+            @Override
+            public int size() {
+                return 100_000;
+            }
+        };
+        final String sql = switch (count) {
+            case 0 -> "UPDATE data SET a = 5";
+            case 1 -> "UPDATE data SET a = ?";
+            default -> "UPDATE data SET a = ?, b = ?";
+        };
+
+        JdbcUtil.executeUpdate(mockConnection, sql, row);
+        JdbcUtil.executeBatchUpdate(mockConnection, sql, List.of(row), 1);
+
+        verify(mockPreparedStatement, times(2 * count)).setInt(anyInt(), anyInt());
+        for (int i = 0; i < count; i++) {
+            verify(mockPreparedStatement, times(2)).setInt(i + 1, i + 5);
+        }
+    }
+
+    @Test
+    void aShortOrShrinkingCollectionIsRejectedBeforeAnyValueIsBound() throws SQLException {
+        final Collection<Integer> shrinking = new AbstractCollection<>() {
+            @Override
+            public int size() {
+                return 3;
+            }
+
+            @Override
+            public Iterator<Integer> iterator() {
+                return List.of(5).iterator();
+            }
+        };
+        final String sql = "UPDATE data SET a = ?, b = ?";
+        for (final Collection<Integer> row : List.of(List.of(5), shrinking)) {
+            assertThrows(IllegalArgumentException.class, () -> JdbcUtil.executeUpdate(mockConnection, sql, row));
+            assertThrows(IllegalArgumentException.class, () -> JdbcUtil.executeBatchUpdate(mockConnection, sql, List.of(row), 1));
+        }
+        verify(mockPreparedStatement, never()).setInt(anyInt(), anyInt());
+        verify(mockPreparedStatement, never()).addBatch();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    @SuppressWarnings("unchecked")
+    void namedExecutionReadsEachValueOnlyWhenBinding(final boolean entityId) throws SQLException {
+        final Map<String, Object> map = mock(Map.class);
+        final EntityId id = mock(EntityId.class);
+        when(map.containsKey("v")).thenReturn(true);
+        when(map.get("v")).thenReturn(1, 2, 3);
+        when(id.containsKey("v")).thenReturn(true);
+        when(id.get("v")).thenReturn(1, 2, 3);
+        final Object source = entityId ? id : map;
+        final String sql = "UPDATE data SET a = :v, b = :v";
+
+        JdbcUtil.executeUpdate(mockConnection, sql, source);
+        JdbcUtil.executeBatchUpdate(mockConnection, sql, List.of(source, source), 1);
+
+        for (int value = 1; value <= 3; value++) {
+            verify(mockPreparedStatement).setInt(1, value);
+            verify(mockPreparedStatement).setInt(2, value);
+        }
+        if (entityId) {
+            verify(id, times(3)).get("v");
+        } else {
+            verify(map, times(3)).get("v");
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void defaultValuesCannotSupplyAbsentNamedParameters() throws SQLException {
+        final Map<String, Object> map = mock(Map.class);
+        final EntityId id = mock(EntityId.class);
+        when(map.get("v")).thenReturn(42);
+        when(id.get("v")).thenReturn(42);
+        final String sql = "UPDATE data SET a = :v";
+
+        for (final Object source : List.of(map, id)) {
+            assertThrows(IllegalArgumentException.class, () -> JdbcUtil.executeUpdate(mockDataSource, sql, source));
+            final IllegalArgumentException missing = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcUtil.executeLargeBatchUpdate(mockDataSource, sql, List.of(Map.of("v", 1), source)));
+            assertTrue(missing.getMessage().contains("index 1"));
+            assertThrows(IllegalArgumentException.class, () -> JdbcUtil.setParameters(ParsedSql.parse(sql), mockPreparedStatement, new Object[] { source }));
+        }
+
+        verify(mockDataSource, never()).getConnection();
+        verify(map, never()).get("v");
+        verify(id, never()).get("v");
+    }
 
     @Test
     void setParametersWithMissingTypeMetadataBindsByValue() throws SQLException {

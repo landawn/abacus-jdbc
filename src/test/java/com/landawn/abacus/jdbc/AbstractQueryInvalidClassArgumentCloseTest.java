@@ -39,7 +39,7 @@ import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Dataset;
 
 /**
- * AbstractQuery: {@code query(Class)}, {@code queryThenApply(Class, func)} and {@code queryThenAccept(Class, consumer)}
+ * AbstractQuery: {@code query(Class)}, {@code queryThenApply(Class, func)}, {@code queryThenAccept(Class, consumer)} and {@code foreach(Class, consumer)}
  * close the query when the class is not a bean class or has invalid property metadata (before the statement runs), and
  * {@code setParameters}/{@code setParametersFrom(Collection, Class)}
  * close it when the element type can't be resolved, as every other invalid argument of these methods does.
@@ -70,11 +70,13 @@ class AbstractQueryInvalidClassArgumentCloseTest extends AbstractQueryTestSuppor
     public static final class UnresolvableParameterValue {
     }
 
-    private static void runDatasetMethod(final AbstractQuery<?, ?> q, final int method, final Class<?> cls) throws SQLException {
+    private static void runEntityMethod(final AbstractQuery<?, ?> q, final int method, final Class<?> cls) throws SQLException {
         switch (method) {
             case 0 -> q.query(cls);
             case 1 -> q.queryThenApply(cls, dataset -> dataset);
-            default -> q.queryThenAccept(cls, dataset -> {
+            case 2 -> q.queryThenAccept(cls, dataset -> {
+            });
+            default -> q.foreach(cls, row -> {
             });
         }
     }
@@ -84,14 +86,13 @@ class AbstractQueryInvalidClassArgumentCloseTest extends AbstractQueryTestSuppor
     @ParameterizedTest
     @ValueSource(booleans = { true, false })
     void nonBeanClassClosesTheQueryBeforeItRuns(final boolean closeAfterExecution) throws SQLException {
-        for (int method = 0; method < 3; method++) {
+        for (int method = 0; method < 4; method++) {
             final PreparedStatement stmt = Mockito.mock(PreparedStatement.class);
             final AtomicInteger handlerRuns = new AtomicInteger();
             final TestQuery q = new TestQuery(stmt).closeAfterExecution(closeAfterExecution).onClose(handlerRuns::incrementAndGet);
             final int m = method;
 
-            final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () -> runDatasetMethod(q, m, String.class),
-                    "method " + method);
+            final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () -> runEntityMethod(q, m, String.class), "method " + method);
 
             assertTrue(thrown.getMessage().contains("not a valid entity class"), thrown.getMessage());
             assertTrue(q.isClosed, "method " + method);
@@ -108,14 +109,14 @@ class AbstractQueryInvalidClassArgumentCloseTest extends AbstractQueryTestSuppor
     @ParameterizedTest
     @ValueSource(booleans = { true, false })
     void beanClassWithInvalidPropertyMetadataClosesTheQueryBeforeItRuns(final boolean closeAfterExecution) throws SQLException {
-        for (int method = 0; method < 3; method++) {
+        for (int method = 0; method < 4; method++) {
             final PreparedStatement stmt = Mockito.mock(PreparedStatement.class);
             final AtomicInteger handlerRuns = new AtomicInteger();
             final TestQuery q = new TestQuery(stmt).closeAfterExecution(closeAfterExecution).onClose(handlerRuns::incrementAndGet);
             final int m = method;
 
             final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
-                    () -> runDatasetMethod(q, m, AbstractQueryStreamTest.BlankPaddedColumnBean.class), "method " + method);
+                    () -> runEntityMethod(q, m, AbstractQueryStreamTest.BlankPaddedColumnBean.class), "method " + method);
 
             assertTrue(thrown.getMessage().contains("whitespace"), thrown.getMessage());
             assertTrue(q.isClosed, "method " + method);
@@ -144,11 +145,11 @@ class AbstractQueryInvalidClassArgumentCloseTest extends AbstractQueryTestSuppor
         assertTrue(consumerFailure.getMessage().contains("whitespace"), consumerFailure.getMessage());
         assertTrue(nullConsumer.isClosed);
 
-        for (int method = 0; method < 3; method++) {
+        for (int method = 0; method < 4; method++) {
             final TestQuery closed = new TestQuery(Mockito.mock(PreparedStatement.class));
             closed.close();
             final int m = method;
-            assertThrows(IllegalStateException.class, () -> runDatasetMethod(closed, m, AbstractQueryStreamTest.BlankPaddedColumnBean.class),
+            assertThrows(IllegalStateException.class, () -> runEntityMethod(closed, m, AbstractQueryStreamTest.BlankPaddedColumnBean.class),
                     "method " + method);
         }
     }
@@ -156,15 +157,14 @@ class AbstractQueryInvalidClassArgumentCloseTest extends AbstractQueryTestSuppor
     // The failure of the class check stays primary; a failure of the close is attached to it.
     @Test
     void closeFailureIsSuppressedOnTheNonBeanClassFailure() throws SQLException {
-        for (int method = 0; method < 3; method++) {
+        for (int method = 0; method < 4; method++) {
             final PreparedStatement stmt = Mockito.mock(PreparedStatement.class);
             final LinkageError closeFailure = new LinkageError("close failed " + method);
             doThrow(closeFailure).when(stmt).close();
             final TestQuery q = new TestQuery(stmt);
             final int m = method;
 
-            final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () -> runDatasetMethod(q, m, String.class),
-                    "method " + method);
+            final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () -> runEntityMethod(q, m, String.class), "method " + method);
 
             assertTrue(q.isClosed, "method " + method);
             assertTrue(Arrays.asList(thrown.getSuppressed()).contains(closeFailure), "method " + method);
@@ -198,11 +198,11 @@ class AbstractQueryInvalidClassArgumentCloseTest extends AbstractQueryTestSuppor
         assertTrue(functionFailure.getMessage().contains("func"), functionFailure.getMessage());
         assertTrue(beanAndNullFunction.isClosed);
 
-        for (int method = 0; method < 3; method++) {
+        for (int method = 0; method < 4; method++) {
             final TestQuery closed = new TestQuery(Mockito.mock(PreparedStatement.class));
             closed.close();
             final int m = method;
-            assertThrows(IllegalStateException.class, () -> runDatasetMethod(closed, m, String.class), "method " + method);
+            assertThrows(IllegalStateException.class, () -> runEntityMethod(closed, m, String.class), "method " + method);
         }
     }
 
@@ -286,12 +286,12 @@ class AbstractQueryInvalidClassArgumentCloseTest extends AbstractQueryTestSuppor
                 st.execute("INSERT INTO aq_row VALUES (1, 'a'), (2, 'b')");
             }
 
-            for (int method = 0; method < 3; method++) {
+            for (int method = 0; method < 4; method++) {
                 final PreparedQuery q = JdbcUtil.prepareQuery(ds, "SELECT id, name FROM aq_row ORDER BY id");
                 assertEquals(1, openConnections.get(), "method " + method);
                 final int m = method;
 
-                assertThrows(IllegalArgumentException.class, () -> runDatasetMethod(q, m, String.class), "method " + method);
+                assertThrows(IllegalArgumentException.class, () -> runEntityMethod(q, m, String.class), "method " + method);
 
                 assertTrue(q.isClosed, "method " + method);
                 assertEquals(0, openConnections.get(), "method " + method);

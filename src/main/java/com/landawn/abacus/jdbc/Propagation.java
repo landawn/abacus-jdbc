@@ -22,15 +22,18 @@ package com.landawn.abacus.jdbc;
  * already active when the method is invoked: join it, require it, suspend it, or refuse it, and
  * whether a new transaction should be created when none exists.</p>
  *
- * <p>The current transaction is the one active on the DAO's {@code DataSource} for the calling thread: a {@code JdbcUtil}
- * transaction or a Spring-managed transaction that owns the {@code DataSource}'s connection (see
- * {@code JdbcUtil.isInTransaction}); a connection Spring binds merely for synchronization is not one.
- * {@link com.landawn.abacus.jdbc.annotation.Transactional#isolationLevel()} is applied only by {@link #REQUIRED},
- * {@link #MANDATORY} and {@link #REQUIRES_NEW}, which enter a transaction scope; {@link #SUPPORTS},
- * {@link #NOT_SUPPORTED} and {@link #NEVER} ignore it, and so do {@link #REQUIRED} and {@link #MANDATORY} when they join an
- * active Spring-managed transaction (no JdbcUtil transaction on the {@code DataSource}). On a method returning a lazy result
- * consumed after it returns (a stream, a {@code Seq} or an {@link java.util.Iterator}) only {@link #SUPPORTS} and
- * {@link #MANDATORY} are accepted; the other values fail DAO creation with {@link UnsupportedOperationException}.</p>
+ * <p>The calling thread's current transaction for the DAO's data source can be a {@link SqlTransaction}
+ * or a Spring-managed transaction that owns the connection. A connection bound only for Spring synchronization
+ * does not count. See {@link JdbcUtil#isInTransaction(javax.sql.DataSource)}.</p>
+ *
+ * <p>{@link com.landawn.abacus.jdbc.annotation.Transactional#isolationLevel()} applies to scopes opened by
+ * {@link #REQUIRED}, {@link #MANDATORY} and {@link #REQUIRES_NEW}. Spring controls isolation when an existing
+ * Spring-managed transaction owns the connection. The other propagation modes ignore this setting.</p>
+ *
+ * <p>For a live query, Java or Abacus stream, {@code Seq} or {@link java.util.Iterator}, only {@link #SUPPORTS}
+ * and {@link #MANDATORY} can preserve the caller's execution context after the method returns. An incompatible
+ * declared return type causes {@link UnsupportedOperationException} at DAO creation. A broader declared type
+ * that hides such a result can fail at invocation.</p>
  *
  * @see com.landawn.abacus.jdbc.annotation.Transactional
  * @see com.landawn.abacus.jdbc.annotation.Transactional#propagation()

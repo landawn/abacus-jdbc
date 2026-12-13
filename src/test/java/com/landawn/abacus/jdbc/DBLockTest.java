@@ -47,10 +47,10 @@ import java.sql.Statement;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.sql.DataSource;
 
@@ -63,8 +63,6 @@ import org.mockito.ArgumentCaptor;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.exception.UncheckedSQLException;
 
-import sun.misc.Unsafe;
-
 @Tag("2025")
 public class DBLockTest extends TestBase {
 
@@ -75,9 +73,8 @@ public class DBLockTest extends TestBase {
         org.mockito.Mockito.verifyNoInteractions(unusedSource);
     }
 
-    private static final String REMOVE_SQL = "DELETE FROM test_lock WHERE target = ?";
-    private static final String LOCK_SQL = "INSERT INTO test_lock(host_name, target, code, status, expiry_time, update_time, create_time) VALUES (?, ?, ?, ?, ?, ?, ?)";
-    private static final String UNLOCK_SQL = "DELETE FROM test_lock WHERE target = ? AND code = ?";
+    private static final String LOCK_SQL = "INSERT INTO TEST_LOCK (host_name, target, code, status, expiry_time, update_time, create_time) VALUES (?, ?, ?, ?, ?, ?, ?)";
+    private static final String UNLOCK_SQL = "DELETE FROM TEST_LOCK WHERE target = ? AND code = ?";
 
     private static final class LockFixture {
         final DBLock lock;
@@ -301,6 +298,61 @@ public class DBLockTest extends TestBase {
         assertEquals(0, targetCodePool(fixture.lock).size());
     }
 
+    // A caller can be waiting for a pool connection or finishing cleanup when close() returns.
+    @ParameterizedTest
+    @ValueSource(strings = { "borrow", "delete", "failedDelete", "secondBorrow" })
+    void closeBeforeInsertDoesNotCreateAnUnregisteredLease(final String stage) throws Exception {
+        final LockFixture fixture = newLockFixture();
+        if ("borrow".equals(stage) || "secondBorrow".equals(stage)) {
+            final boolean retry = "secondBorrow".equals(stage);
+            if (retry) {
+                when(fixture.preparedStatement.executeUpdate()).thenThrow(new SQLException("cleanup failed")).thenReturn(1);
+            }
+            final AtomicInteger borrows = new AtomicInteger();
+            when(fixture.dataSource.getConnection()).thenAnswer(call -> {
+                if (borrows.incrementAndGet() == (retry ? 2 : 1)) {
+                    fixture.lock.close();
+                }
+                return fixture.connection;
+            });
+        } else {
+            when(fixture.preparedStatement.executeUpdate()).thenAnswer(call -> {
+                fixture.lock.close();
+                if ("failedDelete".equals(stage)) {
+                    throw new SQLException("cleanup failed");
+                }
+                return 0;
+            }).thenReturn(1);
+        }
+
+        assertThrows(IllegalStateException.class, () -> fixture.lock.tryLock("closed", 0));
+        verify(fixture.dataSource, times("secondBorrow".equals(stage) ? 2 : 1)).getConnection();
+        verify(fixture.connection, times("secondBorrow".equals(stage) ? 2 : 1)).close();
+        verify(fixture.connection, never()).prepareStatement(LOCK_SQL);
+        verify(fixture.preparedStatement, times("borrow".equals(stage) ? 0 : 1)).executeUpdate();
+        assertTrue(targetCodePool(fixture.lock).isEmpty());
+    }
+
+    @Test
+    void interruptedReleaseAfterConcurrentClosePreservesCancellation() throws Exception {
+        final LockFixture fixture = newLockFixture();
+        when(fixture.preparedStatement.executeUpdate()).thenReturn(0).thenAnswer(call -> {
+            fixture.lock.close();
+            return 1;
+        }).thenAnswer(call -> {
+            throw new InterruptedException("release interrupted");
+        });
+
+        try {
+            assertThrows(IllegalStateException.class, () -> fixture.lock.tryLock("closed", 0));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        verify(fixture.connection).prepareStatement(UNLOCK_SQL);
+        assertTrue(targetCodePool(fixture.lock).isEmpty());
+    }
+
     @Test
     public void testClose_AlreadyClosed() throws Exception {
         final LockFixture fixture = newLockFixture(0, 1);
@@ -335,26 +387,25 @@ public class DBLockTest extends TestBase {
         assertFalse(DBLock.scheduledExecutor.isShutdown(), "scheduledExecutor should not be shut down");
     }
 
-    // The JVM-wide refresh pool creates its threads lazily on whichever thread schedules work while it has fewer than
-    // eight, and the shutdown hook thread on the thread initializing DBLock. Neither may inherit that caller's context
-    // class loader, inheritable thread-locals or (before JDK 24) the access control context of its stack, which holds the
-    // protection domain of every class on it: with this library shared by several applications, they would pin the
-    // caller's (e.g. a web application's) class loader in the pool, and in the hook until JVM exit. A private copy of
-    // DBLock gives a fresh executor, so the first scheduled task deterministically creates a new pool thread.
+    // A private copy of DBLock gives us a fresh executor. Both its worker and its hook must be
+    // isolated from requests, and the hook must not keep an idle application deployment alive.
     @Test
     @SuppressWarnings("removal")
     public void testRefreshExecutorThreadsDoNotInheritCallerContextLoaderOrThreadLocals() throws Exception {
         final ClassLoader appLoader = DBLock.class.getClassLoader();
-        final byte[] bytes;
-
-        try (java.io.InputStream in = appLoader.getResourceAsStream("com/landawn/abacus/jdbc/DBLock.class")) {
-            bytes = in.readAllBytes();
+        // Load the shared thread factory in the same package and protection domain as the isolated DBLock.
+        final Map<String, byte[]> classes = new LinkedHashMap<>();
+        for (final Class<?> type : List.of(DBLock.class, JdbcWorkerFactory.class)) {
+            try (java.io.InputStream in = appLoader.getResourceAsStream(type.getName().replace('.', '/') + ".class")) {
+                classes.put(type.getName(), in.readAllBytes());
+            }
         }
 
         final ClassLoader isolatedLoader = new ClassLoader(appLoader) {
             @Override
             protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
-                if (!DBLock.class.getName().equals(name)) {
+                final byte[] bytes = classes.get(name);
+                if (bytes == null) {
                     return super.loadClass(name, resolve);
                 }
 
@@ -377,6 +428,8 @@ public class DBLockTest extends TestBase {
         final Map<?, ?> hooks = (Map<?, ?>) hooksField.get(null);
 
         final java.util.List<Thread> newHooks = new java.util.ArrayList<>();
+        final java.util.concurrent.atomic.AtomicBoolean hookBeforeFirstTask = new java.util.concurrent.atomic.AtomicBoolean();
+        final java.util.concurrent.atomic.AtomicReference<Thread> worker = new java.util.concurrent.atomic.AtomicReference<>();
         final java.util.concurrent.atomic.AtomicReference<ClassLoader> poolThreadLoader = new java.util.concurrent.atomic.AtomicReference<>();
         final java.util.concurrent.atomic.AtomicReference<Object> poolThreadAccessContext = new java.util.concurrent.atomic.AtomicReference<>();
         // Before JDK 24 every thread keeps the access control context of its creator's stack; JDK 21 clears it when the
@@ -395,18 +448,11 @@ public class DBLockTest extends TestBase {
             Thread.currentThread().setContextClassLoader(callerLoader);
 
             try {
-                final java.util.Set<Object> hooksBefore;
-                synchronized (hooksClass) {
-                    hooksBefore = new java.util.HashSet<>(hooks.keySet());
-                }
-
                 final Class<?> isolatedDBLock = Class.forName(DBLock.class.getName(), true, isolatedLoader);
                 isolatedDBLockClass.set(isolatedDBLock);
 
-                for (final Object hook : new java.util.ArrayList<>(hooks.keySet())) {
-                    if (!hooksBefore.contains(hook)) {
-                        newHooks.add((Thread) hook);
-                    }
+                synchronized (hooksClass) {
+                    hookBeforeFirstTask.set(hooks.keySet().stream().anyMatch(hook -> ((Thread) hook).getContextClassLoader() == isolatedLoader));
                 }
 
                 final Field executorField = isolatedDBLock.getDeclaredField("scheduledExecutor");
@@ -415,6 +461,7 @@ public class DBLockTest extends TestBase {
 
                 try {
                     executor.schedule(() -> {
+                        worker.set(Thread.currentThread());
                         poolThreadLoader.set(Thread.currentThread().getContextClassLoader());
 
                         if (accessContextField != null) {
@@ -426,9 +473,19 @@ public class DBLockTest extends TestBase {
                         }
                         poolThreadValue.set(inherited.get());
                     }, 0, TimeUnit.MILLISECONDS).get(30, TimeUnit.SECONDS);
+                    synchronized (hooksClass) {
+                        for (final Object hook : hooks.keySet()) {
+                            final Thread thread = (Thread) hook;
+                            if (thread.getContextClassLoader() == isolatedLoader) {
+                                newHooks.add(thread);
+                            }
+                        }
+                    }
                 } finally {
                     executor.shutdownNow();
                 }
+                // Executor termination can be reported before the ThreadFactory wrapper has exited.
+                worker.get().join(10_000);
             } catch (final Throwable e) {
                 failure.set(e);
             }
@@ -445,7 +502,12 @@ public class DBLockTest extends TestBase {
             assertSame(isolatedLoader, poolThreadLoader.get(), "pool thread must use DBLock's own class loader as context loader");
             assertNull(poolThreadValue.get(), "pool thread must not inherit the caller's inheritable thread-locals");
 
-            assertEquals(1, newHooks.size(), "initializing DBLock registers exactly one shutdown hook");
+            assertFalse(hookBeforeFirstTask.get(), "loading DBLock alone must not pin its class loader in the JVM hook registry");
+            assertEquals(1, newHooks.size(), "the first refresh worker registers exactly one shutdown hook");
+            assertFalse(worker.get().isAlive());
+            synchronized (hooksClass) {
+                assertFalse(hooks.containsKey(newHooks.get(0)), "the last refresh worker must remove the hook");
+            }
             assertSame(isolatedLoader, newHooks.get(0).getContextClassLoader(), "shutdown hook must not pin the caller's context loader");
             assertNull(inheritableThreadLocalsField.get(newHooks.get(0)), "shutdown hook must not inherit the caller's inheritable thread-locals");
 
@@ -491,14 +553,211 @@ public class DBLockTest extends TestBase {
         assertEquals(false, DBLock.LOCKED.equals(DBLock.UNLOCKED));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "Acquired DB lock", "Released DB lock", "Closing DBLock", "Closed DBLock" })
+    void loggingFailureCannotHideOwnershipOrPreventClose(final String message) throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1, 1, 0, 1, 1);
+        final AtomicInteger failures = new AtomicInteger();
+
+        FailingLogAppender.withLoggerFailingOn(DBLock.class, message, failures, () -> {
+            try (DBLock lock = fixture.lock) {
+                final String code = lock.tryLock("explicit-release", 0);
+                assertNotNull(code);
+                assertTrue(lock.unlock("explicit-release", code));
+                assertNotNull(lock.tryLock("release-on-close", 0));
+            }
+        });
+
+        assertTrue(failures.get() > 0);
+        verify(fixture.scheduledFuture).cancel(true);
+        verify(fixture.connection, times(2)).prepareStatement(UNLOCK_SQL);
+        assertTrue(targetCodePool(fixture.lock).isEmpty());
+    }
+
+    @Test
+    void loggingFailureCannotReplaceTheReleaseFailure() throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final SQLException failure = new SQLException("delete failed");
+        when(fixture.preparedStatement.executeUpdate()).thenThrow(failure);
+        final AtomicInteger failures = new AtomicInteger();
+
+        FailingLogAppender.withLoggerFailingOn(DBLock.class, "Failed to release DB lock", failures,
+                () -> assertSame(failure, assertThrows(UncheckedSQLException.class, () -> fixture.lock.unlock("target", "code")).getCause()));
+
+        assertEquals(1, failures.get());
+    }
+
+    @Test
+    void failureOfBothRefreshLogsDoesNotCancelLaterRefreshes() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1);
+        final AtomicInteger failures = new AtomicInteger();
+        try (DBLock lock = fixture.lock) {
+            assertNotNull(lock.tryLock("logging", 0));
+            clearInvocations(fixture.preparedStatement);
+            // Fail the summary and the warning that reports the summary failure. An escaping exception
+            // would terminate scheduleWithFixedDelay before the next refresh.
+            FailingLogAppender.withLoggerFailingOn(DBLock.class, "DB lock", failures, lock::refreshLocks);
+            assertEquals(2, failures.get());
+            lock.refreshLocks();
+            verify(fixture.preparedStatement, times(2)).executeUpdate();
+            assertTrue(targetCodePool(lock).containsKey("logging"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void loggingFailureOnOneRowDoesNotSkipTheNextRow(final boolean closing) throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1, 0, 1);
+        assertNotNull(fixture.lock.tryLock("first", 0));
+        assertNotNull(fixture.lock.tryLock("second", 0));
+        clearInvocations(fixture.preparedStatement);
+        when(fixture.preparedStatement.executeUpdate()).thenThrow(new SQLException("one row failed")).thenReturn(1);
+        final AtomicInteger failures = new AtomicInteger();
+
+        FailingLogAppender.withLoggerFailingOn(DBLock.class, closing ? "Failed to release DB lock" : "Failed to refresh DB lock", failures,
+                closing ? fixture.lock::close : fixture.lock::refreshLocks);
+
+        assertEquals(1, failures.get());
+        verify(fixture.preparedStatement, times(2)).executeUpdate();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void driverInterruptionCancelsAcquisitionWithoutAnotherInsert(final boolean duringCleanup) throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final org.mockito.stubbing.Answer<Integer> interrupt = call -> {
+            throw new InterruptedException("driver wait cancelled");
+        };
+        if (duringCleanup) {
+            when(fixture.preparedStatement.executeUpdate()).thenAnswer(interrupt).thenReturn(1);
+        } else {
+            when(fixture.preparedStatement.executeUpdate()).thenReturn(0).thenAnswer(interrupt).thenReturn(1);
+        }
+
+        try {
+            assertNull(fixture.lock.tryLock("interrupted", 5_000));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+
+        verify(fixture.dataSource).getConnection();
+        verify(fixture.connection).close();
+        verify(fixture.preparedStatement, times(duringCleanup ? 1 : 2)).executeUpdate();
+        assertTrue(targetCodePool(fixture.lock).isEmpty());
+    }
+
+    @Test
+    void undeclaredSetupFailureClosesTheConnectionAndPreservesBothFailures() throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final java.io.IOException failure = new java.io.IOException("pool setup failed");
+        final InterruptedException closeFailure = new InterruptedException("pool close interrupted");
+        when(fixture.connection.getAutoCommit()).thenAnswer(call -> {
+            throw failure;
+        });
+        org.mockito.Mockito.doAnswer(call -> {
+            throw closeFailure;
+        }).when(fixture.connection).close();
+
+        try {
+            assertSame(failure, assertThrows(java.io.IOException.class, () -> fixture.lock.unlock("target", "code")));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+
+        verify(fixture.connection).close();
+        assertEquals(List.of(closeFailure), List.of(failure.getSuppressed()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void undeclaredStatementFailureDiscardsTheConnectionBeforeTheNextRow(final boolean closing) throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1, 0, 1);
+        assertNotNull(fixture.lock.tryLock("first", 0));
+        assertNotNull(fixture.lock.tryLock("second", 0));
+        clearInvocations(fixture.dataSource, fixture.connection, fixture.preparedStatement);
+        when(fixture.preparedStatement.executeUpdate()).thenAnswer(call -> {
+            throw new java.io.IOException("broken connection");
+        }).thenReturn(1);
+
+        if (closing) {
+            fixture.lock.close();
+        } else {
+            fixture.lock.refreshLocks();
+        }
+
+        verify(fixture.dataSource, times(2)).getConnection();
+        verify(fixture.preparedStatement, times(2)).close();
+        verify(fixture.connection, times(2)).close();
+    }
+
+    @Test
+    void closeDiscardsLocalOwnershipEvenWhenADriverErrorPropagates() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1);
+        assertNotNull(fixture.lock.tryLock("resource", 0));
+        final LinkageError failure = new LinkageError("driver stopped");
+        when(fixture.preparedStatement.executeUpdate()).thenThrow(failure);
+
+        assertSame(failure, assertThrows(LinkageError.class, fixture.lock::close));
+
+        assertTrue(isClosed(fixture.lock));
+        assertTrue(targetCodePool(fixture.lock).isEmpty());
+        verify(fixture.scheduledFuture).cancel(true);
+    }
+
+    @Test
+    void abandonedRefreshTaskCancelsItselfWithoutTouchingTheDatabase() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1);
+        assertNotNull(fixture.lock.tryLock("abandoned", 0));
+        clearInvocations(fixture.dataSource);
+
+        final DBLock.RefreshTask task = new DBLock.RefreshTask(fixture.lock);
+        task.clear(); // Model reclamation without depending on a GC or a scheduled delay.
+        final ScheduledFuture<?> scheduled = task.schedule();
+        try {
+            task.run();
+            assertTrue(scheduled.isCancelled());
+            verify(fixture.dataSource, never()).getConnection();
+        } finally {
+            scheduled.cancel(false);
+        }
+    }
+
+    @Test
+    void interruptionAfterInsertPreservesTheReleaseCode() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1, 1);
+        org.mockito.Mockito.doAnswer(call -> {
+            throw new InterruptedException("interrupted returning the connection");
+        }).doNothing().when(fixture.connection).close();
+
+        final String code;
+        try {
+            code = fixture.lock.tryLock("committed", 0);
+            assertNotNull(code);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+
+        assertTrue(fixture.lock.unlock("committed", code));
+        verify(fixture.connection).prepareStatement(LOCK_SQL);
+    }
+
     private static LockFixture newLockFixture(final int... executeUpdateResults) throws Exception {
         final DataSource dataSource = mock(DataSource.class);
         final Connection connection = mock(Connection.class);
         final PreparedStatement preparedStatement = mock(PreparedStatement.class);
         final ScheduledFuture<?> scheduledFuture = mock(ScheduledFuture.class);
-        final DBLock dbLock = (DBLock) unsafe().allocateInstance(DBLock.class);
-
-        when(dataSource.getConnection()).thenReturn(connection);
+        // Construct a real DBLock against a private database so every field is initialized. All subsequent
+        // operations use the scripted connection, with renewals controlled by the test.
+        when(dataSource.getConnection()).thenReturn(DriverManager.getConnection("jdbc:h2:mem:"), connection);
+        final DBLock dbLock = new DBLock(dataSource, "test_lock");
+        final Field scheduled = DBLock.class.getDeclaredField("scheduledFuture");
+        scheduled.setAccessible(true);
+        ((ScheduledFuture<?>) scheduled.get(dbLock)).cancel(false);
+        setField(dbLock, "scheduledFuture", scheduledFuture);
+        clearInvocations(dataSource);
         when(connection.prepareStatement(anyString())).thenReturn(preparedStatement);
 
         if (executeUpdateResults.length == 0) {
@@ -512,15 +771,6 @@ public class DBLockTest extends TestBase {
 
             when(preparedStatement.executeUpdate()).thenReturn(boxed[0], java.util.Arrays.copyOfRange(boxed, 1, boxed.length));
         }
-
-        setField(dbLock, "ds", dataSource);
-        setField(dbLock, "scheduledFuture", scheduledFuture);
-        setField(dbLock, "targetCodePool", new ConcurrentHashMap<>());
-        setField(dbLock, "removeExpiredLockSQL", REMOVE_SQL);
-        setField(dbLock, "lockSQL", LOCK_SQL);
-        setField(dbLock, "unlockSQL", UNLOCK_SQL);
-        setField(dbLock, "refreshSQL", "UPDATE test_lock SET expiry_time = ? WHERE target = ? AND code = ?");
-        setField(dbLock, "isClosed", false);
 
         return new LockFixture(dbLock, dataSource, connection, preparedStatement, scheduledFuture);
     }
@@ -674,6 +924,26 @@ public class DBLockTest extends TestBase {
         assertEquals(0, targetCodePool(fixture.lock).size());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void cancellationErrorIsRethrownAfterReleasingLocks(final boolean releaseFails) throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1, 1);
+        assertNotNull(fixture.lock.tryLock("cancel-failure", 0));
+        final LinkageError cancellation = new LinkageError("failed to stop task");
+        final LinkageError release = new LinkageError("failed to release lock");
+        when(fixture.scheduledFuture.cancel(true)).thenThrow(cancellation);
+        if (releaseFails) {
+            when(fixture.preparedStatement.executeUpdate()).thenThrow(release);
+        }
+
+        assertSame(cancellation, assertThrows(LinkageError.class, fixture.lock::close));
+        assertEquals(releaseFails ? List.of(release) : List.of(), List.of(cancellation.getSuppressed()));
+        assertTrue(targetCodePool(fixture.lock).isEmpty());
+        assertDoesNotThrow(fixture.lock::close);
+        verify(fixture.connection).prepareStatement(UNLOCK_SQL);
+        verify(fixture.scheduledFuture).cancel(true);
+    }
+
     @Test
     public void testCloseReleasesLocksWhenRefreshCancellationFails() throws Exception {
         final LockFixture fixture = newLockFixture(0, 1, 1);
@@ -751,10 +1021,12 @@ public class DBLockTest extends TestBase {
     // Close: when scheduledFuture.get() throws InterruptedException, the thread's interrupt
     // flag must be re-set so callers up the stack can detect cancellation. Before the fix the
     // exception was caught by a generic catch(Exception) that silently swallowed it.
-    @Test
-    public void testClose_ScheduledFutureGetThrowsInterruptedException_PreservesInterruptFlag() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    public void testClose_ScheduledFutureGetThrowsInterruptedException_PreservesInterruptFlag(final boolean wrapped) throws Exception {
         final LockFixture fixture = newLockFixture(0, 1);
-        when(fixture.scheduledFuture.get()).thenThrow(new InterruptedException("interrupted during close"));
+        final InterruptedException interrupted = new InterruptedException("interrupted during close");
+        when(fixture.scheduledFuture.get()).thenThrow(wrapped ? new com.landawn.abacus.exception.UncheckedInterruptedException(interrupted) : interrupted);
 
         // Make sure the flag is clear before calling close().
         assertFalse(Thread.interrupted(), "precondition: interrupt flag must be clear");
@@ -794,15 +1066,48 @@ public class DBLockTest extends TestBase {
         assertEquals(0, targetCodePool(fixture.lock).size());
     }
 
-    // Interrupt-flag preservation in lock(): an interrupt that arrives while the retry loop is blocked in
-    // N.sleep must NOT escape lock() as a RuntimeException. N.sleep restores the interrupt flag and rethrows
-    // an UncheckedInterruptedException on interruption; lock() now catches it and routes it through the same
-    // clean-cancellation path that returns null with the flag preserved. Before the fix this exception escaped
-    // lock() uncaught, so the deliberate Thread.interrupted() handling block was dead code for that (dominant)
-    // timing. This is made deterministic by pre-setting the interrupt flag so the first N.sleep throws at once.
+    @Test
+    void closeWakesAllPendingAcquisitionsWithoutAnotherDatabaseAttempt() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 0);
+        final java.util.concurrent.CountDownLatch attempted = new java.util.concurrent.CountDownLatch(4);
+        when(fixture.preparedStatement.executeUpdate()).thenAnswer(invocation -> {
+            attempted.countDown();
+            return 0;
+        });
+
+        final var workers = new java.util.concurrent.CopyOnWriteArrayList<Thread>();
+        try (var executor = java.util.concurrent.Executors.newFixedThreadPool(2, task -> {
+            final Thread worker = new Thread(task);
+            workers.add(worker);
+            return worker;
+        })) {
+            final var first = executor.submit(() -> fixture.lock.tryLock("busy1", 60_000, 60_000, 60_000));
+            final var second = executor.submit(() -> fixture.lock.tryLock("busy2", 60_000, 60_000, 60_000));
+            try {
+                assertTrue(attempted.await(5, TimeUnit.SECONDS));
+                // Wait until both callers are sleeping so the test actually exercises the close signal.
+                final long start = System.nanoTime();
+                while (workers.stream().anyMatch(t -> t.getState() != Thread.State.TIMED_WAITING)) {
+                    assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5), "callers did not reach the retry wait");
+                    Thread.sleep(1);
+                }
+                fixture.lock.close();
+                for (final var result : java.util.List.of(first, second)) {
+                    final var failure = assertThrows(java.util.concurrent.ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS));
+                    assertInstanceOf(IllegalStateException.class, failure.getCause());
+                }
+                verify(fixture.preparedStatement, times(4)).executeUpdate();
+            } finally {
+                first.cancel(true);
+                second.cancel(true);
+            }
+        }
+    }
+
+    // Pre-interrupt the thread to exercise cancellation without relying on the timing of the retry wait.
     @Test
     public void testTryLock_InterruptedDuringSleep_ReturnsNullAndPreservesInterruptFlag() throws Exception {
-        // removeExpiredLock -> 0, lockSQL -> 0 so the lock is never acquired and the loop reaches N.sleep.
+        // Both statements update zero rows so the acquisition reaches the retry wait.
         final LockFixture fixture = newLockFixture(0, 0);
 
         assertFalse(Thread.interrupted(), "precondition: interrupt flag must be clear");
@@ -888,8 +1193,9 @@ public class DBLockTest extends TestBase {
         assertEquals(2, targetCodePool(fixture.lock).size());
     }
 
-    @Test
-    void initializationSqlFailureWrapsAndClosesConnection() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void initializationSqlFailureWrapsAndClosesConnection(final boolean repeatedOnClose) throws Exception {
         final DataSource dataSource = mock(DataSource.class);
         final Connection connection = mock(Connection.class);
         final java.sql.DatabaseMetaData metadata = mock(java.sql.DatabaseMetaData.class);
@@ -901,12 +1207,36 @@ public class DBLockTest extends TestBase {
         when(metadata.getDatabaseProductVersion()).thenReturn("2");
         when(metadata.getIdentifierQuoteString()).thenReturn("\"");
         when(connection.prepareStatement(anyString())).thenThrow(failure);
+        if (repeatedOnClose) {
+            // A connection failure can be reported both during identifier lookup and by close().
+            when(connection.getMetaData()).thenThrow(failure);
+            doThrow(failure).when(connection).close();
+        }
 
         final com.landawn.abacus.exception.UncheckedSQLException thrown = assertThrows(com.landawn.abacus.exception.UncheckedSQLException.class,
                 () -> new DBLock(dataSource, "test_lock"));
 
-        assertEquals(failure, thrown.getCause());
+        assertSame(failure, thrown.getCause());
         verify(connection).close();
+    }
+
+    @Test
+    @Tag("integration")
+    void initializationChecksTheTableAfterCreationAndReleasesTheConnection() throws SQLException {
+        final DataSource source = mock(DataSource.class);
+        try (Connection real = DriverManager.getConnection("jdbc:h2:mem:")) {
+            final Connection connection = spy(real);
+            when(source.getConnection()).thenReturn(connection);
+            // The create call reports success, but the table is no longer present on the follow-up lookup.
+            final PreparedStatement create = mock(PreparedStatement.class);
+            org.mockito.Mockito.doReturn(create).when(connection).prepareStatement(startsWith("CREATE TABLE TEST_LOCK"));
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> new DBLock(source, "test_lock"));
+            assertTrue(failure.getMessage().contains("test_lock"));
+            verify(create).execute();
+            verify(create).close();
+            verify(connection).close();
+            verify(connection, never()).prepareStatement(startsWith("DELETE"));
+        }
     }
 
     @Test
@@ -992,6 +1322,82 @@ public class DBLockTest extends TestBase {
         verify(fixture.connection, never()).prepareStatement(anyString());
     }
 
+    @ParameterizedTest(name = "error during {0}")
+    @ValueSource(strings = { "expire", "insert", "release" })
+    void lockStatementErrorSurvivesConnectionCloseError(final String operation) throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final LinkageError execution = new LinkageError("statement failed");
+        final LinkageError closing = new LinkageError("connection close failed");
+        final boolean release = "release".equals(operation);
+
+        if ("insert".equals(operation)) {
+            when(fixture.preparedStatement.executeUpdate()).thenReturn(0).thenThrow(execution);
+        } else {
+            when(fixture.preparedStatement.executeUpdate()).thenThrow(execution);
+        }
+        doThrow(closing).when(fixture.connection).close();
+
+        final LinkageError thrown = assertThrows(LinkageError.class, () -> {
+            if (release) {
+                fixture.lock.unlock("resource", "code");
+            } else {
+                fixture.lock.tryLock("resource", 0);
+            }
+        });
+        assertSame(execution, thrown);
+        assertEquals(List.of(closing), List.of(thrown.getSuppressed()));
+        verify(fixture.connection).close();
+        assertTrue(targetCodePool(fixture.lock).isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void closeErrorIsNeverRetriedAfterAnOrdinaryLockFailure(final boolean duringInsert) throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final SQLException execution = new SQLException("failed update");
+        final LinkageError closing = new LinkageError("connection close failed");
+        if (duringInsert) {
+            when(fixture.preparedStatement.executeUpdate()).thenReturn(0).thenThrow(execution);
+        } else {
+            when(fixture.preparedStatement.executeUpdate()).thenThrow(execution);
+        }
+        doThrow(closing).when(fixture.connection).close();
+
+        assertSame(closing, assertThrows(LinkageError.class, () -> fixture.lock.tryLock("resource", 1_000)));
+        assertEquals(List.of(execution), List.of(closing.getSuppressed()));
+        verify(fixture.dataSource).getConnection();
+        verify(fixture.connection).close();
+    }
+
+    @Test
+    void closeErrorAfterFailedConnectionSetupStopsAcquisition() throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final SQLException setup = new SQLException("setup failed");
+        final LinkageError closing = new LinkageError("close failed");
+        when(fixture.connection.getAutoCommit()).thenThrow(setup).thenReturn(true);
+        doThrow(closing).doNothing().when(fixture.connection).close();
+
+        assertSame(closing, assertThrows(LinkageError.class, () -> fixture.lock.tryLock("setup", 0)));
+        assertEquals(List.of(setup), List.of(closing.getSuppressed()));
+        verify(fixture.dataSource).getConnection();
+        verify(fixture.connection).close();
+        verify(fixture.connection, never()).prepareStatement(anyString());
+    }
+
+    @Test
+    void failedConnectionCloseAfterCommittedInsertDoesNotBlockTheNextAttempt() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1, 1, 1, 1);
+        final LinkageError closing = new LinkageError("connection close failed");
+        doThrow(closing).doNothing().when(fixture.connection).close();
+
+        assertSame(closing, assertThrows(LinkageError.class, () -> fixture.lock.tryLock("resource", 0)));
+        assertTrue(targetCodePool(fixture.lock).isEmpty());
+        final String code = fixture.lock.tryLock("resource", 0);
+        assertNotNull(code);
+        assertTrue(fixture.lock.unlock("resource", code));
+        verify(fixture.connection, times(3)).close();
+    }
+
     @Test
     public void testLockAndUnlockPreserveSuccessfulUpdatesWhenConnectionCloseFails() throws Exception {
         final LockFixture fixture = newLockFixture(0, 1, 1);
@@ -1028,6 +1434,47 @@ public class DBLockTest extends TestBase {
     }
 
     @Test
+    public void testRefreshLocks_RechecksOwnershipAfterWaitingForAConnection() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1);
+        assertNotNull(fixture.lock.tryLock("released-while-waiting", 60_000L, 0L));
+        final Map<String, Object> acquired = targetCodePool(fixture.lock);
+        clearInvocations(fixture.preparedStatement, fixture.connection);
+        when(fixture.dataSource.getConnection()).thenAnswer(call -> {
+            acquired.remove("released-while-waiting");
+            return fixture.connection;
+        });
+
+        fixture.lock.refreshLocks();
+
+        verify(fixture.preparedStatement, never()).executeUpdate();
+        verify(fixture.connection).close();
+        assertTrue(acquired.isEmpty());
+    }
+
+    @Test
+    void refreshRechecksOwnershipWhileReusingTheStatement() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1, 0, 1);
+        assertNotNull(fixture.lock.tryLock("first", 60_000L, 0L));
+        assertNotNull(fixture.lock.tryLock("second", 60_000L, 0L));
+        final Map<String, Object> acquired = targetCodePool(fixture.lock);
+        final AtomicInteger bindings = new AtomicInteger();
+        clearInvocations(fixture.preparedStatement);
+        org.mockito.Mockito.doAnswer(call -> {
+            if (bindings.incrementAndGet() == 2) {
+                // A concurrent unlock removed the entry but its DELETE failed while the driver was binding the refresh.
+                acquired.remove(call.getArgument(1));
+            }
+            return null;
+        }).when(fixture.preparedStatement).setString(eq(3), anyString());
+
+        fixture.lock.refreshLocks();
+
+        assertEquals(2, bindings.get());
+        assertEquals(1, acquired.size());
+        verify(fixture.preparedStatement, times(1)).executeUpdate();
+    }
+
+    @Test
     public void testRefreshLocks_SkipsExecutionWhenClosed() throws Exception {
         final LockFixture fixture = newLockFixture(0, 1);
         assertNotNull(fixture.lock.tryLock("closed-refresh", 60_000L, 0L));
@@ -1047,7 +1494,6 @@ public class DBLockTest extends TestBase {
     @Test
     public void testRefreshLocks_SkipsAnEntryRemovedOrReplacedAfterTheCycleBegan() throws Exception {
         final LockFixture fixture = newLockFixture(0, 1, 0, 1, 0, 1, 0, 1);
-        setField(fixture.lock, "refreshSQL", "UPDATE test_lock SET update_time = ?, expiry_time = ? WHERE target = ? AND code = ?");
         assertNotNull(fixture.lock.tryLock("refresh-first", 60_000L, 50L));
         assertNotNull(fixture.lock.tryLock("refresh-replaced", 60_000L, 50L));
         assertNotNull(fixture.lock.tryLock("refresh-removed", 60_000L, 50L));
@@ -1134,6 +1580,22 @@ public class DBLockTest extends TestBase {
     // close() cancels the refresh task with interruption and releases the locks itself: a refresh failing meanwhile (such as a
     // pool failing the connection request of the interrupted thread) is not reported as a WARN "Failed to refresh DB lock"
     // for a lock that close() is releasing on purpose, and the run ends.
+    @Test
+    void interruptedRefreshAfterClosePreservesInterruptStatus() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1);
+        assertNotNull(fixture.lock.tryLock("cancelled", 0));
+        when(fixture.preparedStatement.executeUpdate()).thenAnswer(call -> {
+            setField(fixture.lock, "isClosed", true);
+            throw new InterruptedException("cancelled by close");
+        });
+        try {
+            fixture.lock.refreshLocks();
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
     @Test
     public void testRefreshLocks_FailureAfterConcurrentCloseIsNotWarned() throws Exception {
         final LockFixture fixture = newLockFixture(0, 1, 0, 1);
@@ -1257,9 +1719,6 @@ public class DBLockTest extends TestBase {
         verify(fixture.scheduledFuture).get();
     }
 
-    // Not tested: tryLock's Math.max(1L, toMillis(remaining)) sleep floor applies only while less than one millisecond of the
-    // timeout is left, a window that cannot be hit deterministically (and whose only effect is avoiding a zero-length sleep).
-
     /** A pool whose iteration sees the mappings as of its start, as a weakly consistent ConcurrentHashMap iteration can. */
     private static final class SnapshotIterationMap extends LinkedHashMap<String, Object> {
         private static final long serialVersionUID = 1L;
@@ -1276,17 +1735,4 @@ public class DBLockTest extends TestBase {
         }
     }
 
-    // TODO: L207 — tableExists returns false after creation (defensive; createTableIfNotExists +
-    //       tableExists make it practically unreachable)
-    // TODO: L217-L218 — SQLException in constructor catch (requires a DataSource that connects but
-    //       fails the CREATE TABLE / metadata calls)
-    // TODO: L263-266 / L270-273 — refresh-task SQLException / generic catch branches (require the
-    //       refresh connection to fail mid-cycle)
-    // TODO: L516 — attempts >= maxAttempts loop exit (requires impractical number of iterations)
-
-    private static Unsafe unsafe() throws Exception {
-        final Field field = Unsafe.class.getDeclaredField("theUnsafe");
-        field.setAccessible(true);
-        return (Unsafe) field.get(null);
-    }
 }

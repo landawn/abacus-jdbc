@@ -725,22 +725,26 @@ class SpringCompletionSafetyTest extends TestBase {
         final LoggerConfig logger = new LoggerConfig(loggerName, Level.WARN, false);
         appender.start();
         logger.addAppender(appender, Level.WARN, null);
-        config.addLogger(loggerName, logger);
-        context.updateLoggers();
         try {
+            // addLogger keeps an existing configuration with this name, bypassing the test appender.
+            if (previous != null) {
+                config.removeLogger(loggerName);
+            }
+            config.addLogger(loggerName, logger);
+            context.updateLoggers();
             ended.set(true);
             assertTrue((boolean) isPending.invoke(null, slot));
             assertTrue(logged.get());
             assertFalse(locked.get(), "external logging must not hold the pending-writes map monitor");
         } finally {
-            owner.completed();
-            isPending.invoke(null, slot);
             config.removeLogger(loggerName);
             if (previous != null) {
                 config.addLogger(loggerName, previous);
             }
             context.updateLoggers();
             appender.stop();
+            owner.completed();
+            isPending.invoke(null, slot);
         }
     }
 

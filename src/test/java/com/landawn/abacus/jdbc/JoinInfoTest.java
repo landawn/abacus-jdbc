@@ -27,6 +27,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -39,6 +42,9 @@ import java.util.concurrent.Future;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Column;
@@ -88,6 +94,62 @@ public class JoinInfoTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> joinInfo.setJoinPropEntities(List.of(new UserEntity()), List.of(new OrderEntity())));
     }
 
+    @lombok.Data
+    public static class TemporalOwner {
+        private long tenantId;
+        private long regionId;
+        private Instant eventTime;
+        @JoinedBy("eventTime")
+        private List<TemporalChild> children;
+        @JoinedBy("tenantId, eventTime")
+        private List<TemporalChild> tenantChildren;
+        @JoinedBy("tenantId, regionId, eventTime")
+        private List<TemporalChild> regionChildren;
+        @JoinedBy("eventTime=JoinInfoTest$TemporalLink.eventTime, JoinInfoTest$TemporalLink.tenantId=tenantId")
+        private List<TemporalChild> linkedChildren;
+    }
+
+    @lombok.Data
+    public static class TemporalChild {
+        private long tenantId;
+        private long regionId;
+        private Instant eventTime;
+    }
+
+    @lombok.Data
+    public static class TemporalLink {
+        private Instant eventTime;
+        private long tenantId;
+    }
+
+    interface TemporalDao extends Dao<TemporalOwner, TemporalDao> {
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "children,1", "tenantChildren,2", "regionChildren,3", "linkedChildren,1" })
+    void temporalJoinKeysCannotOverflowWhenBindingSelectsOrDeletes(final String property, final int timeIndex) throws SQLException {
+        final JoinInfo info = JoinInfo.getPropJoinInfo(TemporalDao.class, TemporalOwner.class, "temporal_owner", property);
+        final PreparedStatement statement = Mockito.mock(PreparedStatement.class);
+        final TemporalOwner owner = new TemporalOwner();
+        owner.setTenantId(21L);
+        owner.setRegionId(42L);
+        owner.setEventTime(Instant.MAX);
+        final String overflow = "Value is outside the range of java.sql.Timestamp";
+        assertEquals(overflow, assertThrows(IllegalArgumentException.class, () -> info.selectSqlPlan(PSC)._2.accept(statement, owner)).getMessage());
+        assertEquals(overflow,
+                assertThrows(IllegalArgumentException.class, () -> info.batchSelectSqlPlan(PSC)._2.accept(statement, List.of(owner))).getMessage());
+        assertEquals(overflow, assertThrows(IllegalArgumentException.class, () -> info.deleteSqlPlan(PSC)._3.accept(statement, owner)).getMessage());
+        assertEquals(overflow,
+                assertThrows(IllegalArgumentException.class, () -> info.batchDeleteSqlPlan(PSC)._3.accept(statement, List.of(owner))).getMessage());
+        if (timeIndex >= 2) {
+            Mockito.verify(statement, Mockito.times(4)).setLong(1, owner.getTenantId());
+        }
+        if (timeIndex == 3) {
+            Mockito.verify(statement, Mockito.times(4)).setLong(2, owner.getRegionId());
+        }
+        Mockito.verifyNoMoreInteractions(statement);
+    }
+
     public static final class UserEntity {
         private long userId;
 
@@ -130,6 +192,17 @@ public class JoinInfoTest extends TestBase {
         public void setUserId(long userId) {
             this.userId = userId;
         }
+    }
+
+    @Test
+    void expressionsResemblingTheReferencedKeyStillRequireTheKeyColumn() {
+        final JoinInfo info = JoinInfo.getPropJoinInfo(UserDao.class, UserEntity.class, "user_entity", "orders");
+        final List<String> expression = List.of("user - id");
+        final List<String> withKey = List.of("userId", "user - id");
+        final var single = info.selectSqlPlan(PSC)._1;
+        final var batch = info.batchSelectSqlPlan(PSC)._1;
+        assertEquals(single.apply(withKey), single.apply(expression));
+        assertEquals(batch.apply(withKey, 2), batch.apply(expression, 2));
     }
 
     @Test
@@ -446,10 +519,9 @@ public class JoinInfoTest extends TestBase {
         // "?, ?, ?" sub-query splice must still produce valid SQL.
         assertEquals("SELECT roleId, name FROM RoleLookupEntity WHERE roleId IN (SELECT roleId FROM UserRoleLink WHERE userId = ?)",
                 manyToManyJoin.selectSqlPlan(Dsl.PSB)._1.apply(null));
-        assertEquals(
-                "SELECT RoleLookupEntity.roleId, RoleLookupEntity.name, UserRoleLink.userId FROM RoleLookupEntity INNER JOIN UserRoleLink"
-                        + " ON RoleLookupEntity.roleId = UserRoleLink.roleId WHERE UserRoleLink.userId IN (?, ?)",
-                manyToManyJoin.batchSelectSqlPlan(Dsl.PSB)._1.apply(null, 2));
+        assertEquals("SELECT RoleLookupEntity.roleId, RoleLookupEntity.name, join_links.userId FROM RoleLookupEntity INNER JOIN "
+                + "(SELECT DISTINCT UserRoleLink.userId, UserRoleLink.roleId FROM UserRoleLink WHERE UserRoleLink.userId IN (?, ?))"
+                + " join_links ON RoleLookupEntity.roleId = join_links.roleId", manyToManyJoin.batchSelectSqlPlan(Dsl.PSB)._1.apply(null, 2));
         assertEquals("DELETE FROM RoleLookupEntity WHERE roleId IN (SELECT roleId FROM UserRoleLink WHERE userId IN (?, ?))",
                 manyToManyJoin.batchDeleteSqlPlan(Dsl.PSB)._1.apply(2));
     }
@@ -2089,10 +2161,11 @@ public class JoinInfoTest extends TestBase {
         final String sql = plan._1.apply(null, 2);
         assertNotNull(sql);
         // PLC = LOWER_CAMEL_CASE, so SqlBuilder lowercase-first the middle class name to
-        // `userRoleLink`. Post-fix this appears as the JOIN target and as the source-side
+        // `userRoleLink`. This appears in the junction subquery and as the source-side
         // condition column qualifier. Pre-fix middleTableName resolved to `userId` (a column
         // name, not a table), producing broken SQL.
-        assertTrue(sql.contains("INNER JOIN userRoleLink ON"), "Expected join against middle table 'userRoleLink', got:\n" + sql);
+        assertTrue(sql.contains("SELECT DISTINCT userRoleLink.userId, userRoleLink.roleId FROM userRoleLink WHERE"), sql);
+        assertTrue(sql.contains("join_links ON roleLookupEntity.roleId = join_links.roleId"), sql);
         assertTrue(sql.contains("userRoleLink.userId IN ("), "Expected WHERE on middle table's source-side column, got:\n" + sql);
         // Pre-fix the magic indices read column-name tokens as the table name; "INNER JOIN userId"
         // would have appeared instead of "INNER JOIN userRoleLink".
@@ -2182,7 +2255,8 @@ public class JoinInfoTest extends TestBase {
         final JoinInfo joinInfo = JoinInfo.getPropJoinInfo(AliasedUserRoleDao.class, AliasedUserRoleEntity.class, "aliased_user", "roles");
         final String sql = joinInfo.batchSelectSqlPlan(PSC)._1.apply(null, 2);
 
-        assertTrue(sql.contains("FROM aliased_role ar INNER JOIN aliased_user_role_link aurl ON ar.role_id = aurl.role_id"), sql);
+        assertTrue(sql.contains("FROM aliased_role ar INNER JOIN (SELECT DISTINCT aurl.user_id, aurl.role_id FROM aliased_user_role_link aurl"), sql);
+        assertTrue(sql.contains("join_links ON ar.role_id = join_links.role_id"), sql);
         assertTrue(sql.contains("WHERE aurl.user_id IN (?, ?)"), sql);
         assertFalse(sql.contains("aliased_role.ar"), sql);
         assertFalse(sql.contains("aliased_user_role_link.aurl"), sql);
@@ -2242,7 +2316,7 @@ public class JoinInfoTest extends TestBase {
         final JoinInfo joinInfo = JoinInfo.getPropJoinInfo(SpacedDotUserRoleDao.class, SpacedDotUserRoleEntity.class, "spaced_dot_user", "roles");
         assertTrue(joinInfo.isManyToManyJoin());
         final String sql = joinInfo.batchSelectSqlPlan(PSC)._1.apply(null, 2);
-        assertTrue(sql.contains("INNER JOIN user_role_link ON"), sql);
+        assertTrue(sql.contains("SELECT DISTINCT user_role_link.user_id, user_role_link.role_id FROM user_role_link WHERE"), sql);
     }
 
     @Test

@@ -17,6 +17,28 @@ import org.junit.jupiter.api.Test;
 @Tag("integration")
 class JdbcCodeGenerationSqlIntegrationTest extends JdbcCodeGenerationUtilTestSupport {
 
+    @Test
+    void trailingLineCommentsCannotHideTheEndOfTheKeyPredicate() throws SQLException {
+        try (Connection conn = java.sql.DriverManager.getConnection("jdbc:h2:mem:codegen_update_comment", "sa", "");
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE update_guard (id INT PRIMARY KEY, score INT)");
+            stmt.execute("INSERT INTO update_guard VALUES (1, 10), (2, 20)");
+
+            // Both rows satisfy the OR expression. The key must still restrict each update to one row.
+            final String condition = "score >= 0 OR score = 20 ";
+            final String positional = JdbcCodeGenerationUtil.generateUpdateSql(conn, "update_guard", null, List.of("id"), condition + "// H2 comment");
+            final String named = JdbcCodeGenerationUtil.generateNamedUpdateSql(conn, "update_guard", null, List.of("id"), condition + "-- comment");
+            assertEquals(1, JdbcUtil.executeUpdate(conn, positional, 11, 1));
+            assertEquals(1, JdbcUtil.executeUpdate(conn, named, java.util.Map.of("score", 12, "id", 1)));
+            try (ResultSet rows = stmt.executeQuery("SELECT score FROM update_guard ORDER BY id")) {
+                assertTrue(rows.next());
+                assertEquals(12, rows.getInt(1));
+                assertTrue(rows.next());
+                assertEquals(20, rows.getInt(1));
+            }
+        }
+    }
+
     // Reject case-dependent columns, while ordinary metadata names still round-trip through real generated SQL.
     @Test
     public void testGenerateSqlRejectsLabelsWhoseCaseWouldBeFolded_H2() throws SQLException {

@@ -3,14 +3,9 @@ package com.landawn.abacus.jdbc;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verifyNoInteractions;
 
-import java.sql.Connection;
-import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.util.List;
@@ -19,6 +14,7 @@ import java.util.stream.Stream;
 
 import javax.sql.DataSource;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -42,6 +38,8 @@ import com.landawn.abacus.jdbc.annotation.SqlScript;
 import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.jdbc.dao.DaoBase;
 import com.landawn.abacus.jdbc.dao.NonUpdateCrudDao;
+import com.landawn.abacus.jdbc.dao.ReadOnlyDao;
+import com.landawn.abacus.jdbc.dao.UncheckedNonUpdateDao;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.Optional;
@@ -51,14 +49,8 @@ class DaoImplQueryValidationTest extends TestBase {
     @ParameterizedTest(name = "{0}: {2}")
     @MethodSource({ "invalidDeclarations", "invalidCacheDeclarations" })
     void createDao_invalidDeclaration_rejectsBeforePreparingSql(final Class<? extends DaoBase> daoType, final Class<? extends RuntimeException> exceptionType,
-            final String message) throws SQLException {
+            final String message) {
         final DataSource dataSource = mock(DataSource.class);
-        final Connection connection = mock(Connection.class);
-        final DatabaseMetaData metadata = mock(DatabaseMetaData.class);
-        when(dataSource.getConnection()).thenReturn(connection);
-        when(connection.getMetaData()).thenReturn(metadata);
-        when(metadata.getDatabaseProductName()).thenReturn("H2");
-        when(metadata.getDatabaseProductVersion()).thenReturn("2");
 
         final RuntimeException failure = assertThrows(exceptionType, () -> {
             if (NonUpdateCrudDao.class.isAssignableFrom(daoType)) {
@@ -69,8 +61,49 @@ class DaoImplQueryValidationTest extends TestBase {
         });
 
         assertTrue(failure.getMessage().contains(message), failure::getMessage);
-        verify(connection, never()).prepareStatement(anyString());
-        verify(connection, never()).prepareCall(anyString());
+        verifyNoInteractions(dataSource);
+    }
+
+    interface DynamicBindingsDao extends CrudDao<Record, Long, DynamicBindingsDao> {
+        @Query(value = "SELECT id FROM validation_record WHERE {where}", fragmentsContainNamedParameters = true)
+        Long read(@SqlFragment("where") String where, @Bind("id") long id) throws SQLException;
+
+        @Query(value = "SELECT id FROM validation_record WHERE id = :id AND {where}", fragmentsContainNamedParameters = true)
+        Long readPair(@Bind("id") long id, @SqlFragment("where") String where, @Bind("code") int code) throws SQLException;
+
+        @Query(value = "SELECT id FROM validation_record WHERE {where}", fragmentsContainNamedParameters = true, injectCurrentTimeParameters = true)
+        Long readClock(@SqlFragment("where") String where) throws SQLException;
+    }
+
+    @Test
+    void unboundNameInExpandedSqlIsRejectedBeforeOpeningAConnection() {
+        final DataSource dataSource = mock(DataSource.class);
+        final DynamicBindingsDao dao = JdbcUtil.createDao(DynamicBindingsDao.class, dataSource);
+
+        final IllegalArgumentException missing = assertThrows(IllegalArgumentException.class, () -> dao.read("id = :id AND code = :other", 1));
+        assertTrue(missing.getMessage().contains("other"), missing::getMessage);
+        final IllegalArgumentException injected = assertThrows(IllegalArgumentException.class, () -> dao.readClock(":now > :cutoff"));
+        assertTrue(injected.getMessage().contains("cutoff"), injected::getMessage);
+        verifyNoInteractions(dataSource);
+    }
+
+    @Test
+    void unusedBindingInExpandedSqlIsRejectedBeforeOpeningAConnection() {
+        final DataSource dataSource = mock(DataSource.class);
+        final DynamicBindingsDao dao = JdbcUtil.createDao(DynamicBindingsDao.class, dataSource);
+
+        final IllegalArgumentException unused = assertThrows(IllegalArgumentException.class, () -> dao.readPair(1, "id = :id", 3));
+        assertTrue(unused.getMessage().contains("code"), unused::getMessage);
+        verifyNoInteractions(dataSource);
+    }
+
+    @Test
+    void positionalMarkersInNamedFragmentsAreRejectedBeforeOpeningAConnection() {
+        final DataSource dataSource = mock(DataSource.class);
+        final DynamicBindingsDao dao = JdbcUtil.createDao(DynamicBindingsDao.class, dataSource);
+
+        assertThrows(IllegalArgumentException.class, () -> dao.readClock("id = ?"));
+        verifyNoInteractions(dataSource);
     }
 
     private static Stream<Arguments> invalidDeclarations() {
@@ -79,6 +112,10 @@ class DaoImplQueryValidationTest extends TestBase {
                 Arguments.of(InvalidSqlIdDao.class, IllegalArgumentException.class, "Invalid query identifiers"),
                 Arguments.of(MissingSqlIdDao.class, IllegalArgumentException.class, "No predefined SQL found"),
                 Arguments.of(MissingQueryDao.class, UnsupportedOperationException.class, "No SQL annotation found"),
+                Arguments.of(InsertOnReadOnlyDao.class, UnsupportedOperationException.class, "Only SELECT queries are supported"),
+                Arguments.of(DeleteOnNonUpdateDao.class, UnsupportedOperationException.class, "Only SELECT and INSERT queries are supported"),
+                Arguments.of(UnboundScalarDao.class, UnsupportedOperationException.class, "bound with names through annotation @Bind"),
+                Arguments.of(PartiallyBoundDao.class, UnsupportedOperationException.class, "parameters[2]: int is not bound"),
                 Arguments.of(JavaOptionalDao.class, UnsupportedOperationException.class, "Please use the OptionalXXX"),
                 // These used to be created and then read the first column as the "stream"/"iterator", failing every call.
                 Arguments.of(JdkStreamDao.class, UnsupportedOperationException.class, "Please use com.landawn.abacus.util.stream.Stream"),
@@ -88,6 +125,13 @@ class DaoImplQueryValidationTest extends TestBase {
                 Arguments.of(SeqDao.class, UnsupportedOperationException.class, "Please use com.landawn.abacus.util.stream.Stream"),
                 Arguments.of(StreamThrowsSqlDao.class, UnsupportedOperationException.class, "lazily evaluated"),
                 Arguments.of(PositionalBindDao.class, UnsupportedOperationException.class, "@Bind parameters are defined for non-named query"),
+                Arguments.of(BoundFragmentDao.class, UnsupportedOperationException.class, "@Bind cannot be combined with @SqlFragment on parameter[0]"),
+                Arguments.of(BoundFragmentListDao.class, UnsupportedOperationException.class, "@Bind cannot be combined with @SqlFragmentList on parameter[1]"),
+                Arguments.of(BoundProcedureFragmentDao.class, UnsupportedOperationException.class,
+                        "@Bind cannot be combined with @SqlFragment on parameter[0]"),
+                Arguments.of(BlankDynamicNameDao.class, UnsupportedOperationException.class, "non-empty name"),
+                Arguments.of(BlankDynamicNamesDao.class, UnsupportedOperationException.class, "non-empty name"),
+                Arguments.of(SingleBindListDao.class, UnsupportedOperationException.class, "collectionAsSingleParameter"),
                 Arguments.of(MapperNotLastDao.class, UnsupportedOperationException.class, "RowMapper/ResultExtractor must be the last parameter"),
                 Arguments.of(FilterNotLastDao.class, UnsupportedOperationException.class, "RowFilter/BiRowFilter must be the last parameter"),
                 Arguments.of(MultipleFiltersDao.class, UnsupportedOperationException.class, "Only one RowFilter/BiRowFilter"),
@@ -201,16 +245,10 @@ class DaoImplQueryValidationTest extends TestBase {
     // accepts, at a nested level for a method merging the rows, and unchecked when the rows are not mapped into a bean class.
     @ParameterizedTest(name = "{0}")
     @MethodSource("validPrefixFieldMappings")
-    void createDao_prefixFieldMappingWithResolvableFieldNames_isAccepted(final Class<? extends DaoBase> daoType) throws SQLException {
+    void createDao_prefixFieldMappingWithResolvableFieldNames_isAccepted(final Class<? extends DaoBase> daoType) {
         final DataSource dataSource = mock(DataSource.class);
-        final Connection connection = mock(Connection.class);
-        final DatabaseMetaData metadata = mock(DatabaseMetaData.class);
-        when(dataSource.getConnection()).thenReturn(connection);
-        when(connection.getMetaData()).thenReturn(metadata);
-        when(metadata.getDatabaseProductName()).thenReturn("H2");
-        when(metadata.getDatabaseProductVersion()).thenReturn("2");
-
         assertDoesNotThrow(() -> JdbcUtil.createDao(daoType, dataSource));
+        verifyNoInteractions(dataSource);
     }
 
     private static Stream<Arguments> validPrefixFieldMappings() {
@@ -498,16 +536,10 @@ class DaoImplQueryValidationTest extends TestBase {
     // method, accepted before the removed SQL scanner, failed DAO creation: an INTO token keeps it running as before.
     @ParameterizedTest(name = "{0}")
     @MethodSource("updateOperationOnSelectsThatMayWrite")
-    void createDao_updateOperationOnSelectThatMayWrite_isNotRejected(final Class<? extends DaoBase> daoType) throws SQLException {
+    void createDao_updateOperationOnSelectThatMayWrite_isNotRejected(final Class<? extends DaoBase> daoType) {
         final DataSource dataSource = mock(DataSource.class);
-        final Connection connection = mock(Connection.class);
-        final DatabaseMetaData metadata = mock(DatabaseMetaData.class);
-        when(dataSource.getConnection()).thenReturn(connection);
-        when(connection.getMetaData()).thenReturn(metadata);
-        when(metadata.getDatabaseProductName()).thenReturn("H2");
-        when(metadata.getDatabaseProductVersion()).thenReturn("2");
-
         assertDoesNotThrow(() -> JdbcUtil.createDao(daoType, dataSource));
+        verifyNoInteractions(dataSource);
     }
 
     private static Stream<Arguments> updateOperationOnSelectsThatMayWrite() {
@@ -668,9 +700,62 @@ class DaoImplQueryValidationTest extends TestBase {
         com.landawn.abacus.util.stream.Stream<Long> read() throws SQLException;
     }
 
+    interface InsertOnReadOnlyDao extends ReadOnlyDao<Record, InsertOnReadOnlyDao> {
+        @Query("INSERT INTO validation_record (id) VALUES (?)")
+        void add(long id) throws SQLException;
+    }
+
+    interface DeleteOnNonUpdateDao extends UncheckedNonUpdateDao<Record, DeleteOnNonUpdateDao> {
+        @Query("DELETE FROM validation_record WHERE id = :id")
+        int remove(@Bind("id") long id);
+    }
+
+    interface UnboundScalarDao extends CrudDao<Record, Long, UnboundScalarDao> {
+        @Query("SELECT id FROM validation_record WHERE id = :id")
+        Long read(long id) throws SQLException;
+    }
+
+    interface PartiallyBoundDao extends CrudDao<Record, Long, PartiallyBoundDao> {
+        // The error must identify the method argument even when a preceding fragment takes no JDBC position.
+        @Query("SELECT {column} FROM validation_record WHERE id = :id AND code = :code")
+        Long read(@SqlFragment("column") String column, @Bind("id") long id, int code) throws SQLException;
+    }
+
     interface PositionalBindDao extends CrudDao<Record, Long, PositionalBindDao> {
         @Query("SELECT id FROM validation_record WHERE id = ?")
         Long read(@Bind("id") long id) throws SQLException;
+    }
+
+    // A fragment supplies SQL text. A second @Bind on it used to be silently ignored when another
+    // argument supplied that name or the driver did not need an IN parameter at all.
+    interface BoundFragmentDao extends CrudDao<Record, Long, BoundFragmentDao> {
+        @Query("SELECT {column} FROM validation_record WHERE id = :id")
+        Long read(@Bind("id") @SqlFragment("column") String column, @Bind("id") long id) throws SQLException;
+    }
+
+    interface BoundFragmentListDao extends CrudDao<Record, Long, BoundFragmentListDao> {
+        @Query("SELECT {columns} FROM validation_record WHERE id = :id")
+        Record read(@Bind("id") long id, @SqlFragmentList("columns") @Bind("id") String[] columns) throws SQLException;
+    }
+
+    interface BoundProcedureFragmentDao extends CrudDao<Record, Long, BoundProcedureFragmentDao> {
+        @Query(value = "call {proc}()", procedure = true)
+        void invoke(@SqlFragment("proc") @Bind("p") String proc) throws SQLException;
+    }
+
+    interface BlankDynamicNameDao extends CrudDao<Record, Long, BlankDynamicNameDao> {
+        @Query(value = "SELECT id FROM validation_record WHERE {condition}", fragmentsContainNamedParameters = true)
+        Long read(@SqlFragment("condition") String condition, @Bind("  ") long id) throws SQLException;
+    }
+
+    interface BlankDynamicNamesDao extends CrudDao<Record, Long, BlankDynamicNamesDao> {
+        @Query(value = "SELECT id FROM validation_record WHERE id = :id AND {condition}", fragmentsContainNamedParameters = true)
+        Long read(@Bind("id") long id, @SqlFragment("condition") String condition, @Bind(" \t") int value) throws SQLException;
+    }
+
+    interface SingleBindListDao extends CrudDao<Record, Long, SingleBindListDao> {
+        @Query(value = "SELECT id FROM validation_record WHERE id IN ({ids})", collectionAsSingleParameter = true)
+        List<Long> read(@BindList("ids") List<Long> ids) throws SQLException;
     }
 
     interface MapperNotLastDao extends CrudDao<Record, Long, MapperNotLastDao> {

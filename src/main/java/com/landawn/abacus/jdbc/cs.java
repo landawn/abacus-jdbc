@@ -17,28 +17,12 @@
 package com.landawn.abacus.jdbc;
 
 /**
- * Internal constants container providing the standardized parameter-name string literals
- * used by argument-validation calls (e.g., {@code N.checkArgNotNull(handler, cs.handler)})
- * throughout the Abacus JDBC framework.
+ * Parameter names for JDBC argument validation and diagnostic messages.
  *
- * <p>This utility class centralizes the textual identifiers that appear in error messages
- * and diagnostics, ensuring that the parameter name reported when a validation fails
- * matches the actual method-parameter name in the source code, and reducing the risk
- * of typos when the same name is referenced across many call sites.</p>
+ * <p>Each constant's name and value match the parameter it identifies. A constant can be shared across
+ * methods. When renaming a parameter, use the constant for the new name and retain the old constant
+ * for other callers.</p>
  *
- * <p><b>Contract:</b> each constant's name and its string value are identical, and both must equal
- * the declared name of the method parameter it validates. Renaming a method parameter therefore
- * requires renaming the corresponding constant (and its value) in the same change, and vice versa,
- * so the three names never drift apart.</p>
- *
- * <p>The constants are primarily used in:</p>
- * <ul>
- *   <li>{@code N.checkArgNotNull / checkArgNotEmpty / ...} validation calls inside framework methods</li>
- *   <li>Argument labels for exception messages thrown by framework methods</li>
- *   <li>Internal logging and diagnostic output</li>
- * </ul>
- *
- * <p><b>Usage Example (framework-internal):</b></p>
  * <pre>{@code
  * void register(final Class<?> daoInterface, final Jdbc.Handler<?> handler) {
  *     N.checkArgNotNull(daoInterface, cs.daoInterface);

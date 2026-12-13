@@ -21,8 +21,11 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.util.ContinuableFuture;
 
 /**
@@ -125,24 +128,31 @@ class SuppressedCloseInterruptRestoreTest extends TestBase {
         assertFalse(Thread.currentThread().isInterrupted());
     }
 
-    // Without a statement cleanup failure the handler's InterruptedException propagates as itself.
-    @Test
-    void interruptedSingleCloseHandlerPropagatesWithoutInterrupting() throws SQLException {
+    private static Exception closeInterruption(final boolean wrapped) {
         final InterruptedException interrupted = new InterruptedException("close handler");
+        return wrapped ? new UncheckedInterruptedException(interrupted) : interrupted;
+    }
+
+    // Without a statement cleanup failure the handler's interruption propagates as itself.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void interruptedSingleCloseHandlerPropagatesWithoutInterrupting(final boolean wrapped) throws SQLException {
+        final Exception interrupted = closeInterruption(wrapped);
         final PreparedQuery query = new PreparedQuery(mock(PreparedStatement.class)).onClose(throwing(interrupted));
 
-        assertSame(interrupted, assertThrows(InterruptedException.class, query::close));
+        assertSame(interrupted, assertThrows(interrupted.getClass(), query::close));
         assertFalse(Thread.currentThread().isInterrupted());
     }
 
     // ------------------------------------------------------------------ AsyncQueryFutureTask.done
 
-    @Test
-    void interruptedCloseHandlerLoggedByCancelRestoresTheInterruptStatus() throws SQLException {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void interruptedCloseHandlerLoggedByCancelRestoresTheInterruptStatus(final boolean wrapped) throws SQLException {
         final PreparedStatement stmt = mock(PreparedStatement.class);
         final AtomicReference<Runnable> scheduled = new AtomicReference<>();
         final AtomicInteger calls = new AtomicInteger();
-        final PreparedQuery query = new PreparedQuery(stmt).onClose(throwing(new InterruptedException("close handler")));
+        final PreparedQuery query = new PreparedQuery(stmt).onClose(throwing(closeInterruption(wrapped)));
 
         final ContinuableFuture<Integer> future = query.callAsync(q -> calls.incrementAndGet(), scheduled::set);
 

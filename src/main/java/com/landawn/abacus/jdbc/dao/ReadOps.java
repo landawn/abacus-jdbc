@@ -17,23 +17,19 @@ package com.landawn.abacus.jdbc.dao;
 
 import java.sql.SQLException;
 import java.util.Collection;
-import java.util.function.Consumer;
 import java.util.List;
+import java.util.function.Consumer;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.LazyEvaluation;
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.AbstractQuery;
-import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.jdbc.Jdbc;
-import com.landawn.abacus.jdbc.Jdbc.Columns.ColumnOne;
 import com.landawn.abacus.jdbc.PreparedQuery;
-import com.landawn.abacus.parser.ParserUtil;
-import com.landawn.abacus.parser.ParserUtil.PropInfo;
-import com.landawn.abacus.query.condition.Condition;
+import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.query.Filters;
-import com.landawn.abacus.type.Type;
+import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
@@ -53,6 +49,8 @@ import com.landawn.abacus.util.u.OptionalShort;
  * Read-only capability of {@link Dao}: queries, single-value lookups, and streaming/paging. The shared
  * DAO accessors ({@code dataSource()}, {@code targetEntityClass()}, etc.) and the SELECT-form
  * {@code prepareQuery}/{@code prepareNamedQuery} builders are inherited from {@link DaoBase}.
+ * Selections use the same property and column mappings as {@link DaoBase#prepareQuery(Collection, Condition)}.
+ * Recognized alternate spellings select the mapped column under the requested label, including in partial entity reads.
  *
  * <p>Contains no data-modifying operations, so it is the root capability mixed into read-only DAOs
  * ({@link ReadOnlyDao}).</p>
@@ -73,7 +71,6 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Checks if at least one record exists that matches the specified condition.
-     * More efficient than counting when you only need to know if records exist.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -94,7 +91,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     boolean exists(final Condition cond) throws IllegalArgumentException, UncheckedSQLException, SQLException;
 
     /**
-     * Convenience method equivalent to the negation of {@link #exists(Condition)}.
+     * Returns {@code true} when no row matches the condition.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -118,15 +115,16 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Counts the number of records that match the specified condition.
-     * Returns the exact count of matching records.
      * A {@code Limit} or {@code OrderBy} clause carried by {@code cond}, on its own or inside a {@code Criteria}, is ignored
      * (unless that {@code Criteria} also has a {@code GROUP BY}, in which case the condition is used as-is and the count of
      * the first group is returned). Likewise, an outer {@code ORDER BY}, {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause
      * ending a literal expression condition (e.g. {@code Filters.expr(...)}, also wrapped in a {@code Where} or as the
      * {@code WHERE} of a {@code Criteria}) is removed, together with anything after it, unless the literal has its own outer
-     * {@code GROUP BY} or set operation; such
-     * keywords inside a subquery, a quoted literal or a comment are kept, and so is a literal whose quoting or nesting cannot be
-     * read unambiguously.
+     * {@code GROUP BY} or set operation. Such keywords
+     * inside a subquery, a quoted literal or a comment are kept, and so is a literal whose quoting or nesting cannot be
+     * read unambiguously. When the DAO dialect specifies MySQL or MariaDB, the check recognizes
+     * backslash escapes and {@code #} line comments. Two adjacent minus signs followed by a digit
+     * are arithmetic in these dialects.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -145,7 +143,6 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Finds the first record that matches the specified condition.
-     * Returns an Optional containing the entity if found, empty otherwise.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -165,7 +162,6 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Finds the first record matching the condition and maps it using the provided mapper.
-     * Allows custom transformation of the result.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -194,6 +190,11 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Finds the first record matching the condition and maps it using a bi-function mapper.
      * The mapper receives both the ResultSet and column labels.
      *
+     * <pre>{@code
+     * Optional<String> field = dao.findFirst(Filters.orderBy("id"),
+     *         (rs, labels) -> labels.get(0) + "=" + rs.getString(1));
+     * }</pre>
+     *
      * @param <R> the result type after applying the mapping function
      * @param cond the search condition
      * @param rowMapper the bi-function to map the result row
@@ -211,7 +212,6 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Finds the first record matching the condition, selecting only the specified properties.
-     * Useful for retrieving partial entities with only needed fields.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -221,7 +221,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * );
      * }</pre>
      *
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @return an {@code Optional} containing the first matching entity, or an empty {@code Optional} if no record matches
@@ -236,10 +236,14 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Finds the first record with the specified properties and maps the result.
-     * Combines property selection with custom result mapping.
+     *
+     * <pre>{@code
+     * Optional<Long> id = dao.findFirst(List.of("id"), Filters.orderBy("id"),
+     *         rs -> rs.getLong("id"));
+     * }</pre>
      *
      * @param <R> the result type after applying the mapping function
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper the function to map the result
@@ -258,10 +262,14 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Finds the first record with the specified properties using a bi-function mapper.
-     * Provides maximum flexibility for property selection and result mapping.
+     *
+     * <pre>{@code
+     * Optional<String> field = dao.findFirst(List.of("email"), Filters.orderBy("id"),
+     *         (rs, labels) -> labels.get(0) + "=" + rs.getString(1));
+     * }</pre>
      *
      * @param <R> the result type after applying the mapping function
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper the bi-function to map the result
@@ -280,7 +288,6 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Finds at most one record matching the condition, throwing an exception if multiple are found.
-     * Use this when you expect zero or one result.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -301,7 +308,11 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Finds at most one record and maps it, throwing an exception if multiple are found.
-     * Ensures uniqueness while allowing custom result transformation.
+     *
+     * <pre>{@code
+     * Optional<Long> id = dao.findOnlyOne(Filters.eq("email", "ada@example.org"),
+     *         rs -> rs.getLong("id"));
+     * }</pre>
      *
      * @param <R> the result type after applying the mapping function
      * @param cond the search condition
@@ -323,6 +334,11 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Finds at most one record using a bi-function mapper, throwing an exception if multiple are found.
      * The mapper receives both the ResultSet and column labels.
      *
+     * <pre>{@code
+     * Optional<String> field = dao.findOnlyOne(Filters.eq("email", "ada@example.org"),
+     *         (rs, labels) -> labels.get(0) + "=" + rs.getString(1));
+     * }</pre>
+     *
      * @param <R> the result type after applying the mapping function
      * @param cond the search condition
      * @param rowMapper the bi-function to map the result
@@ -341,9 +357,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Finds at most one record with the specified properties, throwing an exception if multiple are found.
-     * Combines property selection with uniqueness constraint.
      *
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * <pre>{@code
+     * Optional<User> user = dao.findOnlyOne(List.of("id", "name"), Filters.eq("email", "ada@example.org"));
+     * }</pre>
+     *
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @return an {@code Optional} containing the single matching entity, or an empty {@code Optional} if no record matches
@@ -360,10 +379,14 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Finds at most one record with the specified properties and maps it.
-     * Ensures both property selection and uniqueness with custom mapping.
+     *
+     * <pre>{@code
+     * Optional<Long> id = dao.findOnlyOne(List.of("id"), Filters.eq("email", "ada@example.org"),
+     *         rs -> rs.getLong("id"));
+     * }</pre>
      *
      * @param <R> the result type after applying the mapping function
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper the function to map the result
@@ -385,8 +408,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Finds at most one record with the specified properties using a bi-function mapper.
      * Maximum flexibility with property selection, uniqueness, and custom mapping.
      *
+     * <pre>{@code
+     * Optional<String> field = dao.findOnlyOne(List.of("email"), Filters.eq("email", "ada@example.org"),
+     *         (rs, labels) -> labels.get(0) + "=" + rs.getString(1));
+     * }</pre>
+     *
      * @param <R> the result type after applying the mapping function
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper the bi-function to map the result
@@ -716,9 +744,10 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     /**
      * Queries a single value of the specified type from one column for the first record matching the condition.
      * Only the first matching record is read; any remaining matching records are ignored.
-     * The returned {@code Nullable} preserves the distinction between "no record matched" (empty) and
-     * "the matched value is SQL {@code NULL}" (present-but-null) for a non-primitive {@code targetValueType};
-     * a primitive type such as {@code int.class} maps SQL {@code NULL} to its primitive default.
+     * The type handler for {@code targetValueType} determines how SQL {@code NULL} is represented.
+     * For example, {@code Integer.class} preserves it as a present {@code null} value, while {@code int.class}
+     * yields zero and {@code OptionalInt.class} yields an empty {@code OptionalInt}.
+     * An empty {@code Nullable} always means that no row matched.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -781,7 +810,6 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     /**
      * Queries a single non-null value from one column for the first record matching the condition, mapping it with a custom row mapper.
      * Only the first matching record is read; any remaining matching records are ignored.
-     * Provides flexibility in how the single column value is transformed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -813,9 +841,10 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Queries a unique single value of the specified type from one column, throwing if more than one record matches.
-     * The returned {@code Nullable} preserves the distinction between "no record matched" (empty) and
-     * "the matched value is SQL {@code NULL}" (present-but-null) for a non-primitive {@code targetValueType};
-     * a primitive type such as {@code int.class} maps SQL {@code NULL} to its primitive default.
+     * The type handler for {@code targetValueType} determines how SQL {@code NULL} is represented.
+     * For example, {@code Integer.class} preserves it as a present {@code null} value, while {@code int.class}
+     * yields zero and {@code OptionalInt.class} yields an empty {@code OptionalInt}.
+     * An empty {@code Nullable} always means that no row matched.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -880,7 +909,6 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Queries a unique non-null value from one column using a custom row mapper, throwing if more than one record matches.
-     * Ensures uniqueness while allowing custom value transformation.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -938,7 +966,11 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Executes a query for specific columns and returns results as a Dataset.
      * Only the specified properties will be included in the result.
      *
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * <pre>{@code
+     * Dataset contacts = dao.query(List.of("name", "email"), Filters.eq("active", true));
+     * }</pre>
+     *
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @return a {@code Dataset} containing the query results; never {@code null} (an empty {@code Dataset} is
@@ -986,10 +1018,19 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Executes a query for specific columns with a custom result extractor.
-     * Combines column selection with custom result processing.
+     *
+     * <pre>{@code
+     * List<Long> ids = dao.query(List.of("id"), Filters.eq("active", true), rs -> {
+     *     List<Long> result = new ArrayList<>();
+     *     while (rs.next()) {
+     *         result.add(rs.getLong(1));
+     *     }
+     *     return result;
+     * });
+     * }</pre>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param resultExtractor function to process the ResultSet; it is responsible for iterating the
@@ -1010,6 +1051,11 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Executes a query with a bi-function result extractor.
      * The extractor receives both ResultSet and column labels.
      *
+     * <pre>{@code
+     * String firstField = dao.query(Filters.orderBy("id"),
+     *         (rs, labels) -> rs.next() ? labels.get(0) + "=" + rs.getString(1) : "No users");
+     * }</pre>
+     *
      * @param <R> the result type
      * @param cond the search condition
      * @param resultExtractor bi-function to process the ResultSet; it receives the {@code ResultSet} and the
@@ -1028,10 +1074,14 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Executes a query for specific columns with a bi-function result extractor.
-     * Maximum flexibility for column selection and result processing.
+     *
+     * <pre>{@code
+     * List<String> columns = dao.query(List.of("id", "email"), Filters.eq("active", true),
+     *         (rs, labels) -> List.copyOf(labels));
+     * }</pre>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param resultExtractor bi-function to process the ResultSet; it receives the {@code ResultSet} and the
@@ -1099,6 +1149,11 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Returns a list of results mapped by a bi-function row mapper.
      * The mapper receives both ResultSet and column labels for each row.
      *
+     * <pre>{@code
+     * List<String> fields = dao.list(Filters.eq("active", true),
+     *         (rs, labels) -> labels.get(0) + "=" + rs.getString(1));
+     * }</pre>
+     *
      * @param <R> the result type
      * @param cond the search condition
      * @param rowMapper bi-function to map each row
@@ -1142,6 +1197,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Returns a filtered list using bi-function filter and mapper.
      * Both filter and mapper receive ResultSet and column labels.
      *
+     * <pre>{@code
+     * List<String> fields = dao.list(Filters.eq("active", true),
+     *         (rs, labels) -> labels.size() >= 2 && rs.getString(1) != null,
+     *         (rs, labels) -> labels.get(1) + "=" + rs.getString(2));
+     * }</pre>
+     *
      * @param <R> the result type
      * @param cond the search condition
      * @param rowFilter bi-predicate to filter rows
@@ -1158,7 +1219,6 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a list of entities with only the specified properties populated.
-     * More efficient than loading full entities when only specific fields are needed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1168,7 +1228,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * );
      * }</pre>
      *
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @return a list of partially loaded entities, or an empty list if no record matches the condition
@@ -1183,10 +1243,14 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a list of selected properties mapped by the row mapper.
-     * Combines property selection with custom mapping.
+     *
+     * <pre>{@code
+     * List<String> emails = dao.list(List.of("name", "email"), Filters.eq("active", true),
+     *         rs -> rs.getString("email"));
+     * }</pre>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper function to map each row
@@ -1205,8 +1269,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Returns a list of selected properties mapped by a bi-function mapper.
      * The mapper receives column labels for the selected properties.
      *
+     * <pre>{@code
+     * List<String> fields = dao.list(List.of("name", "email"), Filters.eq("active", true),
+     *         (rs, labels) -> labels.get(0) + "=" + rs.getString(1));
+     * }</pre>
+     *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper bi-function to map each row
@@ -1223,10 +1292,15 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a filtered list of selected properties mapped by the row mapper.
-     * Combines property selection, filtering, and mapping.
+     *
+     * <pre>{@code
+     * List<String> emails = dao.list(List.of("name", "email"), Filters.eq("active", true),
+     *         rs -> rs.getString("name") != null,
+     *         rs -> rs.getString("email"));
+     * }</pre>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowFilter predicate to filter rows
@@ -1244,10 +1318,15 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a filtered list with bi-function filter and mapper for selected properties.
-     * Maximum flexibility for property selection, filtering, and mapping.
+     *
+     * <pre>{@code
+     * List<String> fields = dao.list(List.of("name", "email"), Filters.eq("active", true),
+     *         (rs, labels) -> labels.size() >= 2 && rs.getString(1) != null,
+     *         (rs, labels) -> labels.get(1) + "=" + rs.getString(2));
+     * }</pre>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowFilter bi-predicate to filter rows
@@ -1265,10 +1344,10 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a list of values from a single property/column.
-     * The property type is automatically detected and used for mapping: when {@code singleSelectPropName} names a property
-     * of the entity class (or its column), each value is read with that property's type, so a SQL {@code NULL} of a
-     * primitive property is read as its default (e.g. {@code 0}); any other name, such as an expression, is read with
-     * {@link com.landawn.abacus.jdbc.JdbcUtil#getColumnValue(java.sql.ResultSet, int)}.
+     * A mapped property or column uses the property's JDBC type, including the default for a primitive
+     * property when the value is SQL {@code NULL}. Other selections, such as expressions, use
+     * {@link com.landawn.abacus.jdbc.JdbcUtil#getColumnValue(java.sql.ResultSet, int)}. The inferred
+     * type {@code R} must match the returned values. It does not request a conversion.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1288,18 +1367,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
         N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
         N.checkArgNotNull(cond, cs.cond);
 
-        @SuppressWarnings("deprecation")
-        final PropInfo propInfo = ParserUtil.getBeanInfo(targetEntityClass()).getPropInfo(singleSelectPropName);
-        final Jdbc.RowMapper<? extends R> rowMapper = propInfo == null ? ColumnOne.getObject() : ColumnOne.get((Type<R>) propInfo.dbType);
-
-        // Dispatches through the three-argument single-property overload, as 4.10.0 did, so that an override of that
-        // overload (a default method of the DAO interface) or a handler bound to it also applies to this call.
-        return list(singleSelectPropName, cond, rowMapper);
+        // Keep dispatch through the mapper overload so DAO overrides and handlers see the call.
+        return list(singleSelectPropName, cond, DaoUtil.columnMapper(this, singleSelectPropName));
     }
 
     /**
      * Returns a list of single property values mapped by the row mapper.
-     * Allows custom transformation of single column values.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1333,6 +1406,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     /**
      * Returns a filtered list of single property values.
      * Only values passing the filter are included.
+     *
+     * <pre>{@code
+     * List<String> emails = dao.list("email", Filters.eq("active", true),
+     *         rs -> rs.getString(1) != null,
+     *         rs -> rs.getString(1).trim());
+     * }</pre>
      *
      * @param <R> the result type
      * @param singleSelectPropName the single property to select
@@ -1386,7 +1465,6 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a lazy Stream with custom row mapping.
-     * Combines lazy evaluation with custom result transformation.
      * This stream has the same lazy, close, and SQLException wrapping contract as {@link #stream(Condition)}.
      *
      * @param <R> the result type
@@ -1429,7 +1507,6 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a filtered lazy Stream with bi-function filter and mapper.
-     * Maximum flexibility for stream processing with filtering.
      * This stream has the same lazy, close, and SQLException wrapping contract as {@link #stream(Condition)}.
      *
      * @param <R> the result type
@@ -1453,7 +1530,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * {@link IllegalArgumentException} during consumption. The stream must be closed
      * (e.g. via try-with-resources) to release the underlying JDBC resources.
      *
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @return lazy stream of partially loaded entities
@@ -1465,11 +1542,10 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a lazy Stream of selected properties with row mapping.
-     * Combines property selection with custom mapping in a lazy stream.
      * This stream has the same lazy, close, and SQLException wrapping contract as {@link #stream(Collection, Condition)}.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper function to map each row
@@ -1487,7 +1563,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * This stream has the same lazy, close, and SQLException wrapping contract as {@link #stream(Collection, Condition)}.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowMapper bi-function to map each row
@@ -1501,11 +1577,10 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a filtered lazy Stream of selected properties with mapping.
-     * Combines property selection, filtering, and mapping in a lazy stream.
      * This stream has the same lazy, close, and SQLException wrapping contract as {@link #stream(Collection, Condition)}.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowFilter predicate to filter rows
@@ -1519,12 +1594,11 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
             final Jdbc.RowMapper<? extends R> rowMapper) throws IllegalArgumentException;
 
     /**
-     * Returns a filtered lazy Stream with maximum flexibility.
-     * Combines all features: property selection, bi-function filtering and mapping.
+     * Returns a lazy stream of selected columns. Both the filter and mapper receive the column labels.
      * This stream has the same lazy, close, and SQLException wrapping contract as {@link #stream(Collection, Condition)}.
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowFilter bi-predicate to filter rows
@@ -1539,7 +1613,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a lazy Stream of values from a single property.
-     * The property type is automatically detected for mapping, as by {@link #list(String, Condition)}.
+     * Values use the same property mapping and fallback as {@link #list(String, Condition)}.
      * This stream has the same lazy, close, and SQLException wrapping contract as {@link #stream(Collection, Condition)}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1562,18 +1636,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
         N.checkArgNotBlank(singleSelectPropName, cs.singleSelectPropName);
         N.checkArgNotNull(cond, cs.cond);
 
-        @SuppressWarnings("deprecation")
-        final PropInfo propInfo = ParserUtil.getBeanInfo(targetEntityClass()).getPropInfo(singleSelectPropName);
-        final Jdbc.RowMapper<? extends R> rowMapper = propInfo == null ? ColumnOne.getObject() : ColumnOne.get((Type<R>) propInfo.dbType);
-
-        // Dispatches through the three-argument single-property overload, as 4.10.0 did, so that an override of that
-        // overload (a default method of the DAO interface) or a handler bound to it also applies to this call.
-        return stream(singleSelectPropName, cond, rowMapper);
+        // Keep dispatch through the mapper overload so DAO overrides and handlers see the call.
+        return stream(singleSelectPropName, cond, DaoUtil.columnMapper(this, singleSelectPropName));
     }
 
     /**
      * Returns a lazy Stream of single property values with custom mapping.
-     * Allows transformation of single column values in a stream.
      * This stream has the same lazy, close, and SQLException wrapping contract as {@link #stream(Collection, Condition)}.
      *
      * @param <R> the result type
@@ -1620,22 +1688,22 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a paginated Stream of query results as Dataset pages.
-     * Each element in the stream represents one page of results. The condition must include an {@code orderBy} clause for consistent pagination.
-     * The parameter setter must advance the query to the next page; no offset is advanced automatically.
-     * Iteration stops at the first empty Dataset, which is not included in the stream.
+     * Each element in the stream represents one page of results. The condition must include an outer {@code ORDER BY} for consistent pagination.
+     * In a literal predicate, only clauses in the outer query affect ordering and page size. Keywords in
+     * quoted values, comments or subqueries do not count. The same rules apply to a literal wrapped in
+     * {@code Where} or used as the {@code WHERE} of a {@code Criteria}. A standalone literal
+     * {@code ORDER BY} is also accepted. With the MySQL or MariaDB dialect, the check recognizes
+     * backslash escapes and {@code #} line comments. Two adjacent minus signs followed by a digit
+     * are arithmetic in these dialects.
+     * The parameter setter must advance the query. No offset is added automatically. Each query is closed
+     * before its page is delivered, and the first empty {@code Dataset} ends the stream without being emitted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * // In this example the first selected column is a positive, unique numeric ID.
      * try (Stream<Dataset> pages = dao.paginate(
-     *         Criteria.builder().where(Filters.gt("id", 0)).orderBy("id").build(),
-     *         100,
-     *         (query, lastPageResult) -> {
-     *             if (lastPageResult != null && lastPageResult.size() > 0) {
-     *                 long lastId = (Long) N.lastOrNullIfEmpty(lastPageResult.getColumn("id"));
-     *                 query.setLong(1, lastId);
-     *             }
-     *         }
-     *     )) {
+     *         Filters.expr("id > ? ORDER BY id"), 100,
+     *         (query, previous) -> query.setLong(1, previous == null ? 0L : previous.<Number>get(previous.size() - 1, 0).longValue()))) {
      *     pages.forEach(page -> processPage(page));
      * }
      * }</pre>
@@ -1646,9 +1714,9 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
      * {@link UncheckedDao}) translates one caused by an {@link SQLException} to {@link UncheckedSQLException}.</p>
      *
-     * @param cond the condition; must include an {@code orderBy} clause for consistent pagination
-     * @param pageSize the number of records per page, applied as a {@code LIMIT}; if {@code cond} already carries its own
-     *                 limit, that limit is kept and {@code pageSize} only sets the fetch size
+     * @param cond the condition, which must include an outer {@code ORDER BY} for consistent pagination
+     * @param pageSize the number of records per page, applied unless {@code cond} already has an outer {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause.
+     *                 Also used as a fetch size hint, capped by any statement row limit. Negative streaming sizes are preserved.
      * @param paramSetter function to set parameters for the next page based on the previous page's result
      *                   (the second argument is {@code null} when fetching the first page)
      * @return stream of Dataset pages
@@ -1662,13 +1730,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a paginated Stream with custom result extraction.
-     * Each page is processed by the result extractor.
-     * The parameter setter must advance the query to the next page. Iteration stops when the extractor returns
-     * {@code null} or an empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}, or {@code Iterator};
-     * that terminating result is not emitted. For any other result type, the extractor must return {@code null}
-     * when no rows remain. Note that {@code paramSetter} receives the same page instance emitted to the stream after
-     * downstream consumption of that page, so if {@code R} is a single-pass {@code Iterator} consumed by the caller,
-     * it will already be exhausted when {@code paramSetter} runs unless cursor state is retained separately.
+     * The parameter setter must advance the query. Each query is closed before its page is delivered,
+     * so extracted results must be usable after the result set closes. The first {@code null}, empty array
+     * (including a primitive array), or empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}
+     * or {@code Iterator} ends the stream without being emitted. For other result types, return {@code null}
+     * when no rows remain. The setter receives the same page instance as the caller. Keep cursor state
+     * separately if the caller may consume or change that page, for example by exhausting an iterator.
      *
      * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
@@ -1678,9 +1745,9 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
      *
      * @param <R> the result type
-     * @param cond the condition; must include an {@code orderBy} clause for consistent pagination
-     * @param pageSize the number of records per page, applied as a {@code LIMIT}; if {@code cond} already carries its own
-     *                 limit, that limit is kept and {@code pageSize} only sets the fetch size
+     * @param cond the condition, which must include an outer {@code ORDER BY} for consistent pagination
+     * @param pageSize the number of records per page, applied unless {@code cond} already has an outer {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause.
+     *                 Also used as a fetch size hint, capped by any statement row limit. Negative streaming sizes are preserved.
      * @param paramSetter function to set parameters for the next page based on the previous page's result
      *                   (the second argument is {@code null} when fetching the first page)
      * @param resultExtractor function to process each page's ResultSet
@@ -1696,12 +1763,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     /**
      * Returns a paginated Stream with bi-function result extraction.
      * The extractor receives both ResultSet and column labels for each page.
-     * The parameter setter must advance the query to the next page. Iteration stops when the extractor returns
-     * {@code null} or an empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}, or {@code Iterator};
-     * that terminating result is not emitted. For any other result type, the extractor must return {@code null}
-     * when no rows remain. Note that {@code paramSetter} receives the same page instance emitted to the stream after
-     * downstream consumption of that page, so if {@code R} is a single-pass {@code Iterator} consumed by the caller,
-     * it will already be exhausted when {@code paramSetter} runs unless cursor state is retained separately.
+     * The parameter setter must advance the query. Each query is closed before its page is delivered,
+     * so extracted results must be usable after the result set closes. The first {@code null}, empty array
+     * (including a primitive array), or empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}
+     * or {@code Iterator} ends the stream without being emitted. For other result types, return {@code null}
+     * when no rows remain. The setter receives the same page instance as the caller. Keep cursor state
+     * separately if the caller may consume or change that page, for example by exhausting an iterator.
      *
      * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
@@ -1711,9 +1778,9 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
      *
      * @param <R> the result type
-     * @param cond the condition; must include an {@code orderBy} clause for consistent pagination
-     * @param pageSize the number of records per page, applied as a {@code LIMIT}; if {@code cond} already carries its own
-     *                 limit, that limit is kept and {@code pageSize} only sets the fetch size
+     * @param cond the condition, which must include an outer {@code ORDER BY} for consistent pagination
+     * @param pageSize the number of records per page, applied unless {@code cond} already has an outer {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause.
+     *                 Also used as a fetch size hint, capped by any statement row limit. Negative streaming sizes are preserved.
      * @param paramSetter function to set parameters for the next page based on the previous page's result
      *                   (the second argument is {@code null} when fetching the first page)
      * @param resultExtractor bi-function to process each page
@@ -1729,8 +1796,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     /**
      * Returns a paginated Stream with selected properties as Dataset pages.
      * Only specified properties are included in each page.
-     * The parameter setter must advance the query to the next page; no offset is advanced automatically.
-     * Iteration stops at the first empty Dataset, which is not included in the stream.
+     * The parameter setter must advance the query. No offset is added automatically. Each query is closed
+     * before its page is delivered, and the first empty {@code Dataset} ends the stream without being emitted.
      *
      * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
@@ -1738,11 +1805,11 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
      * {@link UncheckedDao}) translates one caused by an {@link SQLException} to {@link UncheckedSQLException}.</p>
      *
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition; must include an {@code orderBy} clause for consistent pagination
-     * @param pageSize the number of records per page, applied as a {@code LIMIT}; if {@code cond} already carries its own
-     *                 limit, that limit is kept and {@code pageSize} only sets the fetch size
+     * @param cond the condition, which must include an outer {@code ORDER BY} for consistent pagination
+     * @param pageSize the number of records per page, applied unless {@code cond} already has an outer {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause.
+     *                 Also used as a fetch size hint, capped by any statement row limit. Negative streaming sizes are preserved.
      * @param paramSetter function to set parameters for the next page based on the previous page's result
      *                   (the second argument is {@code null} when fetching the first page)
      * @return stream of Dataset pages with selected properties
@@ -1757,13 +1824,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a paginated Stream of selected properties with custom extraction.
-     * Combines property selection with custom page processing.
-     * The parameter setter must advance the query to the next page. Iteration stops when the extractor returns
-     * {@code null} or an empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}, or {@code Iterator};
-     * that terminating result is not emitted. For any other result type, the extractor must return {@code null}
-     * when no rows remain. Note that {@code paramSetter} receives the same page instance emitted to the stream after
-     * downstream consumption of that page, so if {@code R} is a single-pass {@code Iterator} consumed by the caller,
-     * it will already be exhausted when {@code paramSetter} runs unless cursor state is retained separately.
+     * The parameter setter must advance the query. Each query is closed before its page is delivered,
+     * so extracted results must be usable after the result set closes. The first {@code null}, empty array
+     * (including a primitive array), or empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}
+     * or {@code Iterator} ends the stream without being emitted. For other result types, return {@code null}
+     * when no rows remain. The setter receives the same page instance as the caller. Keep cursor state
+     * separately if the caller may consume or change that page, for example by exhausting an iterator.
      *
      * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
@@ -1773,11 +1839,11 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition; must include an {@code orderBy} clause for consistent pagination
-     * @param pageSize the number of records per page, applied as a {@code LIMIT}; if {@code cond} already carries its own
-     *                 limit, that limit is kept and {@code pageSize} only sets the fetch size
+     * @param cond the condition, which must include an outer {@code ORDER BY} for consistent pagination
+     * @param pageSize the number of records per page, applied unless {@code cond} already has an outer {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause.
+     *                 Also used as a fetch size hint, capped by any statement row limit. Negative streaming sizes are preserved.
      * @param paramSetter function to set parameters for the next page based on the previous page's result
      *                   (the second argument is {@code null} when fetching the first page)
      * @param resultExtractor function to process each page
@@ -1794,13 +1860,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a paginated Stream with bi-function extraction for selected properties.
-     * Maximum flexibility for paginated queries with custom processing.
-     * The parameter setter must advance the query to the next page. Iteration stops when the extractor returns
-     * {@code null} or an empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}, or {@code Iterator};
-     * that terminating result is not emitted. For any other result type, the extractor must return {@code null}
-     * when no rows remain. Note that {@code paramSetter} receives the same page instance emitted to the stream after
-     * downstream consumption of that page, so if {@code R} is a single-pass {@code Iterator} consumed by the caller,
-     * it will already be exhausted when {@code paramSetter} runs unless cursor state is retained separately.
+     * The parameter setter must advance the query. Each query is closed before its page is delivered,
+     * so extracted results must be usable after the result set closes. The first {@code null}, empty array
+     * (including a primitive array), or empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}
+     * or {@code Iterator} ends the stream without being emitted. For other result types, return {@code null}
+     * when no rows remain. The setter receives the same page instance as the caller. Keep cursor state
+     * separately if the caller may consume or change that page, for example by exhausting an iterator.
      *
      * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
@@ -1810,11 +1875,11 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
      *
      * @param <R> the result type
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
-     * @param cond the condition; must include an {@code orderBy} clause for consistent pagination
-     * @param pageSize the number of records per page, applied as a {@code LIMIT}; if {@code cond} already carries its own
-     *                 limit, that limit is kept and {@code pageSize} only sets the fetch size
+     * @param cond the condition, which must include an outer {@code ORDER BY} for consistent pagination
+     * @param pageSize the number of records per page, applied unless {@code cond} already has an outer {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause.
+     *                 Also used as a fetch size hint, capped by any statement row limit. Negative streaming sizes are preserved.
      * @param paramSetter function to set parameters for the next page based on the previous page's result
      *                   (the second argument is {@code null} when fetching the first page)
      * @param resultExtractor bi-function to process each page
@@ -1831,7 +1896,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Iterates over query results, applying the row consumer to each row.
-     * This is useful for processing large result sets without loading all data into memory.
+     * Rows are passed directly to the callback. JDBC drivers can still buffer rows internally.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1853,7 +1918,11 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Iterates over results with a bi-consumer receiving ResultSet and column labels.
-     * Provides column metadata along with row data.
+     *
+     * <pre>{@code
+     * dao.forEach(Filters.eq("active", true),
+     *         (rs, labels) -> System.out.println(labels.get(0) + "=" + rs.getString(1)));
+     * }</pre>
      *
      * @param cond the search condition
      * @param rowConsumer bi-consumer to process each row
@@ -1867,7 +1936,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Iterates over filtered results, processing only rows that pass the filter.
-     * Combines filtering with row processing for efficiency.
+     *
+     * <pre>{@code
+     * dao.forEach(Filters.eq("active", true),
+     *         rs -> rs.getString("name") != null,
+     *         rs -> System.out.println(rs.getString("email")));
+     * }</pre>
      *
      * @param cond the search condition
      * @param rowFilter predicate to filter rows
@@ -1885,6 +1959,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Iterates over filtered results with bi-function filter and consumer.
      * Both receive ResultSet and column labels.
      *
+     * <pre>{@code
+     * dao.forEach(Filters.eq("active", true),
+     *         (rs, labels) -> labels.size() >= 2 && rs.getString(1) != null,
+     *         (rs, labels) -> System.out.println(labels.get(1) + "=" + rs.getString(2)));
+     * }</pre>
+     *
      * @param cond the search condition
      * @param rowFilter bi-predicate to filter rows
      * @param rowConsumer bi-consumer for filtered rows
@@ -1901,7 +1981,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Iterates over selected properties, applying the consumer to each row.
      * Only specified properties are retrieved and processed.
      *
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * <pre>{@code
+     * dao.forEach(List.of("name", "email"), Filters.eq("active", true),
+     *         rs -> System.out.println(rs.getString("email")));
+     * }</pre>
+     *
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowConsumer consumer to process each row
@@ -1919,7 +2004,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Iterates over selected properties with a bi-consumer.
      * The consumer receives column labels for the selected properties.
      *
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * <pre>{@code
+     * dao.forEach(List.of("name", "email"), Filters.eq("active", true),
+     *         (rs, labels) -> System.out.println(labels.get(0) + "=" + rs.getString(1)));
+     * }</pre>
+     *
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowConsumer bi-consumer to process each row
@@ -1935,9 +2025,14 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Iterates over filtered results of selected properties.
-     * Combines property selection, filtering, and processing.
      *
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * <pre>{@code
+     * dao.forEach(List.of("name", "email"), Filters.eq("active", true),
+     *         rs -> rs.getString("name") != null,
+     *         rs -> System.out.println(rs.getString("email")));
+     * }</pre>
+     *
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowFilter predicate to filter rows
@@ -1956,7 +2051,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * Iterates over filtered results of selected properties with a bi-function filter and consumer.
      * Both the filter and the consumer receive the ResultSet and column labels.
      *
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * <pre>{@code
+     * dao.forEach(List.of("name", "email"), Filters.eq("active", true),
+     *         (rs, labels) -> labels.size() >= 2 && rs.getString(1) != null,
+     *         (rs, labels) -> System.out.println(labels.get(1) + "=" + rs.getString(2)));
+     * }</pre>
+     *
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowFilter bi-predicate to filter rows
@@ -1996,7 +2097,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * );
      * }</pre>
      *
-     * @param selectPropNames the properties to select, or {@code null} or empty to select all non-joining entity properties
+     * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
      * @param cond the search condition
      * @param rowConsumer consumer that receives reusable row array
@@ -2018,13 +2119,20 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Iterates over all results using a disposable object array consumer.
-     * Convenience method that selects all properties; the values are read as by
+     * Uses the default mapped columns and the same conversion rules as
      * {@link #foreach(Collection, Condition, Consumer)}.
      *
      * <p><b>WARNING:</b> Do not store or cache the array parameter as it is reused for every row.</p>
      *
      * <p>A {@link RuntimeException} thrown by {@code rowConsumer} propagates to the caller and ends the
      * iteration; the statement and result set are still closed.</p>
+     *
+     * <pre>{@code
+     * dao.foreach(Filters.eq("active", true), row -> {
+     *     Object firstColumn = row.get(0);
+     *     System.out.println(firstColumn);
+     * });
+     * }</pre>
      *
      * @param cond the search condition
      * @param rowConsumer consumer that receives reusable row array

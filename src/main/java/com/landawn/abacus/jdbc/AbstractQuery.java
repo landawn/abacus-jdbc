@@ -26,6 +26,7 @@ import java.net.URL;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLType;
 import java.sql.Timestamp;
 import java.sql.Types;
@@ -39,6 +40,7 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -54,6 +56,7 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import com.landawn.abacus.annotation.Beta;
+import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.annotation.LazyEvaluation;
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.exception.UncheckedSQLException;
@@ -97,12 +100,9 @@ import com.landawn.abacus.util.stream.Stream;
  * and updates with PreparedStatement. This class handles parameter setting, result set processing,
  * batch operations, and resource management.
  *
- * <p>Performance Tips:</p>
- * <ul>
- * <li>Avoid unnecessary/repeated database calls.</li>
- * <li>Only fetch the columns you need or update the columns you want.</li>
- * <li>Index is the key point in a lot of database performance issues.</li>
- * </ul>
+ * <p>For large results, use {@link #forEach(Jdbc.RowConsumer)} or {@link #stream(Jdbc.RowMapper)}
+ * to process rows without building a list. {@link #setFetchSize(int)} is a driver hint and does
+ * not limit the total number of rows returned.</p>
  *
  * <p>By default, the underlying {@code PreparedStatement} or {@code CallableStatement} is closed
  * after a materializing execution completes or fails (such as {@code query},
@@ -113,10 +113,21 @@ import com.landawn.abacus.util.stream.Stream;
  * parameters before execution: a binding failure can prevent the execution method from being reached,
  * and individual JDBC setters do not generally close the query when they fail.</p>
  *
+ * <p>Single-result reads and generated-key reads close their cursor even if the query is reusable.
+ * If both reading and closing fail, the read failure propagates with any distinct close failure
+ * suppressed. A close failure after a successful read propagates on its own.</p>
+ *
+ * <p>Built-in timestamp bindings reject conversions outside the range of {@link Timestamp} with
+ * {@link IllegalArgumentException}. A direct {@code setTimestamp} call closes the query on overflow.
+ * Overflow in a direct {@code setObject} call leaves cleanup to the caller.
+ * An extreme {@link LocalDateTime} can still be bound natively through {@link #setObject(int, Object)}
+ * when the driver supports it. Custom {@link Type} implementations control their own conversions.</p>
+ *
  * <p>The {@code stream(...)}/{@code streamAllResultSets(...)} and {@code callAsync}/{@code runAsync} families are
  * exceptions to the close-immediately rule. A stream retains its JDBC resources until it is closed and therefore
- * must be used in a try-with-resources block. An asynchronous operation retains them until its task completes (or is
- * cancelled before starting); the returned future itself does not need to be closed.</p>
+ * must be used in a try-with-resources block. An asynchronous action follows the same automatic closing
+ * rules as synchronous code. With automatic closing enabled, task completion or cancellation before
+ * the task starts also closes a still-open query. The returned future needs no cleanup.</p>
  *
  * <p>If the query's own stream traversal fails while executing, reading, filtering, mapping, or extracting results,
  * its stream is closed before the failure propagates. A close-handler or result-drain failure is suppressed on
@@ -155,9 +166,17 @@ import com.landawn.abacus.util.stream.Stream;
  * through {@link SQLException}. A valid empty binding operation may return without accessing the statement.
  * Custom parameter setters are invoked directly and retain their own validation and exception behavior.</p>
  *
- * <p>Before buffering a repeated, non-null stream or reader, {@link #setObjectForIndices(Object, int...)}
- * and the named binding methods in {@link NamedQuery} reject a closed query with {@link IllegalStateException}
- * without consuming caller data. Batch parameter methods also check closed state before consuming their input.</p>
+ * <p>When a single positional {@code setParameters} or {@code setParametersFrom} call uses the same
+ * {@link InputStream} or {@link Reader} instance more than once with built-in stream bindings, the input
+ * is buffered once in memory and each position receives a fresh cursor. This also applies within a batch
+ * row. A failure while buffering closes the query. The caller owns the original inputs.
+ * Use separate inputs to stream large values without buffering. Custom type handlers and separate
+ * setter calls manage their own reads.</p>
+ *
+ * <p>Before buffering a repeated stream or reader, these methods, {@link #setObjectForIndices(Object, int...)}
+ * and the named bindings in {@link NamedQuery} and {@link CallableQuery} reject a closed query with
+ * {@link IllegalStateException} without consuming that input. Batch parameter methods also check closed
+ * state before consuming their input.</p>
  *
  * <p><b>{@code setParameters} vs {@code settParameters} (double "t"):</b> these are two distinct,
  * intentionally similar method families &mdash; the extra {@code t} is not a typo, and because both
@@ -248,8 +267,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     /**
      * The default action performed by {@link #addBatch()}: delegates to {@link PreparedStatement#addBatch()}.
      */
-    @SuppressWarnings("rawtypes")
-    static final Throwables.BiConsumer<AbstractQuery, PreparedStatement, SQLException> defaultAddBatchAction = (q, s) -> s.addBatch();
+    static final Throwables.BiConsumer<AbstractQuery<?, ?>, PreparedStatement, SQLException> defaultAddBatchAction = (q, s) -> s.addBatch();
 
     /**
      * The action performed by {@link #addBatch()} on this query. Defaults to {@link #defaultAddBatchAction}
@@ -262,18 +280,15 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      */
     final Stmt stmt;
 
+    /** A transfer's binding query borrows a statement whose lifetime is managed by the transfer or its caller. */
+    private final boolean ownsStatement;
+
     /**
-     * Whether the fetch direction has been explicitly set through {@link #setFetchDirection(FetchDirection)}.
-     * While {@code false}, {@link #executeQuery()} applies the implicit {@code FETCH_FORWARD} default before
+     * Whether a direction was chosen explicitly or the query was prepared with an automatic direction hint.
+     * While {@code false}, {@link #executeQuery()} requests the optional {@code FETCH_FORWARD} hint before
      * each execution.
      */
     boolean isFetchDirectionSet = false;
-
-    /**
-     * Whether {@link #addBatch()} has completed successfully at least once on this query. It is set to {@code true}
-     * by {@code addBatch()} and never reset (executing or clearing the batch does not clear it).
-     */
-    boolean isBatch = false;
 
     /**
      * Whether this query (and its statement) is closed automatically after each execution. Defaults to
@@ -312,20 +327,27 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @throws IllegalArgumentException if {@code stmt} is {@code null}
      */
     AbstractQuery(final Stmt stmt) throws IllegalArgumentException {
-        this.stmt = N.checkArgNotNull(stmt, cs.stmt);
+        this(stmt, true);
     }
 
-    //        /**
-    //         * It's designed to avoid try-catch.
-    //         * This method should be called immediately after {@code JdbcUtil#prepareCallableQuery/SqlExecutor#prepareQuery}.
-    //         *
-    //         * @return
-    //         */
-    //        public Try<Q> tried() {
-    //            assertNotClosed();
-    //
-    //            return Try.of((Q) this);
-    //        }
+    /**
+     * Creates a query with the specified statement ownership. Closing a borrowing query still restores
+     * statement settings and invokes close handlers, including when parameter validation fails.
+     *
+     * @param stmt the statement to wrap
+     * @param ownsStatement whether closing this query also closes the statement
+     * @throws IllegalArgumentException if {@code stmt} is {@code null}
+     */
+    AbstractQuery(final Stmt stmt, final boolean ownsStatement) throws IllegalArgumentException {
+        this.stmt = N.checkArgNotNull(stmt, cs.stmt);
+        this.ownsStatement = ownsStatement;
+    }
+
+    // The constructor is package-private and every concrete query supplies its own class as This.
+    @SuppressWarnings("unchecked")
+    private This self() {
+        return (This) this;
+    }
 
     /**
      * Sets whether the PreparedStatement should be closed after execution.
@@ -358,7 +380,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This closeAfterExecution(final boolean closeAfterExecution) {
         isCloseAfterExecution = closeAfterExecution;
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -422,7 +444,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
         }
 
-        return (This) this;
+        return self();
     }
 
     /** Stores cleanup callbacks without building a recursive chain that can overflow before releasing the connection. */
@@ -455,27 +477,15 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                     // one that releases a data-source query's connection (as java.util.stream's composed close handlers do).
                     if (primaryFailure == null) {
                         primaryFailure = failure;
-                    } else if (failure != primaryFailure) {
-                        if (failure instanceof InterruptedException) {
-                            // Kept only as suppressed: an undeclared InterruptedException of a handler must not take the
-                            // thread's interrupt request with it. Not for the primary failure, which propagates as itself.
-                            Thread.currentThread().interrupt();
-                        }
-
-                        primaryFailure.addSuppressed(failure);
+                    } else {
+                        suppressCleanupFailure(primaryFailure, failure);
                     }
                 }
             }
 
             if (primaryFailure != null) {
-                throw CloseHandlers.<RuntimeException> rethrow(primaryFailure);
+                throw JdbcFailures.rethrow(primaryFailure);
             }
-        }
-
-        /** Rethrows {@code failure} unchanged, including a checked exception that a handler threw undeclared. */
-        @SuppressWarnings("unchecked")
-        private static <X extends Throwable> RuntimeException rethrow(final Throwable failure) throws X {
-            throw (X) failure;
         }
     }
 
@@ -498,7 +508,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setNull(final int parameterIndex, final int sqlType) throws SQLException {
         stmt.setNull(parameterIndex, sqlType);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -520,7 +530,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setNull(final int parameterIndex, final int sqlType, final String typeName) throws SQLException {
         stmt.setNull(parameterIndex, sqlType, typeName);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -541,7 +551,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setBoolean(final int parameterIndex, final boolean value) throws SQLException {
         stmt.setBoolean(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -567,7 +577,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setBoolean(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -594,7 +604,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setBoolean(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -614,7 +624,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setByte(final int parameterIndex, final byte value) throws SQLException {
         stmt.setByte(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -640,7 +650,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setByte(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -667,7 +677,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setByte(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -687,7 +697,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setShort(final int parameterIndex, final short value) throws SQLException {
         stmt.setShort(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -713,7 +723,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setShort(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -740,7 +750,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setShort(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -761,7 +771,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setInt(final int parameterIndex, final int value) throws SQLException {
         stmt.setInt(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -787,7 +797,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setInt(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -814,36 +824,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setInt(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
-
-    //    /**
-    //     * Sets the int.
-    //     *
-    //     * @param parameterIndex
-    //     * @param x
-    //     * @return
-    //     * @throws SQLException
-    //     */
-    //    @Beta
-    //    public This setInt(final int parameterIndex, final String value) throws SQLException {
-    //        if (Strings.isEmpty(x)) {
-    //            stmt.setNull(parameterIndex, java.sql.Types.INTEGER);
-    //        } else {
-    //            boolean noException = false;
-    //
-    //            try {
-    //                stmt.setInt(parameterIndex, Numbers.toInt(x));
-    //                noException = true;
-    //            } finally {
-    //                if (!noException) {
-    //                    close();
-    //                }
-    //            }
-    //        }
-    //
-    //        return (This) this;
-    //    }
 
     /**
      * Sets a {@code char} parameter value as an integer.
@@ -869,7 +851,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setInt(final int parameterIndex, final char value) throws SQLException {
         stmt.setInt(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -901,7 +883,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setInt(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -922,7 +904,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setLong(final int parameterIndex, final long value) throws SQLException {
         stmt.setLong(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -948,7 +930,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setLong(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -975,36 +957,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setLong(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
-
-    //    /**
-    //     * Sets the long.
-    //     *
-    //     * @param parameterIndex
-    //     * @param x
-    //     * @return
-    //     * @throws SQLException
-    //     */
-    //    @Beta
-    //    public This setLong(final int parameterIndex, final String value) throws SQLException {
-    //        if (Strings.isEmpty(x)) {
-    //            stmt.setNull(parameterIndex, java.sql.Types.BIGINT);
-    //        } else {
-    //            boolean noException = false;
-    //
-    //            try {
-    //                stmt.setLong(parameterIndex, Numbers.toLong(x));
-    //                noException = true;
-    //            } finally {
-    //                if (!noException) {
-    //                    close();
-    //                }
-    //            }
-    //        }
-    //
-    //        return (This) this;
-    //    }
 
     /**
      * Sets a {@link BigInteger} parameter value, converting it to a {@code long} via
@@ -1042,7 +996,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1063,7 +1017,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setFloat(final int parameterIndex, final float value) throws SQLException {
         stmt.setFloat(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1093,7 +1047,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setFloat(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1120,36 +1074,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setFloat(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
-
-    //    /**
-    //     * Sets the float.
-    //     *
-    //     * @param parameterIndex
-    //     * @param x
-    //     * @return
-    //     * @throws SQLException
-    //     */
-    //    public This setFloat(final int parameterIndex, final String value) throws SQLException {
-    //        if (Strings.isEmpty(x)) {
-    //            stmt.setNull(parameterIndex, java.sql.Types.FLOAT);
-    //        } else {
-    //            boolean noException = false;
-    //
-    //            try {
-    //                stmt.setFloat(parameterIndex, Numbers.toFloat(x));
-    //                noException = true;
-    //            } finally {
-    //                if (!noException) {
-    //                    close();
-    //                }
-    //            }
-    //
-    //        }
-    //
-    //        return (This) this;
-    //    }
 
     /**
      * Sets a double parameter value.
@@ -1169,7 +1095,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setDouble(final int parameterIndex, final double value) throws SQLException {
         stmt.setDouble(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1195,7 +1121,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setDouble(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1222,36 +1148,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setDouble(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
-
-    //    /**
-    //     * Sets the double.
-    //     *
-    //     * @param parameterIndex
-    //     * @param x
-    //     * @return
-    //     * @throws SQLException
-    //     */
-    //    public This setDouble(final int parameterIndex, final String value) throws SQLException {
-    //        if (Strings.isEmpty(x)) {
-    //            stmt.setNull(parameterIndex, java.sql.Types.DOUBLE);
-    //        } else {
-    //            boolean noException = false;
-    //
-    //            try {
-    //                stmt.setDouble(parameterIndex, Numbers.toDouble(x));
-    //                noException = true;
-    //            } finally {
-    //                if (!noException) {
-    //                    close();
-    //                }
-    //            }
-    //
-    //        }
-    //
-    //        return (This) this;
-    //    }
 
     /**
      * Sets a BigDecimal parameter value.
@@ -1271,7 +1169,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setBigDecimal(final int parameterIndex, final BigDecimal value) throws SQLException {
         stmt.setBigDecimal(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1296,7 +1194,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setBigDecimal(parameterIndex, new BigDecimal(value));
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1317,7 +1215,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setString(final int parameterIndex, final String value) throws SQLException {
         stmt.setString(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1338,7 +1236,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setString(final int parameterIndex, final CharSequence value) throws SQLException {
         stmt.setString(parameterIndex, value == null ? null : value.toString());
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1358,7 +1256,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setString(final int parameterIndex, final char value) throws SQLException {
         stmt.setString(parameterIndex, N.stringOf(value));
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1379,7 +1277,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setString(final int parameterIndex, final Character value) throws SQLException {
         stmt.setString(parameterIndex, value == null ? null : N.stringOf(value.charValue()));
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1407,7 +1305,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setString(parameterIndex, value.toString(10));
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1449,7 +1347,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setNString(final int parameterIndex, final String value) throws SQLException {
         stmt.setNString(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1470,7 +1368,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setNString(final int parameterIndex, final CharSequence value) throws SQLException {
         stmt.setNString(parameterIndex, value == null ? null : value.toString());
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1491,12 +1389,13 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setDate(final int parameterIndex, final java.sql.Date value) throws SQLException {
         stmt.setDate(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
      * Sets a java.util.Date parameter value as a SQL Date.
-     * The value is wrapped as a {@code java.sql.Date}; the time component is ignored by the JDBC driver when stored.
+     * The driver receives a {@code java.sql.Date} with the same millisecond value. Whether the time
+     * component is preserved depends on the driver and the target column type.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1513,7 +1412,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setDate(final int parameterIndex, final java.util.Date value) throws SQLException {
         stmt.setDate(parameterIndex, value == null ? null : value instanceof java.sql.Date ? (java.sql.Date) value : new java.sql.Date(value.getTime()));
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1535,7 +1434,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setDate(final int parameterIndex, final java.sql.Date value, final Calendar cal) throws SQLException {
         stmt.setDate(parameterIndex, value, cal);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1556,7 +1455,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setDate(final int parameterIndex, final LocalDate value) throws SQLException {
         stmt.setDate(parameterIndex, value == null ? null : java.sql.Date.valueOf(value));
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1577,17 +1476,18 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setTime(final int parameterIndex, final java.sql.Time value) throws SQLException {
         stmt.setTime(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
      * Sets a java.util.Date parameter value as a SQL Time.
-     * The value is wrapped as a {@code java.sql.Time}; the date component is ignored by the JDBC driver when stored.
+     * The driver receives a {@code java.sql.Time} with the same millisecond value. Whether the date
+     * component is preserved depends on the driver and the target column type.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * java.util.Date utilDate = new java.util.Date();
-     * query.setTime(1, utilDate);   // extracts time portion
+     * query.setTime(1, utilDate);
      * }</pre>
      *
      * @param parameterIndex the 1-based index of the parameter to set
@@ -1599,7 +1499,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setTime(final int parameterIndex, final java.util.Date value) throws SQLException {
         stmt.setTime(parameterIndex, value == null ? null : value instanceof java.sql.Time ? (java.sql.Time) value : new java.sql.Time(value.getTime()));
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1621,7 +1521,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setTime(final int parameterIndex, final java.sql.Time value, final Calendar cal) throws SQLException {
         stmt.setTime(parameterIndex, value, cal);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1643,7 +1543,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setTime(final int parameterIndex, final LocalTime value) throws SQLException {
         stmt.setTime(parameterIndex, value == null ? null : java.sql.Time.valueOf(value));
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1664,7 +1564,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setTimestamp(final int parameterIndex, final java.sql.Timestamp value) throws SQLException {
         stmt.setTimestamp(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1679,14 +1579,15 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameterIndex the 1-based index of the parameter to set
      * @param value the Date value to set as Timestamp, or {@code null} to set SQL {@code NULL}
      * @return this AbstractQuery instance for method chaining
+     * @throws IllegalArgumentException if the value is outside the range of {@link Timestamp}.
+     *         This closes the query
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
-    public This setTimestamp(final int parameterIndex, final java.util.Date value) throws SQLException {
-        stmt.setTimestamp(parameterIndex,
-                value == null ? null : value instanceof java.sql.Timestamp ? (java.sql.Timestamp) value : new java.sql.Timestamp(value.getTime()));
+    public This setTimestamp(final int parameterIndex, final java.util.Date value) throws IllegalArgumentException, SQLException {
+        stmt.setTimestamp(parameterIndex, checkedTimestamp(value));
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1708,7 +1609,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setTimestamp(final int parameterIndex, final java.sql.Timestamp value, final Calendar cal) throws SQLException {
         stmt.setTimestamp(parameterIndex, value, cal);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1723,13 +1624,15 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameterIndex the 1-based index of the parameter to set
      * @param value the LocalDateTime value to set, or {@code null} to set SQL {@code NULL}
      * @return this AbstractQuery instance for method chaining
+     * @throws IllegalArgumentException if the value is outside the range of {@link Timestamp}.
+     *         This closes the query
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
-    public This setTimestamp(final int parameterIndex, final LocalDateTime value) throws SQLException {
-        stmt.setTimestamp(parameterIndex, value == null ? null : Timestamp.valueOf(value));
+    public This setTimestamp(final int parameterIndex, final LocalDateTime value) throws IllegalArgumentException, SQLException {
+        stmt.setTimestamp(parameterIndex, value == null ? null : checkedTimestamp(value));
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1747,16 +1650,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameterIndex the 1-based index of the parameter to set
      * @param value the ZonedDateTime value to set, or {@code null} to set SQL {@code NULL}
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if the {@code value} is outside the range supported by {@link Timestamp}. The range check is
-     *         performed by {@link Timestamp#from(Instant)} and depends on the Java runtime: JDK 25 throws, while older runtimes such as
-     *         JDK 21 silently overflow and bind an incorrect timestamp instead
+     * @throws IllegalArgumentException if the instant is outside the range of {@link Timestamp}. This closes the query
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
     public This setTimestamp(final int parameterIndex, final ZonedDateTime value) throws IllegalArgumentException, SQLException {
-        stmt.setTimestamp(parameterIndex, value == null ? null : Timestamp.from(value.toInstant()));
+        stmt.setTimestamp(parameterIndex, value == null ? null : checkedTimestamp(value.toInstant()));
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1774,16 +1675,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameterIndex the 1-based index of the parameter to set
      * @param value the OffsetDateTime value to set, or {@code null} to set SQL {@code NULL}
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if the {@code value} is outside the range supported by {@link Timestamp}. The range check is
-     *         performed by {@link Timestamp#from(Instant)} and depends on the Java runtime: JDK 25 throws, while older runtimes such as
-     *         JDK 21 silently overflow and bind an incorrect timestamp instead
+     * @throws IllegalArgumentException if the instant is outside the range of {@link Timestamp}. This closes the query
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
     public This setTimestamp(final int parameterIndex, final OffsetDateTime value) throws IllegalArgumentException, SQLException {
-        stmt.setTimestamp(parameterIndex, value == null ? null : Timestamp.from(value.toInstant()));
+        stmt.setTimestamp(parameterIndex, value == null ? null : checkedTimestamp(value.toInstant()));
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1800,16 +1699,34 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameterIndex the 1-based index of the parameter to set
      * @param value the Instant value to set, or {@code null} to set SQL {@code NULL}
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if the {@code value} is outside the range supported by {@link Timestamp}. The range check is
-     *         performed by {@link Timestamp#from(Instant)} and depends on the Java runtime: JDK 25 throws, while older runtimes such as
-     *         JDK 21 silently overflow and bind an incorrect timestamp instead
+     * @throws IllegalArgumentException if the instant is outside the range of {@link Timestamp}. This closes the query
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
     public This setTimestamp(final int parameterIndex, final Instant value) throws IllegalArgumentException, SQLException {
-        stmt.setTimestamp(parameterIndex, value == null ? null : Timestamp.from(value));
+        stmt.setTimestamp(parameterIndex, value == null ? null : checkedTimestamp(value));
 
-        return (This) this;
+        return self();
+    }
+
+    final Timestamp checkedTimestamp(final Instant value) {
+        checkArgument(Jdbc.inTimestampRange(value), "Instant is outside the range of java.sql.Timestamp");
+        return Timestamp.from(value);
+    }
+
+    final Timestamp checkedTimestamp(final LocalDateTime value) {
+        checkArgument(Jdbc.inTimestampRange(value), "LocalDateTime is outside the range of java.sql.Timestamp");
+        return Timestamp.valueOf(value);
+    }
+
+    final Timestamp checkedTimestamp(final java.util.Date value) {
+        if (value == null || value instanceof Timestamp) {
+            return (Timestamp) value;
+        }
+
+        final long millis = value.getTime();
+        checkArgument(millis >= Jdbc.MIN_TIMESTAMP_MILLIS, "Date is outside the range of java.sql.Timestamp");
+        return new Timestamp(millis);
     }
 
     /**
@@ -1830,7 +1747,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setBytes(final int parameterIndex, final byte[] value) throws SQLException {
         stmt.setBytes(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1853,7 +1770,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setAsciiStream(final int parameterIndex, final InputStream value) throws SQLException {
         stmt.setAsciiStream(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1878,7 +1795,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setAsciiStream(final int parameterIndex, final InputStream value, final int length) throws SQLException {
         stmt.setAsciiStream(parameterIndex, value, length);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1902,7 +1819,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setAsciiStream(final int parameterIndex, final InputStream value, final long length) throws SQLException {
         stmt.setAsciiStream(parameterIndex, value, length);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1925,7 +1842,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setBinaryStream(final int parameterIndex, final InputStream value) throws SQLException {
         stmt.setBinaryStream(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1950,7 +1867,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setBinaryStream(final int parameterIndex, final InputStream value, final int length) throws SQLException {
         stmt.setBinaryStream(parameterIndex, value, length);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1974,7 +1891,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setBinaryStream(final int parameterIndex, final InputStream value, final long length) throws SQLException {
         stmt.setBinaryStream(parameterIndex, value, length);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -1997,7 +1914,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setCharacterStream(final int parameterIndex, final Reader value) throws SQLException {
         stmt.setCharacterStream(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2019,7 +1936,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setCharacterStream(final int parameterIndex, final Reader value, final int length) throws SQLException {
         stmt.setCharacterStream(parameterIndex, value, length);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2043,7 +1960,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setCharacterStream(final int parameterIndex, final Reader value, final long length) throws SQLException {
         stmt.setCharacterStream(parameterIndex, value, length);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2065,7 +1982,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setNCharacterStream(final int parameterIndex, final Reader value) throws SQLException {
         stmt.setNCharacterStream(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2089,7 +2006,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setNCharacterStream(final int parameterIndex, final Reader value, final long length) throws SQLException {
         stmt.setNCharacterStream(parameterIndex, value, length);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2115,7 +2032,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setBlob(final int parameterIndex, final java.sql.Blob value) throws SQLException {
         stmt.setBlob(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2138,7 +2055,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setBlob(final int parameterIndex, final InputStream value) throws SQLException {
         stmt.setBlob(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2162,7 +2079,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setBlob(final int parameterIndex, final InputStream value, final long length) throws SQLException {
         stmt.setBlob(parameterIndex, value, length);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2187,7 +2104,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      */
     public This setClob(final int parameterIndex, final java.sql.Clob value) throws SQLException {
         stmt.setClob(parameterIndex, value);
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2209,7 +2126,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      */
     public This setClob(final int parameterIndex, final Reader value) throws SQLException {
         stmt.setClob(parameterIndex, value);
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2231,7 +2148,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setClob(final int parameterIndex, final Reader value, final long length) throws SQLException {
         stmt.setClob(parameterIndex, value, length);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2258,7 +2175,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setNClob(final int parameterIndex, final java.sql.NClob value) throws SQLException {
         stmt.setNClob(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2279,7 +2196,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setNClob(final int parameterIndex, final Reader value) throws SQLException {
         stmt.setNClob(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2301,7 +2218,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setNClob(final int parameterIndex, final Reader value, final long length) throws SQLException {
         stmt.setNClob(parameterIndex, value, length);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2322,7 +2239,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setURL(final int parameterIndex, final URL value) throws SQLException {
         stmt.setURL(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2347,7 +2264,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setArray(final int parameterIndex, final java.sql.Array value) throws SQLException {
         stmt.setArray(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2373,7 +2290,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setSQLXML(final int parameterIndex, final java.sql.SQLXML value) throws SQLException {
         stmt.setSQLXML(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2395,7 +2312,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setRef(final int parameterIndex, final java.sql.Ref value) throws SQLException {
         stmt.setRef(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2417,7 +2334,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setRowId(final int parameterIndex, final java.sql.RowId value) throws SQLException {
         stmt.setRowId(parameterIndex, value);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2425,7 +2342,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * If the value is {@code null}, it is set as SQL {@code NULL}; otherwise the value is set
      * using the Abacus {@link Type} resolved from its runtime class, which maps it to an
      * appropriate SQL type. Note that a bean/entity value is not expanded into columns: it is bound as
-     * its JSON string via {@code setString}.
+     * its JSON string via {@code setString}. Input streams and readers use the built-in stream handlers
+     * unless the runtime class has a registered conversion.
      *
      * <p>A {@code null} value is passed to {@code PreparedStatement.setObject(parameterIndex, null)} without a SQL type.
      * Not all drivers accept an untyped {@code NULL}; for portability use {@link #setNull(int, int)} or
@@ -2441,6 +2359,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameterIndex the 1-based index of the parameter to set
      * @param value the object to set, or {@code null} to set SQL {@code NULL}
      * @return this AbstractQuery instance for method chaining
+     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
@@ -2448,10 +2367,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         if (value == null) {
             stmt.setObject(parameterIndex, value);
         } else {
-            Type.<Object> of(value.getClass()).set(stmt, parameterIndex, value);
+            Jdbc.setTypedParameter(stmt, parameterIndex, JdbcUtil.runtimeParameterType(value), value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2483,7 +2402,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setObject(parameterIndex, value, sqlType);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2517,7 +2436,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setObject(parameterIndex, value, sqlType, scaleOrLength);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2546,7 +2465,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         // the JDBC default implementation throws SQLFeatureNotSupportedException.
         stmt.setObject(parameterIndex, value, sqlType);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2576,7 +2495,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         // through to the driver's implementation, which must support the JDBC 4.2 overload.
         stmt.setObject(parameterIndex, value, sqlType, scaleOrLength);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2594,53 +2513,18 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the object passed to the type handler; the handler determines how {@code null} is bound
      * @param type the Type handler for custom serialization. Must not be {@code null}.
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code type} is {@code null}
+     * @throws IllegalArgumentException if {@code type} is {@code null} (closing the query) or a built-in
+     *         conversion to {@link Timestamp} would overflow
      * @throws SQLException if {@code type} fails to bind the {@code value}, for example because {@code parameterIndex} does not correspond to a
      *         parameter marker in the SQL statement or the statement is closed
      */
     public <T> This setObject(final int parameterIndex, final T value, final Type<T> type) throws IllegalArgumentException, SQLException {
         checkArgNotNull(type, cs.type);
 
-        type.set(stmt, parameterIndex, value);
+        Jdbc.setTypedParameter(stmt, parameterIndex, type, value);
 
-        return (This) this;
+        return self();
     }
-
-    //    public This setParameter(final Jdbc.ParametersSetter<? super Stmt> paramSetter) throws SQLException {
-    //        checkArgNotNull(paramSetter, "parametersSetter");
-    //
-    //        boolean noException = false;
-    //
-    //        try {
-    //            paramSetter.accept(stmt);
-    //
-    //            noException = true;
-    //        } finally {
-    //            if (!noException) {
-    //                close();
-    //            }
-    //        }
-    //
-    //        return (This) this;
-    //    }
-    //
-    //    public <T> This setParameter(final T parameter, final Jdbc.BiParametersSetter<? super Stmt, ? super T> paramSetter) throws SQLException {
-    //        checkArgNotNull(paramSetter, "parametersSetter");
-    //
-    //        boolean noException = false;
-    //
-    //        try {
-    //            paramSetter.accept(stmt, parameter);
-    //
-    //            noException = true;
-    //        } finally {
-    //            if (!noException) {
-    //                close();
-    //            }
-    //        }
-    //
-    //        return (This) this;
-    //    }
 
     /**
      * Sets two String parameters starting from index 1.
@@ -2662,7 +2546,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         stmt.setString(1, param1);
         stmt.setString(2, param2);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2687,7 +2571,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         stmt.setString(2, param2);
         stmt.setString(3, param3);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2714,7 +2598,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         stmt.setString(3, param3);
         stmt.setString(4, param4);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2743,7 +2627,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         stmt.setString(4, param4);
         stmt.setString(5, param5);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2775,7 +2659,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         stmt.setString(5, param5);
         stmt.setString(6, param6);
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -2809,25 +2693,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         stmt.setString(6, param6);
         stmt.setString(7, param7);
 
-        return (This) this;
+        return self();
     }
-
-    //    /**
-    //     * Sets the parameters.
-    //     *
-    //     * @param param1
-    //     * @param param2
-    //     * @return
-    //     * @throws SQLException
-    //     * @deprecated to avoid error: java ambiguous method call with other {@code setParameters} methods
-    //     */
-    //    @Deprecated
-    //    public This setParameters(final Object param1, final Object param2) throws SQLException {
-    //        setObject(1, param1);
-    //        setObject(2, param2);
-    //
-    //        return (This) this;
-    //    }
 
     /**
      * Sets three Object parameters starting from index 1.
@@ -2843,15 +2710,17 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param param2 the second parameter
      * @param param3 the third parameter
      * @return this AbstractQuery instance for method chaining
-     * @throws SQLException if the SQL statement has fewer than three parameter markers, the statement is closed, or the driver
-     *         fails to bind one of the values
+     * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
+     * @throws SQLException if the SQL statement has fewer than three parameter markers, the statement is closed,
+     *         the driver fails to bind a value, or buffering a repeated input fails
      */
     public This setParameters(final Object param1, final Object param2, final Object param3) throws SQLException {
-        setObject(1, param1);
-        setObject(2, param2);
-        setObject(3, param3);
-
-        return (This) this;
+        final PositionalBindings bindings = new PositionalBindings(this, 1);
+        bindings.add(param1);
+        bindings.add(param2);
+        bindings.add(param3);
+        bindings.finish();
+        return self();
     }
 
     /**
@@ -2869,16 +2738,18 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param param3 the third parameter
      * @param param4 the fourth parameter
      * @return this AbstractQuery instance for method chaining
-     * @throws SQLException if the SQL statement has fewer than four parameter markers, the statement is closed, or the driver
-     *         fails to bind one of the values
+     * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
+     * @throws SQLException if the SQL statement has fewer than four parameter markers, the statement is closed,
+     *         the driver fails to bind a value, or buffering a repeated input fails
      */
     public This setParameters(final Object param1, final Object param2, final Object param3, final Object param4) throws SQLException {
-        setObject(1, param1);
-        setObject(2, param2);
-        setObject(3, param3);
-        setObject(4, param4);
-
-        return (This) this;
+        final PositionalBindings bindings = new PositionalBindings(this, 1);
+        bindings.add(param1);
+        bindings.add(param2);
+        bindings.add(param3);
+        bindings.add(param4);
+        bindings.finish();
+        return self();
     }
 
     /**
@@ -2897,17 +2768,19 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param param4 the fourth parameter
      * @param param5 the fifth parameter
      * @return this AbstractQuery instance for method chaining
-     * @throws SQLException if the SQL statement has fewer than five parameter markers, the statement is closed, or the driver
-     *         fails to bind one of the values
+     * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
+     * @throws SQLException if the SQL statement has fewer than five parameter markers, the statement is closed,
+     *         the driver fails to bind a value, or buffering a repeated input fails
      */
     public This setParameters(final Object param1, final Object param2, final Object param3, final Object param4, final Object param5) throws SQLException {
-        setObject(1, param1);
-        setObject(2, param2);
-        setObject(3, param3);
-        setObject(4, param4);
-        setObject(5, param5);
-
-        return (This) this;
+        final PositionalBindings bindings = new PositionalBindings(this, 1);
+        bindings.add(param1);
+        bindings.add(param2);
+        bindings.add(param3);
+        bindings.add(param4);
+        bindings.add(param5);
+        bindings.finish();
+        return self();
     }
 
     /**
@@ -2927,19 +2800,21 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param param5 the fifth parameter
      * @param param6 the sixth parameter
      * @return this AbstractQuery instance for method chaining
-     * @throws SQLException if the SQL statement has fewer than six parameter markers, the statement is closed, or the driver
-     *         fails to bind one of the values
+     * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
+     * @throws SQLException if the SQL statement has fewer than six parameter markers, the statement is closed,
+     *         the driver fails to bind a value, or buffering a repeated input fails
      */
     public This setParameters(final Object param1, final Object param2, final Object param3, final Object param4, final Object param5, final Object param6)
             throws SQLException {
-        setObject(1, param1);
-        setObject(2, param2);
-        setObject(3, param3);
-        setObject(4, param4);
-        setObject(5, param5);
-        setObject(6, param6);
-
-        return (This) this;
+        final PositionalBindings bindings = new PositionalBindings(this, 1);
+        bindings.add(param1);
+        bindings.add(param2);
+        bindings.add(param3);
+        bindings.add(param4);
+        bindings.add(param5);
+        bindings.add(param6);
+        bindings.finish();
+        return self();
     }
 
     /**
@@ -2960,20 +2835,22 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param param6 the sixth parameter
      * @param param7 the seventh parameter
      * @return this AbstractQuery instance for method chaining
-     * @throws SQLException if the SQL statement has fewer than seven parameter markers, the statement is closed, or the driver
-     *         fails to bind one of the values
+     * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
+     * @throws SQLException if the SQL statement has fewer than seven parameter markers, the statement is closed,
+     *         the driver fails to bind a value, or buffering a repeated input fails
      */
     public This setParameters(final Object param1, final Object param2, final Object param3, final Object param4, final Object param5, final Object param6,
             final Object param7) throws SQLException {
-        setObject(1, param1);
-        setObject(2, param2);
-        setObject(3, param3);
-        setObject(4, param4);
-        setObject(5, param5);
-        setObject(6, param6);
-        setObject(7, param7);
-
-        return (This) this;
+        final PositionalBindings bindings = new PositionalBindings(this, 1);
+        bindings.add(param1);
+        bindings.add(param2);
+        bindings.add(param3);
+        bindings.add(param4);
+        bindings.add(param5);
+        bindings.add(param6);
+        bindings.add(param7);
+        bindings.finish();
+        return self();
     }
 
     /**
@@ -2995,21 +2872,23 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param param7 the seventh parameter
      * @param param8 the eighth parameter
      * @return this AbstractQuery instance for method chaining
-     * @throws SQLException if the SQL statement has fewer than eight parameter markers, the statement is closed, or the driver
-     *         fails to bind one of the values
+     * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
+     * @throws SQLException if the SQL statement has fewer than eight parameter markers, the statement is closed,
+     *         the driver fails to bind a value, or buffering a repeated input fails
      */
     public This setParameters(final Object param1, final Object param2, final Object param3, final Object param4, final Object param5, final Object param6,
             final Object param7, final Object param8) throws SQLException {
-        setObject(1, param1);
-        setObject(2, param2);
-        setObject(3, param3);
-        setObject(4, param4);
-        setObject(5, param5);
-        setObject(6, param6);
-        setObject(7, param7);
-        setObject(8, param8);
-
-        return (This) this;
+        final PositionalBindings bindings = new PositionalBindings(this, 1);
+        bindings.add(param1);
+        bindings.add(param2);
+        bindings.add(param3);
+        bindings.add(param4);
+        bindings.add(param5);
+        bindings.add(param6);
+        bindings.add(param7);
+        bindings.add(param8);
+        bindings.finish();
+        return self();
     }
 
     /**
@@ -3032,22 +2911,24 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param param8 the eighth parameter
      * @param param9 the ninth parameter
      * @return this AbstractQuery instance for method chaining
-     * @throws SQLException if the SQL statement has fewer than nine parameter markers, the statement is closed, or the driver
-     *         fails to bind one of the values
+     * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
+     * @throws SQLException if the SQL statement has fewer than nine parameter markers, the statement is closed,
+     *         the driver fails to bind a value, or buffering a repeated input fails
      */
     public This setParameters(final Object param1, final Object param2, final Object param3, final Object param4, final Object param5, final Object param6,
             final Object param7, final Object param8, final Object param9) throws SQLException {
-        setObject(1, param1);
-        setObject(2, param2);
-        setObject(3, param3);
-        setObject(4, param4);
-        setObject(5, param5);
-        setObject(6, param6);
-        setObject(7, param7);
-        setObject(8, param8);
-        setObject(9, param9);
-
-        return (This) this;
+        final PositionalBindings bindings = new PositionalBindings(this, 1);
+        bindings.add(param1);
+        bindings.add(param2);
+        bindings.add(param3);
+        bindings.add(param4);
+        bindings.add(param5);
+        bindings.add(param6);
+        bindings.add(param7);
+        bindings.add(param8);
+        bindings.add(param9);
+        bindings.finish();
+        return self();
     }
 
     /**
@@ -3122,8 +3003,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameters the array of values to set
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalArgumentException if {@code parameters} is {@code null}
+     * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has fewer parameter markers than {@code parameters} has elements, the statement
-     *         is closed, or the driver fails to bind one of the values
+     *         is closed, a value cannot be bound, or a repeated input cannot be buffered
      */
     public <T> This setParameters(final T[] parameters) throws IllegalArgumentException, SQLException {
         return setParametersFrom(1, parameters);
@@ -3131,7 +3013,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
     /**
      * Sets multiple parameters from a Collection starting from index 1.
-     * The values are bound as by {@link #setParametersFrom(int, Collection)}.
+     * The values are bound as by {@link #setParametersFrom(int, Collection)}. The caller retains ownership
+     * if iteration or a JDBC setter fails.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3143,8 +3026,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameters the collection of values to set
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalArgumentException if {@code parameters} is {@code null}
+     * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has fewer parameter markers than {@code parameters} has elements, the statement
-     *         is closed, or the driver fails to bind one of the values
+     *         is closed, a value cannot be bound, or a repeated input cannot be buffered
      */
     public This setParameters(final Collection<?> parameters) throws IllegalArgumentException, SQLException {
         return setParametersFrom(1, parameters);
@@ -3154,6 +3038,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Sets multiple parameters from a typed Collection starting from index 1.
      * Every element, including a {@code null} one, is bound through the Abacus {@link Type} of {@code type},
      * not the type of the element's runtime class.
+     * The caller retains ownership if iteration or a JDBC setter fails.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3171,8 +3056,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         {@code IllegalArgumentException} from a malformed custom type handler; an {@code Error} or an undeclared checked exception is
      *         rethrown the same way), also for an empty collection: this query is then closed before any value is bound, and a close
      *         failure is attached as suppressed
+     * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has fewer parameter markers than {@code parameters} has elements, the statement
-     *         is closed, or the driver fails to bind one of the values
+     *         is closed, a value cannot be bound, or a repeated input cannot be buffered
      */
     public <T> This setParameters(final Collection<? extends T> parameters, final Class<T> type) throws IllegalArgumentException, SQLException {
         return setParametersFrom(1, parameters, type);
@@ -3214,7 +3100,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             throw e;
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3251,7 +3137,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             throw e;
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3282,7 +3168,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setInt(startParameterIndex++, param);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3313,7 +3199,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setLong(startParameterIndex++, param);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3344,7 +3230,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             stmt.setString(startParameterIndex++, param);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3369,31 +3255,33 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalArgumentException if {@code startParameterIndex} is not positive, {@code parameters} is {@code null},
      *         or {@code startParameterIndex + parameters.length - 1} overflows {@code int}
+     * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has no parameter marker at one of the positions filled from {@code startParameterIndex}
-     *         onward, the statement is closed, or the driver fails to bind one of the values
+     *         onward, the statement is closed, a value cannot be bound, or a repeated input cannot be buffered
      */
-    public <T> This setParametersFrom(int startParameterIndex, final T[] parameters) throws IllegalArgumentException, SQLException {
+    public <T> This setParametersFrom(final int startParameterIndex, final T[] parameters) throws IllegalArgumentException, SQLException {
         checkArgPositive(startParameterIndex, cs.startParameterIndex);
         checkArgNotNull(parameters, cs.parameters);
         checkArgument(parameters.length == 0 || startParameterIndex <= Integer.MAX_VALUE - (parameters.length - 1),
                 "'startParameterIndex' + parameters.length overflows int");
 
         final Class<?> componentType = parameters.getClass().getComponentType();
+        final PositionalBindings bindings = new PositionalBindings(this, startParameterIndex);
 
         if (stmtParameterClasses.contains(componentType)) {
-            @SuppressWarnings("unchecked")
-            final Type<T> eleType = N.typeOf((Class<T>) componentType);
+            final Type<?> eleType = N.typeOf(componentType);
 
             for (final T param : parameters) {
-                eleType.set(stmt, startParameterIndex++, param);
+                bindings.add(param, eleType);
             }
         } else {
             for (final Object param : parameters) {
-                setObject(startParameterIndex++, param);
+                bindings.add(param);
             }
         }
 
-        return (This) this;
+        bindings.finish();
+        return self();
     }
 
     /**
@@ -3401,6 +3289,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Each element is bound as by {@link #setObject(int, Object)}, so a {@code null} element is passed to the driver as
      * an untyped {@code NULL}; use {@link #setParametersFrom(int, Collection, Class)} to bind every element, including
      * {@code null}, through one declared type.
+     *
+     * <p>Invalid arguments and parameter index overflow close the query. If iteration or a JDBC setter fails,
+     * earlier parameters may already be bound. Close the query or rebind all parameters before execution.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3415,46 +3306,23 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalArgumentException if {@code startParameterIndex} is not positive, {@code parameters} is {@code null},
      *         or {@code startParameterIndex + parameters.size() - 1} overflows {@code int}
+     * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has no parameter marker at one of the positions filled from {@code startParameterIndex}
-     *         onward, the statement is closed, or the driver fails to bind one of the values
+     *         onward, the statement is closed, a value cannot be bound, or a repeated input cannot be buffered
      */
-    public This setParametersFrom(int startParameterIndex, final Collection<?> parameters) throws IllegalArgumentException, SQLException {
+    public This setParametersFrom(final int startParameterIndex, final Collection<?> parameters) throws IllegalArgumentException, SQLException {
         checkArgPositive(startParameterIndex, cs.startParameterIndex);
         checkArgNotNull(parameters, cs.parameters);
-        final int size = parameters.size();
-        checkArgument(size == 0 || startParameterIndex <= Integer.MAX_VALUE - (size - 1), "'startParameterIndex' + parameters.size() overflows int");
-
-        // Resolve the Abacus Type once per distinct element class instead of once per element.
-        // Collections passed here (e.g. IN-list values) are almost always homogeneous, so this
-        // turns N (often large) N.typeOf(...) registry lookups into a single one. Behavior is
-        // identical to per-element setObject(int, Object): null -> SQL NULL, otherwise the Type
-        // resolved from the value's runtime class.
-        Class<?> lastClass = null;
-        @SuppressWarnings("rawtypes")
-        Type lastType = null;
-
-        for (final Object param : parameters) {
-            if (param == null) {
-                stmt.setObject(startParameterIndex++, null);
-            } else {
-                final Class<?> cls = param.getClass();
-
-                if (cls != lastClass) {
-                    lastClass = cls;
-                    lastType = N.typeOf(cls);
-                }
-
-                lastType.set(stmt, startParameterIndex++, param);
-            }
-        }
-
-        return (This) this;
+        return bindCollection(startParameterIndex, parameters, null);
     }
 
     /**
      * Sets multiple parameters from a typed Collection starting from the specified index.
      * Every element, including a {@code null} one, is bound through the Abacus {@link Type} of {@code type},
      * not the type of the element's runtime class.
+     *
+     * <p>Invalid arguments, parameter index overflow and failure to resolve the declared type close the query.
+     * If iteration or a JDBC setter fails, close the query or rebind all parameters before execution.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3475,26 +3343,39 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         {@code IllegalArgumentException} from a malformed custom type handler; an {@code Error} or an undeclared checked exception is
      *         rethrown the same way), also for an empty collection: this query is then closed before any value is bound, and a close
      *         failure is attached as suppressed
+     * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has no parameter marker at one of the positions filled from {@code startParameterIndex}
-     *         onward, the statement is closed, or the driver fails to bind one of the values
+     *         onward, the statement is closed, a value cannot be bound, or a repeated input cannot be buffered
      */
-    public <T> This setParametersFrom(int startParameterIndex, final Collection<? extends T> parameters, final Class<T> type)
+    public <T> This setParametersFrom(final int startParameterIndex, final Collection<? extends T> parameters, final Class<T> type)
             throws IllegalArgumentException, SQLException {
         checkArgPositive(startParameterIndex, cs.startParameterIndex);
         checkArgNotNull(parameters, cs.parameters);
         checkArgNotNull(type, cs.type);
+        return bindCollection(startParameterIndex, parameters, type);
+    }
+
+    private <T> This bindCollection(final int startParameterIndex, final Collection<? extends T> parameters, final Class<T> type) throws SQLException {
         final int size = parameters.size();
         checkArgument(size == 0 || startParameterIndex <= Integer.MAX_VALUE - (size - 1), "'startParameterIndex' + parameters.size() overflows int");
 
-        // Closes the query when the type can't be resolved, as the other invalid arguments above and
-        // addBatchParameters(Collection, Class) do: the failure left the query (and a data-source query's connection) open.
-        final Type<T> eleType = typeOrClose(type);
+        final Type<T> declaredType = type == null ? null : typeOrClose(type);
+        final PositionalBindings bindings = new PositionalBindings(this, startParameterIndex);
 
+        // Like positional array setters, leave a partially bound statement with its caller on driver failure.
         for (final T param : parameters) {
-            eleType.set(stmt, startParameterIndex++, param);
+            // A live collection can grow between size() and traversal.
+            checkArgument(bindings.nextIndex() > 0, "'startParameterIndex' + parameters.size() overflows int");
+
+            if (declaredType != null) {
+                bindings.add(param, declaredType);
+            } else {
+                bindings.add(param);
+            }
         }
 
-        return (This) this;
+        bindings.finish();
+        return self();
     }
 
     /**
@@ -3527,13 +3408,13 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(parametersSetter, cs.parametersSetter);
 
         try {
-            parametersSetter.accept((This) this);
+            parametersSetter.accept(self());
         } catch (final Throwable e) { // NOSONAR - as in setParameters(ParametersSetter)
             closeSuppressingFailure(e);
             throw e;
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3572,13 +3453,13 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(parametersSetter, cs.parametersSetter);
 
         try {
-            parametersSetter.accept((This) this, parameters);
+            parametersSetter.accept(self(), parameters);
         } catch (final Throwable e) { // NOSONAR - as in setParameters(ParametersSetter)
             closeSuppressingFailure(e);
             throw e;
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3610,7 +3491,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             setNull(parameterIndex, sqlType);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3636,7 +3517,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             setBoolean(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3663,47 +3544,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             setInt(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
-
-    //    /**
-    //     * Note: The reason for giving name: {@code setIntegerForIndices}, not {@code setIntForIndices} is because of error: <i>The method setIntForIndices(int, int[]) is ambiguous for the type</i>.
-    //     *
-    //     * @param value
-    //     * @param parameterIndices
-    //     * @return
-    //     * @throws SQLException
-    //     */
-    //    @Beta
-    //    public This setIntegerForIndices(final Integer value, final int... parameterIndices) throws SQLException {
-    //        checkParameterIndices(parameterIndices);
-    //
-    //        for (int parameterIndex : parameterIndices) {
-    //            setInt(parameterIndex, value);
-    //        }
-    //
-    //        return (This) this;
-    //    }
-
-    // ambiguous
-    //    /**
-    //     *
-    //     *
-    //     * @param value
-    //     * @param parameterIndices
-    //     * @return
-    //     * @throws SQLException
-    //     */
-    //    @Beta
-    //    public This setLongForIndices(final long value, final int... parameterIndices) throws SQLException {
-    //        checkParameterIndices(parameterIndices);
-    //
-    //        for (int parameterIndex : parameterIndices) {
-    //            setLong(parameterIndex, value);
-    //        }
-    //
-    //        return (This) this;
-    //    }
 
     /**
      * Sets the same Long value to multiple parameter positions.
@@ -3728,7 +3570,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             setLong(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3754,7 +3596,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             setDouble(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3780,7 +3622,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             setString(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3807,7 +3649,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             setDate(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3836,7 +3678,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             setDate(parameterIndex, sqlDate);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3863,7 +3705,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             setTime(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3892,7 +3734,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             setTime(parameterIndex, sqlTime);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3919,7 +3761,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             setTimestamp(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3934,7 +3776,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the Date value to set as Timestamp, or {@code null} to set SQL {@code NULL}
      * @param parameterIndices the parameter positions to set
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index
+     * @throws IllegalArgumentException if the positions are absent or non-positive, or the date is outside the range of
+     *         {@link Timestamp}. This closes the query
      * @throws SQLException if an index in {@code parameterIndices} does not correspond to a parameter marker in the SQL statement, the statement
      *         is closed, or the driver fails to bind the {@code value}
      */
@@ -3942,13 +3785,13 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setTimestampForIndices(final java.util.Date value, final int... parameterIndices) throws IllegalArgumentException, SQLException {
         checkParameterIndices(parameterIndices);
 
-        final java.sql.Timestamp sqlTimestamp = value == null ? null : (value instanceof java.sql.Timestamp ts ? ts : new java.sql.Timestamp(value.getTime()));
+        final Timestamp sqlTimestamp = checkedTimestamp(value);
 
         for (final int parameterIndex : parameterIndices) {
             setTimestamp(parameterIndex, sqlTimestamp);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -3968,7 +3811,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameterIndices the parameter positions to set
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalStateException if this query is closed and a built-in stream or reader needs buffering
-     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index
+     * @throws IllegalArgumentException if the positions are absent or non-positive, or a built-in
+     *         conversion to {@link Timestamp} would overflow
      * @throws SQLException if an index in {@code parameterIndices} does not correspond to a parameter marker in the SQL statement, the statement
      *         is closed, or the driver fails to bind the {@code value}; also if buffering fails, in which case this query is closed
      */
@@ -3977,20 +3821,13 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkParameterIndices(parameterIndices);
 
         if (parameterIndices.length > 1 && (value instanceof InputStream || value instanceof Reader)) {
-            final Type<Object> type = Type.of(value.getClass());
+            final Type<Object> type = JdbcUtil.runtimeParameterType(value);
             if (JdbcUtil.usesBuiltInStreamBinding(value, type)) {
-                assertNotClosed();
-                final Supplier<Object> copies;
-                try {
-                    copies = JdbcUtil.bufferForRepeatedBinding(value, Long.MAX_VALUE);
-                } catch (final Throwable e) { // NOSONAR - the caller's stream or reader may throw an undeclared checked exception
-                    closeSuppressingFailure(e);
-                    throw e;
-                }
+                final Supplier<Object> copies = bufferInput(value, Long.MAX_VALUE);
                 for (final int parameterIndex : parameterIndices) {
                     type.set(stmt, parameterIndex, copies.get());
                 }
-                return (This) this;
+                return self();
             }
         }
 
@@ -3998,7 +3835,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             setObject(parameterIndex, value);
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -4019,53 +3856,69 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         }
     }
 
-    //    /**
-    //     * @param <T>
-    //     * @param batchParameters
-    //     * @param parametersSetter
-    //     * @return
-    //     * @throws SQLException
-    //     */
-    //    <T> Q setBatchParameters(final Collection<T> batchParameters, BiParametersSetter<? super Q, ? super T> parametersSetter) throws SQLException {
-    //        return setBatchParameters(batchParameters.iterator(), parametersSetter);
-    //    }
-    //
-    //    /**
-    //     *
-    //     * @param <T>
-    //     * @param batchParameters
-    //     * @param parametersSetter
-    //     * @return
-    //     * @throws SQLException
-    //     */
-    //    <T> Q setBatchParameters(final Iterator<T> batchParameters, BiParametersSetter<? super Q, ? super T> parametersSetter) throws SQLException {
-    //        checkArgNotNull(batchParameters, "batchParameters");
-    //        checkArgNotNull(parametersSetter, "parametersSetter");
-    //
-    //        boolean noException = false;
-    //
-    //        try {
-    //            if (isBatch) {
-    //                stmt.clearBatch();
-    //            }
-    //
-    //            final Iterator<T> iter = batchParameters;
-    //
-    //            while (iter.hasNext()) {
-    //                parametersSetter.accept((Q) this, iter.next());
-    //                addBatch();
-    //                isBatch = true;
-    //            }
-    //
-    //            noException = true;
-    //        } finally {
-    //            if (noException == false) {
-    //                close();
-    //            }
-    //        }
-    //
-    //        return (Q) this;
-    //    }
+    final Supplier<?> bufferInput(final Object value) throws SQLException {
+        return bufferInput(value, Long.MAX_VALUE);
+    }
+
+    final <T> Supplier<T> bufferInput(final T value, final long length) throws SQLException {
+        assertNotClosed();
+        try {
+            return JdbcUtil.bufferForRepeatedBinding(value, length);
+        } catch (final Throwable e) { // NOSONAR - the caller's stream or reader may throw an undeclared checked exception
+            // Inputs can already be partially consumed. Release the statement and any connection held by this query.
+            closeSuppressingFailure(e);
+            throw e;
+        }
+    }
+
+    // A later position or name can refer to the same input. Once we see a stream, collect the rest of this
+    // row in binding order so an eager driver cannot exhaust the input before we discover aliases.
+    // K is a JDBC position or a procedure parameter name.
+    static final class PendingBindings<K> {
+        private record Binding<K>(K key, Object value, Type<Object> type, boolean stream) {
+        }
+
+        private final Throwables.TriConsumer<K, Object, Type<Object>, SQLException> setter;
+        private final Throwables.Function<Object, Supplier<?>, SQLException> buffer;
+        private final List<Binding<K>> bindings = new ArrayList<>(4);
+        private int streamCount;
+
+        PendingBindings(final Throwables.TriConsumer<K, Object, Type<Object>, SQLException> setter,
+                final Throwables.Function<Object, Supplier<?>, SQLException> buffer) {
+            this.setter = setter;
+            this.buffer = buffer;
+        }
+
+        void add(final K key, final Object value, final Type<Object> type, final boolean stream) {
+            bindings.add(new Binding<>(key, value, type, stream));
+            if (stream) {
+                streamCount++;
+            }
+        }
+
+        void bind() throws SQLException {
+            // Buffer only after every lookup succeeds. A single use passes the original input to the driver.
+            final IdentityHashMap<Object, Supplier<?>> replays = streamCount > 1 ? new IdentityHashMap<>(2) : null;
+            if (replays != null) {
+                for (final Binding<K> binding : bindings) {
+                    if (binding.stream()) {
+                        final Object source = binding.value();
+                        // A null supplier marks the first use. Buffer only when a second position needs that exact input.
+                        if (!replays.containsKey(source)) {
+                            replays.put(source, null);
+                        } else if (replays.get(source) == null) {
+                            replays.put(source, buffer.apply(source));
+                        }
+                    }
+                }
+            }
+
+            for (final Binding<K> binding : bindings) {
+                final Supplier<?> copy = replays != null && binding.stream() ? replays.get(binding.value()) : null;
+                setter.accept(binding.key(), copy == null ? binding.value() : copy.get(), binding.type());
+            }
+        }
+    }
 
     /**
      * Adds multiple sets of parameters for batch execution.
@@ -4108,7 +3961,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         final Iterator<?> iter = batchIteratorOrClose(batchParameters);
 
         if (iter == null) {
-            return (This) this;
+            return self();
         }
 
         return addBatchParameters(iter);
@@ -4181,7 +4034,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         final Iterator<? extends T> iter = batchIteratorOrClose(batchParameters);
 
         if (iter == null) {
-            return (This) this;
+            return self();
         }
 
         return addBatchParameters(iter, type);
@@ -4214,7 +4067,6 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @throws ClassCastException if the first row is a collection or reference array and a later non-null row is not of the same kind
      */
     @Beta
-    @SuppressWarnings("rawtypes")
     public This addBatchParameters(final Iterator<?> batchParameters) throws IllegalStateException, IllegalArgumentException, SQLException, ClassCastException {
         assertNotClosed();
 
@@ -4224,21 +4076,21 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         final Iterator<?> iter = batchParameters;
         try {
             if (!iter.hasNext()) {
-                return (This) this;
+                return self();
             }
 
             final Object first = iter.next();
 
-            if (first instanceof Collection) {
+            if (first instanceof final Collection<?> row) {
                 // Clear before every row (including the first) so no row can inherit positions bound
                 // earlier via setXxx or by a previous, longer row.
                 stmt.clearParameters();
-                setParameters((Collection) first);
+                setParameters(row);
                 addBatch();
 
                 while (iter.hasNext()) {
                     stmt.clearParameters();
-                    setParameters((Collection) iter.next());
+                    setParameters((Collection<?>) iter.next());
 
                     addBatch();
                 }
@@ -4255,14 +4107,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                 }
             } else { // single-value rows bind only position 1; parameters pre-bound at other positions are intentionally retained (not cleared) across rows
                 Class<?> lastClass = null;
-                Type lastType = null;
+                Type<Object> lastType = null;
 
                 if (first == null) {
                     stmt.setObject(1, null);
                 } else {
                     lastClass = first.getClass();
-                    lastType = N.typeOf(lastClass);
-                    lastType.set(stmt, 1, first);
+                    lastType = JdbcUtil.runtimeParameterType(first);
+                    Jdbc.setTypedParameter(stmt, 1, lastType, first);
                 }
 
                 addBatch();
@@ -4277,10 +4129,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
                         if (cls != lastClass) {
                             lastClass = cls;
-                            lastType = N.typeOf(cls);
+                            lastType = JdbcUtil.runtimeParameterType(val);
                         }
 
-                        lastType.set(stmt, 1, val);
+                        Jdbc.setTypedParameter(stmt, 1, lastType, val);
                     }
 
                     addBatch();
@@ -4292,7 +4144,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             throw e;
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -4333,7 +4185,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             final Type<T> setter = N.typeOf(type);
 
             while (iter.hasNext()) {
-                setter.set(stmt, 1, iter.next());
+                Jdbc.setTypedParameter(stmt, 1, setter, iter.next());
                 addBatch();
             }
 
@@ -4342,54 +4194,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             throw e;
         }
 
-        return (This) this;
+        return self();
     }
-
-    //    /**
-    //     *
-    //     * @param batchParameters
-    //     * @return
-    //     * @throws SQLException
-    //     */
-    //    public Q addSingleBatchParameters(final Collection<?> batchParameters) throws SQLException {
-    //        checkArgNotNull(batchParameters, "batchParameters");
-    //
-    //        if (N.isEmpty(batchParameters)) {
-    //            return (Q) this;
-    //        }
-    //
-    //        boolean noException = false;
-    //
-    //        try {
-    //            for (Object obj : batchParameters) {
-    //                setObject(1, obj);
-    //
-    //                addBatch();
-    //            }
-    //
-    //            isBatch = batchParameters.size() > 0;
-    //
-    //            noException = true;
-    //        } finally {
-    //            if (noException == false) {
-    //                close();
-    //            }
-    //        }
-    //
-    //        return (Q) this;
-    //    }
-    //
-    //    /**
-    //     *
-    //     * @param batchParameters
-    //     * @return
-    //     * @throws SQLException
-    //     */
-    //    public Q addSingleBatchParameters(final Iterator<?> batchParameters) throws SQLException {
-    //        checkArgNotNull(batchParameters, "batchParameters");
-    //
-    //        return addSingleBatchParameters(Iterators.toList(batchParameters));
-    //    }
 
     /**
      * Adds multiple sets of parameters for batch execution using a custom parameter setter.
@@ -4426,7 +4232,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         final Iterator<? extends T> iter = batchIteratorOrClose(batchParameters);
 
         if (iter == null) {
-            return (This) this;
+            return self();
         }
 
         return addBatchParameters(iter, parametersSetter);
@@ -4463,7 +4269,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(batchParameters, cs.batchParameters);
         checkArgNotNull(parametersSetter, cs.parametersSetter);
 
-        final This it = (This) this;
+        final This it = self();
         try {
             @SuppressWarnings("UnnecessaryLocalVariable")
             final Iterator<? extends T> iter = batchParameters;
@@ -4480,55 +4286,6 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         return it;
     }
-
-    //    /**
-    //     * @param <T>
-    //     * @param batchParameters
-    //     * @param parametersSetter
-    //     * @return
-    //     * @throws SQLException
-    //     */
-    //    @Beta
-    //    public <T> This addBatchParametters(final Collection<T> batchParameters, BiParametersSetter<? super Stmt, ? super T> parametersSetter) throws SQLException {
-    //        checkArgNotNull(batchParameters, "batchParameters");
-    //        checkArgNotNull(parametersSetter, "parametersSetter");
-    //
-    //        return addBatchParametters(batchParameters.iterator(), parametersSetter);
-    //    }
-    //
-    //    /**
-    //     *
-    //     * @param <T>
-    //     * @param batchParameters
-    //     * @param parametersSetter
-    //     * @return
-    //     * @throws SQLException
-    //     */
-    //    @Beta
-    //    public <T> This addBatchParametters(final Iterator<T> batchParameters, BiParametersSetter<? super Stmt, ? super T> parametersSetter) throws SQLException {
-    //        checkArgNotNull(batchParameters, "batchParameters");
-    //        checkArgNotNull(parametersSetter, "parametersSetter");
-    //
-    //        boolean noException = false;
-    //
-    //        try {
-    //            final Iterator<T> iter = batchParameters;
-    //
-    //            while (iter.hasNext()) {
-    //                parametersSetter.accept(stmt, iter.next());
-    //                addBatch();
-    //                isBatch = true;
-    //            }
-    //
-    //            noException = true;
-    //        } finally {
-    //            if (noException == false) {
-    //                close();
-    //            }
-    //        }
-    //
-    //        return (This) this;
-    //    }
 
     /**
      * Adds multiple sets of parameters for batch execution using a TriConsumer parameter setter.
@@ -4569,7 +4326,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         final Iterator<? extends T> iter = batchIteratorOrClose(batchParameters);
 
         if (iter == null) {
-            return (This) this;
+            return self();
         }
 
         return addBatchParameters(iter, parametersSetter);
@@ -4618,7 +4375,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(batchParameters, cs.batchParameters);
         checkArgNotNull(parametersSetter, cs.parametersSetter);
 
-        final This it = (This) this;
+        final This it = self();
         try {
             @SuppressWarnings("UnnecessaryLocalVariable")
             final Iterator<? extends T> iter = batchParameters;
@@ -4635,35 +4392,6 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         return it;
     }
-
-    //    /**
-    //     * @param <T>
-    //     * @param batchParameters
-    //     * @param parametersSetter
-    //     * @return
-    //     * @throws SQLException
-    //     * @deprecated replaced by {@code addBatchParametters}
-    //     */
-    //    @Deprecated
-    //    @Beta
-    //    public <T> Q addBatchParameters2(final Collection<T> batchParameters, BiParametersSetter<? super S, ? super T> parametersSetter) throws SQLException {
-    //        return addBatchParametters(batchParameters, parametersSetter);
-    //    }
-    //
-    //    /**
-    //     *
-    //     * @param <T>
-    //     * @param batchParameters
-    //     * @param parametersSetter
-    //     * @return
-    //     * @throws SQLException
-    //     * @deprecated replaced by {@code addBatchParametters}
-    //     */
-    //    @Deprecated
-    //    @Beta
-    //    public <T> Q addBatchParameters2(final Iterator<T> batchParameters, BiParametersSetter<? super S, ? super T> parametersSetter) throws SQLException {
-    //        return addBatchParametters(batchParameters, parametersSetter);
-    //    }
 
     /**
      * Adds the current set of parameters to this statement's batch of commands.
@@ -4687,14 +4415,13 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         assertNotClosed();
 
         try {
-            addBatchAction.accept((This) this, stmt);
-            isBatch = true;
+            addBatchAction.accept(self(), stmt);
         } catch (final Throwable e) { // NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             closeSuppressingFailure(e);
             throw e;
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -4714,7 +4441,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         this.addBatchAction = addBatchAction;
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -4757,6 +4484,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * {@code -1} means "not captured here".
      */
     long defaultLargeMaxRows = -1L;
+    private boolean rowLimitReduced;
+
+    private boolean isReducedRowLimit(final long max) {
+        final long original = defaultMaxRows >= 0 ? defaultMaxRows : defaultLargeMaxRows;
+        return max > 0 && (original == 0 || max < original);
+    }
 
     /**
      * Sets the direction for fetching rows from database tables.
@@ -4787,15 +4520,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(direction, cs.direction);
 
         try {
-            // Capture the original direction only once the driver accepts the new value so closeStatement()
-            // never replays a setter the driver rejected.
-            if (defaultFetchDirection < 0) {
-                final int originalFetchDirection = stmt.getFetchDirection();
-                stmt.setFetchDirection(direction.intValue());
-                defaultFetchDirection = originalFetchDirection;
-            } else {
-                stmt.setFetchDirection(direction.intValue());
-            }
+            applyFetchDirection(direction.intValue());
         } catch (final Throwable e) { // NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             closeSuppressingFailure(e);
             throw e;
@@ -4803,7 +4528,19 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         isFetchDirectionSet = true;
 
-        return (This) this;
+        return self();
+    }
+
+    private void applyFetchDirection(final int direction) throws SQLException {
+        // Record the original direction only after a successful change. A pooled statement must be
+        // restored on close, but a driver that rejected the hint must not receive a second setter call.
+        if (defaultFetchDirection < 0) {
+            final int originalFetchDirection = stmt.getFetchDirection();
+            stmt.setFetchDirection(direction);
+            defaultFetchDirection = originalFetchDirection;
+        } else {
+            stmt.setFetchDirection(direction);
+        }
     }
 
     /**
@@ -4824,41 +4561,115 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @see #setFetchDirection(FetchDirection)
      */
     public This setFetchDirectionToForward() throws IllegalStateException, SQLException {
-        assertNotClosed();
-
         return setFetchDirection(FetchDirection.FORWARD);
     }
 
     /**
-     * Configures this query for large result retrieval using {@link #setFetchDirectionToForward()} and
-     * {@link #setFetchSize(int)} so any modified statement properties are tracked and restored when this
-     * query closes, while preserving negative streaming fetch sizes (such as MySQL's {@code Integer.MIN_VALUE}).
+     * Configures a query for large results on behalf of {@link JdbcUtil} and the DAO implementations.
+     * Requests forward fetching unless a direction was set and raises a smaller nonnegative fetch size
+     * toward {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET}, subject to the statement's row limit.
+     * A larger size or a negative streaming size (such as MySQL's {@code Integer.MIN_VALUE}) is preserved.
+     * A driver can decline a hint with {@link SQLFeatureNotSupportedException}, SQLState class
+     * {@code 0A}, {@code HYC00} or {@code S1C00}. Changed settings are restored on close.
      *
-     * <p>Keep in sync with its twins {@code DaoUtil.configureForLargeResult(AbstractQuery)} (the same rules for the DAO
-     * package, which cannot reach this package-private method) and {@code DaoImpl.trackedStmtSetterForStream} (the same rules
-     * with {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_STREAM}).</p>
-     *
-     * @return this AbstractQuery instance for method chaining
+     * @return this query for method chaining
      * @throws IllegalStateException if this query has already been closed
-     * @throws SQLException if reading or setting the fetch direction or fetch size fails; this query is closed
-     *         before the exception is rethrown
+     * @throws SQLException if a supported operation fails. The query is closed before the exception is rethrown
      */
-    final This configureForLargeResult() throws IllegalStateException, SQLException {
-        setFetchDirectionToForward();
+    @Internal
+    public final This configureForLargeResult() throws IllegalStateException, SQLException {
+        return configureFetchHint(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, true);
+    }
 
-        final int currentFetchSize;
+    final This configureForStream() throws SQLException {
+        return configureFetchHint(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_STREAM, true);
+    }
+
+    /** A library-selected fetch size for a single row, a uniqueness check, or a page. */
+    final This setFetchSizeHint(final int size) throws SQLException {
+        return configureFetchHint(size, false);
+    }
+
+    /** Called during preparation, with the caller responsible for closing the query on failure. */
+    final void configureDefaultFetchDirection() throws SQLException {
+        setForwardFetchDirectionIfUnset();
+        // A prepared DAO query should request the hint once, including when the driver rejects it.
+        isFetchDirectionSet = true;
+    }
+
+    private This configureFetchHint(final int preferredSize, final boolean largeResult) throws SQLException {
+        assertNotClosed();
+
         try {
-            currentFetchSize = stmt.getFetchSize();
+            if (largeResult) {
+                configureDefaultFetchDirection();
+            }
+
+            final int previous = applyAutomaticFetchSize(stmt, preferredSize, largeResult, true);
+            if (previous >= 0) {
+                captureFetchSize(previous);
+            }
         } catch (final Throwable e) { // NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             closeSuppressingFailure(e);
             throw e;
         }
 
-        if (currentFetchSize >= 0 && currentFetchSize < JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET) {
-            setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
-        }
+        return self();
+    }
 
-        return (This) this;
+    /**
+     * Applies a library-selected fetch size to a query or transfer statement. Large-result hints leave
+     * larger sizes intact. Negative streaming sizes are retained unless a copy has to issue inserts
+     * on this same connection, which is incompatible with an active Connector/J streaming cursor.
+     *
+     * @return the previous size after a successful change, or {@code -1} if no change was made
+     */
+    static int applyAutomaticFetchSize(final PreparedStatement stmt, final int preferredSize, final boolean largeResult, final boolean preserveStreaming)
+            throws SQLException {
+        int current = 0;
+        try {
+            current = stmt.getFetchSize();
+            if ((!preserveStreaming || current >= 0) && (!largeResult || current < preferredSize)) {
+                // Some pools supply a positive row limit. H2 rejects even an automatic hint above it.
+                final int size = cappedFetchSize(stmt, preferredSize);
+                if (current != size && (!largeResult || current < size)) {
+                    stmt.setFetchSize(size);
+                    return current;
+                }
+            }
+        } catch (final SQLException | UnsupportedOperationException | AbstractMethodError e) {
+            // Disabling a known streaming cursor is required before copying on the same connection.
+            // Ordinary automatic tuning is optional. Explicit setters still report unsupported operations.
+            if (current < 0 || !JdbcFailures.isFeatureNotSupported(e)) {
+                throw e;
+            }
+        }
+        return -1;
+    }
+
+    private static int cappedFetchSize(final PreparedStatement stmt, final int requested) throws SQLException {
+        if (requested > 1) {
+            try {
+                final int maxRows = stmt.getMaxRows();
+                if (maxRows > 0) {
+                    return Math.min(requested, maxRows);
+                }
+            } catch (final SQLException | UnsupportedOperationException | AbstractMethodError e) {
+                // The size hint may still be supported when the driver cannot report a row limit.
+                if (!JdbcFailures.isFeatureNotSupported(e)) {
+                    throw e;
+                }
+            }
+        }
+        return requested;
+    }
+
+    private void captureFetchSize(final int originalFetchSize) {
+        // Record the first successful change only. A failed setter must not trigger a reset on close.
+        if (!isFetchSizeCaptured) {
+            defaultFetchSize = originalFetchSize;
+            isFetchSizeCaptured = true;
+        }
     }
 
     /**
@@ -4887,20 +4698,15 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         assertNotClosed();
 
         try {
-            if (!isFetchSizeCaptured) {
-                final int originalFetchSize = stmt.getFetchSize();
-                stmt.setFetchSize(fetchSize);
-                defaultFetchSize = originalFetchSize;
-                isFetchSizeCaptured = true;
-            } else {
-                stmt.setFetchSize(fetchSize);
-            }
+            final int original = isFetchSizeCaptured ? defaultFetchSize : stmt.getFetchSize();
+            stmt.setFetchSize(fetchSize);
+            captureFetchSize(original);
         } catch (final Throwable e) { // NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             closeSuppressingFailure(e);
             throw e;
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -4938,7 +4744,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             throw e;
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -4972,12 +4778,13 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             } else {
                 stmt.setMaxRows(max);
             }
+            rowLimitReduced = isReducedRowLimit(max);
         } catch (final Throwable e) { // NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             closeSuppressingFailure(e);
             throw e;
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -5022,12 +4829,13 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             } else {
                 stmt.setLargeMaxRows(max);
             }
+            rowLimitReduced = isReducedRowLimit(max);
         } catch (final Throwable e) { // NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             closeSuppressingFailure(e);
             throw e;
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -5064,7 +4872,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             throw e;
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -5109,7 +4917,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             throw e;
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -5143,13 +4951,13 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(stmtSetter, cs.stmtSetter);
 
         try {
-            stmtSetter.accept((This) this, stmt);
+            stmtSetter.accept(self(), stmt);
         } catch (final Throwable e) { // NOSONAR - as in setParameters(ParametersSetter)
             closeSuppressingFailure(e);
             throw e;
         }
 
-        return (This) this;
+        return self();
     }
 
     /**
@@ -5173,6 +4981,18 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      */
     int getFetchDirection() throws SQLException {
         return stmt.getFetchDirection();
+    }
+
+    private <R> R readResultSet(final Jdbc.ResultExtractor<? extends R> reader) throws SQLException {
+        Throwable primaryFailure = null;
+        try {
+            return JdbcFailures.useAndClose(executeQuery(), reader);
+        } catch (final Throwable failure) { // NOSONAR - preserve undeclared checked failures from the driver and callbacks
+            primaryFailure = failure;
+            throw failure;
+        } finally {
+            closeAfterExecutionIfAllowed(primaryFailure);
+        }
     }
 
     /**
@@ -5204,14 +5024,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public OptionalBoolean queryForBoolean() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? OptionalBoolean.of(rs.getBoolean(1)) : OptionalBoolean.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve any declared execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? OptionalBoolean.of(rs.getBoolean(1)) : OptionalBoolean.empty());
     }
 
     /**
@@ -5251,14 +5064,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public OptionalChar queryForChar() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? OptionalChar.of(CHAR_TYPE.get(rs, 1)) : OptionalChar.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? OptionalChar.of(CHAR_TYPE.get(rs, 1)) : OptionalChar.empty());
     }
 
     /**
@@ -5290,14 +5096,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public OptionalByte queryForByte() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? OptionalByte.of(rs.getByte(1)) : OptionalByte.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? OptionalByte.of(rs.getByte(1)) : OptionalByte.empty());
     }
 
     /**
@@ -5329,14 +5128,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public OptionalShort queryForShort() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? OptionalShort.of(rs.getShort(1)) : OptionalShort.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? OptionalShort.of(rs.getShort(1)) : OptionalShort.empty());
     }
 
     /**
@@ -5371,14 +5163,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public OptionalInt queryForInt() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? OptionalInt.of(rs.getInt(1)) : OptionalInt.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? OptionalInt.of(rs.getInt(1)) : OptionalInt.empty());
     }
 
     /**
@@ -5411,14 +5196,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public OptionalLong queryForLong() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? OptionalLong.of(rs.getLong(1)) : OptionalLong.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? OptionalLong.of(rs.getLong(1)) : OptionalLong.empty());
     }
 
     /**
@@ -5450,14 +5228,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public OptionalFloat queryForFloat() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? OptionalFloat.of(rs.getFloat(1)) : OptionalFloat.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? OptionalFloat.of(rs.getFloat(1)) : OptionalFloat.empty());
     }
 
     /**
@@ -5490,14 +5261,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public OptionalDouble queryForDouble() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? OptionalDouble.of(rs.getDouble(1)) : OptionalDouble.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? OptionalDouble.of(rs.getDouble(1)) : OptionalDouble.empty());
     }
 
     /**
@@ -5530,14 +5294,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public Nullable<String> queryForString() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? Nullable.of(rs.getString(1)) : Nullable.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? Nullable.of(rs.getString(1)) : Nullable.empty());
     }
 
     /**
@@ -5576,14 +5333,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public Nullable<BigInteger> queryForBigInteger() throws IllegalStateException, SQLException, NumberFormatException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? Nullable.of(BIG_INTEGER_TYPE.get(rs, 1)) : Nullable.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? Nullable.of(BIG_INTEGER_TYPE.get(rs, 1)) : Nullable.empty());
     }
 
     /**
@@ -5614,14 +5364,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public Nullable<BigDecimal> queryForBigDecimal() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? Nullable.of(rs.getBigDecimal(1)) : Nullable.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? Nullable.of(rs.getBigDecimal(1)) : Nullable.empty());
     }
 
     /**
@@ -5651,14 +5394,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public Nullable<java.sql.Date> queryForDate() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? Nullable.of(rs.getDate(1)) : Nullable.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? Nullable.of(rs.getDate(1)) : Nullable.empty());
     }
 
     /**
@@ -5688,14 +5424,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public Nullable<java.sql.Time> queryForTime() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? Nullable.of(rs.getTime(1)) : Nullable.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? Nullable.of(rs.getTime(1)) : Nullable.empty());
     }
 
     /**
@@ -5725,14 +5454,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public Nullable<java.sql.Timestamp> queryForTimestamp() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? Nullable.of(rs.getTimestamp(1)) : Nullable.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? Nullable.of(rs.getTimestamp(1)) : Nullable.empty());
     }
 
     /**
@@ -5762,14 +5484,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public Nullable<byte[]> queryForBytes() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? Nullable.of(rs.getBytes(1)) : Nullable.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? Nullable.of(rs.getBytes(1)) : Nullable.empty());
     }
 
     /**
@@ -5843,14 +5558,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         assertNotClosed();
         checkArgNotNull(targetValueType, cs.targetValueType);
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? Nullable.of(targetValueType.get(rs, 1)) : Nullable.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? Nullable.of(targetValueType.get(rs, 1)) : Nullable.empty());
     }
 
     /**
@@ -5932,14 +5640,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         assertNotClosed();
         checkArgNotNull(targetValueType, cs.targetValueType);
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next() ? Optional.of(targetValueType.get(rs, 1)) : Optional.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> rs.next() ? Optional.of(targetValueType.get(rs, 1)) : Optional.empty());
     }
 
     /**
@@ -6022,7 +5723,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         assertNotClosed();
         checkArgNotNull(targetValueType, cs.targetValueType);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             if (rs.next()) {
                 final V result = targetValueType.get(rs, 1);
 
@@ -6034,12 +5735,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
 
             return Nullable.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -6128,7 +5824,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         assertNotClosed();
         checkArgNotNull(targetValueType, cs.targetValueType);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             if (rs.next()) {
                 final V result = targetValueType.get(rs, 1);
 
@@ -6140,12 +5836,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
 
             return Optional.empty();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -6209,7 +5900,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     }
 
     /**
-     * Creates the {@link Jdbc.ResultExtractor#toDataset(Class)} extractor for a {@code Class}-based {@code Dataset} method,
+     * Creates a single-use dataset extractor for a {@code Class}-based {@code Dataset} method,
      * closing this query if that fails.
      *
      * @param entityClassForExtractor the class used to provide metadata for column mapping; must not be {@code null}
@@ -6219,17 +5910,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      */
     final Jdbc.ResultExtractor<Dataset> datasetExtractorOrClose(final Class<?> entityClassForExtractor) throws IllegalArgumentException {
         try {
-            // Validates the class eagerly, before execution. Called outside any cleanup, a class that is not a bean class left
-            // the query (and a data-source query's connection) open, unlike every other invalid argument of an execution
-            // method: the caller of a one-shot query has nothing else to close.
-            final Jdbc.ResultExtractor<Dataset> resultExtractor = Jdbc.ResultExtractor.toDataset(entityClassForExtractor);
-
-            // WHY: toDataset(Class) checks only that this is a bean class; its property metadata was resolved by the row
-            // extractor built once the statement had run, so a bean class with invalid metadata failed after the statement (and
-            // a procedure's writes) and left a reusable query open. Resolved now, as list(Class) resolves it (rowMapperOrClose).
-            Jdbc.RowExtractor.forType(entityClassForExtractor);
-
-            return resultExtractor;
+            // Resolve property metadata before SQL can run (including a procedure's writes). This extractor
+            // serves one execution, so reuse the validated row extractor when processing the result.
+            return Jdbc.ResultExtractor.toDataset(Jdbc.RowExtractor.forType(entityClassForExtractor));
         } catch (final Throwable primaryFailure) { // NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             closeSuppressingFailure(primaryFailure);
             throw primaryFailure;
@@ -6273,14 +5956,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(resultExtractor, cs.resultExtractor);
 
-        try (ResultSet rs = executeQuery()) {
-            return JdbcUtil.checkNotResultSet(resultExtractor.apply(rs));
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> JdbcUtil.checkNotResultSet(resultExtractor.apply(rs)));
     }
 
     /**
@@ -6322,14 +5998,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(resultExtractor, cs.resultExtractor);
 
-        try (ResultSet rs = executeQuery()) {
-            return JdbcUtil.checkNotResultSet(resultExtractor.apply(rs, JdbcUtil.getColumnLabels(rs)));
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(rs -> JdbcUtil.checkNotResultSet(resultExtractor.apply(rs, JdbcUtil.getColumnLabels(rs))));
     }
 
     /**
@@ -6984,7 +6653,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         final Jdbc.BiRowMapper<T> rowMapper = rowMapperOrClose(targetType);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             if (rs.next()) {
                 final T result = rowMapper.apply(rs, JdbcUtil.getColumnLabels(rs));
 
@@ -6996,12 +6665,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             } else {
                 return null;
             }
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -7035,7 +6699,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             if (rs.next()) {
                 final T result = rowMapper.apply(rs);
 
@@ -7047,13 +6711,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             } else {
                 return null;
             }
-
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -7087,7 +6745,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             if (rs.next()) {
                 final T result = rowMapper.apply(rs, JdbcUtil.getColumnLabels(rs));
 
@@ -7099,13 +6757,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             } else {
                 return null;
             }
-
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -7368,18 +7020,13 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         final Jdbc.BiRowMapper<T> rowMapper = rowMapperOrClose(targetType);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             if (rs.next()) {
                 return Objects.requireNonNull(rowMapper.apply(rs, JdbcUtil.getColumnLabels(rs)));
             }
 
             return null;
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -7409,18 +7056,13 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             if (rs.next()) {
                 return Objects.requireNonNull(rowMapper.apply(rs));
             }
 
             return null;
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -7456,7 +7098,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(rowFilter, cs.rowFilter);
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             while (rs.next()) {
                 if (rowFilter.test(rs)) {
                     return Objects.requireNonNull(rowMapper.apply(rs));
@@ -7464,12 +7106,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
 
             return null;
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -7502,18 +7139,13 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             if (rs.next()) {
                 return Objects.requireNonNull(rowMapper.apply(rs, JdbcUtil.getColumnLabels(rs)));
             } else {
                 return null;
             }
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -7549,7 +7181,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(rowFilter, cs.rowFilter);
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             List<String> columnLabels = null;
 
             while (rs.next()) {
@@ -7563,12 +7195,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
 
             return null;
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -7679,7 +7306,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public <T> List<T> list(final Class<? extends T> targetType, final int maxResult) throws IllegalStateException, IllegalArgumentException, SQLException {
         assertNotClosed();
         checkArgNotNull(targetType, cs.targetType);
-        checkArgument(maxResult >= 0, "'maxResult' can't be negative: " + maxResult);
+        checkMaxResult(maxResult);
 
         return list(rowMapperOrClose(targetType), maxResult);
     }
@@ -7833,31 +7460,27 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @throws SQLException if executing the query or advancing through the rows fails, or {@code rowFilter} or {@code rowMapper} throws {@code
      *         SQLException}; also if closing a consumed result set fails
      */
-    public <T> List<T> list(final Jdbc.RowFilter rowFilter, final Jdbc.RowMapper<? extends T> rowMapper, int maxResult)
+    public <T> List<T> list(final Jdbc.RowFilter rowFilter, final Jdbc.RowMapper<? extends T> rowMapper, final int maxResult)
             throws IllegalStateException, IllegalArgumentException, SQLException {
         assertNotClosed();
 
         checkArgNotNull(rowFilter, cs.rowFilter);
         checkArgNotNull(rowMapper, cs.rowMapper);
-        checkArgument(maxResult >= 0, "'maxResult' can't be negative: " + maxResult);
+        checkMaxResult(maxResult);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
+            int remaining = maxResult;
             final List<T> result = new ArrayList<>(Math.min(maxResult, 10));
 
-            while (maxResult > 0 && rs.next()) {
+            while (remaining > 0 && rs.next()) {
                 if (rowFilter.test(rs)) {
                     result.add(rowMapper.apply(rs));
-                    maxResult--;
+                    remaining--;
                 }
             }
 
             return result;
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -8017,41 +7640,27 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @throws SQLException if executing the query, reading the column labels, or advancing through the rows fails, or {@code rowFilter} or
      *         {@code rowMapper} throws {@code SQLException}; also if closing a consumed result set fails
      */
-    public <T> List<T> list(final Jdbc.BiRowFilter rowFilter, final Jdbc.BiRowMapper<? extends T> rowMapper, int maxResult)
+    public <T> List<T> list(final Jdbc.BiRowFilter rowFilter, final Jdbc.BiRowMapper<? extends T> rowMapper, final int maxResult)
             throws IllegalStateException, IllegalArgumentException, SQLException {
         assertNotClosed();
 
         checkArgNotNull(rowFilter, cs.rowFilter);
         checkArgNotNull(rowMapper, cs.rowMapper);
-        checkArgument(maxResult >= 0, "'maxResult' can't be negative: " + maxResult);
+        checkMaxResult(maxResult);
 
-        try (ResultSet rs = executeQuery()) {
-            List<String> columnLabels = null;
-            final List<T> result = new ArrayList<>(Math.min(maxResult, 10));
+        return readResultSet(rs -> Jdbc.collectRows(rs, rowFilter, rowMapper, maxResult));
+    }
 
-            while (maxResult > 0 && rs.next()) {
-                if (columnLabels == null) {
-                    columnLabels = JdbcUtil.getColumnLabels(rs);
-                }
-
-                if (rowFilter.test(rs, columnLabels)) {
-                    result.add(rowMapper.apply(rs, columnLabels));
-                    maxResult--;
-                }
-            }
-
-            return result;
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
+    private void checkMaxResult(final int maxResult) {
+        if (maxResult < 0) {
+            checkArgument(false, "'maxResult' can't be negative: " + maxResult);
         }
     }
 
     /**
      * Lists all the ResultSets returned by the query (typically from stored procedures).
      * Each ResultSet is converted to a list of objects of the specified type.
+     * An empty result set contributes an empty list without requiring column metadata.
      *
      * <p>This method is primarily used when executing stored procedures that return multiple ResultSets.
      * Each ResultSet is processed independently and mapped to a list of the target type.</p>
@@ -8090,28 +7699,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         // invalid bean class fails before the statement runs (its writes are not committed first) and also with no result set.
         rowMapperOrClose(targetType);
 
-        ObjIteratorEx<ResultSet> iter = null;
-        Throwable primaryFailure = null;
-
-        try {
-            final boolean isResultSet = JdbcUtil.execute(stmt);
-
-            iter = JdbcUtil.iterateAllResultSets(stmt, isResultSet);
-
-            final Jdbc.BiResultExtractor<List<T>> extractor = Jdbc.BiResultExtractor.toList(targetType);
-            final List<List<T>> result = new ArrayList<>();
-
-            while (JdbcUtil.hasNextResultSet(iter)) {
-                result.add(JdbcUtil.extractAndCloseResultSet(JdbcUtil.nextResultSet(iter), extractor));
-            }
-
-            return result;
-        } catch (final Throwable e) { // NOSONAR - keep any failure primary over cleanup, also an undeclared checked one (Kotlin, sneaky throw)
-            primaryFailure = e;
-            throw e;
-        } finally {
-            closeAllResultsAndQueryIfAllowed(iter, primaryFailure);
-        }
+        return queryAllResultSets(Jdbc.ResultExtractor.toList(targetType));
     }
 
     /**
@@ -8150,28 +7738,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        ObjIteratorEx<ResultSet> iter = null;
-        Throwable primaryFailure = null;
-
-        try {
-            final boolean isResultSet = JdbcUtil.execute(stmt);
-
-            iter = JdbcUtil.iterateAllResultSets(stmt, isResultSet);
-
-            final Jdbc.ResultExtractor<List<T>> extractor = Jdbc.ResultExtractor.toList(rowMapper);
-            final List<List<T>> result = new ArrayList<>();
-
-            while (JdbcUtil.hasNextResultSet(iter)) {
-                result.add(JdbcUtil.extractAndCloseResultSet(JdbcUtil.nextResultSet(iter), extractor));
-            }
-
-            return result;
-        } catch (final Throwable e) { // NOSONAR - keep any failure primary over cleanup, also an undeclared checked one (Kotlin, sneaky throw)
-            primaryFailure = e;
-            throw e;
-        } finally {
-            closeAllResultsAndQueryIfAllowed(iter, primaryFailure);
-        }
+        final Jdbc.ResultExtractor<List<T>> extractor = Jdbc.ResultExtractor.toList(rowMapper);
+        return queryAllResultSets(extractor);
     }
 
     /**
@@ -8210,28 +7778,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(rowFilter, cs.rowFilter);
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        ObjIteratorEx<ResultSet> iter = null;
-        Throwable primaryFailure = null;
-
-        try {
-            final boolean isResultSet = JdbcUtil.execute(stmt);
-
-            iter = JdbcUtil.iterateAllResultSets(stmt, isResultSet);
-
-            final Jdbc.ResultExtractor<List<T>> extractor = Jdbc.ResultExtractor.toList(rowFilter, rowMapper);
-            final List<List<T>> result = new ArrayList<>();
-
-            while (JdbcUtil.hasNextResultSet(iter)) {
-                result.add(JdbcUtil.extractAndCloseResultSet(JdbcUtil.nextResultSet(iter), extractor));
-            }
-
-            return result;
-        } catch (final Throwable e) { // NOSONAR - keep any failure primary over cleanup, also an undeclared checked one (Kotlin, sneaky throw)
-            primaryFailure = e;
-            throw e;
-        } finally {
-            closeAllResultsAndQueryIfAllowed(iter, primaryFailure);
-        }
+        final Jdbc.ResultExtractor<List<T>> extractor = Jdbc.ResultExtractor.toList(rowFilter, rowMapper);
+        return queryAllResultSets(extractor);
     }
 
     /**
@@ -8272,28 +7820,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        ObjIteratorEx<ResultSet> iter = null;
-        Throwable primaryFailure = null;
-
-        try {
-            final boolean isResultSet = JdbcUtil.execute(stmt);
-
-            iter = JdbcUtil.iterateAllResultSets(stmt, isResultSet);
-
-            final Jdbc.BiResultExtractor<List<T>> extractor = Jdbc.BiResultExtractor.toList(rowMapper);
-            final List<List<T>> result = new ArrayList<>();
-
-            while (JdbcUtil.hasNextResultSet(iter)) {
-                result.add(JdbcUtil.extractAndCloseResultSet(JdbcUtil.nextResultSet(iter), extractor));
-            }
-
-            return result;
-        } catch (final Throwable e) { // NOSONAR - keep any failure primary over cleanup, also an undeclared checked one (Kotlin, sneaky throw)
-            primaryFailure = e;
-            throw e;
-        } finally {
-            closeAllResultsAndQueryIfAllowed(iter, primaryFailure);
-        }
+        return queryAllResultSets(rs -> Jdbc.collectRows(rs, Jdbc.BiRowFilter.ALWAYS_TRUE, rowMapper, Integer.MAX_VALUE));
     }
 
     /**
@@ -8339,28 +7866,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(rowFilter, cs.rowFilter);
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        ObjIteratorEx<ResultSet> iter = null;
-        Throwable primaryFailure = null;
-
-        try {
-            final boolean isResultSet = JdbcUtil.execute(stmt);
-
-            iter = JdbcUtil.iterateAllResultSets(stmt, isResultSet);
-
-            final Jdbc.BiResultExtractor<List<T>> extractor = Jdbc.BiResultExtractor.toList(rowFilter, rowMapper);
-            final List<List<T>> result = new ArrayList<>();
-
-            while (JdbcUtil.hasNextResultSet(iter)) {
-                result.add(JdbcUtil.extractAndCloseResultSet(JdbcUtil.nextResultSet(iter), extractor));
-            }
-
-            return result;
-        } catch (final Throwable e) { // NOSONAR - keep any failure primary over cleanup, also an undeclared checked one (Kotlin, sneaky throw)
-            primaryFailure = e;
-            throw e;
-        } finally {
-            closeAllResultsAndQueryIfAllowed(iter, primaryFailure);
-        }
+        return queryAllResultSets(rs -> Jdbc.collectRows(rs, rowFilter, rowMapper, Integer.MAX_VALUE));
     }
 
     /**
@@ -9201,9 +8707,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                 try {
                     source.close();
                 } catch (final Throwable closeFailure) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-                    if (closeFailure != primaryFailure) {
-                        primaryFailure.addSuppressed(closeFailure);
-                    }
+                    suppressCleanupFailure(primaryFailure, closeFailure);
                 }
             }
         }).onClose(source::close);
@@ -9327,24 +8831,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                 throw readFailure;
             }
 
-            if (readFailure != cleanupPrimary) {
-                cleanupPrimary.addSuppressed(readFailure);
-            }
+            suppressCleanupFailure(cleanupPrimary, readFailure);
         } catch (final Throwable cleanupFailure) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             if (cleanupPrimary == null) {
                 cleanupPrimary = cleanupFailure;
                 throw cleanupFailure;
             }
 
-            if (cleanupFailure != cleanupPrimary) {
-                if (cleanupFailure instanceof InterruptedException) {
-                    // Kept only as suppressed (e.g. from the streaming detection): it must not take the thread's interrupt
-                    // request with it. Not for the primary failure itself, which still propagates to the caller.
-                    Thread.currentThread().interrupt();
-                }
-
-                cleanupPrimary.addSuppressed(cleanupFailure);
-            }
+            suppressCleanupFailure(cleanupPrimary, cleanupFailure);
         } finally {
             try {
                 // Only drain when JdbcUtil.execute(stmt) actually succeeded and produced a result iterator:
@@ -9388,24 +8882,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         if (!isCloseAfterExecution && !isClosed) {
             try {
                 if (!isStatementKnownClosed()) {
-                    while (stmt.getMoreResults() || stmt.getUpdateCount() != -1) {
-                        // Drain all trailing results so the statement can be executed again safely.
-                    }
+                    JdbcUtil.discardRemainingResults(stmt, false, null);
                 }
             } catch (final Throwable cleanupFailure) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                 if (primaryFailure == null) {
                     throw cleanupFailure;
                 }
 
-                if (cleanupFailure != primaryFailure) {
-                    if (cleanupFailure instanceof InterruptedException) {
-                        // Kept only as suppressed (thrown undeclared by the driver or pool proxy): it must not take the
-                        // thread's interrupt request with it. Not for the primary failure itself, which still propagates.
-                        Thread.currentThread().interrupt();
-                    }
-
-                    primaryFailure.addSuppressed(cleanupFailure);
-                }
+                suppressCleanupFailure(primaryFailure, cleanupFailure);
             }
         }
     }
@@ -9458,14 +8942,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public boolean exists() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
-            return rs.next();
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        return readResultSet(ResultSet::next);
     }
 
     /**
@@ -9535,16 +9012,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowConsumer, cs.rowConsumer);
 
-        try (ResultSet rs = executeQuery()) {
+        readResultSet(rs -> {
             if (rs.next()) {
                 rowConsumer.accept(rs);
             }
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+            return null;
+        });
     }
 
     /**
@@ -9582,16 +9055,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowConsumer, cs.rowConsumer);
 
-        try (ResultSet rs = executeQuery()) {
+        readResultSet(rs -> {
             if (rs.next()) {
                 rowConsumer.accept(rs, JdbcUtil.getColumnLabels(rs));
             }
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+            return null;
+        });
     }
 
     /**
@@ -9636,18 +9105,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(rowConsumer, cs.rowConsumer);
         checkArgNotNull(orElseAction, cs.orElseAction);
 
-        try (ResultSet rs = executeQuery()) {
+        readResultSet(rs -> {
             if (rs.next()) {
                 rowConsumer.accept(rs);
             } else {
                 orElseAction.run();
             }
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+            return null;
+        });
     }
 
     /**
@@ -9694,18 +9159,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(rowConsumer, cs.rowConsumer);
         checkArgNotNull(orElseAction, cs.orElseAction);
 
-        try (ResultSet rs = executeQuery()) {
+        readResultSet(rs -> {
             if (rs.next()) {
                 rowConsumer.accept(rs, JdbcUtil.getColumnLabels(rs));
             } else {
                 orElseAction.run();
             }
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+            return null;
+        });
     }
 
     /**
@@ -9741,7 +9202,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public int count() throws IllegalStateException, SQLException, ArithmeticException {
         assertNotClosed();
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             int cnt = 0;
 
             while (rs.next()) {
@@ -9749,12 +9210,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
 
             return cnt;
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -9790,7 +9246,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowFilter, cs.rowFilter);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             int cnt = 0;
 
             while (rs.next()) {
@@ -9800,12 +9256,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
 
             return cnt;
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -9846,7 +9297,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowFilter, cs.rowFilter);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             List<String> columnLabels = null;
             int cnt = 0;
 
@@ -9861,12 +9312,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
 
             return cnt;
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -9903,7 +9349,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowFilter, cs.rowFilter);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             while (rs.next()) {
                 if (rowFilter.test(rs)) {
                     return true;
@@ -9911,12 +9357,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
 
             return false;
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -9955,7 +9396,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowFilter, cs.rowFilter);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             List<String> columnLabels = null;
 
             while (rs.next()) {
@@ -9969,12 +9410,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
 
             return false;
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -10013,7 +9449,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowFilter, cs.rowFilter);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             while (rs.next()) {
                 if (!rowFilter.test(rs)) {
                     return false;
@@ -10021,12 +9457,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
 
             return true;
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -10068,7 +9499,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowFilter, cs.rowFilter);
 
-        try (ResultSet rs = executeQuery()) {
+        return readResultSet(rs -> {
             List<String> columnLabels = null;
 
             while (rs.next()) {
@@ -10082,12 +9513,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
 
             return true;
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+        });
     }
 
     /**
@@ -10205,17 +9631,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowConsumer, cs.rowConsumer);
 
-        try (ResultSet rs = executeQuery()) {
+        readResultSet(rs -> {
             while (rs.next()) {
                 rowConsumer.accept(rs);
             }
-
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+            return null;
+        });
     }
 
     /**
@@ -10254,19 +9675,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(rowFilter, cs.rowFilter);
         checkArgNotNull(rowConsumer, cs.rowConsumer);
 
-        try (ResultSet rs = executeQuery()) {
-
+        readResultSet(rs -> {
             while (rs.next()) {
                 if (rowFilter.test(rs)) {
                     rowConsumer.accept(rs);
                 }
             }
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+            return null;
+        });
     }
 
     /**
@@ -10309,7 +9725,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowConsumer, cs.rowConsumer);
 
-        try (ResultSet rs = executeQuery()) {
+        readResultSet(rs -> {
             List<String> columnLabels = null;
 
             while (rs.next()) {
@@ -10319,13 +9735,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
                 rowConsumer.accept(rs, columnLabels);
             }
-
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+            return null;
+        });
     }
 
     /**
@@ -10379,7 +9790,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(rowFilter, cs.rowFilter);
         checkArgNotNull(rowConsumer, cs.rowConsumer);
 
-        try (ResultSet rs = executeQuery()) {
+        readResultSet(rs -> {
             List<String> columnLabels = null;
 
             while (rs.next()) {
@@ -10391,13 +9802,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                     rowConsumer.accept(rs, columnLabels);
                 }
             }
-
-        } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
-            closeAfterExecutionIfAllowed(primaryFailure);
-            throw primaryFailure;
-        } finally {
-            closeAfterExecutionIfAllowed();
-        }
+            return null;
+        });
     }
 
     /**
@@ -10405,35 +9811,36 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * {@code ResultSet}.
      *
      * <p>This protected helper is used internally by read methods that consume a single {@code ResultSet} (e.g. {@code list},
-     * {@code stream}, {@code findFirst}, {@code queryForXxx}). When the user has not explicitly
-     * set a fetch direction via {@link #setFetchDirection(FetchDirection)}, this method sets the
-     * statement's fetch direction to {@link ResultSet#FETCH_FORWARD} before delegating to
-     * {@link JdbcUtil#executeQuery(PreparedStatement)} (each call, until the user explicitly
-     * configures a fetch direction). Only {@code setFetchDirection(FetchDirection)} and
-     * {@code setFetchDirectionToForward()} count as explicit: a direction set directly on the statement (for example
-     * through {@code configureStatement}, or before the statement was wrapped) is overridden by this default.</p>
+     * {@code stream}, {@code findFirst}, {@code queryForXxx}). Unless {@link #setFetchDirection(FetchDirection)}
+     * or automatic query configuration has already supplied a direction, this helper requests
+     * {@link ResultSet#FETCH_FORWARD} before execution. The hint can override a direction set directly
+     * on the statement. Drivers that do not implement this optional hint can still execute the query.</p>
      *
      * <p>The returned {@code ResultSet} is owned by the caller and must be closed (typically
      * via try-with-resources) along with the surrounding cleanup performed by
      * {@link #closeAfterExecutionIfAllowed()}.</p>
      *
      * @return the {@code ResultSet} from the executed query
-     * @throws SQLException if reading or setting the statement's fetch direction, or executing the query, fails
+     * @throws SQLException if executing the query fails or the fetch direction fails for a reason
+     *         other than an unsupported feature, including failures of the underlying connection
      */
     protected ResultSet executeQuery() throws SQLException {
+        setForwardFetchDirectionIfUnset();
+        return JdbcUtil.executeQuery(stmt);
+    }
+
+    /** Applies the same implicit fetch direction to single-result reads of prepared and callable statements. */
+    final void setForwardFetchDirectionIfUnset() throws SQLException {
         if (!isFetchDirectionSet) {
-            // Capture the driver-default direction only once setFetchDirection succeeds so closeStatement()
-            // can restore pooled statements without replaying a setter the driver rejected.
-            if (defaultFetchDirection < 0) {
-                final int originalFetchDirection = stmt.getFetchDirection();
-                stmt.setFetchDirection(ResultSet.FETCH_FORWARD);
-                defaultFetchDirection = originalFetchDirection;
-            } else {
-                stmt.setFetchDirection(ResultSet.FETCH_FORWARD);
+            try {
+                applyFetchDirection(ResultSet.FETCH_FORWARD);
+            } catch (final SQLException | UnsupportedOperationException | AbstractMethodError e) {
+                // An older driver may lack either accessor. Only this implicit hint is optional.
+                if (!JdbcFailures.isFeatureNotSupported(e)) {
+                    throw e;
+                }
             }
         }
-
-        return JdbcUtil.executeQuery(stmt);
     }
 
     /**
@@ -10485,8 +9892,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Iterates over each row and applies the given Consumer to a DisposableObjArray,
      * using the specified entity class to guide column retrieval.
      *
-     * <p>This method uses the field types defined in the entity class to properly
-     * retrieve values from the ResultSet, ensuring type safety and proper conversion.</p>
+     * <p>The query validates the entity class and its property metadata before executing the statement,
+     * even if the result will be empty. Matching properties determine the JDBC readers. Unmatched
+     * columns use {@link JdbcUtil#getColumnValue(ResultSet, int)}. The row array is cleared after
+     * each callback, so copy any values you need to retain.</p>
      *
      * <p><b>Note on naming:</b> Unlike {@link #forEach(RowConsumer)}, whose {@code RowConsumer}
      * operates directly on a {@code ResultSet}, this method accepts a
@@ -10511,7 +9920,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *     LocalDate birthDate = (LocalDate) row.get(2);   // Retrieved as LocalDate
      *     Boolean active = (Boolean) row.get(3);   // Retrieved as Boolean
      *
-     *     if (active) {
+     *     if (Boolean.TRUE.equals(active)) {
      *         sendBirthdayGreeting(id, name, birthDate);
      *     }
      * });
@@ -10520,9 +9929,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param entityClass the class used to determine proper types for column value retrieval. Must not be {@code null}.
      * @param rowConsumer the consumer to apply to each row's DisposableObjArray. Must not be {@code null}.
      * @throws IllegalStateException if this query is closed
-     * @throws IllegalArgumentException if {@code entityClass} or {@code rowConsumer} is {@code null}, or if the query returns at least one row and
-     *         {@code entityClass} is not a bean class (it has no property getter/setter method or public field) or is a bean class with
-     *         invalid property metadata
+     * @throws IllegalArgumentException if {@code entityClass} or {@code rowConsumer} is {@code null}, or the class is
+     *         not a bean class or has invalid property metadata. The query is closed in these cases.
      * @throws SQLException if executing the query or reading the result set fails; also if closing a consumed result set fails
      * @see RowConsumer#forDisposableObjArray(Class, Consumer)
      * @see #foreach(Consumer)
@@ -10533,6 +9941,15 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         assertNotClosed();
 
         checkArgNotNull(entityClass, cs.entityClass);
+        try {
+            // The standalone row consumer resolves metadata lazily. Validate here to prevent executing a
+            // procedure with an invalid mapping, even when it produces no rows.
+            Jdbc.requireEntityInfo(entityClass);
+        } catch (final Throwable primaryFailure) { // NOSONAR - as in datasetExtractorOrClose
+            closeSuppressingFailure(primaryFailure);
+            throw primaryFailure;
+        }
+
         checkArgNotNull(rowConsumer, cs.rowConsumer);
 
         forEach(Jdbc.RowConsumer.forDisposableObjArray(entityClass, rowConsumer));
@@ -10563,7 +9980,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * });
      * }</pre>
      *
-     * @param <ID> the expected type of the auto-generated key (the default extractor returns the value of the first generated-key column, typically numeric)
+     * @param <ID> a type compatible with the first key value returned by {@link JdbcUtil#getColumnValue(ResultSet, int)}.
+     *             Use {@link #insert(RowMapper)} for a specific conversion.
      * @return An Optional containing the generated key if available, otherwise empty
      * @throws IllegalStateException if this query is closed
      * @throws SQLException if executing the insert or reading the generated keys fails; also if closing a consumed result set fails
@@ -10573,7 +9991,40 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public <ID> Optional<ID> insert() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        return insert((Jdbc.RowMapper<ID>) JdbcUtil.SINGLE_GENERATED_KEY_EXTRACTOR);
+        return insert(defaultKeyExtractor());
+    }
+
+    // JDBC determines the class of the first generated column. Both default insert overloads
+    // rely on the caller's ID type matching that class because they receive no conversion type.
+    @SuppressWarnings("unchecked")
+    private static <ID> Jdbc.RowMapper<ID> defaultKeyExtractor() {
+        return (Jdbc.RowMapper<ID>) JdbcUtil.SINGLE_GENERATED_KEY_EXTRACTOR;
+    }
+
+    private <T> List<T> readGeneratedKeys(final Jdbc.RowMapper<? extends T> mapper) throws SQLException {
+        return JdbcFailures.useAndClose(stmt.getGeneratedKeys(), rs -> {
+            final List<T> keys = new ArrayList<>();
+            if (rs != null) {
+                while (rs.next()) {
+                    keys.add(mapper.apply(rs));
+                }
+            }
+            return keys;
+        });
+    }
+
+    private <T> List<T> readGeneratedKeys(final Jdbc.BiRowMapper<? extends T> mapper) throws SQLException {
+        return JdbcFailures.useAndClose(stmt.getGeneratedKeys(), rs -> {
+            final List<T> keys = new ArrayList<>();
+            if (rs != null && rs.next()) {
+                // Empty key cursors need no metadata. Reuse one label list for every returned key.
+                final List<String> labels = JdbcUtil.getGeneratedKeyColumnLabels(rs);
+                do {
+                    keys.add(mapper.apply(rs, labels));
+                } while (rs.next());
+            }
+            return keys;
+        });
     }
 
     /**
@@ -10628,8 +10079,11 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     /**
      * Executes an INSERT statement and retrieves the auto-generated key using a bi-row mapper.
      *
-     * <p>This method provides access to both the ResultSet and column labels when extracting
-     * generated keys, offering more flexibility than the standard row mapper.</p>
+     * <p>The mapper receives the generated-key row and its column labels. If the driver omits a label,
+     * the corresponding entry contains the column name or an empty string if the name is also unavailable.
+     * If the driver omits the column count, the list is empty. Keys can still be read by index.
+     * Unsupported metadata is treated as absent, including SQLState class {@code 0A}, {@code HYC00}
+     * and {@code S1C00}. Other metadata failures propagate.</p>
      *
      * <p>As with {@link #insert()}, the statement must have been prepared to return generated keys (for example with
      * {@code JdbcUtil.prepareQuery(conn, sql, true)}); otherwise, depending on the driver, no key is returned or a
@@ -10639,8 +10093,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * <pre>{@code
      * Optional<Map<String, Object>> keyMap = preparedQuery.insert((rs, columnLabels) -> {
      *     Map<String, Object> map = new HashMap<>();
-     *     for (String label : columnLabels) {
-     *         map.put(label, rs.getObject(label));
+     *     if (columnLabels.isEmpty()) {
+     *         map.put("id", rs.getObject(1));
+     *     }
+     *     for (int i = 0; i < columnLabels.size(); i++) {
+     *         String label = columnLabels.get(i);
+     *         map.put(label.isEmpty() ? "key" + (i + 1) : label, rs.getObject(i + 1));
      *     }
      *     return map;
      * });
@@ -10693,10 +10151,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         try {
             JdbcUtil.executeUpdate(stmt);
 
-            try (ResultSet rs = stmt.getGeneratedKeys()) {
+            return JdbcFailures.useAndClose(stmt.getGeneratedKeys(), rs -> {
                 final ID id = rs != null && rs.next() ? autoGeneratedKeyExtractor.apply(rs) : null;
                 return id == null || isDefaultIdTester.test(id) ? Optional.empty() : Optional.of(id);
-            }
+            });
         } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
             closeAfterExecutionIfAllowed(primaryFailure);
             throw primaryFailure;
@@ -10751,15 +10209,15 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             // skipped when clearing the parameters or the SQL log handler threw an Error, although the row was inserted.
             JdbcUtil.executeUpdate(stmt, afterExecution);
 
-            try (ResultSet rs = stmt.getGeneratedKeys()) {
+            return JdbcFailures.useAndClose(stmt.getGeneratedKeys(), rs -> {
                 if (rs != null && rs.next()) {
-                    final List<String> columnLabels = JdbcUtil.getColumnLabels(rs);
+                    final List<String> columnLabels = JdbcUtil.getGeneratedKeyColumnLabels(rs);
                     final ID id = autoGeneratedKeyExtractor.apply(rs, columnLabels);
                     return id == null || isDefaultIdTester.test(id) ? Optional.empty() : Optional.of(id);
                 } else {
                     return Optional.empty();
                 }
-            }
+            });
         } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
             closeAfterExecutionIfAllowed(primaryFailure);
             throw primaryFailure;
@@ -10789,7 +10247,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *     .batchInsert();
      * }</pre>
      *
-     * @param <ID> the expected type of the auto-generated key (the default extractor returns the value of the first generated-key column, typically numeric)
+     * @param <ID> a type compatible with the first key column returned by {@link JdbcUtil#getColumnValue(ResultSet, int)}.
+     *             Use {@link #batchInsert(RowMapper)} for a specific conversion.
      * @return the keys extracted from the generated-key rows returned by the JDBC driver, in driver order. The
      *         number of keys is driver-dependent and need not equal the number of inserted rows. Returns an empty
      *         list if the driver returns no key rows, or if every extracted key is a default/invalid value.
@@ -10800,7 +10259,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public <ID> List<ID> batchInsert() throws IllegalStateException, SQLException {
         assertNotClosed();
 
-        return batchInsert((Jdbc.RowMapper<ID>) JdbcUtil.SINGLE_GENERATED_KEY_EXTRACTOR);
+        return batchInsert(defaultKeyExtractor());
     }
 
     /**
@@ -10846,8 +10305,11 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     /**
      * Executes a batch INSERT statement and retrieves all generated keys using a bi-row mapper.
      *
-     * <p>This method provides access to both the ResultSet and column labels when extracting
-     * generated keys from batch operations.</p>
+     * <p>The mapper receives the generated-key row and its column labels. If the driver omits a label,
+     * the corresponding entry contains the column name or an empty string if the name is also unavailable.
+     * If the driver omits the column count, the list is empty. Keys can still be read by index.
+     * Unsupported metadata is treated as absent, including SQLState class {@code 0A}, {@code HYC00}
+     * and {@code S1C00}. Other metadata failures propagate.</p>
      *
      * <p>As with {@link #insert()}, the statement must have been prepared to return generated keys (for example with
      * {@code JdbcUtil.prepareQuery(conn, sql, true)}); otherwise, depending on the driver, no key is returned or a
@@ -10857,8 +10319,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * <pre>{@code
      * List<Map<String, Object>> keyMaps = preparedQuery.batchInsert((rs, labels) -> {
      *     Map<String, Object> keyMap = new HashMap<>();
-     *     for (String label : labels) {
-     *         keyMap.put(label, rs.getObject(label));
+     *     if (labels.isEmpty()) {
+     *         keyMap.put("id", rs.getObject(1));
+     *     }
+     *     for (int i = 0; i < labels.size(); i++) {
+     *         String label = labels.get(i);
+     *         keyMap.put(label.isEmpty() ? "key" + (i + 1) : label, rs.getObject(i + 1));
      *     }
      *     return keyMap;
      * });
@@ -10912,15 +10378,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         try {
             JdbcUtil.executeBatch(stmt);
 
-            final List<ID> ids = new ArrayList<>();
-
-            try (ResultSet rs = stmt.getGeneratedKeys()) {
-                if (rs != null) {
-                    while (rs.next()) {
-                        ids.add(autoGeneratedKeyExtractor.apply(rs));
-                    }
-                }
-            }
+            final List<ID> ids = readGeneratedKeys(autoGeneratedKeyExtractor);
 
             if (JdbcUtil.isAllNullIds(ids, isDefaultIdTester)) {
                 // A new list, not ids.clear(): clearing nulls every slot of a list that is dropped anyway, and the returned
@@ -10985,21 +10443,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             // when clearing the batch or the SQL log handler threw an Error, although the rows were inserted.
             JdbcUtil.executeBatch(stmt, afterExecution);
 
-            final List<ID> ids = new ArrayList<>();
-
-            try (ResultSet rs = stmt.getGeneratedKeys()) {
-                if (rs != null) {
-                    List<String> columnLabels = null;
-
-                    while (rs.next()) {
-                        if (columnLabels == null) {
-                            columnLabels = JdbcUtil.getColumnLabels(rs);
-                        }
-
-                        ids.add(autoGeneratedKeyExtractor.apply(rs, columnLabels));
-                    }
-                }
-            }
+            final List<ID> ids = readGeneratedKeys(autoGeneratedKeyExtractor);
 
             if (JdbcUtil.isAllNullIds(ids, isDefaultIdTester)) {
                 // A new list, not ids.clear(): clearing nulls every slot of a list that is dropped anyway, and the returned
@@ -11097,17 +10541,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         try {
             final int updatedRowCount = JdbcUtil.executeUpdate(stmt);
-            final List<T> generatedKeysList = new ArrayList<>();
+            final List<T> generatedKeysList = readGeneratedKeys(autoGeneratedKeyExtractor);
 
-            try (ResultSet rs = stmt.getGeneratedKeys()) {
-                if (rs != null) {
-                    while (rs.next()) {
-                        generatedKeysList.add(autoGeneratedKeyExtractor.apply(rs));
-                    }
-                }
-            }
-
-            return toResultTuple(updatedRowCount, generatedKeysList);
+            return Tuple.of(updatedRowCount, generatedKeysList);
         } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
             closeAfterExecutionIfAllowed(primaryFailure);
             throw primaryFailure;
@@ -11120,8 +10556,11 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Executes an UPDATE/INSERT/DELETE statement and returns both the affected row count and generated keys
      * using a bi-row mapper.
      *
-     * <p>This method provides access to both the ResultSet and column labels when extracting
-     * generated keys from update operations.</p>
+     * <p>The mapper receives the generated-key row and its column labels. If the driver omits a label,
+     * the corresponding entry contains the column name or an empty string if the name is also unavailable.
+     * If the driver omits the column count, the list is empty. Keys can still be read by index.
+     * Unsupported metadata is treated as absent, including SQLState class {@code 0A}, {@code HYC00}
+     * and {@code S1C00}. Other metadata failures propagate.</p>
      *
      * <p>As with {@link #insert()}, the statement must have been prepared to return generated keys (for example with
      * {@code JdbcUtil.prepareQuery(conn, sql, true)}); otherwise, depending on the driver, no key is returned or a
@@ -11132,8 +10571,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Tuple2<Integer, List<Map<String, Object>>> result =
      *     preparedQuery.updateAndReturnGeneratedKeys((rs, labels) -> {
      *         Map<String, Object> keyMap = new HashMap<>();
-     *         for (String label : labels) {
-     *             keyMap.put(label, rs.getObject(label));
+     *         if (labels.isEmpty()) {
+     *             keyMap.put("id", rs.getObject(1));
+     *         }
+     *         for (int i = 0; i < labels.size(); i++) {
+     *             String label = labels.get(i);
+     *             keyMap.put(label.isEmpty() ? "key" + (i + 1) : label, rs.getObject(i + 1));
      *         }
      *         return keyMap;
      *     });
@@ -11158,42 +10601,15 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         try {
             final int updatedRowCount = JdbcUtil.executeUpdate(stmt);
-            final List<T> generatedKeysList = new ArrayList<>();
+            final List<T> generatedKeysList = readGeneratedKeys(autoGeneratedKeyExtractor);
 
-            try (ResultSet rs = stmt.getGeneratedKeys()) {
-                if (rs != null) {
-                    List<String> columnLabels = null;
-
-                    while (rs.next()) {
-                        if (columnLabels == null) {
-                            columnLabels = JdbcUtil.getColumnLabels(rs);
-                        }
-
-                        generatedKeysList.add(autoGeneratedKeyExtractor.apply(rs, columnLabels));
-                    }
-                }
-            }
-
-            return toResultTuple(updatedRowCount, generatedKeysList);
+            return Tuple.of(updatedRowCount, generatedKeysList);
         } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
             closeAfterExecutionIfAllowed(primaryFailure);
             throw primaryFailure;
         } finally {
             closeAfterExecutionIfAllowed();
         }
-    }
-
-    /**
-     * Internal helper method to create a result tuple.
-     *
-     * @param <U> the type of the update count value
-     * @param <T> the type of the auto-generated keys
-     * @param updatedRowCount the number of rows updated
-     * @param generatedKeysList the list of generated keys
-     * @return A tuple containing the update count and generated keys list
-     */
-    private <U, T> Tuple2<U, List<T>> toResultTuple(final U updatedRowCount, final List<T> generatedKeysList) {
-        return Tuple.of(updatedRowCount, generatedKeysList);
     }
 
     /**
@@ -11284,17 +10700,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         try {
             final int[] updatedRowCount = JdbcUtil.executeBatch(stmt);
-            final List<T> generatedKeysList = new ArrayList<>();
+            final List<T> generatedKeysList = readGeneratedKeys(autoGeneratedKeyExtractor);
 
-            try (ResultSet rs = stmt.getGeneratedKeys()) {
-                if (rs != null) {
-                    while (rs.next()) {
-                        generatedKeysList.add(autoGeneratedKeyExtractor.apply(rs));
-                    }
-                }
-            }
-
-            return toResultTuple(updatedRowCount, generatedKeysList);
+            return Tuple.of(updatedRowCount, generatedKeysList);
         } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
             closeAfterExecutionIfAllowed(primaryFailure);
             throw primaryFailure;
@@ -11307,8 +10715,11 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Executes a batch update operation and returns both the update counts and generated keys
      * using a bi-row mapper.
      *
-     * <p>This method provides access to both the ResultSet and column labels when extracting
-     * generated keys from batch update operations.</p>
+     * <p>The mapper receives the generated-key row and its column labels. If the driver omits a label,
+     * the corresponding entry contains the column name or an empty string if the name is also unavailable.
+     * If the driver omits the column count, the list is empty. Keys can still be read by index.
+     * Unsupported metadata is treated as absent, including SQLState class {@code 0A}, {@code HYC00}
+     * and {@code S1C00}. Other metadata failures propagate.</p>
      *
      * <p>As with {@link #insert()}, the statement must have been prepared to return generated keys (for example with
      * {@code JdbcUtil.prepareQuery(conn, sql, true)}); otherwise, depending on the driver, no key is returned or a
@@ -11341,23 +10752,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         try {
             final int[] updatedRowCount = JdbcUtil.executeBatch(stmt);
-            final List<T> generatedKeysList = new ArrayList<>();
+            final List<T> generatedKeysList = readGeneratedKeys(autoGeneratedKeyExtractor);
 
-            try (ResultSet rs = stmt.getGeneratedKeys()) {
-                if (rs != null) {
-                    List<String> columnLabels = null;
-
-                    while (rs.next()) {
-                        if (columnLabels == null) {
-                            columnLabels = JdbcUtil.getColumnLabels(rs);
-                        }
-
-                        generatedKeysList.add(autoGeneratedKeyExtractor.apply(rs, columnLabels));
-                    }
-                }
-            }
-
-            return toResultTuple(updatedRowCount, generatedKeysList);
+            return Tuple.of(updatedRowCount, generatedKeysList);
         } catch (final Throwable primaryFailure) { // NOSONAR - preserve execution failure over automatic-close cleanup
             closeAfterExecutionIfAllowed(primaryFailure);
             throw primaryFailure;
@@ -11714,8 +11111,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     /**
      * Asynchronously executes the provided SQL action using this query instance.
      *
-     * <p>This method allows asynchronous execution of database operations using the default
-     * executor. The query instance will remain open until the asynchronous operation completes.</p>
+     * <p>The default executor runs the action. A materializing method such as {@code list} still
+     * closes the query as soon as that method finishes. For multiple executions in one action,
+     * configure {@code closeAfterExecution(false)} and close the query explicitly after use.</p>
      *
      * <p><b>Note:</b> Keep the connection open until {@code sqlAction} completes. The query is
      * automatically closed when the action completes unless {@code closeAfterExecution(false)}
@@ -11769,7 +11167,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(sqlAction, cs.sqlAction);
 
-        final This q = (This) this;
+        final This q = self();
 
         try {
             return submitAsyncTask(() -> sqlAction.apply(q), JdbcUtil.asyncExecutor.getExecutor(), true);
@@ -11787,7 +11185,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p><b>Note:</b> Keep the connection open until {@code sqlAction} completes. The supplied
      * executor determines where the action runs and may execute it on the calling thread.
-     * The query is automatically closed when the action completes unless
+     * A materializing execution in the action can close the query earlier. The task closes a still-open query unless
      * {@code closeAfterExecution(false)} is configured. With automatic closing enabled, return
      * a materialized value rather than a JDBC-backed lazy {@link Stream}. If the task cannot be
      * submitted, the query is likewise closed (unless {@code closeAfterExecution(false)} is configured) before the submission failure is rethrown.</p>
@@ -11845,7 +11243,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(sqlAction, cs.sqlAction);
         checkArgNotNull(executor, cs.executor);
 
-        final This q = (This) this;
+        final This q = self();
 
         try {
             return submitAsyncTask(() -> sqlAction.apply(q), executor, false);
@@ -11862,9 +11260,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * don't return a value (void operations). Useful for INSERT, UPDATE, DELETE operations
      * where you only care about completion, not the result.</p>
      *
-     * <p><b>Note:</b> Keep the connection open until {@code sqlAction} completes. The query is
-     * automatically closed when the action completes unless {@code closeAfterExecution(false)}
-     * is configured. If the task cannot be submitted, the query is closed before the submission
+     * <p><b>Note:</b> Keep the connection open until {@code sqlAction} completes. By default the first
+     * materializing execution closes the query. Task completion closes a still-open query unless
+     * {@code closeAfterExecution(false)} is configured. If the task cannot be submitted, the query is closed before the submission
      * failure is rethrown unless {@code closeAfterExecution(false)} is configured.</p>
      *
      * <p>A query prepared from a data source while a {@code JdbcUtil} transaction is active for it (it runs on the
@@ -11915,7 +11313,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(sqlAction, cs.sqlAction);
 
-        final This q = (This) this;
+        final This q = self();
 
         try {
             return submitAsyncTask(() -> {
@@ -11936,7 +11334,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p><b>Note:</b> Keep the connection open until {@code sqlAction} completes. The supplied
      * executor determines where the action runs and may execute it on the calling thread.
-     * The query is automatically closed when the action completes unless
+     * A materializing execution in the action can close the query earlier. The task closes a still-open query unless
      * {@code closeAfterExecution(false)} is configured. If the task cannot be submitted, the query
      * is closed before the submission failure is rethrown unless {@code closeAfterExecution(false)} is configured.</p>
      *
@@ -11994,7 +11392,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(sqlAction, cs.sqlAction);
         checkArgNotNull(executor, cs.executor);
 
-        final This q = (This) this;
+        final This q = self();
 
         try {
             return submitAsyncTask(() -> {
@@ -12013,12 +11411,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Returns the {@code FutureTaskAsyncExecutor} submitting to {@code executor}: a cached one for JdbcUtil's default executor,
      * a new one for any other.
      *
-     * <p>WHY {@code isDefaultExecutor} is passed by the caller instead of comparing {@code executor} with
-     * {@code JdbcUtil.asyncExecutor.getExecutor()}: a submission to a caller's own executor gets its own wrapper and must
-     * never touch JdbcUtil's default executor, whose {@code getExecutor()} is synchronized, creates the default pool (and
-     * registers its shutdown hook) on first use and throws {@code IllegalStateException} once the default executor is shut
-     * down. Such a comparison would create the default pool as a side effect and fail during JVM shutdown; the caller
-     * already knows which executor it chose.</p>
+     * <p>The caller already knows whether this is the default executor. Comparing against
+     * {@code JdbcUtil.asyncExecutor.getExecutor()} here would make submissions to a custom executor
+     * acquire the default executor's monitor and fail when it has shut down.</p>
      *
      * <p>Sharing the default wrapper serializes its submissions on one monitor ({@code AsyncExecutor.execute(FutureTask)}
      * reserves the task under {@code synchronized (this)}); that section only adds the task to a concurrent set, and each
@@ -12145,13 +11540,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                     // cancel() has no failure channel for cleanup. Preserve its normal return contract. Throwable: close()
                     // rethrows a checked exception that a close handler threw undeclared (see CloseHandlers.run), which
                     // escaped cancel() too.
-                    if (e instanceof InterruptedException) {
-                        // Only logged: an undeclared InterruptedException of a close handler must not take the interrupt
-                        // request of the thread running done() (the cancelling or the task's thread) with it.
-                        Thread.currentThread().interrupt();
-                    }
-
-                    logger.error(e, "Failed to close Query after asynchronous task cancellation");
+                    JdbcFailures.restoreInterruptIfInterrupted(e);
+                    JdbcUtil.logSafely(() -> logger.error(e, "Failed to close Query after asynchronous task cancellation"));
                 }
             }
         }
@@ -12214,33 +11604,28 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         } catch (final Throwable closeFailure) { // NOSONAR
             // Throwable: close() rethrows a checked exception that a close handler threw undeclared (see CloseHandlers.run),
             // which must not replace the primary failure either.
-            logger.error(closeFailure, "Failed to close Query");
-
-            if (closeFailure != primaryFailure) {
-                if (closeFailure instanceof InterruptedException) {
-                    // Kept only as suppressed: an undeclared InterruptedException of a close handler must not take the
-                    // thread's interrupt request with it. Not for the primary failure itself (a close handler rethrowing
-                    // it), which still propagates to the caller.
-                    Thread.currentThread().interrupt();
-                }
-
-                primaryFailure.addSuppressed(closeFailure);
-            }
+            suppressCleanupFailure(primaryFailure, closeFailure);
+            // Record the cleanup failure first. A broken appender must not replace either exception.
+            JdbcUtil.logSafely(() -> logger.error(closeFailure, "Failed to close Query"));
         }
+    }
+
+    static void suppressCleanupFailure(final Throwable primaryFailure, final Throwable cleanupFailure) {
+        JdbcFailures.addSuppressed(primaryFailure, cleanupFailure);
     }
 
     /**
      * Closes this query instance and releases any resources associated with it.
      *
-     * <p>This method closes the underlying PreparedStatement and performs any additional
-     * cleanup specified by the close handler. If the instance is already closed, this
-     * method does nothing (idempotent).</p>
+     * <p>This method closes the underlying statement if the query owns it and performs any additional
+     * cleanup specified by the close handler. A parameter setter in {@link DataTransferUtil} receives
+     * a query that borrows its statement. If the instance is already closed, this method does nothing.</p>
      *
      * <p>The method will, in order:</p>
      * <ul>
      *   <li>Mark this instance as closed</li>
      *   <li>Restore any statement properties this query modified to their original values</li>
-     *   <li>Close the underlying PreparedStatement</li>
+     *   <li>Close the underlying statement if owned by the query</li>
      *   <li>Execute any registered close handler</li>
      * </ul>
      *
@@ -12309,15 +11694,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                 } catch (final Throwable handlerFailure) { // NOSONAR
                     // Throwable: a handler can throw an undeclared checked exception (see CloseHandlers.run), which must
                     // not replace the statement cleanup failure either.
-                    if (handlerFailure != primaryFailure) {
-                        if (handlerFailure instanceof InterruptedException) {
-                            // Kept only as suppressed: an undeclared InterruptedException of a close handler must not take
-                            // the thread's interrupt request with it.
-                            Thread.currentThread().interrupt();
-                        }
-
-                        primaryFailure.addSuppressed(handlerFailure);
-                    }
+                    suppressCleanupFailure(primaryFailure, handlerFailure);
                 }
 
                 throw primaryFailure;
@@ -12328,8 +11705,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     }
 
     /**
-     * Closes the underlying {@code PreparedStatement} and resets any properties this query
-     * temporarily modified.
+     * Resets any properties this query temporarily modified and closes the underlying
+     * {@code PreparedStatement} if the query owns it.
      *
      * <p>This method is called internally by {@link #close()} to perform the actual statement
      * cleanup. Before closing the statement, it restores the original values (captured the
@@ -12348,8 +11725,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * reference (helpful when the underlying statement is pooled). Any exception raised while
      * resetting a property ({@link SQLException}, {@link RuntimeException}, or a checked exception the
      * driver throws without declaring it) is logged and swallowed, so the remaining properties are still
-     * reset and the statement is still closed; an {@link Error} propagates, skipping the remaining resets,
-     * once the statement is closed. The actual close is performed via
+     * reset and an owned statement is still closed. An {@link Error} skips the remaining resets
+     * and propagates after cleanup. The actual close is performed via
      * {@link JdbcUtil#closeQuietly(java.sql.Statement)}, which logs any exception from closing; an
      * {@link Error} still propagates.</p>
      *
@@ -12357,8 +11734,6 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      */
     protected void closeStatement() {
         try {
-            // stmt.clearParameters();   // cleared by JdbcUtil.clearParameters(stmt) after stmt.execute/executeQuery/executeUpdate.
-
             // Reset batch action to default to prevent memory leaks
             addBatchAction = defaultAddBatchAction;
 
@@ -12372,6 +11747,13 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                 } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                     logResetFailure(e, "Failed to reset fetch direction");
                 }
+            }
+
+            // Drivers such as H2 reject a fetch size above the current nonzero row limit. Relax a
+            // temporary cap before raising the fetch size, and lower the size before tightening a cap.
+            final boolean restoreLimitFirst = rowLimitReduced && isFetchSizeCaptured;
+            if (restoreLimitFirst) {
+                restoreRowLimit();
             }
 
             if (isFetchSizeCaptured) {
@@ -12398,23 +11780,25 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                 }
             }
 
-            if (defaultMaxRows >= 0) {
-                try {
-                    stmt.setMaxRows(defaultMaxRows);
-                } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-                    logResetFailure(e, "Failed to reset max rows");
-                }
-            }
-
-            if (defaultLargeMaxRows >= 0) {
-                try {
-                    stmt.setLargeMaxRows(defaultLargeMaxRows);
-                } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-                    logResetFailure(e, "Failed to reset large max rows");
-                }
+            if (!restoreLimitFirst) {
+                restoreRowLimit();
             }
         } finally {
-            JdbcUtil.closeQuietly(stmt);
+            if (ownsStatement) {
+                JdbcUtil.closeQuietly(stmt);
+            }
+        }
+    }
+
+    private void restoreRowLimit() {
+        try {
+            if (defaultMaxRows >= 0) {
+                stmt.setMaxRows(defaultMaxRows);
+            } else if (defaultLargeMaxRows >= 0) {
+                stmt.setLargeMaxRows(defaultLargeMaxRows);
+            }
+        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
+            logResetFailure(e, defaultMaxRows >= 0 ? "Failed to reset max rows" : "Failed to reset large max rows");
         }
     }
 
@@ -12430,11 +11814,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             throw (Error) failure;
         }
 
-        if (failure instanceof InterruptedException) {
-            Thread.currentThread().interrupt();
-        }
-
-        logger.warn(failure, message);
+        JdbcFailures.restoreInterruptIfInterrupted(failure);
+        JdbcUtil.logSafely(() -> logger.warn(failure, message));
     }
 
     /**

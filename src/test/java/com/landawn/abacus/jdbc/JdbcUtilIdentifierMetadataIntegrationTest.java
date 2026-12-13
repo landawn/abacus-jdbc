@@ -36,6 +36,8 @@ import java.util.UUID;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.query.SqlDialect.ProductInfo;
@@ -238,8 +240,92 @@ class JdbcUtilIdentifierMetadataIntegrationTest extends TestBase {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "", ";DATABASE_TO_UPPER=FALSE", ";DATABASE_TO_LOWER=TRUE" })
+    void caseInsensitiveTablesUseTheirStoredSpellingWithinOneSchema(final String folding) throws SQLException {
+        final String url = "jdbc:h2:mem:table_case_" + UUID.randomUUID() + ";CASE_INSENSITIVE_IDENTIFIERS=TRUE" + folding;
+
+        try (Connection real = DriverManager.getConnection(url);
+             Statement stmt = real.createStatement()) {
+            stmt.execute("CREATE SCHEMA \"Billing\"");
+            stmt.execute("CREATE SCHEMA \"BILLING\"");
+            stmt.execute("CREATE TABLE \"Billing\".\"LineItem\"(\"StorageKey\" INT)");
+            stmt.execute("CREATE TABLE \"Billing\".\"L\u0130neItem\"(\"Dotted\" INT)");
+            stmt.execute("CREATE TABLE \"BILLING\".\"LineItem\"(\"OtherKey\" INT)");
+            stmt.execute("CREATE TABLE \"Billing\".\"Audit%_Log\"(\"AuditId\" INT)");
+            final Connection conn = mock(Connection.class, delegatesTo(real));
+
+            assertTrue(JdbcUtil.tableExists(conn, "\"Billing\".lineitem"));
+            assertEquals(List.of("StorageKey"), JdbcUtil.getColumnNames(conn, "\"Billing\".lineitem"));
+            assertEquals(List.of("OtherKey"), JdbcUtil.getColumnNames(conn, "\"BILLING\".\"LINEITEM\""));
+            assertEquals(List.of("Dotted"), JdbcUtil.getColumnNames(conn, "\"Billing\".\"L\u0130NEITEM\""));
+            assertEquals(List.of("AuditId"), JdbcUtil.getColumnNames(conn, "\"Billing\".\"audit%_log\""));
+            assertFalse(JdbcUtil.tableExists(conn, "\"billing\".\"LineItem\""));
+            assertFalse(JdbcUtil.tableExists(conn, "\"Billing\".\"audit%\""));
+            verify(conn, never()).createStatement();
+            verify(conn, never()).prepareStatement(anyString());
+        }
+    }
+
+    @Test
+    void caseSensitiveUnquotedTablesMustMatchTheStoredSpelling() throws SQLException {
+        try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:;DATABASE_TO_UPPER=FALSE");
+             Statement stmt = conn.createStatement()) {
+            assertTrue(conn.getMetaData().supportsMixedCaseIdentifiers());
+            stmt.execute("CREATE TABLE LEDGER (EntryId INT)");
+            stmt.execute("CREATE TABLE journal_items (ItemId INT)");
+            for (final String prefix : List.of("", "PUBLIC.", "\"PUBLIC\".")) {
+                assertTrue(JdbcUtil.tableExists(conn, prefix + "LEDGER"));
+                assertEquals(List.of("EntryId"), JdbcUtil.getColumnNames(conn, prefix + "LEDGER"));
+                assertEquals(List.of("ItemId"), JdbcUtil.getColumnNames(conn, prefix + "journal_items"));
+                for (final String other : List.of("ledger", "Ledger", "JOURNAL_ITEMS")) {
+                    final String name = prefix + other;
+                    assertThrows(SQLException.class, () -> stmt.executeQuery("SELECT * FROM " + name));
+                    assertFalse(JdbcUtil.tableExists(conn, name), name);
+                    assertThrows(SQLException.class, () -> JdbcUtil.getColumnNames(conn, name), name);
+                }
+            }
+        }
+    }
+
+    @Test
+    void caseSensitiveTablesStillRequireTheirExactQuotedSpelling() throws SQLException {
+        try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:table_exact_" + UUID.randomUUID());
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE \"LineItem\"(\"StorageKey\" INT)");
+            assertFalse(JdbcUtil.tableExists(conn, "\"LINEITEM\""));
+            assertThrows(SQLException.class, () -> JdbcUtil.getColumnNames(conn, "\"LINEITEM\""));
+        }
+    }
+
     @Nested
     class CatalogQualification {
+        @Test
+        void optionalUnquotedCaseChecksDoNotBlockMetadataLookups() throws SQLException {
+            final Connection conn = catalogOnlyConnection();
+            final DatabaseMetaData metadata = conn.getMetaData();
+            when(metadata.getColumns("archive", null, "events", null)).thenAnswer(invocation -> {
+                final ResultSet columns = mock(ResultSet.class);
+                when(columns.next()).thenReturn(true, false);
+                when(columns.getString("TABLE_CAT")).thenReturn("archive");
+                when(columns.getString("TABLE_NAME")).thenReturn("events");
+                when(columns.getString("COLUMN_NAME")).thenReturn("id");
+                return columns;
+            });
+            when(metadata.supportsMixedCaseIdentifiers()).thenThrow(new java.sql.SQLFeatureNotSupportedException())
+                    .thenThrow(new UnsupportedOperationException())
+                    .thenThrow(new AbstractMethodError())
+                    .thenThrow(new SQLException("old driver", "HYC00"))
+                    .thenThrow(new SQLException("connection lost"));
+
+            assertEquals(List.of("id"), JdbcUtil.getColumnNames(conn, "`archive`.`events`"));
+            verify(metadata, never()).supportsMixedCaseIdentifiers();
+            for (int i = 0; i < 4; i++) {
+                assertEquals(List.of("id"), JdbcUtil.getColumnNames(conn, "archive.events"));
+            }
+            assertEquals("connection lost", assertThrows(SQLException.class, () -> JdbcUtil.getColumnNames(conn, "archive.events")).getMessage());
+        }
+
         @Test
         void columnNamesUseTheQualifiedCatalogOnCatalogOnlyDatabases() throws SQLException {
             for (final String table : List.of("archive.events", "`archive`.`events`")) {

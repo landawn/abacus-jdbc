@@ -39,6 +39,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiFunction;
+import java.util.function.BiPredicate;
 import java.util.function.Supplier;
 
 import com.landawn.abacus.annotation.Beta;
@@ -51,7 +53,6 @@ import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.EntityId;
-import com.landawn.abacus.util.IntList;
 import com.landawn.abacus.util.N;
 
 /**
@@ -68,8 +69,11 @@ import com.landawn.abacus.util.N;
  * that must remain streamed without buffering.
  * The same replay behavior applies to JDBC-typed object setters and built-in stream types used by
  * {@code setObject(String, Object)}, {@code setObject(String, Object, Type)} and map/bean parameter
- * binding on this {@code NamedQuery}, including its batch methods. Direct named-SQL execution through
- * {@link JdbcUtil} also replays built-in stream values for repeated Map, bean, record and EntityId names.
+ * binding on this {@code NamedQuery}, including its batch methods. When multiple names in one map,
+ * bean, record or EntityId refer to the same stream or reader instance, that source is buffered once
+ * for the row even when each name appears only once. Buffering starts after all parameter lookups
+ * for that row succeed. This also applies to direct named-SQL execution through {@link JdbcUtil}.
+ * Separate setter calls and separate batch rows need separate sources.
  * Custom {@code Type} implementations retain their own binding behavior and receive the original value.
  * Before buffering a repeated, non-null stream or reader, an already closed query is rejected with
  * {@link IllegalStateException} without consuming caller data.
@@ -101,8 +105,9 @@ import com.landawn.abacus.util.N;
  * after materializing execution methods (such as {@code query}, {@code queryForInt}, {@code queryForLong},
  * {@code findFirst}, {@code findOnlyOne}, {@code list}, {@code execute}, and similar),
  * unless the {@code closeAfterExecution} flag is set to {@code false} by calling {@link #closeAfterExecution(boolean)}.
- * Lazy streams retain the statement until the stream is closed, and asynchronous operations retain
- * it until the task completes.
+ * Lazy streams retain the statement until the stream is closed. Executions within an asynchronous
+ * action follow the same automatic closing rules. When automatic closing is enabled, the task
+ * also closes a still-open query when it finishes.</p>
  *
  * <p>In general, do not cache or reuse the instance of this class,
  * unless the {@code closeAfterExecution} flag is set to {@code false} by calling {@link #closeAfterExecution(boolean)}.
@@ -174,12 +179,11 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      */
     private final int parameterCount;
 
-    /**
-     * Lazily built index from parameter name to its 1-based parameter positions. The named setters
-     * use it when {@code parameterCount >= MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP}; selective bean
-     * binding also uses it for smaller queries. It is {@code null} until first needed.
-     */
-    private Map<String, IntList> paramNameIndexMap;
+    /** First 1-based JDBC position of each name in a large statement, built on demand. */
+    private Map<String, Integer> paramNameIndexMap;
+
+    /** Next 1-based position of the same name, or zero at the last occurrence. Only needed for repeated names. */
+    private int[] nextParameterIndexes;
 
     /**
      * Lazily computed by {@link #firstIndexesOfRepeatedNames()}: for each placeholder, the index of the first placeholder
@@ -260,20 +264,26 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
         return false;
     }
 
-    /**
-     * Builds {@link #paramNameIndexMap}, mapping each parameter name to the 1-based positions of all
-     * its occurrences in placeholder order. Callers invoke it only while the map is {@code null}; calling it again
-     * rebuilds the map.
-     */
     private void initParamNameIndexMap() {
-        paramNameIndexMap = N.newHashMap(parameterCount);
-        int index = 1;
+        final Map<String, Integer> firstIndexes = N.newHashMap(parameterCount);
+        int[] nextIndexes = null;
 
-        for (final String paramName : parameterNames) {
-            final IntList indexes = paramNameIndexMap.computeIfAbsent(paramName, k -> new IntList(1));
+        // Visit placeholders backwards so each replaced position is the next occurrence in SQL order.
+        // All names share one primitive array, avoiding a list and backing array per distinct name.
+        for (int i = parameterCount - 1; i >= 0; i--) {
+            final Integer nextIndex = firstIndexes.put(parameterNames.get(i), i + 1);
 
-            indexes.add(index++);
+            if (nextIndex != null) {
+                if (nextIndexes == null) {
+                    nextIndexes = new int[parameterCount];
+                }
+
+                nextIndexes[i] = nextIndex;
+            }
         }
+
+        nextParameterIndexes = nextIndexes;
+        paramNameIndexMap = firstIndexes;
     }
 
     /**
@@ -303,36 +313,51 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     }
 
     /**
-     * Checks a named parameter before converting or validating its value or type.
+     * Returns the first JDBC position of a name, validating it before any value conversion or stream reads.
      *
-     * @param parameterName the exact parameter name to locate
-     * @throws IllegalArgumentException if {@code parameterName} is absent from the SQL, including when it is {@code null};
-     *         this query is closed before the exception is thrown
+     * @param parameterName the exact name to locate
+     * @return the first 1-based position
+     * @throws IllegalArgumentException if the name is absent, after closing the query
      */
-    private void checkParameterName(final String parameterName) throws IllegalArgumentException {
+    private int firstParameterIndex(final String parameterName) {
         if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            for (final String name : parameterNames) {
-                if (name.equals(parameterName)) {
-                    return;
-                }
-            }
+            final int index = nextParameterIndex(parameterName, 0);
 
-            throw closeAfterNamedParameterNotFound(parameterName);
+            if (index != 0) {
+                return index;
+            }
         } else {
             if (paramNameIndexMap == null) {
                 initParamNameIndexMap();
             }
-            if (!paramNameIndexMap.containsKey(parameterName)) {
-                throw closeAfterNamedParameterNotFound(parameterName);
+
+            final Integer index = paramNameIndexMap.get(parameterName);
+
+            if (index != null) {
+                return index;
             }
         }
+
+        throw closeAfterNamedParameterNotFound(parameterName);
+    }
+
+    private int nextParameterIndex(final String parameterName, final int previousIndex) {
+        if (parameterCount >= MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
+            return nextParameterIndexes == null ? 0 : nextParameterIndexes[previousIndex - 1];
+        }
+
+        // The previous 1-based position is the zero-based offset at which to resume the scan.
+        for (int i = previousIndex; i < parameterCount; i++) {
+            if (parameterNames.get(i).equals(parameterName)) {
+                return i + 1;
+            }
+        }
+
+        return 0;
     }
 
     private boolean isRepeatedParameter(final String parameterName) {
-        checkParameterName(parameterName);
-
-        return parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP ? parameterNames.indexOf(parameterName) != parameterNames.lastIndexOf(parameterName)
-                : paramNameIndexMap.get(parameterName).size() > 1;
+        return nextParameterIndex(parameterName, firstParameterIndex(parameterName)) != 0;
     }
 
     private <T> Supplier<T> repeatableStream(final String parameterName, final T value, final long length) throws SQLException {
@@ -343,15 +368,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
         if (value == null || !repeated) {
             return () -> value;
         }
-        assertNotClosed();
-        try {
-            return JdbcUtil.bufferForRepeatedBinding(value, length);
-        } catch (final Throwable e) { // NOSONAR
-            // Throwable: the caller's stream or reader can throw a checked exception it does not declare (Kotlin, a sneaky
-            // throw), which skipped the cleanup and left a data-source query holding its connection.
-            closeSuppressingFailure(e);
-            throw e;
-        }
+        return bufferInput(value, length);
     }
 
     private Supplier<?> repeatableParameter(final String parameterName, final Object value, final long length) throws SQLException {
@@ -387,29 +404,44 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     private record BeanParameterPlan(Class<?> beanClass, PropInfo[] propInfos, List<PropInfo>[] propPaths) {
     }
 
-    @SuppressWarnings("unchecked")
-    private <T> Map<String, Supplier<?>> setParameter(final int parameterIndex, final String parameterName, final T value, final Type<T> type,
-            Map<String, Supplier<?>> repeatedValues) throws SQLException {
-        if (type == null) {
-            stmt.setObject(parameterIndex, value);
-        } else if (JdbcUtil.usesBuiltInStreamBinding(value, type)
-                && ((repeatedValues != null && repeatedValues.containsKey(parameterName)) || isRepeatedParameter(parameterName))) {
-            if (repeatedValues == null) {
-                repeatedValues = N.newHashMap();
+    // Resolve all @Bind arguments as one operation. Different names and repeated occurrences of a
+    // single name can refer to the same stream. Buffer that input only once, across all its positions.
+    void bindArguments(final Object[] args, final int[] indexes, final String[] names) throws SQLException {
+        PendingBindings<Integer> pending = null;
+        for (int i = 0; i < names.length; i++) {
+            final String name = names[i];
+            final Object value = args[indexes[i]];
+            final Type<Object> type = JdbcUtil.runtimeParameterType(value);
+            for (int position = firstParameterIndex(name); position != 0; position = nextParameterIndex(name, position)) {
+                pending = setParameter(position, value, type, pending);
             }
+        }
+        if (pending != null) {
+            pending.bind();
+        }
+    }
 
-            Supplier<?> supplier = repeatedValues.get(parameterName);
-            if (supplier == null) {
-                supplier = repeatableParameter(parameterName, value, type);
-                repeatedValues.put(parameterName, supplier);
+    private PendingBindings<Integer> setParameter(final int index, final Object value, final Type<Object> type, PendingBindings<Integer> pending)
+            throws SQLException {
+        final boolean stream = JdbcUtil.usesBuiltInStreamBinding(value, type);
+        if (pending != null || stream && parameterCount > 1) {
+            if (pending == null) {
+                pending = new PendingBindings<>(this::bindParameter, this::bufferInput);
             }
-
-            type.set(stmt, parameterIndex, (T) supplier.get());
+            pending.add(index, value, type, stream);
         } else {
-            type.set(stmt, parameterIndex, value);
+            bindParameter(index, value, type);
         }
 
-        return repeatedValues;
+        return pending;
+    }
+
+    private void bindParameter(final int index, final Object value, final Type<Object> type) throws SQLException {
+        if (type == null) {
+            stmt.setObject(index, value);
+        } else {
+            Jdbc.setTypedParameter(stmt, index, type, value);
+        }
     }
 
     /**
@@ -547,12 +579,21 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @throws IllegalArgumentException if a name other than a reserved system date/time name resolves to neither a property
      *         nor a nested property path of the bean
      */
-    @SuppressWarnings("unchecked")
     private List<PropInfo>[] resolveBeanParameters(final Class<?> cls, final PropInfo[] propInfos) throws IllegalArgumentException {
         final BeanInfo entityInfo = ParserUtil.getBeanInfo(cls);
+        final int[] firstIndexes = firstIndexesOfRepeatedNames();
         List<PropInfo>[] propPaths = null;
 
         for (int i = 0; i < parameterCount; i++) {
+            if (firstIndexes != null && firstIndexes[i] != i) {
+                // Reuse the resolved path as well as its value. A repeated nested name needs only one metadata walk.
+                propInfos[i] = propInfos[firstIndexes[i]];
+                if (propPaths != null) {
+                    propPaths[i] = propPaths[firstIndexes[i]];
+                }
+                continue;
+            }
+
             final String parameterName = parameterNames.get(i);
             PropInfo propInfo = entityInfo.getPropInfo(parameterName);
 
@@ -561,7 +602,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
                 if (propPath != null) {
                     if (propPaths == null) {
-                        propPaths = new List[parameterCount];
+                        propPaths = JdbcUtil.newNestedParameterPaths(parameterCount);
                     }
 
                     propPaths[i] = propPath;
@@ -590,7 +631,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     private void setBeanParameters(final Object bean, final PropInfo[] propInfos, final List<PropInfo>[] propPaths, final int[] firstIndexes,
             final Object[] values) throws SQLException {
         // A buffered replay of a repeated stream belongs to this bean only; a later batch row may supply a new stream.
-        Map<String, Supplier<?>> repeatedValues = null;
+        PendingBindings<Integer> pending = null;
 
         try {
             for (int i = 0; i < parameterCount; i++) {
@@ -614,7 +655,10 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                     }
                 }
 
-                repeatedValues = setParameter(i + 1, parameterNames.get(i), value, resolveBeanPropDbType(propInfo, value), repeatedValues);
+                pending = setParameter(i + 1, value, resolveBeanPropDbType(propInfo, value), pending);
+            }
+            if (pending != null) {
+                pending.bind();
             }
         } finally {
             if (values != null) {
@@ -643,44 +687,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @see java.sql.Types
      */
     public NamedQuery setNull(final String parameterName, final int sqlType) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setNull(i + 1, sqlType);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setNull(indexes.get(0), sqlType);
-                } else if (indexes.size() == 2) {
-                    setNull(indexes.get(0), sqlType);
-                    setNull(indexes.get(1), sqlType);
-                } else if (indexes.size() == 3) {
-                    setNull(indexes.get(0), sqlType);
-                    setNull(indexes.get(1), sqlType);
-                    setNull(indexes.get(2), sqlType);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setNull(indexes.get(i), sqlType);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setNull(index, sqlType);
         }
 
         return this;
@@ -707,44 +715,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @see java.sql.Types
      */
     public NamedQuery setNull(final String parameterName, final int sqlType, final String typeName) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setNull(i + 1, sqlType, typeName);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setNull(indexes.get(0), sqlType, typeName);
-                } else if (indexes.size() == 2) {
-                    setNull(indexes.get(0), sqlType, typeName);
-                    setNull(indexes.get(1), sqlType, typeName);
-                } else if (indexes.size() == 3) {
-                    setNull(indexes.get(0), sqlType, typeName);
-                    setNull(indexes.get(1), sqlType, typeName);
-                    setNull(indexes.get(2), sqlType, typeName);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setNull(indexes.get(i), sqlType, typeName);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setNull(index, sqlType, typeName);
         }
 
         return this;
@@ -768,44 +740,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setBoolean(final String parameterName, final boolean value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setBoolean(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setBoolean(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setBoolean(indexes.get(0), value);
-                    setBoolean(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setBoolean(indexes.get(0), value);
-                    setBoolean(indexes.get(1), value);
-                    setBoolean(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setBoolean(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setBoolean(index, value);
         }
 
         return this;
@@ -856,44 +792,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setByte(final String parameterName, final byte value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setByte(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setByte(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setByte(indexes.get(0), value);
-                    setByte(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setByte(indexes.get(0), value);
-                    setByte(indexes.get(1), value);
-                    setByte(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setByte(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setByte(index, value);
         }
 
         return this;
@@ -944,44 +844,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setShort(final String parameterName, final short value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setShort(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setShort(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setShort(indexes.get(0), value);
-                    setShort(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setShort(indexes.get(0), value);
-                    setShort(indexes.get(1), value);
-                    setShort(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setShort(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setShort(index, value);
         }
 
         return this;
@@ -1032,44 +896,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setInt(final String parameterName, final int value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setInt(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setInt(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setInt(indexes.get(0), value);
-                    setInt(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setInt(indexes.get(0), value);
-                    setInt(indexes.get(1), value);
-                    setInt(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setInt(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setInt(index, value);
         }
 
         return this;
@@ -1180,44 +1008,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setLong(final String parameterName, final long value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setLong(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setLong(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setLong(indexes.get(0), value);
-                    setLong(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setLong(indexes.get(0), value);
-                    setLong(indexes.get(1), value);
-                    setLong(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setLong(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setLong(index, value);
         }
 
         return this;
@@ -1279,7 +1071,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}; for a non-{@code null} {@code value} the underlying statement is also closed
      */
     public NamedQuery setLong(final String parameterName, final BigInteger value) throws IllegalArgumentException, ArithmeticException, SQLException {
-        checkParameterName(parameterName);
+        firstParameterIndex(parameterName);
 
         if (value == null) {
             setNull(parameterName, java.sql.Types.BIGINT);
@@ -1314,44 +1106,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setFloat(final String parameterName, final float value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setFloat(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setFloat(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setFloat(indexes.get(0), value);
-                    setFloat(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setFloat(indexes.get(0), value);
-                    setFloat(indexes.get(1), value);
-                    setFloat(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setFloat(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setFloat(index, value);
         }
 
         return this;
@@ -1404,44 +1160,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setDouble(final String parameterName, final double value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setDouble(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setDouble(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setDouble(indexes.get(0), value);
-                    setDouble(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setDouble(indexes.get(0), value);
-                    setDouble(indexes.get(1), value);
-                    setDouble(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setDouble(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setDouble(index, value);
         }
 
         return this;
@@ -1493,44 +1213,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setBigDecimal(final String parameterName, final BigDecimal value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setBigDecimal(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setBigDecimal(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setBigDecimal(indexes.get(0), value);
-                    setBigDecimal(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setBigDecimal(indexes.get(0), value);
-                    setBigDecimal(indexes.get(1), value);
-                    setBigDecimal(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setBigDecimal(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setBigDecimal(index, value);
         }
 
         return this;
@@ -1557,7 +1241,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setBigDecimal(final String parameterName, final BigInteger value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        firstParameterIndex(parameterName);
 
         if (value == null) {
             return setNull(parameterName, Types.DECIMAL);
@@ -1612,44 +1296,12 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setString(final String parameterName, final String value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
+        return bindString(parameterName, firstParameterIndex(parameterName), value);
+    }
 
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setString(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setString(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setString(indexes.get(0), value);
-                    setString(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setString(indexes.get(0), value);
-                    setString(indexes.get(1), value);
-                    setString(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setString(indexes.get(i), value);
-                    }
-                }
-            }
+    private NamedQuery bindString(final String parameterName, final int firstIndex, final String value) throws SQLException {
+        for (int index = firstIndex; index != 0; index = nextParameterIndex(parameterName, index)) {
+            setString(index, value);
         }
 
         return this;
@@ -1675,9 +1327,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setString(final String parameterName, final CharSequence value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
-
-        return setString(parameterName, value == null ? (String) null : value.toString()); //NOSONAR
+        return bindString(parameterName, firstParameterIndex(parameterName), value == null ? null : value.toString());
     }
 
     /**
@@ -1747,13 +1397,12 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setString(final String parameterName, final BigInteger value) throws IllegalArgumentException, SQLException {
-        // No name check of its own: setNull(String, int) and setString(String, String) reject an unknown name (closing this
-        // query) before they bind anything.
         if (value == null) {
             return setNull(parameterName, Types.VARCHAR);
-        } else {
-            return setString(parameterName, value.toString(10));
         }
+
+        // Check the name before conversion. A subclass can override toString(int) and fail before cleanup.
+        return bindString(parameterName, firstParameterIndex(parameterName), value.toString(10));
     }
 
     /**
@@ -1775,44 +1424,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setNString(final String parameterName, final String value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setNString(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setNString(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setNString(indexes.get(0), value);
-                    setNString(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setNString(indexes.get(0), value);
-                    setNString(indexes.get(1), value);
-                    setNString(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setNString(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setNString(index, value);
         }
 
         return this;
@@ -1838,7 +1451,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setNString(final String parameterName, final CharSequence value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        firstParameterIndex(parameterName);
 
         return setNString(parameterName, value == null ? (String) null : value.toString()); //NOSONAR
     }
@@ -1862,44 +1475,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setDate(final String parameterName, final java.sql.Date value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setDate(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setDate(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setDate(indexes.get(0), value);
-                    setDate(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setDate(indexes.get(0), value);
-                    setDate(indexes.get(1), value);
-                    setDate(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setDate(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setDate(index, value);
         }
 
         return this;
@@ -1926,7 +1503,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setDate(final String parameterName, final java.util.Date value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        firstParameterIndex(parameterName);
 
         setDate(parameterName, value == null ? null : value instanceof java.sql.Date ? (java.sql.Date) value : new java.sql.Date(value.getTime()));
 
@@ -1952,7 +1529,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setDate(final String parameterName, final LocalDate value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        firstParameterIndex(parameterName);
 
         setDate(parameterName, value == null ? null : java.sql.Date.valueOf(value));
 
@@ -1977,44 +1554,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setTime(final String parameterName, final java.sql.Time value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setTime(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setTime(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setTime(indexes.get(0), value);
-                    setTime(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setTime(indexes.get(0), value);
-                    setTime(indexes.get(1), value);
-                    setTime(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setTime(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setTime(index, value);
         }
 
         return this;
@@ -2047,7 +1588,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setTime(final String parameterName, final java.util.Date value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        firstParameterIndex(parameterName);
 
         setTime(parameterName, value == null ? null : value instanceof java.sql.Time ? (java.sql.Time) value : new java.sql.Time(value.getTime()));
 
@@ -2081,7 +1622,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setTime(final String parameterName, final LocalTime value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        firstParameterIndex(parameterName);
 
         setTime(parameterName, value == null ? null : java.sql.Time.valueOf(value));
 
@@ -2115,44 +1656,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setTimestamp(final String parameterName, final java.sql.Timestamp value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setTimestamp(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setTimestamp(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setTimestamp(indexes.get(0), value);
-                    setTimestamp(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setTimestamp(indexes.get(0), value);
-                    setTimestamp(indexes.get(1), value);
-                    setTimestamp(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setTimestamp(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setTimestamp(index, value);
         }
 
         return this;
@@ -2179,15 +1684,15 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @param parameterName the name of the parameter to be set (without the ':' prefix)
      * @param value the java.util.Date value to convert and set, or {@code null} to set SQL {@code NULL}
      * @return this NamedQuery instance for method chaining
-     * @throws IllegalArgumentException if the parameter name is not found in the SQL query
+     * @throws IllegalArgumentException if the name is absent or the value is outside the range of {@link Timestamp}.
+     *         This closes the query
      * @throws SQLException if binding the {@code value} at a position mapped to {@code parameterName} fails, for example because the statement
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setTimestamp(final String parameterName, final java.util.Date value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        firstParameterIndex(parameterName);
 
-        setTimestamp(parameterName,
-                value == null ? null : value instanceof java.sql.Timestamp ? (java.sql.Timestamp) value : new java.sql.Timestamp(value.getTime()));
+        setTimestamp(parameterName, checkedTimestamp(value));
 
         return this;
     }
@@ -2214,14 +1719,15 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @param parameterName the name of the parameter to be set (without the ':' prefix)
      * @param value the LocalDateTime value to set, or {@code null} to set SQL {@code NULL}
      * @return this NamedQuery instance for method chaining
-     * @throws IllegalArgumentException if the parameter name is not found in the SQL query
+     * @throws IllegalArgumentException if the name is absent or the value is outside the range of {@link Timestamp}.
+     *         This closes the query
      * @throws SQLException if binding the {@code value} at a position mapped to {@code parameterName} fails, for example because the statement
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setTimestamp(final String parameterName, final LocalDateTime value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        firstParameterIndex(parameterName);
 
-        setTimestamp(parameterName, value == null ? null : Timestamp.valueOf(value));
+        setTimestamp(parameterName, value == null ? null : checkedTimestamp(value));
 
         return this;
     }
@@ -2246,16 +1752,15 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @param parameterName the name of the parameter to be set (without the ':' prefix)
      * @param value the ZonedDateTime value to set, or {@code null} to set SQL {@code NULL}
      * @return this NamedQuery instance for method chaining
-     * @throws IllegalArgumentException if the parameter name is not found in the SQL query, or the {@code value} is outside the range supported
-     *         by {@link Timestamp}. The range check is performed by {@link Timestamp#from(Instant)} and depends on the Java runtime: JDK 25
-     *         throws, while older runtimes such as JDK 21 silently overflow and bind an incorrect timestamp instead
+     * @throws IllegalArgumentException if the name is absent or the instant is outside the range of {@link Timestamp}.
+     *         Either error closes the query
      * @throws SQLException if binding the {@code value} at a position mapped to {@code parameterName} fails, for example because the statement
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setTimestamp(final String parameterName, final ZonedDateTime value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        firstParameterIndex(parameterName);
 
-        setTimestamp(parameterName, value == null ? null : Timestamp.from(value.toInstant()));
+        setTimestamp(parameterName, value == null ? null : checkedTimestamp(value.toInstant()));
 
         return this;
     }
@@ -2280,16 +1785,15 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @param parameterName the name of the parameter to be set (without the ':' prefix)
      * @param value the OffsetDateTime value to set, or {@code null} to set SQL {@code NULL}
      * @return this NamedQuery instance for method chaining
-     * @throws IllegalArgumentException if the parameter name is not found in the SQL query, or the {@code value} is outside the range supported
-     *         by {@link Timestamp}. The range check is performed by {@link Timestamp#from(Instant)} and depends on the Java runtime: JDK 25
-     *         throws, while older runtimes such as JDK 21 silently overflow and bind an incorrect timestamp instead
+     * @throws IllegalArgumentException if the name is absent or the instant is outside the range of {@link Timestamp}.
+     *         Either error closes the query
      * @throws SQLException if binding the {@code value} at a position mapped to {@code parameterName} fails, for example because the statement
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setTimestamp(final String parameterName, final OffsetDateTime value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        firstParameterIndex(parameterName);
 
-        setTimestamp(parameterName, value == null ? null : Timestamp.from(value.toInstant()));
+        setTimestamp(parameterName, value == null ? null : checkedTimestamp(value.toInstant()));
 
         return this;
     }
@@ -2316,16 +1820,15 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @param parameterName the name of the parameter to be set (without the ':' prefix)
      * @param value the Instant value to set, or {@code null} to set SQL {@code NULL}
      * @return this NamedQuery instance for method chaining
-     * @throws IllegalArgumentException if the parameter name is not found in the SQL query, or the {@code value} is outside the range supported
-     *         by {@link Timestamp}. The range check is performed by {@link Timestamp#from(Instant)} and depends on the Java runtime: JDK 25
-     *         throws, while older runtimes such as JDK 21 silently overflow and bind an incorrect timestamp instead
+     * @throws IllegalArgumentException if the name is absent or the instant is outside the range of {@link Timestamp}.
+     *         Either error closes the query
      * @throws SQLException if binding the {@code value} at a position mapped to {@code parameterName} fails, for example because the statement
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setTimestamp(final String parameterName, final Instant value) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        firstParameterIndex(parameterName);
 
-        setTimestamp(parameterName, value == null ? null : Timestamp.from(value));
+        setTimestamp(parameterName, value == null ? null : checkedTimestamp(value));
 
         return this;
     }
@@ -2362,44 +1865,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setBytes(final String parameterName, final byte[] value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setBytes(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setBytes(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setBytes(indexes.get(0), value);
-                    setBytes(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setBytes(indexes.get(0), value);
-                    setBytes(indexes.get(1), value);
-                    setBytes(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setBytes(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setBytes(index, value);
         }
 
         return this;
@@ -2435,44 +1902,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setAsciiStream(final String parameterName, final InputStream value) throws IllegalArgumentException, SQLException {
         final Supplier<InputStream> valueSupplier = repeatableStream(parameterName, value, Long.MAX_VALUE);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setAsciiStream(i + 1, valueSupplier.get());
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setAsciiStream(indexes.get(0), valueSupplier.get());
-                } else if (indexes.size() == 2) {
-                    setAsciiStream(indexes.get(0), valueSupplier.get());
-                    setAsciiStream(indexes.get(1), valueSupplier.get());
-                } else if (indexes.size() == 3) {
-                    setAsciiStream(indexes.get(0), valueSupplier.get());
-                    setAsciiStream(indexes.get(1), valueSupplier.get());
-                    setAsciiStream(indexes.get(2), valueSupplier.get());
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setAsciiStream(indexes.get(i), valueSupplier.get());
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setAsciiStream(index, valueSupplier.get());
         }
 
         return this;
@@ -2509,44 +1940,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setAsciiStream(final String parameterName, final InputStream value, final long length) throws IllegalArgumentException, SQLException {
         final Supplier<InputStream> valueSupplier = repeatableStream(parameterName, value, length);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setAsciiStream(i + 1, valueSupplier.get(), length);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setAsciiStream(indexes.get(0), valueSupplier.get(), length);
-                } else if (indexes.size() == 2) {
-                    setAsciiStream(indexes.get(0), valueSupplier.get(), length);
-                    setAsciiStream(indexes.get(1), valueSupplier.get(), length);
-                } else if (indexes.size() == 3) {
-                    setAsciiStream(indexes.get(0), valueSupplier.get(), length);
-                    setAsciiStream(indexes.get(1), valueSupplier.get(), length);
-                    setAsciiStream(indexes.get(2), valueSupplier.get(), length);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setAsciiStream(indexes.get(i), valueSupplier.get(), length);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setAsciiStream(index, valueSupplier.get(), length);
         }
 
         return this;
@@ -2582,44 +1977,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setBinaryStream(final String parameterName, final InputStream value) throws IllegalArgumentException, SQLException {
         final Supplier<InputStream> valueSupplier = repeatableStream(parameterName, value, Long.MAX_VALUE);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setBinaryStream(i + 1, valueSupplier.get());
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setBinaryStream(indexes.get(0), valueSupplier.get());
-                } else if (indexes.size() == 2) {
-                    setBinaryStream(indexes.get(0), valueSupplier.get());
-                    setBinaryStream(indexes.get(1), valueSupplier.get());
-                } else if (indexes.size() == 3) {
-                    setBinaryStream(indexes.get(0), valueSupplier.get());
-                    setBinaryStream(indexes.get(1), valueSupplier.get());
-                    setBinaryStream(indexes.get(2), valueSupplier.get());
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setBinaryStream(indexes.get(i), valueSupplier.get());
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setBinaryStream(index, valueSupplier.get());
         }
 
         return this;
@@ -2657,44 +2016,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setBinaryStream(final String parameterName, final InputStream value, final long length) throws IllegalArgumentException, SQLException {
         final Supplier<InputStream> valueSupplier = repeatableStream(parameterName, value, length);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setBinaryStream(i + 1, valueSupplier.get(), length);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setBinaryStream(indexes.get(0), valueSupplier.get(), length);
-                } else if (indexes.size() == 2) {
-                    setBinaryStream(indexes.get(0), valueSupplier.get(), length);
-                    setBinaryStream(indexes.get(1), valueSupplier.get(), length);
-                } else if (indexes.size() == 3) {
-                    setBinaryStream(indexes.get(0), valueSupplier.get(), length);
-                    setBinaryStream(indexes.get(1), valueSupplier.get(), length);
-                    setBinaryStream(indexes.get(2), valueSupplier.get(), length);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setBinaryStream(indexes.get(i), valueSupplier.get(), length);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setBinaryStream(index, valueSupplier.get(), length);
         }
 
         return this;
@@ -2730,44 +2053,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setCharacterStream(final String parameterName, final Reader value) throws IllegalArgumentException, SQLException {
         final Supplier<Reader> valueSupplier = repeatableStream(parameterName, value, Long.MAX_VALUE);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setCharacterStream(i + 1, valueSupplier.get());
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setCharacterStream(indexes.get(0), valueSupplier.get());
-                } else if (indexes.size() == 2) {
-                    setCharacterStream(indexes.get(0), valueSupplier.get());
-                    setCharacterStream(indexes.get(1), valueSupplier.get());
-                } else if (indexes.size() == 3) {
-                    setCharacterStream(indexes.get(0), valueSupplier.get());
-                    setCharacterStream(indexes.get(1), valueSupplier.get());
-                    setCharacterStream(indexes.get(2), valueSupplier.get());
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setCharacterStream(indexes.get(i), valueSupplier.get());
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setCharacterStream(index, valueSupplier.get());
         }
 
         return this;
@@ -2804,44 +2091,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setCharacterStream(final String parameterName, final Reader value, final long length) throws IllegalArgumentException, SQLException {
         final Supplier<Reader> valueSupplier = repeatableStream(parameterName, value, length);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setCharacterStream(i + 1, valueSupplier.get(), length);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setCharacterStream(indexes.get(0), valueSupplier.get(), length);
-                } else if (indexes.size() == 2) {
-                    setCharacterStream(indexes.get(0), valueSupplier.get(), length);
-                    setCharacterStream(indexes.get(1), valueSupplier.get(), length);
-                } else if (indexes.size() == 3) {
-                    setCharacterStream(indexes.get(0), valueSupplier.get(), length);
-                    setCharacterStream(indexes.get(1), valueSupplier.get(), length);
-                    setCharacterStream(indexes.get(2), valueSupplier.get(), length);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setCharacterStream(indexes.get(i), valueSupplier.get(), length);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setCharacterStream(index, valueSupplier.get(), length);
         }
 
         return this;
@@ -2877,44 +2128,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setNCharacterStream(final String parameterName, final Reader value) throws IllegalArgumentException, SQLException {
         final Supplier<Reader> valueSupplier = repeatableStream(parameterName, value, Long.MAX_VALUE);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setNCharacterStream(i + 1, valueSupplier.get());
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setNCharacterStream(indexes.get(0), valueSupplier.get());
-                } else if (indexes.size() == 2) {
-                    setNCharacterStream(indexes.get(0), valueSupplier.get());
-                    setNCharacterStream(indexes.get(1), valueSupplier.get());
-                } else if (indexes.size() == 3) {
-                    setNCharacterStream(indexes.get(0), valueSupplier.get());
-                    setNCharacterStream(indexes.get(1), valueSupplier.get());
-                    setNCharacterStream(indexes.get(2), valueSupplier.get());
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setNCharacterStream(indexes.get(i), valueSupplier.get());
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setNCharacterStream(index, valueSupplier.get());
         }
 
         return this;
@@ -2951,44 +2166,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setNCharacterStream(final String parameterName, final Reader value, final long length) throws IllegalArgumentException, SQLException {
         final Supplier<Reader> valueSupplier = repeatableStream(parameterName, value, length);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setNCharacterStream(i + 1, valueSupplier.get(), length);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setNCharacterStream(indexes.get(0), valueSupplier.get(), length);
-                } else if (indexes.size() == 2) {
-                    setNCharacterStream(indexes.get(0), valueSupplier.get(), length);
-                    setNCharacterStream(indexes.get(1), valueSupplier.get(), length);
-                } else if (indexes.size() == 3) {
-                    setNCharacterStream(indexes.get(0), valueSupplier.get(), length);
-                    setNCharacterStream(indexes.get(1), valueSupplier.get(), length);
-                    setNCharacterStream(indexes.get(2), valueSupplier.get(), length);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setNCharacterStream(indexes.get(i), valueSupplier.get(), length);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setNCharacterStream(index, valueSupplier.get(), length);
         }
 
         return this;
@@ -3033,44 +2212,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setBlob(final String parameterName, final java.sql.Blob value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setBlob(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setBlob(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setBlob(indexes.get(0), value);
-                    setBlob(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setBlob(indexes.get(0), value);
-                    setBlob(indexes.get(1), value);
-                    setBlob(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setBlob(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setBlob(index, value);
         }
 
         return this;
@@ -3105,44 +2248,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setBlob(final String parameterName, final InputStream value) throws IllegalArgumentException, SQLException {
         final Supplier<InputStream> valueSupplier = repeatableStream(parameterName, value, Long.MAX_VALUE);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setBlob(i + 1, valueSupplier.get());
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setBlob(indexes.get(0), valueSupplier.get());
-                } else if (indexes.size() == 2) {
-                    setBlob(indexes.get(0), valueSupplier.get());
-                    setBlob(indexes.get(1), valueSupplier.get());
-                } else if (indexes.size() == 3) {
-                    setBlob(indexes.get(0), valueSupplier.get());
-                    setBlob(indexes.get(1), valueSupplier.get());
-                    setBlob(indexes.get(2), valueSupplier.get());
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setBlob(indexes.get(i), valueSupplier.get());
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setBlob(index, valueSupplier.get());
         }
 
         return this;
@@ -3179,44 +2286,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setBlob(final String parameterName, final InputStream value, final long length) throws IllegalArgumentException, SQLException {
         final Supplier<InputStream> valueSupplier = repeatableStream(parameterName, value, length);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setBlob(i + 1, valueSupplier.get(), length);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setBlob(indexes.get(0), valueSupplier.get(), length);
-                } else if (indexes.size() == 2) {
-                    setBlob(indexes.get(0), valueSupplier.get(), length);
-                    setBlob(indexes.get(1), valueSupplier.get(), length);
-                } else if (indexes.size() == 3) {
-                    setBlob(indexes.get(0), valueSupplier.get(), length);
-                    setBlob(indexes.get(1), valueSupplier.get(), length);
-                    setBlob(indexes.get(2), valueSupplier.get(), length);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setBlob(indexes.get(i), valueSupplier.get(), length);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setBlob(index, valueSupplier.get(), length);
         }
 
         return this;
@@ -3261,44 +2332,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setClob(final String parameterName, final java.sql.Clob value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setClob(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setClob(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setClob(indexes.get(0), value);
-                    setClob(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setClob(indexes.get(0), value);
-                    setClob(indexes.get(1), value);
-                    setClob(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setClob(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setClob(index, value);
         }
 
         return this;
@@ -3332,44 +2367,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setClob(final String parameterName, final Reader value) throws IllegalArgumentException, SQLException {
         final Supplier<Reader> valueSupplier = repeatableStream(parameterName, value, Long.MAX_VALUE);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setClob(i + 1, valueSupplier.get());
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setClob(indexes.get(0), valueSupplier.get());
-                } else if (indexes.size() == 2) {
-                    setClob(indexes.get(0), valueSupplier.get());
-                    setClob(indexes.get(1), valueSupplier.get());
-                } else if (indexes.size() == 3) {
-                    setClob(indexes.get(0), valueSupplier.get());
-                    setClob(indexes.get(1), valueSupplier.get());
-                    setClob(indexes.get(2), valueSupplier.get());
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setClob(indexes.get(i), valueSupplier.get());
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setClob(index, valueSupplier.get());
         }
 
         return this;
@@ -3402,44 +2401,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setClob(final String parameterName, final Reader value, final long length) throws IllegalArgumentException, SQLException {
         final Supplier<Reader> valueSupplier = repeatableStream(parameterName, value, length);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setClob(i + 1, valueSupplier.get(), length);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setClob(indexes.get(0), valueSupplier.get(), length);
-                } else if (indexes.size() == 2) {
-                    setClob(indexes.get(0), valueSupplier.get(), length);
-                    setClob(indexes.get(1), valueSupplier.get(), length);
-                } else if (indexes.size() == 3) {
-                    setClob(indexes.get(0), valueSupplier.get(), length);
-                    setClob(indexes.get(1), valueSupplier.get(), length);
-                    setClob(indexes.get(2), valueSupplier.get(), length);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setClob(indexes.get(i), valueSupplier.get(), length);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setClob(index, valueSupplier.get(), length);
         }
 
         return this;
@@ -3470,44 +2433,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setNClob(final String parameterName, final java.sql.NClob value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setNClob(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setNClob(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setNClob(indexes.get(0), value);
-                    setNClob(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setNClob(indexes.get(0), value);
-                    setNClob(indexes.get(1), value);
-                    setNClob(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setNClob(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setNClob(index, value);
         }
 
         return this;
@@ -3541,44 +2468,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setNClob(final String parameterName, final Reader value) throws IllegalArgumentException, SQLException {
         final Supplier<Reader> valueSupplier = repeatableStream(parameterName, value, Long.MAX_VALUE);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setNClob(i + 1, valueSupplier.get());
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setNClob(indexes.get(0), valueSupplier.get());
-                } else if (indexes.size() == 2) {
-                    setNClob(indexes.get(0), valueSupplier.get());
-                    setNClob(indexes.get(1), valueSupplier.get());
-                } else if (indexes.size() == 3) {
-                    setNClob(indexes.get(0), valueSupplier.get());
-                    setNClob(indexes.get(1), valueSupplier.get());
-                    setNClob(indexes.get(2), valueSupplier.get());
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setNClob(indexes.get(i), valueSupplier.get());
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setNClob(index, valueSupplier.get());
         }
 
         return this;
@@ -3611,44 +2502,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setNClob(final String parameterName, final Reader value, final long length) throws IllegalArgumentException, SQLException {
         final Supplier<Reader> valueSupplier = repeatableStream(parameterName, value, length);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setNClob(i + 1, valueSupplier.get(), length);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setNClob(indexes.get(0), valueSupplier.get(), length);
-                } else if (indexes.size() == 2) {
-                    setNClob(indexes.get(0), valueSupplier.get(), length);
-                    setNClob(indexes.get(1), valueSupplier.get(), length);
-                } else if (indexes.size() == 3) {
-                    setNClob(indexes.get(0), valueSupplier.get(), length);
-                    setNClob(indexes.get(1), valueSupplier.get(), length);
-                    setNClob(indexes.get(2), valueSupplier.get(), length);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setNClob(indexes.get(i), valueSupplier.get(), length);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setNClob(index, valueSupplier.get(), length);
         }
 
         return this;
@@ -3673,44 +2528,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setURL(final String parameterName, final URL value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setURL(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setURL(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setURL(indexes.get(0), value);
-                    setURL(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setURL(indexes.get(0), value);
-                    setURL(indexes.get(1), value);
-                    setURL(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setURL(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setURL(index, value);
         }
 
         return this;
@@ -3743,44 +2562,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setSQLXML(final String parameterName, final java.sql.SQLXML value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setSQLXML(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setSQLXML(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setSQLXML(indexes.get(0), value);
-                    setSQLXML(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setSQLXML(indexes.get(0), value);
-                    setSQLXML(indexes.get(1), value);
-                    setSQLXML(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setSQLXML(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setSQLXML(index, value);
         }
 
         return this;
@@ -3806,44 +2589,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setRowId(final String parameterName, final java.sql.RowId value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setRowId(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setRowId(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setRowId(indexes.get(0), value);
-                    setRowId(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setRowId(indexes.get(0), value);
-                    setRowId(indexes.get(1), value);
-                    setRowId(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setRowId(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setRowId(index, value);
         }
 
         return this;
@@ -3869,44 +2616,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setRef(final String parameterName, final java.sql.Ref value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setRef(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setRef(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setRef(indexes.get(0), value);
-                    setRef(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setRef(indexes.get(0), value);
-                    setRef(indexes.get(1), value);
-                    setRef(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setRef(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setRef(index, value);
         }
 
         return this;
@@ -3937,44 +2648,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         is closed or the driver rejects the {@code value}
      */
     public NamedQuery setArray(final String parameterName, final java.sql.Array value) throws IllegalArgumentException, SQLException {
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setArray(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setArray(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setArray(indexes.get(0), value);
-                    setArray(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setArray(indexes.get(0), value);
-                    setArray(indexes.get(1), value);
-                    setArray(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setArray(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstParameterIndex(parameterName); index != 0; index = nextParameterIndex(parameterName, index)) {
+            setArray(index, value);
         }
 
         return this;
@@ -3999,6 +2674,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * {@link #setParameters(Object)} to bind a bean's properties to the named parameters.
      *
      * <p>If the parameter name appears multiple times in the query, all occurrences will be set to the same value.
+     * A repeated input stream or reader using a built-in binding is buffered once in memory. A registered
+     * conversion for its runtime class keeps control of the binding.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4010,54 +2687,20 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @param parameterName the name of the parameter to be set (without the ':' prefix)
      * @param value the object containing the parameter value, or {@code null} to set SQL {@code NULL}
      * @return this NamedQuery instance for method chaining
-     * @throws IllegalArgumentException if the parameter name is not found in the SQL query
+     * @throws IllegalArgumentException if the parameter name is absent (closing the query) or a built-in
+     *         conversion to {@link Timestamp} would overflow
      * @throws IllegalStateException if this query is closed and a repeated non-null stream or reader needs buffering
      * @throws SQLException if a repeated stream or reader cannot be buffered, or binding the {@code value} at a position mapped to
      *         {@code parameterName} fails, for example because the statement is closed or the {@code value} cannot be converted to a SQL type
      */
     public NamedQuery setObject(final String parameterName, final Object value) throws IllegalArgumentException, SQLException {
-        if (value instanceof InputStream || value instanceof Reader) {
-            return setObject(parameterName, value, Type.of(value.getClass()));
+        final int firstIndex = firstParameterIndex(parameterName);
+        if (value != null) {
+            return bindObject(parameterName, firstIndex, value, JdbcUtil.runtimeParameterType(value));
         }
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setObject(i + 1, value);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setObject(indexes.get(0), value);
-                } else if (indexes.size() == 2) {
-                    setObject(indexes.get(0), value);
-                    setObject(indexes.get(1), value);
-                } else if (indexes.size() == 3) {
-                    setObject(indexes.get(0), value);
-                    setObject(indexes.get(1), value);
-                    setObject(indexes.get(2), value);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setObject(indexes.get(i), value);
-                    }
-                }
-            }
+        for (int index = firstIndex; index != 0; index = nextParameterIndex(parameterName, index)) {
+            stmt.setObject(index, null);
         }
 
         return this;
@@ -4090,49 +2733,13 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @see java.sql.Types
      */
     public NamedQuery setObject(final String parameterName, final Object value, final int sqlType) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        final int firstIndex = firstParameterIndex(parameterName);
         checkSqlType(sqlType);
 
         final Supplier<?> valueSupplier = repeatableParameter(parameterName, value, Long.MAX_VALUE);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setObject(i + 1, valueSupplier.get(), sqlType);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setObject(indexes.get(0), valueSupplier.get(), sqlType);
-                } else if (indexes.size() == 2) {
-                    setObject(indexes.get(0), valueSupplier.get(), sqlType);
-                    setObject(indexes.get(1), valueSupplier.get(), sqlType);
-                } else if (indexes.size() == 3) {
-                    setObject(indexes.get(0), valueSupplier.get(), sqlType);
-                    setObject(indexes.get(1), valueSupplier.get(), sqlType);
-                    setObject(indexes.get(2), valueSupplier.get(), sqlType);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setObject(indexes.get(i), valueSupplier.get(), sqlType);
-                    }
-                }
-            }
+        for (int index = firstIndex; index != 0; index = nextParameterIndex(parameterName, index)) {
+            setObject(index, valueSupplier.get(), sqlType);
         }
 
         return this;
@@ -4175,49 +2782,13 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      */
     public NamedQuery setObject(final String parameterName, final Object value, final int sqlType, final int scaleOrLength)
             throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        final int firstIndex = firstParameterIndex(parameterName);
         checkSqlType(sqlType);
 
         final Supplier<?> valueSupplier = repeatableParameter(parameterName, value, scaleOrLength);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setObject(i + 1, valueSupplier.get(), sqlType, scaleOrLength);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setObject(indexes.get(0), valueSupplier.get(), sqlType, scaleOrLength);
-                } else if (indexes.size() == 2) {
-                    setObject(indexes.get(0), valueSupplier.get(), sqlType, scaleOrLength);
-                    setObject(indexes.get(1), valueSupplier.get(), sqlType, scaleOrLength);
-                } else if (indexes.size() == 3) {
-                    setObject(indexes.get(0), valueSupplier.get(), sqlType, scaleOrLength);
-                    setObject(indexes.get(1), valueSupplier.get(), sqlType, scaleOrLength);
-                    setObject(indexes.get(2), valueSupplier.get(), sqlType, scaleOrLength);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setObject(indexes.get(i), valueSupplier.get(), sqlType, scaleOrLength);
-                    }
-                }
-            }
+        for (int index = firstIndex; index != 0; index = nextParameterIndex(parameterName, index)) {
+            setObject(index, valueSupplier.get(), sqlType, scaleOrLength);
         }
 
         return this;
@@ -4250,49 +2821,13 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         overload
      */
     public NamedQuery setObject(final String parameterName, final Object value, final SQLType sqlType) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        final int firstIndex = firstParameterIndex(parameterName);
         checkArgNotNull(sqlType, cs.sqlType);
 
         final Supplier<?> valueSupplier = repeatableParameter(parameterName, value, Long.MAX_VALUE);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setObject(i + 1, valueSupplier.get(), sqlType);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setObject(indexes.get(0), valueSupplier.get(), sqlType);
-                } else if (indexes.size() == 2) {
-                    setObject(indexes.get(0), valueSupplier.get(), sqlType);
-                    setObject(indexes.get(1), valueSupplier.get(), sqlType);
-                } else if (indexes.size() == 3) {
-                    setObject(indexes.get(0), valueSupplier.get(), sqlType);
-                    setObject(indexes.get(1), valueSupplier.get(), sqlType);
-                    setObject(indexes.get(2), valueSupplier.get(), sqlType);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setObject(indexes.get(i), valueSupplier.get(), sqlType);
-                    }
-                }
-            }
+        for (int index = firstIndex; index != 0; index = nextParameterIndex(parameterName, index)) {
+            setObject(index, valueSupplier.get(), sqlType);
         }
 
         return this;
@@ -4332,49 +2867,13 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      */
     public NamedQuery setObject(final String parameterName, final Object value, final SQLType sqlType, final int scaleOrLength)
             throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        final int firstIndex = firstParameterIndex(parameterName);
         checkArgNotNull(sqlType, cs.sqlType);
 
         final Supplier<?> valueSupplier = repeatableParameter(parameterName, value, scaleOrLength);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    setObject(i + 1, valueSupplier.get(), sqlType, scaleOrLength);
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    setObject(indexes.get(0), valueSupplier.get(), sqlType, scaleOrLength);
-                } else if (indexes.size() == 2) {
-                    setObject(indexes.get(0), valueSupplier.get(), sqlType, scaleOrLength);
-                    setObject(indexes.get(1), valueSupplier.get(), sqlType, scaleOrLength);
-                } else if (indexes.size() == 3) {
-                    setObject(indexes.get(0), valueSupplier.get(), sqlType, scaleOrLength);
-                    setObject(indexes.get(1), valueSupplier.get(), sqlType, scaleOrLength);
-                    setObject(indexes.get(2), valueSupplier.get(), sqlType, scaleOrLength);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        setObject(indexes.get(i), valueSupplier.get(), sqlType, scaleOrLength);
-                    }
-                }
-            }
+        for (int index = firstIndex; index != 0; index = nextParameterIndex(parameterName, index)) {
+            setObject(index, valueSupplier.get(), sqlType, scaleOrLength);
         }
 
         return this;
@@ -4405,57 +2904,25 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @param value the object passed to the type handler; the handler determines how {@code null} is bound
      * @param type the Type handler to use for setting the parameter. Must not be {@code null}.
      * @return this NamedQuery instance for method chaining
-     * @throws IllegalArgumentException if the parameter name is not found in the SQL query, or {@code type} is {@code null}; this
-     *         query is closed before the exception is thrown
+     * @throws IllegalArgumentException if the name is absent or {@code type} is {@code null} (both close the query),
+     *         or a built-in conversion to {@link Timestamp} would overflow
      * @throws IllegalStateException if this query is closed and a repeated non-null stream or reader needs buffering
      * @throws SQLException if a repeated stream or reader handled by a built-in stream type cannot be buffered, or if {@code type} throws
      *         {@code SQLException} while binding the {@code value} at a position mapped to {@code parameterName}, for example because the
      *         statement is closed
      */
     public <T> NamedQuery setObject(final String parameterName, final T value, final Type<T> type) throws IllegalArgumentException, SQLException {
-        checkParameterName(parameterName);
+        final int firstIndex = firstParameterIndex(parameterName);
         checkArgNotNull(type, cs.type);
 
+        return bindObject(parameterName, firstIndex, value, type);
+    }
+
+    private <T> NamedQuery bindObject(final String parameterName, final int firstIndex, final T value, final Type<T> type) throws SQLException {
         final Supplier<T> valueSupplier = repeatableParameter(parameterName, value, type);
 
-        if (parameterCount < MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP) {
-            int cnt = 0;
-
-            for (int i = 0; i < parameterCount; i++) {
-                if (parameterNames.get(i).equals(parameterName)) {
-                    type.set(stmt, i + 1, valueSupplier.get());
-                    cnt++;
-                }
-            }
-
-            if (cnt == 0) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            }
-        } else {
-            if (paramNameIndexMap == null) {
-                initParamNameIndexMap();
-            }
-
-            final IntList indexes = paramNameIndexMap.get(parameterName);
-
-            if (indexes == null) {
-                throw closeAfterNamedParameterNotFound(parameterName);
-            } else {
-                if (indexes.size() == 1) {
-                    type.set(stmt, indexes.get(0), valueSupplier.get());
-                } else if (indexes.size() == 2) {
-                    type.set(stmt, indexes.get(0), valueSupplier.get());
-                    type.set(stmt, indexes.get(1), valueSupplier.get());
-                } else if (indexes.size() == 3) {
-                    type.set(stmt, indexes.get(0), valueSupplier.get());
-                    type.set(stmt, indexes.get(1), valueSupplier.get());
-                    type.set(stmt, indexes.get(2), valueSupplier.get());
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        type.set(stmt, indexes.get(i), valueSupplier.get());
-                    }
-                }
-            }
+        for (int index = firstIndex; index != 0; index = nextParameterIndex(parameterName, index)) {
+            Jdbc.setTypedParameter(stmt, index, type, valueSupplier.get());
         }
 
         return this;
@@ -4495,61 +2962,15 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         {@code PreparedStatement}, fails; this query is closed before the exception is rethrown
      */
     public NamedQuery setParameters(final Map<String, ?> parameters) throws IllegalArgumentException, SQLException {
+        return setMapParameters(parameters);
+    }
+
+    // The Object and batch overloads accept an untyped map. Named binding only looks up
+    // strings from the SQL and never needs to cast or enumerate the caller's keys.
+    NamedQuery setMapParameters(final Map<?, ?> parameters) throws SQLException {
         checkArgNotNull(parameters, cs.parameters);
 
-        try {
-            final int[] firstIndexes = firstIndexesOfRepeatedNames();
-            // Reused across calls (e.g. every Map row of addBatchParameters) instead of allocated per call.
-            final Object[] values = firstIndexes == null ? null : borrowRepeatedNameValues();
-            final boolean[] present = firstIndexes == null ? null : borrowRepeatedNamePresent();
-            Map<String, Supplier<?>> repeatedValues = null;
-
-            try {
-                for (int i = 0; i < parameterCount; i++) {
-                    final String paramName = parameterNames.get(i);
-                    final Object value;
-
-                    if (firstIndexes != null && firstIndexes[i] != i) {
-                        // Read each distinct key once so non-idempotent or stream-producing Map implementations
-                        // bind a single consistent value across repeated placeholders without leaking extra streams.
-                        final int firstIdx = firstIndexes[i];
-
-                        if (!present[firstIdx]) {
-                            continue;
-                        }
-
-                        value = values[firstIdx];
-                    } else {
-                        // WHY: containsKey before get, as documented: a defaulting Map (get returns a default for a missing key)
-                        // must leave an absent name untouched instead of binding the default over an earlier binding.
-                        final boolean hasKey = parameters.containsKey(paramName);
-                        value = hasKey ? parameters.get(paramName) : null;
-
-                        if (firstIndexes != null) {
-                            present[i] = hasKey;
-                            values[i] = value;
-                        }
-
-                        if (!hasKey) {
-                            continue;
-                        }
-                    }
-
-                    repeatedValues = setParameter(i + 1, paramName, value, value == null ? null : Type.of(value.getClass()), repeatedValues);
-                }
-            } finally {
-                if (values != null) {
-                    returnRepeatedNameScratch(values, present);
-                }
-            }
-        } catch (final Throwable e) { // NOSONAR
-            // Throwable: user code run here (a custom Map, a custom Type, the caller's stream or reader) written in Kotlin or
-            // using a sneaky throw can throw a checked exception it does not declare, which skipped the close and left the
-            // statement (and a data-source query's connection) open.
-            closeSuppressingFailure(e);
-            throw e;
-        }
-
+        bindNamedValues(parameters, Map::containsKey, Map::get);
         return this;
     }
 
@@ -4571,14 +2992,18 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     void setParameters(final EntityId entityId) throws IllegalArgumentException, SQLException {
         if (parameterCount > 0) {
             checkArgNotNull(entityId, cs.entityId);
+            bindNamedValues(entityId, EntityId::containsKey, EntityId::get);
         }
+    }
 
+    // The accessors are unbound method references. Even in a large batch the query never captures or copies the source row.
+    private <S> void bindNamedValues(final S parameters, final BiPredicate<S, String> containsKey, final BiFunction<S, String, Object> get)
+            throws SQLException {
         try {
             final int[] firstIndexes = firstIndexesOfRepeatedNames();
-            // Reused across calls (e.g. every EntityId of addBatchParameters) instead of allocated per call.
             final Object[] values = firstIndexes == null ? null : borrowRepeatedNameValues();
             final boolean[] present = firstIndexes == null ? null : borrowRepeatedNamePresent();
-            Map<String, Supplier<?>> repeatedValues = null;
+            PendingBindings<Integer> pending = null;
 
             try {
                 for (int i = 0; i < parameterCount; i++) {
@@ -4586,6 +3011,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                     final Object value;
 
                     if (firstIndexes != null && firstIndexes[i] != i) {
+                        // One read per key also gives stream-producing and non-idempotent sources a consistent value.
                         final int firstIdx = firstIndexes[i];
 
                         if (!present[firstIdx]) {
@@ -4594,9 +3020,9 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
                         value = values[firstIdx];
                     } else {
-                        // WHY: containsKey before get, as in setParameters(Map): an absent key leaves the parameter untouched.
-                        final boolean hasKey = entityId.containsKey(paramName);
-                        value = hasKey ? entityId.get(paramName) : null;
+                        // A defaulting map can produce a value even for a missing key. Leave that parameter untouched.
+                        final boolean hasKey = containsKey.test(parameters, paramName);
+                        value = hasKey ? get.apply(parameters, paramName) : null;
 
                         if (firstIndexes != null) {
                             present[i] = hasKey;
@@ -4608,14 +3034,17 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                         }
                     }
 
-                    repeatedValues = setParameter(i + 1, paramName, value, value == null ? null : Type.of(value.getClass()), repeatedValues);
+                    pending = setParameter(i + 1, value, JdbcUtil.runtimeParameterType(value), pending);
+                }
+                if (pending != null) {
+                    pending.bind();
                 }
             } finally {
                 if (values != null) {
                     returnRepeatedNameScratch(values, present);
                 }
             }
-        } catch (final Throwable e) { // NOSONAR - as in setParameters(Map)
+        } catch (final Throwable e) { // NOSONAR - user code may throw undeclared checked exceptions after partially binding a row
             closeSuppressingFailure(e);
             throw e;
         }
@@ -4638,6 +3067,9 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *     property or resolvable nested property path matching the placeholder is also bound as a single value.
      *     A matching property or nested path takes precedence even for a registered custom {@code Type}</li>
      * </ul>
+     *
+     * <p>A {@link Map} or {@link EntityId} supplies its entries even if its implementation also exposes bean
+     * properties. A repeated name reads the entry only once, just as with the corresponding typed overload.</p>
      *
      * <p>If {@code parameters} is rejected or any binding fails, this query is closed because its parameters may
      * have been only partially set.
@@ -4678,7 +3110,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         {@code PreparedStatement}, fails, for example because a collection or array supplies more values than the SQL has parameter placeholders
      * @see JdbcUtil#getNamedParameters(String)
      */
-    @SuppressWarnings("rawtypes")
     public NamedQuery setParameters(final Object parameters) throws IllegalArgumentException, SQLException {
         checkArgNotNull(parameters, cs.parameters);
 
@@ -4714,11 +3145,11 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                 closeSuppressingFailure(e);
                 throw e;
             }
-        } else if (parameters instanceof Map) {
-            return setParameters((Map<String, ?>) parameters);
-        } else if (parameters instanceof Collection) {
+        } else if (parameters instanceof final Map<?, ?> map) {
+            return setMapParameters(map);
+        } else if (parameters instanceof final Collection<?> values) {
             try {
-                return setParameters((Collection) parameters);
+                return setParameters(values);
             } catch (final Throwable e) { // NOSONAR - as in setParameters(Map): also a custom Collection
                 closeSuppressingFailure(e);
                 throw e;
@@ -4796,7 +3227,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @see Beans#getPropNames(Class, Collection)
      * @see JdbcUtil#getNamedParameters(String)
      */
-    @SuppressWarnings("unchecked")
     public NamedQuery setParameters(final Object entity, final Collection<String> parameterNamesToSet) throws IllegalArgumentException, SQLException {
         checkArgNotNull(entity, cs.entity);
         final Class<?> cls = entity.getClass();
@@ -4804,17 +3234,13 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                 "Unsupported parameter type: " + ClassUtil.getCanonicalClassName(cls) + ". Only Entity/Record types are supported here");
         checkArgNotNull(parameterNamesToSet, cs.parameterNamesToSet);
 
-        if (paramNameIndexMap == null) {
-            initParamNameIndexMap();
-        }
-
         try {
             // Inside the try: copying a custom Collection runs its code (toArray), which may fail, and must close the query too.
             // WHY always a copy, also of an ImmutableList: ImmutableList.wrap(list) is a live view of a mutable list, and the
             // names must not change between the check of every name and the binding loop.
             final List<String> names = new ArrayList<>(parameterNamesToSet);
             final PropInfo[] propInfos = new PropInfo[names.size()];
-            final IntList[] parameterIndexes = new IntList[names.size()];
+            final int[] parameterIndexes = new int[names.size()];
             List<PropInfo>[] propPaths = null;
 
             // Inside the try: invalid bean metadata (e.g. a blank-padded @Column name) fails here and must close the query too.
@@ -4838,21 +3264,17 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                     }
 
                     if (propPaths == null) {
-                        propPaths = new List[names.size()];
+                        propPaths = JdbcUtil.newNestedParameterPaths(names.size());
                     }
 
                     propPaths[i] = propPath;
                     propInfos[i] = propPath.get(propPath.size() - 1);
                 }
 
-                parameterIndexes[i] = paramNameIndexMap.get(parameterName);
-
-                if (parameterIndexes[i] == null) {
-                    throw closeAfterNamedParameterNotFound(parameterName);
-                }
+                parameterIndexes[i] = firstParameterIndex(parameterName);
             }
 
-            Map<String, Supplier<?>> repeatedValues = null;
+            PendingBindings<Integer> pending = null;
             Set<String> boundStreamNames = null;
 
             for (int parameter = 0; parameter < names.size(); parameter++) {
@@ -4866,7 +3288,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                 final PropInfo propInfo = propInfos[parameter];
                 final Object propValue = JdbcUtil.getBeanParameterValue(entity, propInfo, propPaths == null ? null : propPaths[parameter]);
                 final Type<Object> dbType = resolveBeanPropDbType(propInfo, propValue);
-                final IntList indexes = parameterIndexes[parameter];
 
                 if (JdbcUtil.usesBuiltInStreamBinding(propValue, dbType)) {
                     if (boundStreamNames == null) {
@@ -4875,20 +3296,12 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                     boundStreamNames.add(parameterName);
                 }
 
-                if (indexes.size() == 1) {
-                    repeatedValues = setParameter(indexes.get(0), parameterName, propValue, dbType, repeatedValues);
-                } else if (indexes.size() == 2) {
-                    repeatedValues = setParameter(indexes.get(0), parameterName, propValue, dbType, repeatedValues);
-                    repeatedValues = setParameter(indexes.get(1), parameterName, propValue, dbType, repeatedValues);
-                } else if (indexes.size() == 3) {
-                    repeatedValues = setParameter(indexes.get(0), parameterName, propValue, dbType, repeatedValues);
-                    repeatedValues = setParameter(indexes.get(1), parameterName, propValue, dbType, repeatedValues);
-                    repeatedValues = setParameter(indexes.get(2), parameterName, propValue, dbType, repeatedValues);
-                } else {
-                    for (int i = 0, size = indexes.size(); i < size; i++) {
-                        repeatedValues = setParameter(indexes.get(i), parameterName, propValue, dbType, repeatedValues);
-                    }
+                for (int index = parameterIndexes[parameter]; index != 0; index = nextParameterIndex(parameterName, index)) {
+                    pending = setParameter(index, propValue, dbType, pending);
                 }
+            }
+            if (pending != null) {
+                pending.bind();
             }
         } catch (final Throwable e) { // NOSONAR - as in setParameters(Map): also a custom Type of a property
             closeSuppressingFailure(e);
@@ -4956,7 +3369,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * {@link #setParameters(Object)}, such as:
      * <ul>
      * <li>Bean objects with properties matching parameter names</li>
-     * <li>Maps with keys matching parameter names</li>
+     * <li>Maps and {@link EntityId} objects with keys matching parameter names</li>
      * <li>{@code Object[]} arrays or Collections for positional parameters</li>
      * </ul>
      *
@@ -5041,7 +3454,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * object compatible with {@link #setParameters(Object)}, such as:
      * <ul>
      * <li>Bean objects with properties matching parameter names</li>
-     * <li>Maps with keys matching parameter names</li>
+     * <li>Maps and {@link EntityId} objects with keys matching parameter names</li>
      * <li>{@code Object[]} arrays or Collections for positional parameters</li>
      * </ul>
      *
@@ -5055,6 +3468,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * {@code NULL}); otherwise an {@link IllegalArgumentException} is thrown.
      * When the first element is {@code null}, each later non-null element is interpreted through
      * {@link #setParameters(Object)} rather than being forced to a scalar value.
+     * Maps and {@link EntityId} objects are bound by key even when they also expose bean properties.
      * Bean elements resolve names, including nested property paths, as described in the class documentation.
      * With one placeholder, a bean whose {@code Type} binds it as a single value still supplies a matching property
      * or nested path; otherwise the whole object is bound, as in {@link #setParameters(Object)}.
@@ -5118,7 +3532,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      */
     @Beta
     @Override
-    @SuppressWarnings("rawtypes")
     public NamedQuery addBatchParameters(final Iterator<?> batchParameters)
             throws IllegalStateException, IllegalArgumentException, SQLException, ClassCastException {
         assertNotClosed();
@@ -5177,18 +3590,16 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                         setBeanParameters(params, propInfos, propPaths, firstIndexes, values);
                         addBatch();
                     }
-                } else if (Map.class.isAssignableFrom(cls)) {
+                } else if (first instanceof final Map<?, ?> map) {
                     // Clear before every row (including the first) so no row can inherit positions bound
                     // earlier via setXxx. (The bean branch above deliberately never clears: pre-bound
                     // non-property named parameters are expected to survive across bean rows.)
                     stmt.clearParameters();
-                    setParameters((Map<String, ?>) first);
+                    setMapParameters(map);
                     addBatch();
 
-                    Map<String, ?> params = null;
-
                     while (batchParameters.hasNext()) {
-                        params = (Map<String, ?>) batchParameters.next();
+                        final Map<?, ?> params = (Map<?, ?>) batchParameters.next();
 
                         if (params == null) {
                             addNullBatchParameter();
@@ -5196,17 +3607,16 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                         }
 
                         stmt.clearParameters();
-                        setParameters(params);
+                        setMapParameters(params);
                         addBatch();
                     }
-                } else if (first instanceof Collection) {
+                } else if (first instanceof final Collection<?> values) {
                     stmt.clearParameters();
-                    setParameters((Collection) first);
+                    setParameters(values);
                     addBatch();
 
-                    Collection params = null;
                     while (batchParameters.hasNext()) {
-                        params = (Collection) batchParameters.next();
+                        final Collection<?> params = (Collection<?>) batchParameters.next();
 
                         if (params == null) {
                             addNullBatchParameter();
@@ -5283,6 +3693,12 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @return {@code true} if the object's properties supply the named parameter values
      */
     private boolean isBeanParameters(final Object parameters) {
+        // Proxies can expose bean accessors unrelated to their keys. Keep the Object and batch paths
+        // consistent with the typed overloads, regardless of the number of SQL placeholders.
+        if (JdbcUtil.isKeyedParameter(parameters)) {
+            return false;
+        }
+
         final Class<?> cls = parameters.getClass();
 
         if (!Beans.isBeanClass(cls)) {

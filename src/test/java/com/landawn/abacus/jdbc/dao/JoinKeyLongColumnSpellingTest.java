@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.InvocationTargetException;
@@ -26,6 +27,8 @@ import javax.sql.DataSource;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
@@ -58,11 +61,9 @@ import lombok.Data;
  *     loaded entities.</li>
  * </ul>
  *
- * <p>The spellings the bean metadata resolves by itself (the declared one and its all-lower/all-upper variants) are run end
- * to end with the snake-case and the camel-case naming policy. The others (another mixed-case spelling, or any mixed-case
- * spelling of a lower-case declaration) are recognized only by the column-to-property map; they are run end to end with the
- * camel-case policy only, because the SQL builder of a snake-case policy renders such a name as a different column
- * ({@code l_on_gc_...}), which the database rejects whether or not the key is added.</p>
+ * <p>Both snake-case and camel-case policies must use the declared column, even when only the
+ * column-to-property map recognizes the spelling. Applying a naming policy to the caller's spelling
+ * can otherwise select an entirely different column.</p>
  */
 public class JoinKeyLongColumnSpellingTest extends TestBase {
 
@@ -311,15 +312,14 @@ public class JoinKeyLongColumnSpellingTest extends TestBase {
 
     @Tag("integration")
     @SuppressWarnings({ "rawtypes", "unchecked" })
-    @Test
-    public void testLoad_KeySelectedUnderColumnSpelling_SelectedOnceAndEntitiesMatched() throws Exception {
-        for (final Dsl dsl : List.of(PSC, PLC)) {
-            final boolean camelCase = dsl == PLC;
-            final JdbcDataSource h2 = new JdbcDataSource();
-            h2.setURL("jdbc:h2:mem:join_key_long_column_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1");
-
-            try (Connection conn = h2.getConnection();
-                 Statement stmt = conn.createStatement()) {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    public void testLoad_KeySelectedUnderColumnSpelling_SelectedOnceAndEntitiesMatched(final boolean camelCase) throws Exception {
+        final Dsl dsl = camelCase ? PLC : PSC;
+        final JdbcDataSource h2 = new JdbcDataSource();
+        h2.setURL("jdbc:h2:mem:join_key_long_column_" + System.nanoTime());
+        try (Connection conn = h2.getConnection()) {
+            try (Statement stmt = conn.createStatement()) {
                 for (final boolean mixed : new boolean[] { true, false }) {
                     final String suffix = mixed ? "mixed" : "lower";
                     final String column = mixed ? MIXED_COLUMN : LOWER_COLUMN;
@@ -348,11 +348,6 @@ public class JoinKeyLongColumnSpellingTest extends TestBase {
                 JdbcUtil.createDao((Class) (mixed ? TagMixedDao.class : TagLowerDao.class), ds, dsl.sqlDialect());
 
                 for (final Map.Entry<String, String> spelling : spellings(mixed).entrySet()) {
-                    // See the class comment: a snake-case SQL builder renders an unresolved name as another column.
-                    if (!camelCase && ParserUtil.getBeanInfo(childClass(mixed)).getPropInfo(spelling.getValue()) == null) {
-                        continue;
-                    }
-
                     final String message = (camelCase ? "camel case, " : "snake case, ") + (mixed ? "mixed" : "lower") + " declaration, selected "
                             + spelling.getKey() + ": ";
                     final List<String> selection = List.of(spelling.getValue(), "name");
@@ -433,6 +428,67 @@ public class JoinKeyLongColumnSpellingTest extends TestBase {
                     }
                 }
             }
+        }
+    }
+
+    @Tag("integration")
+    @Test
+    void explicitWriteTargetsResolveLongColumnSpellingsBeforeValidationAndBinding() throws Exception {
+        final JdbcDataSource h2 = new JdbcDataSource();
+        h2.setURL("jdbc:h2:mem:long_column_target_" + System.nanoTime());
+        try (Connection conn = h2.getConnection();
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE lmc_child_mixed(id BIGINT PRIMARY KEY, " + MIXED_COLUMN + " BIGINT UNIQUE, name VARCHAR(32))");
+            final ChildMixedDao children = JdbcUtil.createDao(ChildMixedDao.class, h2);
+            final ChildMixed item = new ChildMixed();
+            item.setId(1L);
+            item.setOwnerId(10L);
+            final List<String> owner = List.of(OTHER_MIXED_SPELLING);
+            children.insert(item, List.of("id", OTHER_MIXED_SPELLING));
+            assertEquals(10L, children.getOrNull(1L).getOwnerId());
+            item.setOwnerId(11L);
+            assertEquals(1, children.update(item, owner));
+            assertEquals(11L, children.getOrNull(1L).getOwnerId());
+            assertEquals(1, children.update(OTHER_MIXED_SPELLING, 12L, 1L));
+            assertEquals(12L, children.getOrNull(1L).getOwnerId());
+            assertEquals(1, children.update(Map.of(OTHER_MIXED_SPELLING, 13L), Filters.eq("id", 1L)));
+            assertEquals(13L, children.getOrNull(1L).getOwnerId());
+
+            assertThrows(IllegalArgumentException.class, () -> children.update(Map.of("ownerId", 14L, OTHER_MIXED_SPELLING, 15L), 1L));
+            assertThrows(IllegalArgumentException.class, () -> children.batchUpdate(List.of(), List.of("ownerId", OTHER_MIXED_SPELLING)));
+            assertEquals(13L, children.getOrNull(1L).getOwnerId());
+        }
+    }
+
+    @Tag("integration")
+    @Test
+    void refreshAndUpsertAcceptTheSameColumnSpellingsAsRead() throws Exception {
+        final JdbcDataSource h2 = new JdbcDataSource();
+        h2.setURL("jdbc:h2:mem:long_column_write_" + System.nanoTime());
+        try (Connection conn = h2.getConnection();
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE lmc_child_mixed(id BIGINT PRIMARY KEY, " + MIXED_COLUMN + " BIGINT UNIQUE, name VARCHAR(32))");
+            stmt.execute("INSERT INTO lmc_child_mixed VALUES(1, 41, 'stored')");
+            final ChildMixedDao children = JdbcUtil.createDao(ChildMixedDao.class, h2);
+            final ChildMixed item = children.getOrNull(1L, List.of("id", OTHER_MIXED_SPELLING));
+            assertEquals(41L, item.getOwnerId());
+            item.setOwnerId(null);
+            assertTrue(children.refresh(item, List.of(OTHER_MIXED_SPELLING)));
+            assertEquals(41L, item.getOwnerId());
+            item.setOwnerId(null);
+            assertEquals(1, children.batchRefresh(List.of(item), List.of(OTHER_MIXED_SPELLING, "ownerId")));
+            assertEquals(41L, item.getOwnerId());
+            item.setId(null);
+            item.setName("single");
+            assertEquals(1L, children.upsert(item, List.of(OTHER_MIXED_SPELLING)).getId());
+            assertEquals("single", children.getOrNull(1L).getName());
+            item.setName("batch");
+            assertEquals(1L, children.batchUpsert(List.of(item), List.of(OTHER_MIXED_SPELLING, "ownerId")).getFirst().getId());
+            assertEquals("batch", children.getOrNull(1L).getName());
+
+            final SrcMixedDao sources = JdbcUtil.createDao(SrcMixedDao.class, h2);
+            assertThrows(IllegalArgumentException.class, () -> sources.batchUpsert(List.of(), List.of("items")));
+            assertThrows(IllegalArgumentException.class, () -> sources.upsert(new SrcMixed(), List.of("tags")));
         }
     }
 

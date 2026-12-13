@@ -1,5 +1,6 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -12,9 +13,11 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
+import java.io.StringWriter;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.URL;
@@ -40,6 +43,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -47,9 +51,131 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
+
+    public record SharedInputs(Object first, InputStream second, Reader third, Object fourth) {
+    }
+
+    // A driver may either read during the setter or wait for execute(). Every parameter needs its own cursor in both cases.
+    @ParameterizedTest
+    @ValueSource(strings = { "map", "bean", "selected" })
+    void distinctNamesSharingInputsReceiveIndependentCopies(final String source) throws Exception {
+        final InputStream bytes = new ByteArrayInputStream(new byte[] { 1, 2, 3 });
+        final Reader text = new StringReader("a\u03b2");
+        final SharedInputs bean = new SharedInputs(bytes, bytes, text, text);
+        final Map<String, String> values = new HashMap<>();
+        Mockito.doAnswer(call -> {
+            final StringWriter content = new StringWriter();
+            call.<Reader> getArgument(1).transferTo(content);
+            values.put(call.getArgument(0), content.toString());
+            return null;
+        }).when(callableStatement).setCharacterStream(Mockito.anyString(), Mockito.any(Reader.class));
+
+        switch (source) {
+            case "map" -> callableQuery.setParameters(Map.of("first", bytes, "second", bytes, "third", text, "fourth", text));
+            case "bean" -> callableQuery.setParameters(bean);
+            default -> callableQuery.setParameters(bean, List.of("third", "first", "fourth", "second", "third"));
+        }
+
+        assertEquals(Map.of("third", "a\u03b2", "fourth", "a\u03b2"), values);
+        verify(callableStatement, Mockito.times(2)).setCharacterStream(Mockito.anyString(), Mockito.any(Reader.class));
+        final ArgumentCaptor<InputStream> bound = ArgumentCaptor.forClass(InputStream.class);
+        verify(callableStatement, Mockito.times(2)).setBinaryStream(Mockito.anyString(), bound.capture());
+        for (final InputStream copy : bound.getAllValues()) {
+            assertArrayEquals(new byte[] { 1, 2, 3 }, copy.readAllBytes());
+        }
+        assertEquals(-1, text.read(), "the original reader must remain open");
+    }
+
+    @Test
+    void aliasesOfOnePropertyBindUnderBothListedNamesInOrder() throws Exception {
+        final ObjectPayloadBean bean = new ObjectPayloadBean();
+        bean.setPayload(new ByteArrayInputStream(new byte[] { 7 }));
+        final Map<String, Integer> values = new LinkedHashMap<>();
+        Mockito.doAnswer(call -> {
+            values.put(call.getArgument(0), call.<InputStream> getArgument(1).read());
+            return null;
+        }).when(callableStatement).setBinaryStream(Mockito.anyString(), Mockito.any(InputStream.class));
+
+        callableQuery.setParameters(bean, List.of("payload", "PAYLOAD", "payload"));
+
+        assertEquals(List.of("payload", "PAYLOAD"), List.copyOf(values.keySet()));
+        assertEquals(List.of(7, 7), List.copyOf(values.values()));
+    }
+
+    @Test
+    void unsharedInputsAndScalarsKeepTheirOrderAndNullBindings() throws Exception {
+        final InputStream input = new ByteArrayInputStream(new byte[] { 7 });
+        final Reader text = new StringReader("abc");
+        final Map<String, Object> parameters = new LinkedHashMap<>();
+        parameters.put("id", 12);
+        parameters.put("payload", input);
+        parameters.put("other", null);
+        parameters.put("text", text);
+
+        callableQuery.setParameters((Object) parameters);
+
+        final var order = Mockito.inOrder(callableStatement);
+        order.verify(callableStatement).setInt("id", 12);
+        order.verify(callableStatement).setBinaryStream("payload", input);
+        order.verify(callableStatement).setObject("other", null);
+        order.verify(callableStatement).setCharacterStream("text", text);
+        assertEquals(7, input.read());
+        assertEquals('a', text.read());
+    }
+
+    @Test
+    void invalidLaterKeyLeavesSharedInputUntouched() throws Exception {
+        final InputStream input = new ByteArrayInputStream(new byte[] { 7 });
+        final Map<String, Object> parameters = new LinkedHashMap<>();
+        parameters.put("first", input);
+        parameters.put("second", input);
+        parameters.put(" ", "invalid");
+
+        assertThrows(IllegalArgumentException.class, () -> callableQuery.setParameters(parameters));
+        verify(callableStatement, never()).setBinaryStream(Mockito.anyString(), Mockito.any(InputStream.class));
+        verify(callableStatement).close();
+        assertEquals(7, input.read());
+    }
+
+    @Test
+    void sharedInputReadFailureClosesTheQueryBeforeAnyCopyIsBound() throws SQLException {
+        final IOException failure = new IOException("read");
+        final InputStream input = new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw failure;
+            }
+        };
+        final SQLException error = assertThrows(SQLException.class, () -> callableQuery.setParameters(Map.of("first", input, "second", input)));
+        assertSame(failure, error.getCause());
+        verify(callableStatement, never()).setBinaryStream(Mockito.anyString(), Mockito.any(InputStream.class));
+        verify(callableStatement).close();
+    }
+
+    @Test
+    void closedQueryDoesNotConsumeSharedReader() throws Exception {
+        final Reader text = new StringReader("value");
+        callableQuery.close();
+        assertThrows(IllegalStateException.class, () -> callableQuery.setParameters(Map.of("first", text, "second", text)));
+        assertEquals('v', text.read());
+    }
+
+    @com.landawn.abacus.annotation.Entity
+    private static final class ParameterMap extends LinkedHashMap<String, Object> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    @Test
+    void objectOverloadUsesMapEntriesEvenForAnEntityClass() throws SQLException {
+        final Map<String, Object> parameters = new ParameterMap();
+        parameters.put("code", "abc");
+        callableQuery.setParameters((Object) parameters);
+        verify(callableStatement).setString("code", "abc");
+    }
 
     @ParameterizedTest
     @NullSource
@@ -953,7 +1079,26 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         verify(callableStatement).setString("name", "Alice");
     }
 
-    // Map → setParameters((Map) parameters) — L1742, L1743
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = { "", " " })
+    void invalidProcedureParameterNamesCloseTheQuery(final String key) throws SQLException {
+        final Map<String, Object> parameters = new HashMap<>();
+        parameters.put(key, "value");
+        assertThrows(IllegalArgumentException.class, () -> callableQuery.setParameters(parameters));
+        verify(callableStatement).close();
+    }
+
+    @Test
+    void nonStringMapKeyReportsInvalidInputAndClosesAPartiallyBoundQuery() throws SQLException {
+        final Map<Object, Object> parameters = new java.util.LinkedHashMap<>();
+        parameters.put("name", "Alice");
+        parameters.put(42, "invalid");
+        assertThrows(IllegalArgumentException.class, () -> callableQuery.setParameters((Object) parameters));
+        verify(callableStatement).setString("name", "Alice");
+        verify(callableStatement).close();
+    }
+
     @Test
     public void testSetParameters_ByObject_Map() throws SQLException {
         Map<String, Object> params = new HashMap<>();

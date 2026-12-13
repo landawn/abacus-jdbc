@@ -20,6 +20,8 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 import javax.sql.DataSource;
@@ -30,9 +32,55 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.util.CsvUtil;
 import com.landawn.abacus.util.Throwables;
 
 class DataTransferCsvImportTest extends DataTransferUtilTestSupport {
+
+    @Test
+    void customCsvParsersReceivePhysicalLinesAndAHeaderWithoutTheBom() throws SQLException {
+        final Function<String, String[]> previousHeader = CsvUtil.getCurrentHeaderParser();
+        final BiConsumer<String, String[]> previousLine = CsvUtil.getCurrentLineParser();
+        final List<String> records = new ArrayList<>();
+
+        try {
+            CsvUtil.setHeaderParser(line -> {
+                records.add(line);
+                return new String[] { "title" };
+            });
+            CsvUtil.setLineParser((line, row) -> row[0] = line);
+            // EOF must bypass both parsers, even with the custom-header adapter.
+            assertEquals(0, DataTransferUtil.importCsv(new StringReader(""), mockPreparedStatement, (query, row) -> records.add(row[0])));
+            assertTrue(records.isEmpty());
+            verifyNoInteractions(mockPreparedStatement);
+            final String csv = "\uFEFF\"title\r\n\"first\nsecond\"";
+            assertEquals(2, DataTransferUtil.importCsv(new StringReader(csv), mockPreparedStatement, (query, row) -> records.add(row[0])));
+            assertEquals(List.of("\"title", "\"first", "second\""), records);
+        } finally {
+            if (previousHeader == CsvUtil.CSV_HEADER_PARSER) {
+                CsvUtil.resetHeaderParser();
+            } else {
+                CsvUtil.setHeaderParser(previousHeader);
+            }
+            if (previousLine == CsvUtil.CSV_LINE_PARSER) {
+                CsvUtil.resetLineParser();
+            } else {
+                CsvUtil.setLineParser(previousLine);
+            }
+        }
+    }
+
+    @Test
+    void extraFieldsDoNotEchoAnUnboundedRecordInTheError() throws SQLException {
+        final String record = "a".repeat(20_000) + ",unexpected";
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.importCsv(new StringReader("id\n" + record), mockPreparedStatement, (query, row) -> {
+                    throw new AssertionError("An invalid row must not be bound");
+                }));
+
+        assertEquals("CSV data row has more fields than the header's 1 column(s): " + record.substring(0, 256) + "...", failure.getMessage());
+        verify(mockPreparedStatement, never()).addBatch();
+    }
 
     @Test
     void escapedQuotesRemainInsideAMultilineCsvField() throws SQLException {

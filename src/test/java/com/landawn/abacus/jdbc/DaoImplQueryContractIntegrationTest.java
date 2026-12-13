@@ -1,16 +1,26 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.Reader;
+import java.io.StringReader;
+import java.io.StringWriter;
 import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -26,13 +36,18 @@ import javax.sql.DataSource;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.ReadOnly;
 import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.exception.DuplicateResultException;
+import com.landawn.abacus.jdbc.annotation.Bind;
 import com.landawn.abacus.jdbc.annotation.Query;
+import com.landawn.abacus.jdbc.annotation.SqlFragment;
 import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.util.EntityId;
 
@@ -60,6 +75,49 @@ public class DaoImplQueryContractIntegrationTest extends TestBase {
 
         public void setScore(final int score) {
             this.score = score;
+        }
+    }
+
+    interface ScalarDao extends CrudDao<ReviewRow, Long, ScalarDao> {
+        String SCORES = "SELECT score FROM dao_review_row WHERE id >= ? ORDER BY id";
+
+        @Query(value = SCORES, op = QueryOperation.findFirst)
+        int firstScore(long id) throws SQLException;
+
+        @Query(value = SCORES, op = QueryOperation.findFirst)
+        Integer firstBoxedScore(long id) throws SQLException;
+
+        @Query(value = SCORES, op = QueryOperation.findOnlyOne)
+        int onlyScore(long id) throws SQLException;
+
+        @Query(value = SCORES, op = QueryOperation.findOnlyOne)
+        Integer onlyBoxedScore(long id) throws SQLException;
+    }
+
+    @Test
+    void automaticScalarMappingKeepsPrimitiveDefaultsAndCardinality() throws SQLException {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:dao_mapped_scalar");
+        try (Connection connection = ds.getConnection();
+             Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE dao_review_row (id BIGINT PRIMARY KEY, score INTEGER)");
+            statement.execute("INSERT INTO dao_review_row VALUES (1, 10), (2, 20)");
+            final ScalarDao dao = JdbcUtil.createDao(ScalarDao.class, ds);
+
+            assertEquals(0, dao.firstScore(3));
+            assertNull(dao.firstBoxedScore(3));
+            assertEquals(0, dao.onlyScore(3));
+            assertNull(dao.onlyBoxedScore(3));
+            assertEquals(20, dao.onlyScore(2));
+            assertEquals(20, dao.onlyBoxedScore(2));
+            assertEquals(10, dao.firstScore(1));
+            assertEquals(10, dao.firstBoxedScore(1));
+            assertThrows(DuplicateResultException.class, () -> dao.onlyScore(1));
+            assertThrows(DuplicateResultException.class, () -> dao.onlyBoxedScore(1));
+
+            statement.execute("UPDATE dao_review_row SET score = NULL WHERE id = 2");
+            assertEquals(0, dao.onlyScore(2));
+            assertNull(dao.onlyBoxedScore(2));
         }
     }
 
@@ -92,6 +150,17 @@ public class DaoImplQueryContractIntegrationTest extends TestBase {
 
         @Query("SELECT * INTO dao_review_archive FROM dao_review_row")
         void archiveRows() throws SQLException;
+    }
+
+    interface SharedInputDao extends CrudDao<ReviewRow, Long, SharedInputDao> {
+        @Query("UPDATE inputs SET a = :a, b = :b, c = :a, score = :score")
+        int update(@Bind("a") Object first, @Bind("score") int score, @Bind("b") Object second) throws SQLException;
+
+        @Query(value = "UPDATE inputs SET a = :a, b = {source}, c = :a, score = :score", fragmentsContainNamedParameters = true)
+        int update(@Bind("a") Object first, @SqlFragment("source") String source, @Bind("score") int score, @Bind("b") Object second) throws SQLException;
+
+        @Query(value = "{call update_inputs(?, ?, ?)}", procedure = true, op = QueryOperation.update)
+        int call(@Bind("a") Object first, @Bind("score") int score, @Bind("b") Object second) throws SQLException;
     }
 
     interface ProcedureMapDao extends CrudDao<ReviewRow, Long, ProcedureMapDao> {
@@ -209,6 +278,29 @@ public class DaoImplQueryContractIntegrationTest extends TestBase {
         verify(statement).close();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "same", "distinct", "close only" })
+    void voidSelectPreservesCursorFailuresAndClosesTheStatement(final String mode) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        final VoidSelectMockDao dao = JdbcUtil.createDao(VoidSelectMockDao.class, mockDataSourceFor(statement));
+        when(statement.execute()).thenReturn(true);
+        when(statement.getResultSet()).thenReturn(rows);
+
+        final SQLException read = new SQLException("fetch");
+        final SQLException close = mode.equals("same") ? read : new SQLException("close");
+        if (!mode.equals("close only")) {
+            when(rows.next()).thenThrow(read);
+        }
+        doThrow(close).when(rows).close();
+
+        final SQLException failure = assertThrows(SQLException.class, () -> dao.lockRows(5));
+        assertSame(mode.equals("close only") ? close : read, failure);
+        assertEquals(mode.equals("distinct") ? List.of(close) : List.of(), List.of(failure.getSuppressed()));
+        verify(rows).close();
+        verify(statement).close();
+    }
+
     // A SELECT that returns no result set (e.g. SELECT ... INTO a table) is only executed.
     @Test
     void voidSelectWithoutResultSetIsOnlyExecuted() throws SQLException {
@@ -240,6 +332,80 @@ public class DaoImplQueryContractIntegrationTest extends TestBase {
         assertThrows(DuplicateResultException.class, () -> dao.lockOnlyRow(1L));
 
         verify(statement, times(2)).execute();
+        verify(statement, times(2)).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void annotatedNamesShareOneReadAcrossRepeatedAndDistinctMarkers(final boolean dynamic) throws Exception {
+        final JdbcDataSource source = new JdbcDataSource();
+        source.setURL("jdbc:h2:mem:bind_inputs_" + System.nanoTime());
+        try (Connection conn = source.getConnection();
+             Statement statement = conn.createStatement()) {
+            statement.execute("CREATE TABLE inputs (a VARCHAR, b VARCHAR, c VARCHAR, score INT)");
+            statement.execute("INSERT INTO inputs (score) VALUES (0)");
+            final SharedInputDao dao = JdbcUtil.createDao(SharedInputDao.class, source);
+            final Reader input = new StringReader("shared text");
+            assertEquals(1, dynamic ? dao.update(input, ":b", 7, input) : dao.update(input, 7, input));
+            assertEquals(-1, input.read());
+            try (ResultSet rs = statement.executeQuery("SELECT a, b, c, score FROM inputs")) {
+                rs.next();
+                assertEquals("shared text", rs.getString(1));
+                assertEquals("shared text", rs.getString(2));
+                assertEquals("shared text", rs.getString(3));
+                assertEquals(7, rs.getInt(4));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void annotatedProcedureAndSqlBindIndependentStreamsForDeferredDrivers(final boolean procedure) throws Exception {
+        final CallableStatement statement = mock(CallableStatement.class);
+        final DataSource source = mockDataSourceFor(statement);
+        when(statement.getConnection().prepareCall(anyString())).thenReturn(statement);
+        when(statement.executeUpdate()).thenReturn(1);
+        final SharedInputDao dao = JdbcUtil.createDao(SharedInputDao.class, source);
+        final InputStream input = new ByteArrayInputStream(new byte[] { 7, 8 });
+        final ArgumentCaptor<InputStream> streams = ArgumentCaptor.forClass(InputStream.class);
+        if (procedure) {
+            assertEquals(1, dao.call(input, 42, input));
+            verify(statement).setBinaryStream(eq("a"), streams.capture());
+            verify(statement).setBinaryStream(eq("b"), streams.capture());
+            verify(statement).setInt("score", 42);
+        } else {
+            assertEquals(1, dao.update(input, 42, input));
+            verify(statement, times(3)).setBinaryStream(anyInt(), streams.capture());
+            verify(statement).setInt(4, 42);
+        }
+        for (final InputStream copy : streams.getAllValues()) {
+            assertArrayEquals(new byte[] { 7, 8 }, copy.readAllBytes());
+        }
+        verify(statement).close();
+    }
+
+    @Test
+    void annotatedProcedureKeepsUnsharedInputsLazyAndClosesOnBufferFailure() throws Exception {
+        final CallableStatement statement = mock(CallableStatement.class);
+        final DataSource source = mockDataSourceFor(statement);
+        when(statement.getConnection().prepareCall(anyString())).thenReturn(statement);
+        final SharedInputDao dao = JdbcUtil.createDao(SharedInputDao.class, source);
+        final Reader reader = new StringReader("original");
+        dao.call(reader, 1, null);
+        verify(statement).setCharacterStream("a", reader);
+        verify(statement).setObject("b", null);
+        final StringWriter contents = new StringWriter();
+        reader.transferTo(contents);
+        assertEquals("original", contents.toString());
+        final IOException failure = new IOException("input");
+        final InputStream broken = new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw failure;
+            }
+        };
+        assertSame(failure, assertThrows(SQLException.class, () -> dao.call(broken, 2, broken)).getCause());
+        verify(statement).executeUpdate();
         verify(statement, times(2)).close();
     }
 

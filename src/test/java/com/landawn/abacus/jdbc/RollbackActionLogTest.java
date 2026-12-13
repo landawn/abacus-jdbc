@@ -2,17 +2,26 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.lang.ref.WeakReference;
+import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.parser.ParserUtil;
@@ -22,6 +31,82 @@ class RollbackActionLogTest extends TestBase {
 
     private static final List<String> KEY_ID_PROPS = Arrays.asList("orderId", "lineNum");
     private static final BeanInfo KEY_INFO = ParserUtil.getBeanInfo(Key.class);
+
+    @Test
+    void addRejectsMissingActionsBeforeChangingTheLog() {
+        final RollbackActionLog log = new RollbackActionLog();
+        assertThrows(IllegalArgumentException.class, () -> log.add(null));
+        assertThrows(IllegalArgumentException.class, () -> log.add("tag", null));
+        assertEquals(0, log.size());
+    }
+
+    @Test
+    void reportingFailuresDoNotSkipOlderActions() {
+        final RollbackActionLog log = new RollbackActionLog();
+        final List<Integer> restored = new ArrayList<>();
+        final RuntimeException actionFailure = new IllegalArgumentException("restore");
+        final RuntimeException reportFailure = new IllegalStateException("report");
+        log.add(() -> restored.add(1));
+        log.add(() -> {
+            throw actionFailure;
+        });
+        log.add(() -> restored.add(2));
+
+        assertEquals(reportFailure, assertThrows(IllegalStateException.class, () -> log.runNewestFirst(failure -> {
+            throw reportFailure;
+        })));
+
+        assertEquals(List.of(2, 1), restored);
+        assertEquals(List.of(actionFailure), List.of(reportFailure.getSuppressed()));
+        assertEquals(0, log.size());
+    }
+
+    @Test
+    void partialCollectionReleasesBothSnapshotsOfTheMissingEntity() throws Exception {
+        final Key first = key(1L, 2);
+        final Key second = key(3L, 4);
+        final var snapshot = RollbackActionLog.captureIdValues(List.of(first, second), KEY_ID_PROPS, KEY_INFO);
+        first.setOrderId(5L);
+        second.setOrderId(6L);
+        snapshot.recordWrittenValues();
+
+        // Simulate collection of the second row without a GC or a timing assumption.
+        final var refs = snapshot.getClass().getDeclaredField("entityRefs");
+        refs.setAccessible(true);
+        ((WeakReference<?>[]) refs.get(snapshot))[1].clear();
+        final RollbackActionLog log = new RollbackActionLog();
+        log.add(snapshot);
+        for (int i = 0; i < RollbackActionLog.MIN_PURGE_THRESHOLD; i++) {
+            log.add(() -> {
+            });
+        }
+
+        for (final String name : List.of("idValues", "writtenValues")) {
+            final var values = snapshot.getClass().getDeclaredField(name);
+            values.setAccessible(true);
+            final Object[] ids = (Object[]) values.get(snapshot);
+            assertNull(ids[2], name);
+            assertNull(ids[3], name);
+        }
+
+        log.runNewestFirst(failure -> fail(failure));
+        assertEquals(1L, first.getOrderId());
+        assertEquals(6L, second.getOrderId());
+    }
+
+    @Test
+    void rollbackReadsTheCurrentBinaryIdOnlyOnce() {
+        final BinaryIdEntity entity = new BinaryIdEntity();
+        final var snapshot = RollbackActionLog.captureIdValues(List.of(entity), List.of("id"), ParserUtil.getBeanInfo(BinaryIdEntity.class));
+        entity.setId(new byte[65_536]);
+        snapshot.recordWrittenValues();
+        entity.getterCalls = 0;
+
+        snapshot.run();
+
+        assertEquals(1, entity.getterCalls);
+        assertNull(entity.storedId);
+    }
 
     @Test
     void runsActionsNewestFirstAndAtMostOnce() {
@@ -218,6 +303,131 @@ class RollbackActionLogTest extends TestBase {
         assertEquals(2, log.size(), "only the live entity's snapshot and the new action remain");
         log.runNewestFirst(e -> fail(e));
         assertNull(live.getOrderId());
+    }
+
+    @Test
+    void aTransferredMarkUndoesOnlyTheOwnersLaterWork() {
+        final RollbackActionLog owner = new RollbackActionLog();
+        final RollbackActionLog observer = new RollbackActionLog();
+        final Object savepoint = new Object();
+        final List<String> restored = new ArrayList<>();
+
+        owner.add(() -> restored.add("earlier"));
+        final RollbackActionLog.SavepointMark local = observer.mark(savepoint);
+        final RollbackActionLog.SavepointMark pending = owner.mark(savepoint, false);
+        owner.add(() -> restored.add("callback"));
+        observer.add(() -> restored.add("independent"));
+        assertFalse(owner.runNewestFirstSinceKnownMark(savepoint, e -> fail(e)));
+        local.transferTo(pending);
+        owner.add(() -> restored.add("body"));
+
+        assertFalse(observer.runNewestFirstSinceKnownMark(savepoint, e -> fail(e)));
+        assertTrue(owner.runNewestFirstSinceKnownMark(savepoint, e -> fail(e)));
+        assertEquals(List.of("body", "callback"), restored);
+        assertEquals(1, observer.size());
+        assertEquals(1, owner.size());
+    }
+
+    @Test
+    void onlyUnconfirmedReservationsExpireWithTheBeginStatus() {
+        final RollbackActionLog log = new RollbackActionLog();
+        final Object savepoint = new Object();
+        final Object status = new Object();
+        final WeakReference<Object> scope = new WeakReference<>(status);
+        final RollbackActionLog.SavepointMark reserved = log.mark(savepoint, false);
+        final RollbackActionLog.SavepointMark confirmed = log.mark(savepoint, false);
+        reserved.bindToScope(scope);
+        confirmed.bindToScope(scope);
+        new RollbackActionLog().mark(savepoint).transferTo(confirmed);
+        assertFalse(reserved.isObsolete());
+        scope.clear();
+        assertTrue(reserved.isObsolete());
+        assertFalse(confirmed.isObsolete());
+        assertTrue(confirmed.isFor(savepoint));
+    }
+
+    @Test
+    void aParticipatingRollbackDuringSavepointCreationProtectsEarlierWork() {
+        final RollbackActionLog log = new RollbackActionLog();
+        final Object savepoint = new Object();
+        final Object source = new Object();
+        final List<String> restored = new ArrayList<>();
+        log.add(source, () -> restored.add("earlier"));
+        log.mark(savepoint, false);
+        log.add(source, () -> restored.add("later"));
+        log.runNewestFirstSinceNewestMark(source, e -> fail(e));
+        assertEquals(List.of("later"), restored);
+        assertFalse(log.runNewestFirstSinceKnownMark(savepoint, e -> fail(e)));
+        log.runNewestFirst(e -> fail(e));
+        assertEquals(List.of("later", "earlier"), restored);
+    }
+
+    @Test
+    void failingReporterCannotSkipOtherReservationCancellations() {
+        final RollbackActionLog first = new RollbackActionLog();
+        final RollbackActionLog second = new RollbackActionLog();
+        final List<String> events = new ArrayList<>();
+        first.add(() -> {
+            throw new IllegalArgumentException("setter");
+        });
+        second.add(() -> events.add("restored"));
+        final Object scope = new Object();
+        final var reservation = first.mark(scope, false);
+        second.addMark(reservation);
+        first.runNewestFirstSinceNewestMark(null, failure -> {
+            throw new IllegalStateException("reporter");
+        });
+        second.runNewestFirstSinceNewestMark(null, failure -> fail(failure));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, reservation::discard);
+        assertEquals(List.of("restored"), events);
+        java.lang.ref.Reference.reachabilityFence(scope);
+    }
+
+    @Test
+    void cancellingASharedReservationFinishesEachLocalRollbackOnceUpToItsOwnPreviousMark() {
+        final RollbackActionLog first = new RollbackActionLog();
+        final RollbackActionLog second = new RollbackActionLog();
+        final Object outer = new Object();
+        final Object scope = new Object();
+        final List<String> restored = new ArrayList<>();
+        first.add(() -> restored.add("outer"));
+        first.mark(outer);
+        first.add(() -> restored.add("first"));
+        second.add(() -> restored.add("second"));
+        final RollbackActionLog.SavepointMark reservation = first.mark(scope, false);
+        second.addMark(reservation);
+        first.add(() -> restored.add("callback"));
+        first.runNewestFirstSinceNewestMark(null, e -> fail(e));
+        second.runNewestFirstSinceNewestMark(null, e -> fail(e));
+        assertEquals(List.of("callback"), restored);
+
+        reservation.discard();
+        reservation.discard();
+        assertEquals(List.of("callback", "first", "second"), restored);
+        assertEquals(1, first.size());
+        assertEquals(0, second.size());
+        assertTrue(first.runNewestFirstSinceKnownMark(outer, e -> fail(e)));
+        assertFalse(first.runNewestFirstSinceKnownMark(scope, e -> fail(e)));
+    }
+
+    @Test
+    void releasingAConfirmedReservationDoesNotReplayTheLocalRollback() {
+        final RollbackActionLog local = new RollbackActionLog();
+        final RollbackActionLog observer = new RollbackActionLog();
+        final List<String> restored = new ArrayList<>();
+        final Object scope = new Object();
+        final Object savepoint = new Object();
+        local.add(() -> restored.add("earlier"));
+        final RollbackActionLog.SavepointMark reservation = local.mark(scope, false);
+        local.add(() -> restored.add("callback"));
+        local.runNewestFirstSinceNewestMark(null, e -> fail(e));
+        observer.mark(savepoint).transferTo(reservation);
+        assertTrue(local.runNewestFirstSinceKnownMark(scope, e -> fail(e)));
+
+        local.releaseMark(scope);
+        assertFalse(local.runNewestFirstSinceKnownMark(scope, e -> fail(e)));
+        assertEquals(List.of("callback"), restored);
+        assertEquals(1, local.size());
     }
 
     // A rollback to a savepoint undoes the work since it: the actions added after its mark run (newest first) and go, those
@@ -627,18 +837,277 @@ class RollbackActionLogTest extends TestBase {
         assertEquals(List.of("first", "second"), ran);
     }
 
-    /** An entity with a binary ({@code byte[]}) ID whose getter returns a defensive copy, as a value-object style bean does. */
-    public static final class BinaryIdEntity {
+    @Test
+    void taggedRollbackDetachesMatchesBeforeCallbacksRun() {
+        final RollbackActionLog log = new RollbackActionLog();
+        final List<Integer> ran = new ArrayList<>();
+        final Object tag = new Object();
+        log.add(tag, () -> ran.add(1));
+        log.add(tag, () -> {
+            ran.add(2);
+            log.add(tag, () -> ran.add(3));
+            log.runNewestFirst(tag, e -> fail(e));
+        });
+
+        log.runNewestFirst(tag, e -> fail(e));
+
+        assertEquals(List.of(2, 3, 1), ran);
+        assertEquals(0, log.size());
+    }
+
+    @Test
+    void savepointRollbackDetachesTheSuffixBeforeReentrantCallbacks() {
+        final RollbackActionLog log = new RollbackActionLog();
+        final List<Integer> ran = new ArrayList<>();
+        final Object point = new Object();
+        log.add(() -> ran.add(0));
+        log.mark(point);
+        log.add(() -> ran.add(1));
+        log.mark(new Object());
+        log.add(() -> {
+            ran.add(2);
+            assertEquals(1, log.markCount());
+            log.add(() -> ran.add(3));
+            log.runNewestFirstSince(point, e -> fail(e));
+        });
+
+        log.runNewestFirstSince(point, e -> fail(e));
+        assertEquals(List.of(2, 3, 1), ran);
+        assertEquals(1, log.size());
+        log.runNewestFirst(e -> fail(e));
+        assertEquals(List.of(2, 3, 1, 0), ran);
+    }
+
+    @lombok.Data
+    public static final class NestedBinaryKey {
+        private byte[][] id;
+        private Integer version;
+    }
+
+    @Test
+    void nestedArrayKeysAreIndependentAtCaptureAndAtWrite() {
+        final NestedBinaryKey first = new NestedBinaryKey();
+        first.id = new byte[][] { { 1 }, null };
+        final NestedBinaryKey second = new NestedBinaryKey();
+        final NestedBinaryKey third = new NestedBinaryKey();
+        third.version = 3;
+        final var snapshot = RollbackActionLog.captureIdValues(List.of(first, second, third), List.of("id", "version"),
+                ParserUtil.getBeanInfo(NestedBinaryKey.class));
+
+        first.id[0][0] = 2;
+        first.version = 10;
+        second.id = new byte[][] { { 3 } };
+        second.version = 20;
+        third.id = new byte[][] { { 4 } };
+        third.version = null;
+        snapshot.recordWrittenValues();
+        second.id[0][0] = 5; // an application edit after the insert, so preserve both parts of that key
+        snapshot.run();
+
+        assertEquals(1, first.id[0][0]);
+        assertNull(first.id[1]);
+        assertNull(first.version);
+        assertEquals(5, second.id[0][0]);
+        assertEquals(20, second.version);
+        assertNull(third.id);
+        assertEquals(3, third.version);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 1, 3 })
+    void resizingAnArrayIdAfterTheInsertProtectsTheWholeCompositeKey(final int length) {
+        final NestedBinaryKey key = new NestedBinaryKey();
+        final var snapshot = RollbackActionLog.captureIdValues(List.of(key), List.of("id", "version"), ParserUtil.getBeanInfo(NestedBinaryKey.class));
+        key.id = new byte[][] { { 1 }, null };
+        key.version = 10;
+        snapshot.recordWrittenValues();
+
+        // The retained elements compare equal. Only the array length distinguishes the application edit.
+        final byte[][] edited = key.id = Arrays.copyOf(key.id, length);
+        snapshot.run();
+        assertSame(edited, key.id);
+        assertEquals(10, key.version);
+    }
+
+    public static final class MutableKeyParts {
+        public Object[] parts;
+        public Integer version;
+    }
+
+    @Test
+    void applicationAtomicSubclassIsDistinctFromCopiedBaseValue() {
+        final MutableKeyParts entity = new MutableKeyParts();
+        final var snapshot = RollbackActionLog.captureIdValues(List.of(entity), List.of("parts"), ParserUtil.getBeanInfo(MutableKeyParts.class));
+        entity.parts = new Object[] { new AtomicInteger(1) };
+        snapshot.recordWrittenValues();
+        final AtomicInteger replacement = new AtomicInteger(1) {
+            private static final long serialVersionUID = 1L;
+        };
+        entity.parts[0] = replacement;
+        snapshot.run();
+        org.junit.jupiter.api.Assertions.assertSame(replacement, entity.parts[0]);
+    }
+
+    private static final class ValueAtomicInteger extends AtomicInteger {
+        private static final long serialVersionUID = 1L;
+
+        ValueAtomicInteger(final int value) {
+            super(value);
+        }
+
+        @Override
+        public boolean equals(final Object other) {
+            return other instanceof final ValueAtomicInteger value && get() == value.get();
+        }
+
+        @Override
+        public int hashCode() {
+            return Integer.hashCode(get());
+        }
+    }
+
+    @Test
+    void applicationAtomicSubclassUsesItsOwnEqualityOnRollback() {
+        final MutableKeyParts equal = new MutableKeyParts();
+        final MutableKeyParts edited = new MutableKeyParts();
+        final var snapshot = RollbackActionLog.captureIdValues(List.of(equal, edited), List.of("parts"), ParserUtil.getBeanInfo(MutableKeyParts.class));
+        equal.parts = new Object[] { new ValueAtomicInteger(1) };
+        edited.parts = new Object[] { new ValueAtomicInteger(1) };
+        snapshot.recordWrittenValues();
+
+        equal.parts[0] = new ValueAtomicInteger(1);
+        final ValueAtomicInteger replacement = new ValueAtomicInteger(2);
+        edited.parts[0] = replacement;
+        snapshot.run();
+        assertNull(equal.parts);
+        assertSame(replacement, edited.parts[0]);
+    }
+
+    private static Object[] mutableParts() {
+        final Calendar calendar = Calendar.getInstance();
+        calendar.setTimeInMillis(1);
+        return new Object[] { new StringBuilder("a"), new StringBuffer("b"), new AtomicInteger(1), new AtomicLong(2), new AtomicBoolean(), calendar };
+    }
+
+    private static void editPart(final Object part) {
+        switch (part) {
+            case StringBuilder text -> text.append("2");
+            case StringBuffer text -> text.append("2");
+            case AtomicInteger number -> number.incrementAndGet();
+            case AtomicLong number -> number.incrementAndGet();
+            case AtomicBoolean flag -> flag.set(true);
+            case Calendar calendar -> calendar.setTimeInMillis(2);
+            default -> throw new AssertionError(part);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 1, 2, 3, 4, 5 })
+    void mutableScalarPartsAreComparedByValueAndLaterEditsProtectTheWholeKey(final int index) {
+        final MutableKeyParts restored = new MutableKeyParts();
+        final MutableKeyParts edited = new MutableKeyParts();
+        final MutableKeyParts unchanged = new MutableKeyParts();
+        final Object[] original = unchanged.parts = mutableParts();
+        restored.parts = mutableParts();
+        final var snapshot = RollbackActionLog.captureIdValues(List.of(restored, edited, unchanged), List.of("parts", "version"),
+                ParserUtil.getBeanInfo(MutableKeyParts.class));
+
+        editPart(restored.parts[index]); // in-place change made by a setter during the insert
+        restored.version = 8;
+        final Object[] written = edited.parts = mutableParts();
+        edited.version = 9;
+        snapshot.recordWrittenValues();
+        editPart(written[index]); // in-place edit made by the application after the insert
+        snapshot.run();
+
+        assertEquals("a", restored.parts[0].toString());
+        assertEquals("b", restored.parts[1].toString());
+        assertEquals(1, ((AtomicInteger) restored.parts[2]).get());
+        assertEquals(2L, ((AtomicLong) restored.parts[3]).get());
+        assertFalse(((AtomicBoolean) restored.parts[4]).get());
+        assertEquals(1L, ((Calendar) restored.parts[5]).getTimeInMillis());
+        assertNull(restored.version);
+        assertSame(written, edited.parts);
+        assertEquals(9, edited.version);
+        assertSame(original, unchanged.parts);
+    }
+
+    @lombok.Data
+    public static final class MutableCompositeKey {
+        private Timestamp stamp;
+        private int[][] parts;
+    }
+
+    @Test
+    void mutableCompositeIdsRestoreOriginalValuesAndRespectSubsequentEdits() {
+        final MutableCompositeKey restored = new MutableCompositeKey();
+        restored.stamp = Timestamp.valueOf("2026-01-01 00:00:00.123456789");
+        restored.parts = new int[][] { { 1 } };
+        final MutableCompositeKey editedTime = new MutableCompositeKey();
+        final MutableCompositeKey editedParts = new MutableCompositeKey();
+        final var keys = List.of(restored, editedTime, editedParts);
+        final var snapshot = RollbackActionLog.captureIdValues(keys, List.of("stamp", "parts"), ParserUtil.getBeanInfo(MutableCompositeKey.class));
+
+        restored.stamp.setNanos(123456788);
+        restored.parts[0][0] = 2;
+        editedTime.stamp = new Timestamp(0);
+        editedParts.parts = new int[][] { { 3 } };
+        snapshot.recordWrittenValues();
+        editedTime.stamp.setNanos(1);
+        editedParts.parts[0][0] = 4;
+        snapshot.run();
+
+        assertEquals(Timestamp.valueOf("2026-01-01 00:00:00.123456789"), restored.stamp);
+        assertEquals(1, restored.parts[0][0]);
+        assertEquals(1, editedTime.stamp.getNanos());
+        assertEquals(4, editedParts.parts[0][0]);
+    }
+
+    public static final class MutableBinaryKey {
         private byte[] id;
-        int setterCalls;
 
         public byte[] getId() {
-            return id == null ? null : id.clone();
+            return id;
+        }
+
+        public void setId(final byte[] id) {
+            this.id = id;
+        }
+    }
+
+    @Test
+    void snapshotsRetainBinaryIdContentsAcrossInPlaceChanges() {
+        final BeanInfo info = ParserUtil.getBeanInfo(MutableBinaryKey.class);
+        final MutableBinaryKey restored = new MutableBinaryKey();
+        restored.id = new byte[] { 1 };
+        final MutableBinaryKey edited = new MutableBinaryKey();
+        final var snapshot = RollbackActionLog.captureIdValues(List.of(restored, edited), List.of("id"), info);
+        restored.id[0] = 2;
+        edited.id = new byte[] { 3 };
+        snapshot.recordWrittenValues();
+        edited.id[0] = 4;
+
+        snapshot.run();
+
+        assertTrue(Arrays.equals(new byte[] { 1 }, restored.id));
+        assertTrue(Arrays.equals(new byte[] { 4 }, edited.id));
+    }
+
+    /** An entity with a binary ({@code byte[]}) ID whose getter returns a defensive copy, as a value-object style bean does. */
+    public static final class BinaryIdEntity {
+        // A differently named backing field forces the mapper to use the copying accessors.
+        private byte[] storedId;
+        int setterCalls;
+        int getterCalls;
+
+        public byte[] getId() {
+            getterCalls++;
+            return storedId == null ? null : storedId.clone();
         }
 
         public void setId(final byte[] id) {
             setterCalls++;
-            this.id = id == null ? null : id.clone();
+            storedId = id == null ? null : id.clone();
         }
     }
 

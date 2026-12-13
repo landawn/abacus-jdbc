@@ -5,7 +5,6 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import java.lang.reflect.Field;
 import java.sql.Blob;
 import java.sql.CallableStatement;
 import java.sql.Clob;
@@ -77,7 +76,7 @@ abstract class JdbcUtilTestSupport extends TestBase {
 
         // Reset the static absolute()-not-supported record so tests don't pollute each other
         JdbcUtil.clearAbsoluteNotSupportedRecords();
-        resetSqlLogHandler();
+        JdbcUtil.clearSqlLogHandler();
         JdbcUtil.setSqlExtractor(JdbcUtil.DEFAULT_SQL_EXTRACTOR);
 
         mockDataSource = mock(DataSource.class);
@@ -113,18 +112,16 @@ abstract class JdbcUtilTestSupport extends TestBase {
             JdbcUtil.isSQLLogEnabled_TL.set(previousSqlLogConfig);
             JdbcUtil.sqlPerfLogThresholdMillis_TL.set(previousSqlPerfLogConfig);
             JdbcUtil.setSqlExtractor(previousSqlExtractor);
-            setSqlLogHandler(previousSqlLogHandler);
+            restoreSqlLogHandler(previousSqlLogHandler);
         }
     }
 
-    protected static void resetSqlLogHandler() throws Exception {
-        setSqlLogHandler(null);
-    }
-
-    private static void setSqlLogHandler(final TriConsumer<String, Long, Long> handler) throws Exception {
-        final Field sqlLogHandlerField = JdbcUtil.class.getDeclaredField("_sqlLogHandler");
-        sqlLogHandlerField.setAccessible(true);
-        sqlLogHandlerField.set(null, handler);
+    static void restoreSqlLogHandler(final TriConsumer<String, Long, Long> handler) {
+        if (handler == null) {
+            JdbcUtil.clearSqlLogHandler();
+        } else {
+            JdbcUtil.setSqlLogHandler(handler);
+        }
     }
 
     // Test entity class for various tests

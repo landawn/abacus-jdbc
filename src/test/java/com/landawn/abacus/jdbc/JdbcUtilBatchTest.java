@@ -30,6 +30,26 @@ import com.landawn.abacus.exception.UncheckedSQLException;
 class JdbcUtilBatchTest extends JdbcUtilTestSupport {
 
     @Test
+    void namedBatchRebindsRepeatedParametersWhenTheValueBecomesNullOrChangesType() throws SQLException {
+        final List<Map<String, ?>> rows = List.of(Map.of("v", 17), java.util.Collections.singletonMap("v", null), Map.of("v", "last"));
+        final var order = org.mockito.Mockito.inOrder(mockPreparedStatement);
+
+        JdbcUtil.executeBatchUpdate(mockConnection, "UPDATE data SET a = :v, b = :v", rows, 2);
+
+        order.verify(mockPreparedStatement).setInt(1, 17);
+        order.verify(mockPreparedStatement).setInt(2, 17);
+        order.verify(mockPreparedStatement).addBatch();
+        order.verify(mockPreparedStatement).setObject(1, null);
+        order.verify(mockPreparedStatement).setObject(2, null);
+        order.verify(mockPreparedStatement).addBatch();
+        order.verify(mockPreparedStatement).executeBatch();
+        order.verify(mockPreparedStatement).setString(1, "last");
+        order.verify(mockPreparedStatement).setString(2, "last");
+        order.verify(mockPreparedStatement).addBatch();
+        order.verify(mockPreparedStatement).executeBatch();
+    }
+
+    @Test
     void largeBatchWithEmptyParametersReturnsWithoutConnection() throws SQLException {
         assertEquals(0, JdbcUtil.executeLargeBatchUpdate(mockDataSource, "UPDATE account SET status = ?", List.of(), 10));
 
@@ -41,6 +61,18 @@ class JdbcUtilBatchTest extends JdbcUtilTestSupport {
         assertEquals(0, JdbcUtil.executeBatchUpdate(mockDataSource, "UPDATE account SET status = ?", List.of(), 10));
 
         verify(mockDataSource, never()).getConnection();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void singleRowBatchesLeaveConnectionTransactionSettingsAlone(final boolean largeBatch) throws SQLException {
+        when(mockConnection.getAutoCommit()).thenThrow(new SQLException("Transaction state is unavailable"));
+        stubBatchCounts(largeBatch, 1);
+
+        assertEquals(1, executeConfiguredBatch(largeBatch, List.<Object[]> of(new Object[] { 1 })));
+
+        verify(mockConnection, never()).getAutoCommit();
+        verify(mockConnection, never()).setAutoCommit(anyBoolean());
     }
 
     @Test
@@ -455,6 +487,36 @@ class JdbcUtilBatchTest extends JdbcUtilTestSupport {
                 : JdbcUtil.executeBatchUpdate(mockDataSource, "INSERT INTO users (name) VALUES (?)", parameters);
 
         assertEquals(3L, affected);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void failedBatchSetupRestoresAutoCommitWithoutCompletingATransaction(final boolean largeBatch, final boolean failRestore) throws SQLException {
+        final SQLException setupFailure = new SQLException("driver changed mode before failing");
+        final SQLException restoreFailure = new SQLException("could not reset mode");
+        final var autoCommit = new java.util.concurrent.atomic.AtomicBoolean(true);
+        when(mockConnection.getAutoCommit()).thenAnswer(invocation -> autoCommit.get());
+        org.mockito.Mockito.doAnswer(invocation -> {
+            final boolean requested = invocation.getArgument(0);
+            if (!requested) {
+                autoCommit.set(false);
+                throw setupFailure;
+            }
+            if (failRestore) {
+                throw restoreFailure;
+            }
+            autoCommit.set(true);
+            return null;
+        }).when(mockConnection).setAutoCommit(anyBoolean());
+
+        final List<Object[]> parameters = List.of(new Object[] { 1 }, new Object[] { 2 });
+        assertSame(setupFailure, assertThrows(SQLException.class, () -> executeConfiguredBatch(largeBatch, parameters)));
+        assertArrayEquals(failRestore ? new Throwable[] { restoreFailure } : new Throwable[0], setupFailure.getSuppressed());
+        assertEquals(!failRestore, autoCommit.get());
+        verify(mockConnection).setAutoCommit(true);
+        verify(mockConnection, never()).rollback();
+        verify(mockConnection, never()).commit();
+        verify(mockPreparedStatement, never()).addBatch();
     }
 
     @ParameterizedTest(name = "auto-commit restoration, largeBatch={0}")

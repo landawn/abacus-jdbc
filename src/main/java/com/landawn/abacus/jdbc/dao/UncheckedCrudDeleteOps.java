@@ -36,42 +36,26 @@ import com.landawn.abacus.jdbc.JdbcUtil;
 sealed interface UncheckedCrudDeleteOps<T, ID, TD extends UncheckedDaoBase<T, TD>> extends CrudDeleteOps<T, ID, TD>, UncheckedDeleteOps<T, TD>
         permits UncheckedCrudDao {
     /**
-     * Deletes an entity from the database, identifying it by its ID property(ies).
-     * The entity must have its ID field(s) populated.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * User user = userDao.getOrNull(userId);
-     * int deletedRows = userDao.delete(user);
-     * if (deletedRows > 0) {
-     *     System.out.println("User deleted successfully");
-     * }
-     * }</pre>
+     * Deletes an entity from the database, using the values of its ID properties.
+     * Populate every ID component before calling this method.
      *
      * @param entity the entity to delete (must have its ID populated)
      * @return the number of rows deleted (typically 1 if successful, 0 if not found)
      * @throws IllegalArgumentException if {@code entity} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing, binding, or executing a DELETE statement fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, preparing, binding, or executing the statement
+     * @see <a href="CrudDao.html#delete(java.lang.Object)">Example for CrudDao.delete</a>
      */
     @Override
     int delete(final T entity) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
      * Deletes an entity by its ID.
-     * This is more efficient than loading the entity first and then deleting it.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * int deletedRows = userDao.deleteById(userId);
-     * if (deletedRows == 0) {
-     *     System.out.println("User not found");
-     * }
-     * }</pre>
      *
      * @param id the ID of the entity to delete
      * @return the number of rows deleted (typically 1 if successful, 0 if not found)
      * @throws IllegalArgumentException if {@code id} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing, binding, or executing a DELETE statement fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, preparing, binding, or executing the statement
+     * @see <a href="CrudDao.html#deleteById(java.lang.Object)">Example for CrudDao.deleteById</a>
      */
     @Override
     int deleteById(final ID id) throws IllegalArgumentException, UncheckedSQLException;
@@ -79,29 +63,21 @@ sealed interface UncheckedCrudDeleteOps<T, ID, TD extends UncheckedDaoBase<T, TD
     /**
      * Performs batch delete of multiple entities using the default batch size
      * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}).
-     * Each entity must have its ID field(s) populated.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<User> usersToDelete = getInactiveUsers();
-     * int totalDeleted = userDao.batchDelete(usersToDelete);
-     * System.out.println("Deleted " + totalDeleted + " users");
-     * }</pre>
+     * Populate every ID component of each entity.
      *
      * @param entities the collection of entities to delete
      * @return the total number of rows deleted (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null} or empty
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when more than one element opens a transaction scope), the ownership of the Spring connection holder bound to the data source
-     *         cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction owning it can be
-     *         identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if acquiring a connection fails, starting or completing an internally required transaction fails, or preparing, binding,
-     *         or executing a DELETE statement fails. With more than one element, the transaction is begun first and a Spring acquisition
-     *         failure is not translated: it propagates as {@code CannotGetJdbcConnectionException} (see {@link UncheckedDao})
+     * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
+     *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
+     * @throws UncheckedSQLException if a SQL error occurs during connection acquisition, statement execution or transaction
+     *         completion. Spring acquisition failures when opening a multi-element transaction propagate as
+     *         {@code CannotGetJdbcConnectionException} (see {@link UncheckedDao}).
      * @throws IllegalArgumentException if an element of {@code entities} is {@code null} (checked for every element before any statement runs or a
      *         transaction scope begins), or an entity lacks a property required by the generated DELETE statement
      * @throws ArithmeticException if the total affected-row count overflows an {@code int}
+     * @see <a href="CrudDao.html#batchDelete(java.util.Collection)">Example for CrudDao.batchDelete</a>
      */
     @Override
     default int batchDelete(final Collection<? extends T> entities)
@@ -111,33 +87,23 @@ sealed interface UncheckedCrudDeleteOps<T, ID, TD extends UncheckedDaoBase<T, TD
 
     /**
      * Performs batch delete of multiple entities with a specified batch size.
-     * Large collections will be processed in batches of the specified size.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<User> thousandsToDelete = getObsoleteUsers();
-     * // Delete in batches of 500
-     * int totalDeleted = userDao.batchDelete(thousandsToDelete, 500);
-     * }</pre>
      *
      * @param entities the collection of entities to delete
-     * @param batchSize the number of entities to process in each batch. The operation will split
-     *                     large collections into chunks of this size for optimal performance.
-     *                     With more than one element, all of them run in one transaction, even if they fit in one batch.
+     * @param batchSize maximum number of entities per JDBC batch. All batches share one transaction
+     *         when the input contains more than one element.
      * @return the total number of rows deleted (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null} or empty
      * @throws IllegalArgumentException if {@code batchSize} is not positive,
      *         if an element of {@code entities} is {@code null} (checked for every element before any statement runs or a
      *         transaction scope begins), or an entity lacks a property required by the generated DELETE statement
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when more than one element opens a transaction scope), the ownership of the Spring connection holder bound to the data source
-     *         cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction owning it can be
-     *         identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if acquiring a connection fails, starting or completing an internally required transaction fails, or preparing, binding,
-     *         or executing a DELETE statement fails. With more than one element, the transaction is begun first and a Spring acquisition
-     *         failure is not translated: it propagates as {@code CannotGetJdbcConnectionException} (see {@link UncheckedDao})
+     * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
+     *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
+     * @throws UncheckedSQLException if a SQL error occurs during connection acquisition, statement execution or transaction
+     *         completion. Spring acquisition failures when opening a multi-element transaction propagate as
+     *         {@code CannotGetJdbcConnectionException} (see {@link UncheckedDao}).
      * @throws ArithmeticException if the total affected-row count overflows an {@code int}
+     * @see <a href="CrudDao.html#batchDelete(java.util.Collection,int)">Example for CrudDao.batchDelete</a>
      */
     @Override
     int batchDelete(final Collection<? extends T> entities, final int batchSize)
@@ -146,29 +112,21 @@ sealed interface UncheckedCrudDeleteOps<T, ID, TD extends UncheckedDaoBase<T, TD
     /**
      * Deletes multiple entities by their IDs using the default batch size
      * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}).
-     * This is more efficient than deleting entities one by one.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<Long> userIdsToDelete = Arrays.asList(1L, 2L, 3L, 4L, 5L);
-     * int totalDeleted = userDao.batchDeleteByIds(userIdsToDelete);
-     * }</pre>
      *
      * @param ids the collection of IDs to delete
      * @return the total number of rows deleted (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code ids} is {@code null} or empty
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when more than one element opens a transaction scope), the ownership of the Spring connection holder bound to the data source
-     *         cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction owning it can be
-     *         identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if acquiring a connection fails, starting or completing an internally required transaction fails, or preparing, binding,
-     *         or executing a DELETE statement fails. With more than one element, the transaction is begun first and a Spring acquisition
-     *         failure is not translated: it propagates as {@code CannotGetJdbcConnectionException} (see {@link UncheckedDao})
+     * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
+     *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
+     * @throws UncheckedSQLException if a SQL error occurs during connection acquisition, statement execution or transaction
+     *         completion. Spring acquisition failures when opening a multi-element transaction propagate as
+     *         {@code CannotGetJdbcConnectionException} (see {@link UncheckedDao}).
      * @throws IllegalArgumentException if an element of {@code ids} is {@code null} and the entity uses a composite ID (checked for every element
      *         before any statement runs or a transaction scope begins; a {@code null} single-property ID is bound as
      *         {@code id = NULL} and deletes no row)
      * @throws ArithmeticException if the total affected-row count overflows an {@code int}
+     * @see <a href="CrudDao.html#batchDeleteByIds(java.util.Collection)">Example for CrudDao.batchDeleteByIds</a>
      */
     @Override
     default int batchDeleteByIds(final Collection<? extends ID> ids)
@@ -180,32 +138,23 @@ sealed interface UncheckedCrudDeleteOps<T, ID, TD extends UncheckedDaoBase<T, TD
      * Deletes multiple entities by their IDs with a specified batch size.
      * Each ID is deleted by its own by-ID DELETE statement; the statements are sent in JDBC batches of {@code batchSize}.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Set<Long> thousandsOfIds = getExpiredUserIds();
-     * // Send the DELETE statements in JDBC batches of 1000
-     * int totalDeleted = userDao.batchDeleteByIds(thousandsOfIds, 1000);
-     * }</pre>
-     *
      * @param ids the collection of IDs to delete
-     * @param batchSize the number of IDs to process in each batch. The operation will split
-     *                     large collections into chunks of this size for optimal performance.
-     *                     With more than one element, all of them run in one transaction, even if they fit in one batch.
+     * @param batchSize maximum number of IDs per JDBC batch. All batches share one transaction
+     *         when the input contains more than one element.
      * @return the total number of rows deleted (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code ids} is {@code null} or empty
      * @throws IllegalArgumentException if {@code batchSize} is not positive,
      *         or if an element of {@code ids} is {@code null} and the entity uses a composite ID (checked for every element
      *         before any statement runs or a transaction scope begins; a {@code null} single-property ID is bound as
      *         {@code id = NULL} and deletes no row)
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required when more than one element opens a transaction scope), the ownership of the Spring connection holder bound to the data source
-     *         cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction owning it can be
-     *         identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UncheckedSQLException if acquiring a connection fails, starting or completing an internally required transaction fails, or preparing, binding,
-     *         or executing a DELETE statement fails. With more than one element, the transaction is begun first and a Spring acquisition
-     *         failure is not translated: it propagates as {@code CannotGetJdbcConnectionException} (see {@link UncheckedDao})
+     * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
+     *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
+     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
+     * @throws UncheckedSQLException if a SQL error occurs during connection acquisition, statement execution or transaction
+     *         completion. Spring acquisition failures when opening a multi-element transaction propagate as
+     *         {@code CannotGetJdbcConnectionException} (see {@link UncheckedDao}).
      * @throws ArithmeticException if the total affected-row count overflows an {@code int}
+     * @see <a href="CrudDao.html#batchDeleteByIds(java.util.Collection,int)">Example for CrudDao.batchDeleteByIds</a>
      */
     @Override
     int batchDeleteByIds(final Collection<? extends ID> ids, final int batchSize)

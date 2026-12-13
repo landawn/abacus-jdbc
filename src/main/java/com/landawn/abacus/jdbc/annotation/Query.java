@@ -41,6 +41,11 @@ import com.landawn.abacus.util.RegExUtil;
  * body runs unchanged, while more than one {@code value} entry, or more than one {@code id} entry, fails DAO
  * initialization with {@code UnsupportedOperationException}.</p>
  *
+ * <p>For abstract methods on a {@link com.landawn.abacus.jdbc.dao.ReadOnlyDao ReadOnlyDao}, the SQL must
+ * be a {@code SELECT}. A {@link com.landawn.abacus.jdbc.dao.NonUpdateDao NonUpdateDao} also accepts
+ * {@code INSERT}. DAO creation rejects other statement kinds with {@link UnsupportedOperationException}.
+ * These restrictions also apply to the corresponding CRUD and unchecked interfaces.</p>
+ *
  * <p>Beyond the SQL itself, the annotation lets a method choose an {@link QueryOperation execution mode}
  * ({@link #op()}), flag a stored-procedure call ({@link #procedure()}), enable batching
  * ({@link #batch()} / {@link #batchSize()}), and supply runtime hints such as {@link #fetchSize()}
@@ -67,16 +72,20 @@ import com.landawn.abacus.util.RegExUtil;
  * An INSERT whose statement argument cannot be the DAO entity (e.g. scalar arguments for the entity's table or an audit
  * table) keeps any return type and returns the generated key converted to it (a batch
  * INSERT returns the keys as a {@code List}); when it returns {@code void}, no generated keys are requested.
- * Generated-key column selection follows the resolved INSERT destination, including SQL fragments: an INSERT into the
- * DAO's target table requests its ID columns by name even with scalar arguments. For another destination whose key is
- * returned, a single primary-key column is selected only if JDBC reports it as auto-incremented or generated. Otherwise,
+ * The proxy resolves the INSERT destination after substituting fragments, using the connection's namespace
+ * and identifier case rules. For the DAO's own table it requests the ID columns by name even with scalar arguments.
+ * For another destination whose key is returned, a single primary-key column is selected only if JDBC reports it as
+ * auto-incremented or generated. Otherwise,
  * complete column metadata must identify exactly one identity column, or (when there are no identities) exactly one
  * generated column. Column metadata is looked up using the stored table identifiers returned by primary-key metadata,
  * so case-insensitive SQL names can differ from the stored spelling without conflating distinct quoted tables.
  * Defaults alone do not establish generation: the caller may have supplied that value. Unknown or
  * ambiguous generation metadata for a known primary key, and composite primary keys, are rejected before execution.
- * If primary-key metadata cannot identify a key, the driver's generated-key result
- * must have exactly one column. Multiple returned columns cause {@code SQLException} rather than guessing which is the
+ * Primary-key rows with a missing column name or conflicting table identifiers also fail before execution.
+ * Duplicate rows for the same key are accepted even when a driver omits a catalog or schema.
+ * If primary-key lookup is unsupported or returns no key, the driver's generated-key result
+ * must have exactly one column. A failure reading or closing a returned metadata cursor stops the INSERT.
+ * Multiple returned columns cause {@code SQLException} rather than guessing which is the
  * key. That fallback check happens after execution: an auto-committed single INSERT may already be stored, while a
  * multi-row batch rolls back. Use {@link JdbcUtil#prepareQuery(java.sql.Connection, String, String[])} with explicit key
  * columns when automatic selection is unsuitable. Other-table keys are read independently of the DAO's ID type or
@@ -91,14 +100,17 @@ import com.landawn.abacus.util.RegExUtil;
  * {@code findOnlyOne}/{@code queryForUnique} semantics, more than one row still fails with
  * {@code DuplicateResultException}). Lazy results are supported only through the Abacus
  * {@link com.landawn.abacus.util.stream.Stream}; a {@code java.util.stream} stream, an {@code Iterator}, a
- * {@code Seq} or another Abacus stream type (e.g. {@code IntStream}) as the return type fails DAO initialization
- * with {@code UnsupportedOperationException}.</p>
+ * {@code Seq}, an open query (e.g. {@code PreparedQuery}) or another Abacus stream type (e.g. {@code IntStream})
+ * as the return type fails DAO initialization with {@code UnsupportedOperationException}.</p>
  *
- * <p>Method parameters are bound to named parameters in the SQL through {@link Bind}.
- * Variable-length lists use the separate {@link BindList} curly-brace template expansion and cannot
- * be mixed with the named-parameter binding rules. Stored-procedure {@code OUT} parameters are
- * declared with {@link OutParameter} / {@link OutParameters}; template placeholders are filled with
- * {@link SqlFragment} / {@link SqlFragmentList}.</p>
+ * <p>Use {@link Bind} for named values and {@link BindList} for variable-length lists in positional SQL.
+ * Declare stored-procedure outputs with {@link OutParameter} or {@link OutParameters}. Each query argument
+ * may have only one of {@link Bind}, {@link BindList}, {@link SqlFragment} and {@link SqlFragmentList}.
+ * Combining them on the same argument fails DAO creation with {@code UnsupportedOperationException}.</p>
+ *
+ * <p>When multiple positions in one parameter set use the same input stream or reader, built-in
+ * stream bindings buffer it once in memory, including positions expanded from {@link BindList}.
+ * Use separate streams for large values and fresh inputs for each batch row.</p>
  *
  * <p><b>&#9888; Warning:</b> A method returning a stream transfers ownership of its JDBC resources to
  * the caller. Consume it in try-with-resources or close it explicitly. Database failures raised while
@@ -412,8 +424,9 @@ public @interface Query {
      * Indicates whether the SQL statement is a stored procedure call.
      * When {@code true}, the framework treats the SQL as a callable statement
      * and handles input/output parameters accordingly.
-     * A single {@link java.util.Map} parameter is supported: its keys are callable parameter names,
-     * bound through the JDBC driver's named setters rather than colon-style SQL placeholders.
+     * A single {@link java.util.Map} parameter supplies callable parameter names as its keys.
+     * Both these keys and {@link Bind @Bind} names use the JDBC driver's named setters.
+     * Even with {@code ?} markers, each {@code @Bind} must have a distinct, nonblank name.
      * A single bean, record or {@link com.landawn.abacus.util.EntityId} parameter cannot supply procedure
      * parameters and causes DAO initialization to throw {@link UnsupportedOperationException}, including when it is
      * annotated with {@code @Bind} in positional ({@code ?}) SQL. Only in named-parameter SQL can such an object be
@@ -421,6 +434,12 @@ public @interface Query {
      * Otherwise (no {@code @Bind}, no {@code Map}) the IN values are bound to positions {@code 1..n} in
      * method-parameter order, regardless of the positions declared by {@link OutParameter#position()}, so
      * OUT-only positions must follow every IN position.
+     *
+     * <p>Inline callable SQL retains its marker spelling. For a call loaded by SQL id, the mapper
+     * supplies JDBC {@code ?} markers. With {@link #fragmentsContainNamedParameters()} enabled,
+     * the proxy expands the original template before converting markers, so a named parameter
+     * introduced by a fragment can coexist with one in the template. Driver support for named
+     * callable setters is required for {@link Bind} and {@link #injectCurrentTimeParameters()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -455,26 +474,9 @@ public @interface Query {
     boolean procedure() default false;
 
     /**
-     * Indicates whether this query should be executed as a batch operation.
-     * When {@code true}, the method should accept collection-type parameters and execute the query
-     * multiple times with different parameter sets in a single batch for better performance.
-     *
-     * <p>Batch operations significantly improve performance when executing the same SQL statement
-     * multiple times with different parameters by:</p>
-     * <ul>
-     *   <li>Reducing network round trips to the database</li>
-     *   <li>Allowing the database to optimize execution plans</li>
-     *   <li>Minimizing parsing and compilation overhead</li>
-     *   <li>Enabling better resource utilization</li>
-     * </ul>
-     *
-     * <p>When to use batch operations:</p>
-     * <ul>
-     *   <li>Inserting multiple records (most common use case)</li>
-     *   <li>Updating multiple records with different values</li>
-     *   <li>Deleting multiple records based on different criteria</li>
-     *   <li>Any scenario where the same SQL runs many times with different parameters</li>
-     * </ul>
+     * Enables JDBC batching. When {@code true}, the DAO binds each element of the input collection as one parameter set
+     * for the same SQL statement. It submits up to {@link #batchSize()} parameter sets per JDBC batch.
+     * The driver decides how to send each batch to the database.
      *
      * <p>Basic batch insert examples:</p>
      * <pre>{@code
@@ -508,7 +510,7 @@ public @interface Query {
      *               "VALUES (:timestamp, :eventType, :data)",
      *        batch = true, batchSize = 1000)
      * void batchLogEvents(List<EventLog> events) throws SQLException;
-     * // Processes 1000 records per database round trip
+     * // Submits up to 1000 records per JDBC batch
      *
      * // Batch with timeout for large operations; the optional second int parameter
      * // overrides batchSize() at call time (0 falls back to the default batch size)
@@ -529,11 +531,26 @@ public @interface Query {
      *       the driver reports successful execution without row counts.</li>
      * </ul>
      *
+     * <p>Batch INSERT checks generated keys across the entire call. If any key is set, the key list retains
+     * every returned position, including null or zero keys in other chunks. For an insert of DAO entities
+     * into their own table, a key count mismatch or a list of only unset keys leaves the entities' IDs
+     * unchanged and returns their existing IDs. Other inserts return the keys in driver order or an empty
+     * list if all are unset. For multiple rows, a failed conversion to the declared key type rolls back
+     * the batch.</p>
+     *
+     * <p>Batch UPDATE and DELETE throw {@link ArithmeticException} if the sum across all chunks exceeds
+     * {@link Long#MAX_VALUE}, or exceeds {@link Integer#MAX_VALUE} for an {@code int} or {@code Integer}
+     * result. For multiple input rows the DAO checks the total before committing its transaction, so an
+     * overflow rolls back the batch. A single row can execute in auto-commit mode.</p>
+     *
      * <p>Parameter requirements:</p>
      * <ul>
      *   <li>Exactly one {@code Collection} parameter supplies the batch rows: entities/Maps
      *       (or single values/{@code Object[]}/{@code List} rows) whose properties bind to the
      *       named parameters, one element per batch row</li>
+     *   <li>For an INSERT that can write generated IDs back to DAO entities, a batch declared to hold
+     *       entities or containing any DAO entity must consist entirely of non-null DAO entities. Mixing
+     *       entities with maps or other rows fails before any chunk executes.</li>
      *   <li>An optional second {@code int} parameter overrides {@link #batchSize()} at call time</li>
      *   <li>No other statement parameters are supported; {@link SqlFragment} and {@link SqlFragmentList}
      *       parameters may additionally supply SQL text shared by the batch</li>
@@ -549,15 +566,8 @@ public @interface Query {
      * (a SELECT, or a procedure call that is not executed as an update): batching applies only to INSERT,
      * UPDATE/DELETE and procedures executed as updates.</p>
      *
-     * <p>Performance considerations:</p>
-     * <ul>
-     *   <li>Use {@link #batchSize()} to control how many items are sent per database round trip</li>
-     *   <li>Larger batch sizes reduce round trips but increase memory usage</li>
-     *   <li>Optimal batch size depends on network latency, row size, and database configuration</li>
-     *   <li>Consider database transaction log size and timeout limits</li>
-     *   <li>Measure with the target driver and database; batching benefits vary with row size,
-     *       network latency, and driver rewrite behavior</li>
-     * </ul>
+     * <p>Choose a {@link #batchSize()} with the target driver and realistic input. Larger batches
+     * can reduce network traffic at the cost of additional buffering.</p>
      *
      * <p>Error handling:</p>
      * <ul>
@@ -583,9 +593,9 @@ public @interface Query {
     boolean batch() default false;
 
     /**
-     * Controls whether the sole statement argument is bound once as a single JDBC value instead of
-     * being decomposed by the DAO proxy. This flag does not rewrite the SQL and does not expand a
-     * variable-length {@code IN} list; use {@link BindList} for that purpose.
+     * Controls whether the sole statement argument is bound once as a single JDBC value.
+     * For a variable-length {@code IN} list, leave this option disabled and use {@link BindList}.
+     * Enabling both fails DAO creation with {@code UnsupportedOperationException}.
      *
      * <p>Default behavior ({@code collectionAsSingleParameter = false}):</p>
      * <ul>
@@ -673,9 +683,17 @@ public @interface Query {
      *
      * <p>Enabling this flag makes the method a named query even when the static SQL declares no named
      * parameter of its own, so its statement parameters follow the named-binding rules of {@link Bind}
-     * and the bound names are verified against the SQL only after the fragments have been expanded. The
-     * static SQL must not rely on positional placeholders: if it declares parameters but none of them is
-     * named (only {@code ?} markers), DAO initialization fails with {@code IllegalArgumentException}.</p>
+     * and names introduced by the fragments are verified after expansion. If the method has no
+     * {@code @SqlFragment} or {@code @SqlFragmentList} parameter, the proxy can check all {@code @Bind}
+     * names against the static SQL when it creates the DAO. SQL with only positional {@code ?} markers
+     * fails DAO initialization with {@code IllegalArgumentException}.</p>
+     *
+     * <p>For non-batch statements other than procedures, the proxy checks explicit {@code @Bind} names
+     * against the expanded SQL before obtaining a connection. Every supplied name must appear, and each
+     * marker needs a value. Repeated names share a binding. An unused name or a missing binding fails
+     * the call with {@code IllegalArgumentException}. This check also applies when there are only fragments
+     * and no statement arguments. Automatically supplied time values count as bindings when enabled.
+     * An unannotated bean, record, map or entity ID supplies its values during binding.</p>
      *
      * <p>Basic examples:</p>
      * <pre>{@code
@@ -870,276 +888,57 @@ public @interface Query {
     int queryTimeoutSeconds() default -1;
 
     /**
-     * Specifies the JDBC fetch size for the query.
-     * This controls how many rows the JDBC driver retrieves from the database in each network round trip.
+     * Sets a row-count hint for {@link java.sql.Statement#setFetchSize(int)}. A
+     * {@link com.landawn.abacus.query.SqlMapper#FETCH_SIZE} attribute on an externally mapped
+     * SQL entry takes precedence over this value.
      *
-     * <p>The fetch size is a hint to the JDBC driver about the number of rows that should be fetched
-     * from the database when more rows are needed. Setting an appropriate fetch size can significantly
-     * improve performance for large result sets by reducing network round trips, but it also affects
-     * memory consumption.</p>
+     * <p>Only positive values are forwarded. With the default {@code -1} or a value of {@code 0},
+     * the DAO may still set an operation-specific hint, such as one row for a first-result query
+     * or two rows for a uniqueness check. These automatic hints respect a known positive statement
+     * row limit and are skipped if unsupported. Explicit positive settings go to the driver unchanged,
+     * and a rejected setting fails the call. To request a driver-specific negative fetch size, configure
+     * a prepared query directly.</p>
      *
-     * <p>A {@link com.landawn.abacus.query.SqlMapper#FETCH_SIZE} attribute on an externally mapped
-     * SQL entry takes precedence over this value.</p>
+     * <p>The driver can adjust or ignore the hint. A larger fetch may reduce network traffic
+     * while increasing buffering. It does not limit the total rows returned or guarantee a server-side
+     * cursor. A {@code List} retains every mapped row regardless of fetch size. For incremental
+     * processing, consume an Abacus stream in a try-with-resources block.</p>
      *
-     * <p>Fetch size impact:</p>
-     * <ul>
-     *   <li><strong>Performance:</strong> Larger fetch sizes reduce network round trips but increase memory usage</li>
-     *   <li><strong>Memory:</strong> Higher fetch size means more rows buffered in memory</li>
-     *   <li><strong>Latency:</strong> Smaller fetch sizes may increase latency for large result sets</li>
-     *   <li><strong>Streaming:</strong> Can influence driver buffering while a lazy
-     *       {@link com.landawn.abacus.util.stream.Stream} is consumed, but does not by itself guarantee
-     *       server-side cursor streaming</li>
-     * </ul>
-     *
-     * <p>Fetch size guidelines (number of rows):</p>
-     * <ul>
-     *   <li>{@code -1} (default) or {@code 0} - This annotation does not set a positive fetch-size
-     *       override; the framework may still apply an operation-specific hint</li>
-     *   <li>{@code 10-100} - Small result sets, interactive queries, or small row sizes</li>
-     *   <li>{@code 100-1000} - Medium result sets with moderate row sizes</li>
-     *   <li>{@code 1000-10000} - Large result sets, batch processing, or reporting queries</li>
-     *   <li>{@code 10000+} - Very large result sets with streaming processing</li>
-     * </ul>
-     *
-     * <p>Basic examples:</p>
      * <pre>{@code
-     * // Small lookup query (default is fine)
-     * @Query(value = "SELECT * FROM users WHERE id = :id")
-     * User getUserById(@Bind("id") Long id) throws SQLException;
-     *
-     * // Large result set with streaming
-     * @Query(value = "SELECT * FROM large_table", fetchSize = 1000)
-     * com.landawn.abacus.util.stream.Stream<AuditRecord> streamLargeTable();
-     *
-     * // Batch processing with optimal fetch size
-     * @Query(value = "SELECT * FROM orders WHERE status = 'PENDING'", fetchSize = 500)
-     * List<Order> listPendingOrders() throws SQLException;
+     * @Query(value = "SELECT * FROM event_log ORDER BY id", fetchSize = 500)
+     * com.landawn.abacus.util.stream.Stream<Event> streamEvents();
      * }</pre>
      *
-     * <p>Advanced examples:</p>
-     * <pre>{@code
-     * // Processing millions of records with minimal memory
-     * @Query(value = "SELECT * FROM transaction_history WHERE date >= :startDate",
-     *        fetchSize = 5000)
-     * com.landawn.abacus.util.stream.Stream<Transaction> streamTransactions(@Bind("startDate") Date startDate);
-     * // Use with try-with-resources to ensure stream is closed
-     *
-     * // Large export operation
-     * @Query(value = "SELECT * FROM users ORDER BY id", fetchSize = 10000)
-     * com.landawn.abacus.util.stream.Stream<User> exportAllUsers();
-     *
-     * // Memory-constrained environment with small fetch size
-     * @Query(value = "SELECT * FROM large_documents", fetchSize = 10)
-     * com.landawn.abacus.util.stream.Stream<Document> streamDocuments();   // Smaller batches, more round trips
-     *
-     * // Balancing memory and performance for reporting
-     * @Query(value = "SELECT date, SUM(amount) as total FROM sales " +
-     *               "GROUP BY date ORDER BY date", fetchSize = 100)
-     * List<DailySales> listDailySalesReport() throws SQLException;
-     * }</pre>
-     *
-     * <p>Performance tuning considerations:</p>
-     * <pre>{@code
-     * // For small, frequent queries - use default or small fetch size
-     * @Query(value = "SELECT * FROM products WHERE category = :cat", fetchSize = 50)
-     * List<Product> findByCategory(@Bind("cat") String category) throws SQLException;
-     *
-     * // For batch processing - larger fetch size for efficiency
-     * @Query(value = "SELECT * FROM orders WHERE status = 'NEW'", fetchSize = 2000)
-     * List<Order> listNewOrders() throws SQLException;
-     *
-     * // For streaming large datasets - very large fetch size
-     * @Query(value = "SELECT * FROM event_log WHERE date = :date", fetchSize = 10000)
-     * com.landawn.abacus.util.stream.Stream<Event> streamDailyEvents(@Bind("date") Date date);
-     * }</pre>
-     *
-     * <p>Database-specific behavior:</p>
-     * <ul>
-     *   <li><strong>PostgreSQL:</strong> Default fetch size is typically 0 (all rows). Set explicit fetch size for large results</li>
-     *   <li><strong>MySQL:</strong> Fetches all rows by default. Row-by-row streaming needs {@code Integer.MIN_VALUE},
-     *       which this attribute can't express (only positive values are forwarded — see {@code @return});
-     *       use {@code prepareQuery(...).setFetchSize(Integer.MIN_VALUE)} instead</li>
-     *   <li><strong>Oracle:</strong> Default is 10. Higher values significantly improve performance for large result sets</li>
-     *   <li><strong>SQL Server:</strong> Adaptive fetch size based on packet size</li>
-     * </ul>
-     *
-     * <p>Important notes:</p>
-     * <ul>
-     *   <li>Fetch size is a hint; drivers may ignore or adjust it</li>
-     *   <li>Very large fetch sizes can cause OutOfMemoryError if rows are large</li>
-     *   <li>Optimal fetch size depends on network latency, row size, and available memory</li>
-     *   <li>For Abacus {@link com.landawn.abacus.util.stream.Stream} return types, fetch size is a buffering hint; actual cursor and
-     *       prefetch behavior remains driver-specific</li>
-     *   <li>Profile and test with realistic data to find optimal values</li>
-     *   <li>Consider using different fetch sizes for different environments (dev vs. production)</li>
-     * </ul>
-     *
-     * <p>Memory calculation example:</p>
-     * <pre>
-     * Memory usage ≈ fetchSize × averageRowSize
-     * Example: 1000 rows × 2KB/row = 2MB buffered in memory
-     * </pre>
-     *
-     * @return the fetch size hint for the JDBC driver; only positive values are forwarded to the
-     *         statement ({@code -1} and {@code 0} both leave it unset). When unset, the framework may
-     *         still apply its own per-operation fetch size for SELECTs (e.g. 1 for find-first/exists
-     *         style queries, 2 for find-only-one/unique queries, and a large-result configuration for
-     *         streaming) rather than the raw driver default
+     * @return the fetch size in rows, or a non-positive value to leave the choice to the DAO and driver
      */
     int fetchSize() default -1;
 
     /**
-     * Specifies the number of items to process in each database round trip for batch operations.
-     * Only applicable when {@link #batch()} is {@code true}.
+     * Limits the number of parameter sets submitted in each JDBC batch when {@link #batch()} is enabled.
+     * For example, a batch size of 500 divides 1,200 input rows into groups of 500, 500 and 200.
+     * The driver may send multiple requests for a group, so the group count does not determine
+     * the number of network round trips.
      *
-     * <p>The batch size determines how many SQL statements are grouped together and sent to the database
-     * in a single batch execution. This is a critical performance tuning parameter that balances:</p>
-     * <ul>
-     *   <li><strong>Network efficiency:</strong> Larger batches mean fewer round trips</li>
-     *   <li><strong>Memory usage:</strong> Larger batches consume more memory</li>
-     *   <li><strong>Transaction scope:</strong> All chunks of a batch of more than one element share one
-     *       transaction; reducing this size does not commit each chunk independently</li>
-     *   <li><strong>Error recovery:</strong> Smaller batches may be easier to retry on failure</li>
-     * </ul>
-     *
-     * <p>Batch size selection guidelines (items per batch):</p>
-     * <ul>
-     *   <li>{@code 50-100} - Small batches, good for high-frequency operations or limited memory</li>
-     *   <li>{@code 100-500} - Medium batches, good default for most use cases (framework default)</li>
-     *   <li>{@code 500-1000} - Large batches, good for bulk imports with moderate row sizes</li>
-     *   <li>{@code 1000-10000} - Very large batches, for massive data loads with small rows</li>
-     * </ul>
-     *
-     * <p>The default value is {@link JdbcUtil#DEFAULT_BATCH_SIZE}, which is typically optimized for
-     * common use cases and provides a good balance between performance and resource usage.</p>
-     *
-     * <p>This setting limits the number of statements submitted in each driver batch, not the total memory
-     * retained by the invocation. The caller's input collection remains live until the operation completes;
-     * returned generated keys and entity-ID snapshots needed for rollback also grow with the full input size.
-     * Reducing the batch size does not bound those allocations.</p>
+     * <p>All groups of a multi-row batch share one transaction. Smaller batches can reduce driver
+     * buffering without changing the transaction boundary. The caller's input collection remains
+     * live until the operation completes. Generated keys and entity-ID snapshots needed for rollback
+     * can also grow with the full input size.</p>
      *
      * <p>A {@link com.landawn.abacus.query.SqlMapper#BATCH_SIZE} attribute on an externally mapped SQL entry overrides this value, and
      * an optional second {@code int} statement parameter overrides both at invocation time.
      * A resolved value of zero uses {@link JdbcUtil#DEFAULT_BATCH_SIZE}; a negative value fails
      * the invocation with {@code IllegalArgumentException}.</p>
      *
-     * <p>Basic examples:</p>
      * <pre>{@code
-     * // Using default batch size
      * @Query(value = "INSERT INTO users (name, email) VALUES (:name, :email)",
-     *        batch = true)
-     * void insertUsers(List<User> users) throws SQLException;
-     * // Uses JdbcUtil.DEFAULT_BATCH_SIZE
-     *
-     * // Small batch size for memory-constrained environment
-     * @Query(value = "INSERT INTO large_documents (title, content) VALUES (:title, :content)",
-     *        batch = true, batchSize = 50)
-     * void insertDocuments(List<Document> documents) throws SQLException;
-     * // Processes 50 documents per round trip
-     *
-     * // Large batch size for bulk import
-     * @Query(value = "INSERT INTO event_log (timestamp, type, data) VALUES (:timestamp, :type, :data)",
-     *        batch = true, batchSize = 5000)
-     * void importEvents(List<Event> events) throws SQLException;
-     * // Processes 5000 events per round trip
-     * }</pre>
-     *
-     * <p>Performance tuning examples:</p>
-     * <pre>{@code
-     * // Optimize for network latency (high latency, use larger batches)
-     * @Query(value = "INSERT INTO metrics (name, value, timestamp) VALUES (:name, :value, :timestamp)",
-     *        batch = true, batchSize = 2000)
-     * void insertMetrics(List<Metric> metrics) throws SQLException;
-     *
-     * // Batch many small rows when the available buffering budget permits it
-     * @Query(value = "INSERT INTO simple_logs (timestamp, message) VALUES (:timestamp, :message)",
-     *        batch = true, batchSize = 10000)
-     * void insertLogs(List<LogEntry> logs) throws SQLException;
-     *
-     * // Optimize for large rows (documents, blobs)
-     * @Query(value = "INSERT INTO files (filename, content) VALUES (:filename, :content)",
-     *        batch = true, batchSize = 10)
-     * void insertFiles(List<FileData> files) throws SQLException;
-     * }</pre>
-     *
-     * <p>Advanced configuration examples:</p>
-     * <pre>{@code
-     * // Batch with timeout for very large operations
-     * // A scalar batch collection uses positional SQL: each element supplies the single '?'.
-     * @Query(value = "INSERT INTO archive_data SELECT * FROM staging WHERE batch_id = ?",
-     *        batch = true, batchSize = 1000, queryTimeoutSeconds = 600)
-     * void archiveData(List<String> batchIds) throws SQLException;
-     *
-     * // Balance batch size with transaction scope: the entity list supplies both named parameters
-     * @Transactional
-     * @Query(value = "UPDATE inventory SET quantity = quantity - :amount WHERE product_id = :productId",
      *        batch = true, batchSize = 500)
-     * int decrementInventory(List<InventoryAdjustment> adjustments) throws SQLException;
+     * void insertUsers(List<User> users) throws SQLException;
+     *
+     * @Query(value = "DELETE FROM staging WHERE batch_id = ?", batch = true)
+     * int deleteBatches(List<Long> batchIds, int batchSize) throws SQLException;
      * }</pre>
      *
-     * <p>How batch size affects execution:</p>
-     * <pre>
-     * Example: Inserting 10,000 records with batchSize = 500
-     * - Total database round trips: 10,000 / 500 = 20 trips
-     * - Each trip processes 500 INSERT statements
-     * - Memory per trip: ~500 × row size
-     *
-     * vs. batchSize = 100
-     * - Total database round trips: 10,000 / 100 = 100 trips
-     * - Each trip processes 100 INSERT statements
-     * - Memory per trip: ~100 × row size
-     * - More round trips but less memory per trip
-     * </pre>
-     *
-     * <p>Factors to consider when choosing batch size:</p>
-     * <ul>
-     *   <li><strong>Row size:</strong> Larger rows require smaller batch sizes to avoid memory issues</li>
-     *   <li><strong>Network latency:</strong> High latency benefits from larger batches</li>
-     *   <li><strong>Database limits:</strong> Some databases have maximum transaction sizes or statement counts</li>
-     *   <li><strong>Available memory:</strong> Limited memory requires smaller batches</li>
-     *   <li><strong>Concurrent operations:</strong> Consider memory usage across all concurrent operations</li>
-     *   <li><strong>Error handling:</strong> Smaller batches may be easier to retry on partial failures</li>
-     * </ul>
-     *
-     * <p>Database-specific considerations:</p>
-     * <ul>
-     *   <li><strong>PostgreSQL:</strong> Can handle very large batches efficiently; consider 1000-5000</li>
-     *   <li><strong>MySQL:</strong> May have max_allowed_packet limit; typically 500-2000</li>
-     *   <li><strong>Oracle:</strong> Efficient with batches of 100-1000</li>
-     *   <li><strong>SQL Server:</strong> Generally efficient with 500-1000</li>
-     * </ul>
-     *
-     * <p>Memory usage estimation:</p>
-     * <pre>
-     * Approximate memory per batch = batchSize × averageRowSize × 2
-     * (×2 accounts for driver buffering and object overhead)
-     *
-     * Example calculations:
-     * - Small rows (100 bytes), batchSize 5000   → ~1MB per batch
-     * - Medium rows (1KB), batchSize 1000        → ~2MB per batch
-     * - Large rows (10KB), batchSize 100         → ~2MB per batch
-     * - Very large rows (100KB), batchSize 10    → ~2MB per batch
-     * </pre>
-     *
-     * <p>Best practices:</p>
-     * <ul>
-     *   <li>Start with the default and measure performance</li>
-     *   <li>Profile with realistic data volumes and row sizes</li>
-     *   <li>Monitor memory usage under load</li>
-     *   <li>Consider different values for different environments (dev vs. prod)</li>
-     *   <li>Document the rationale for non-default batch sizes</li>
-     *   <li>Test with edge cases (very small and very large datasets)</li>
-     * </ul>
-     *
-     * <p>Common anti-patterns to avoid:</p>
-     * <ul>
-     *   <li>Using batch size of 1 (defeats the purpose of batching)</li>
-     *   <li>Using extremely large batch sizes without memory testing</li>
-     *   <li>Ignoring database-specific limitations</li>
-     *   <li>Not adjusting batch size when row size changes significantly</li>
-     * </ul>
-     *
-     * @return the number of items to process per batch, defaults to {@link JdbcUtil#DEFAULT_BATCH_SIZE}
+     * @return the maximum number of items per batch, defaulting to {@value JdbcUtil#DEFAULT_BATCH_SIZE}
      * @see #batch()
      * @see JdbcUtil#DEFAULT_BATCH_SIZE
      */

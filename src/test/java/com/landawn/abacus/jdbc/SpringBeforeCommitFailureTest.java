@@ -21,6 +21,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.Ordered;
+import org.springframework.core.PriorityOrdered;
 import org.springframework.jdbc.datasource.ConnectionHolder;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -36,6 +37,12 @@ import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.Throwables;
 
 class SpringBeforeCommitFailureTest extends TestBase {
+    // PriorityOrdered beats every plain Ordered synchronization, even one with HIGHEST_PRECEDENCE.
+    private interface PrioritySynchronization extends TransactionSynchronization, PriorityOrdered {
+        @Override
+        int getOrder();
+    }
+
     static Stream<Arguments> failures() {
         return Stream.of(false, true)
                 .flatMap(afterBegin -> Stream.of(Ordered.HIGHEST_PRECEDENCE, 0, Ordered.LOWEST_PRECEDENCE)
@@ -138,7 +145,7 @@ class SpringBeforeCommitFailureTest extends TestBase {
                     super.prepareSynchronization(status, definition);
                     for (int index = 0; index < 2; index++) {
                         final int callback = index;
-                        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        TransactionSynchronizationManager.registerSynchronization(new PrioritySynchronization() {
                             @Override
                             public int getOrder() {
                                 return Ordered.HIGHEST_PRECEDENCE;
@@ -193,10 +200,10 @@ class SpringBeforeCommitFailureTest extends TestBase {
                     final IllegalArgumentException expected = new IllegalArgumentException("inner beforeCommit");
                     assertSame(expected, assertThrows(IllegalArgumentException.class, () -> inner.executeWithoutResult(innerStatus -> {
                         capture(failure, () -> raw(bound(innerDs), "INSERT INTO item VALUES (2)"));
-                        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        TransactionSynchronizationManager.registerSynchronization(new PrioritySynchronization() {
                             @Override
                             public int getOrder() {
-                                return Ordered.HIGHEST_PRECEDENCE;
+                                return Ordered.LOWEST_PRECEDENCE;
                             }
 
                             @Override

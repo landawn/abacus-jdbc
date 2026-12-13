@@ -149,12 +149,12 @@ class CallableQueryStreamingDetectionFailureTest extends TestBase {
         query.close();
     }
 
-    /** A statement of a procedure that returns no result set and one INTEGER OUT parameter, whose detection fails. */
+    /** An update count makes a drain necessary before reading the INTEGER OUT parameter. */
     private static CallableStatement outParamStatementWithFailingDetection(final Throwable detectionFailure) throws SQLException {
         final CallableStatement cstmt = Mockito.mock(CallableStatement.class);
         when(cstmt.execute()).thenReturn(false);
         when(cstmt.getMoreResults()).thenReturn(false);
-        when(cstmt.getUpdateCount()).thenReturn(-1);
+        when(cstmt.getUpdateCount()).thenReturn(1, -1);
         when(cstmt.getInt(1)).thenReturn(123);
         when(cstmt.getFetchSize()).thenAnswer(inv -> {
             throw detectionFailure;

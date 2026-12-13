@@ -38,7 +38,7 @@ public class DataTransferCopyIntegrationTest extends TestBase {
 
     @Test
     void tableCopiesRejectBareExpressionColumnsButExplicitSqlPreservesTheirValues() throws Exception {
-        for (final String name : List.of("ROWNUM", "CURRENT_PATH")) {
+        for (final String name : List.of("ROWNUM", "CURRENT_PATH", "UNKNOWN", "_ROWID_")) {
             try (Connection source = DriverManager.getConnection("jdbc:h2:mem:transfer_expression_source_" + name, "sa", "");
                  Connection target = DriverManager.getConnection("jdbc:h2:mem:transfer_expression_target_" + name, "sa", "");
                  Statement sourceStmt = source.createStatement();

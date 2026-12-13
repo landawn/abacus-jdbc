@@ -45,16 +45,21 @@ import com.landawn.abacus.annotation.Beta;
  * {@code ?} parameters (with plain method parameters, not {@link Bind @Bind}) alongside
  * {@code @BindList} instead.</p>
  *
- * <p><b>Restriction:</b> the annotated parameter must be of a {@code Collection} or array type, and
- * {@code @BindList} is <em>not</em> supported on a batch method ({@link Query#batch() @Query(batch = true)}),
- * where the single {@code Collection} parameter already supplies the batch rows. Either violation fails
- * DAO initialization with {@code UnsupportedOperationException}.</p>
+ * <p>The annotated parameter must be a collection or array. It supplies one JDBC value per element.
+ * A {@link Query#batch() batch} collection already supplies the batch rows, and
+ * {@link Query#collectionAsSingleParameter() collectionAsSingleParameter = true} requires one value
+ * for the entire collection. Combining either option with {@code @BindList} fails DAO creation with
+ * {@code UnsupportedOperationException}.</p>
  *
  * <p><b>Restriction:</b> a {@code @BindList} placeholder may be referenced only <em>once</em> in the
  * SQL. Repeating it (for example {@code ... WHERE a IN ({ids}) OR b IN ({ids})}) would expand
  * placeholders at every occurrence while the collection values are bound only once, so DAO
  * initialization rejects it with {@code UnsupportedOperationException}. Declare a second parameter
  * bound to the same collection value at the call site instead.</p>
+ *
+ * <p>Built-in stream bindings buffer a reader or input stream once in memory if the same object
+ * occurs more than once across the expanded list and the other arguments. Use distinct inputs
+ * for large values that must remain streamed.</p>
  *
  * <p><b>Parameter order:</b> the statement parameters, including the values expanded from a
  * {@code @BindList} parameter, are bound in method-parameter order, not in the order their placeholders

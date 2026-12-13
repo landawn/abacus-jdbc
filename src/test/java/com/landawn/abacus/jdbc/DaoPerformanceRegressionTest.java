@@ -17,7 +17,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.AbstractCollection;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -549,12 +549,19 @@ class DaoPerformanceRegressionTest {
         }
     }
 
-    private static final class TrackingRows extends AbstractCollection<Row> {
+    // A List guarantees an encounter order, so binding can stream from this iterator after validation.
+    // DaoBatchInsertViewTest covers non-list inputs, which must first capture one order for generated keys.
+    private static final class TrackingRows extends AbstractList<Row> {
         final List<Row> values;
         int progress;
 
         TrackingRows(final List<Row> values) {
             this.values = values;
+        }
+
+        @Override
+        public Row get(final int index) {
+            return values.get(index);
         }
 
         @Override

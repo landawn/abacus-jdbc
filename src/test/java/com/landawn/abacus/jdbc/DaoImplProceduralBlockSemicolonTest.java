@@ -5,8 +5,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-import java.lang.annotation.Annotation;
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -17,7 +15,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.function.BiFunction;
 
 import javax.sql.DataSource;
 
@@ -53,11 +50,9 @@ class DaoImplProceduralBlockSemicolonTest extends TestBase {
     private final List<String> preparedSqls = new CopyOnWriteArrayList<>();
     private Connection keeper;
     private DataSource capturing;
-    private BiFunction<Annotation, SqlMapper, DaoImpl.QueryInfo> resolver;
 
     @BeforeAll
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    void setUp() throws Exception {
+    void setUp() throws SQLException {
         h2.setURL("jdbc:h2:mem:block_semicolon_" + UUID.randomUUID());
         keeper = h2.getConnection();
 
@@ -66,10 +61,6 @@ class DaoImplProceduralBlockSemicolonTest extends TestBase {
         }
 
         capturing = capturingDataSource();
-
-        final Field field = DaoImpl.class.getDeclaredField("sqlAnnoMap");
-        field.setAccessible(true);
-        resolver = (BiFunction) ((Map) field.get(null)).get(Query.class);
     }
 
     @AfterAll
@@ -227,7 +218,7 @@ class DaoImplProceduralBlockSemicolonTest extends TestBase {
         for (final Class<?> dao : List.of(BlockDao.class, MappedBlockDao.class, ScriptBlockDao.class)) {
             for (final Method method : dao.getDeclaredMethods()) {
                 if (method.getName().equals(methodName)) {
-                    return resolver.apply(method.getAnnotation(Query.class), sqlMapper);
+                    return DaoImpl.resolveQuery(method.getAnnotation(Query.class), sqlMapper);
                 }
             }
         }

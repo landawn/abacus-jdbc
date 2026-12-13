@@ -17,19 +17,25 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Marker;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.filter.AbstractFilter;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.function.TriConsumer;
@@ -241,7 +247,7 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
         try {
             JdbcUtil.handleSqlLog(mockStatement, new SqlLogConfig(-1L, 128), startTimeMillis, startTimeNanos);
         } finally {
-            resetSqlLogHandler();
+            JdbcUtil.clearSqlLogHandler();
         }
 
         assertEquals(startTimeMillis, timestamps[0]);
@@ -284,6 +290,131 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
         assertEquals(handler, JdbcUtil.getSqlLogHandler());
 
         assertThrows(IllegalArgumentException.class, () -> JdbcUtil.setSqlLogHandler(null));
+    }
+
+    @Test
+    void removingTheHandlerStopsCallbacksWithoutChangingThreadSettings() throws SQLException {
+        final AtomicInteger calls = new AtomicInteger();
+        JdbcUtil.enableSqlLog();
+        JdbcUtil.setSqlPerfLogThresholdMillis(-1);
+        JdbcUtil.setSqlLogHandler((sql, start, end) -> calls.incrementAndGet());
+
+        JdbcUtil.executeUpdate(mockPreparedStatement);
+        JdbcUtil.clearSqlLogHandler();
+        JdbcUtil.clearSqlLogHandler();
+        JdbcUtil.executeUpdate(mockPreparedStatement);
+
+        assertEquals(1, calls.get());
+        assertNull(JdbcUtil.getSqlLogHandler());
+        assertTrue(JdbcUtil.isSqlLogEnabled());
+        assertEquals(-1, JdbcUtil.getSqlPerfLogThresholdMillis());
+        assertFalse(JdbcUtil.isToHandleSqlLog(JdbcUtil.sqlPerfLogConfig()));
+    }
+
+    @Test
+    void throwingDiagnosticLoggerCannotDiscardSuccessfulStatement() throws SQLException {
+        final AtomicInteger failures = new AtomicInteger();
+        JdbcUtil.setSqlExtractor(stmt -> {
+            throw new SQLException("no SQL available");
+        });
+        JdbcUtil.setSqlLogHandler((sql, start, end) -> {
+            assertEquals("", sql);
+            throw new IllegalStateException("handler failed");
+        });
+        when(mockPreparedStatement.executeUpdate()).thenReturn(3);
+
+        FailingLogAppender.withLoggerFailingOn("Failed to", failures,
+                () -> assertEquals(3, assertDoesNotThrow(() -> JdbcUtil.executeUpdate(mockPreparedStatement))));
+
+        assertEquals(2, failures.get());
+        verify(mockPreparedStatement).clearParameters();
+    }
+
+    // Log4j can run application filters during isDebugEnabled/isInfoEnabled, before an appender is called.
+    @ParameterizedTest
+    @ValueSource(strings = { "prepare", "execute", "handler", "interrupt" })
+    void failedLogLevelCheckCannotPreventAnUpdateOrDiscardItsResult(final String stage) throws SQLException {
+        final Thread testThread = Thread.currentThread();
+        final Level target = "prepare".equals(stage) ? Level.DEBUG : Level.INFO;
+        final AtomicInteger failures = new AtomicInteger();
+        final AbstractFilter filter = new AbstractFilter() {
+            @Override
+            public Result filter(final Logger logger, final Level level, final Marker marker, final Object message, final Throwable error) {
+                if (Thread.currentThread() == testThread && level == target && "com.landawn.abacus.SQL".equals(logger.getName())) {
+                    failures.incrementAndGet();
+                    if ("interrupt".equals(stage)) {
+                        throw JdbcFailures.rethrow(new InterruptedException("filter interrupted"));
+                    }
+                    throw new IllegalStateException("log filter failed");
+                }
+                return Result.NEUTRAL;
+            }
+        };
+        final var configuration = ((LoggerContext) LogManager.getContext(false)).getConfiguration();
+        final List<String> logged = new ArrayList<>();
+        JdbcUtil.enableSqlLog();
+        JdbcUtil.setSqlPerfLogThresholdMillis(0);
+        JdbcUtil.setSqlExtractor(stmt -> "update t set a = 1");
+        final boolean handler = "handler".equals(stage) || "interrupt".equals(stage);
+        if (handler) {
+            JdbcUtil.setSqlLogHandler((sql, start, end) -> logged.add(sql));
+        }
+        when(mockPreparedStatement.executeUpdate()).thenReturn(3);
+
+        filter.start();
+        configuration.addFilter(filter);
+        try {
+            assertEquals(3, JdbcUtil.executeUpdate(mockConnection, "update t set a = 1"));
+            assertEquals("interrupt".equals(stage), Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+            configuration.removeFilter(filter);
+            filter.stop();
+        }
+        assertTrue(failures.get() > 0);
+        assertEquals(handler ? List.of("update t set a = 1") : List.of(), logged);
+        verify(mockPreparedStatement).executeUpdate();
+        verify(mockPreparedStatement).clearParameters();
+        verify(mockPreparedStatement).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "commit", "rollback", "savepoint" })
+    void springCompletionRunsRemainingActionsEvenWhenTheFirstWarningFails(final String mode) {
+        final AtomicInteger failures = new AtomicInteger();
+        final AtomicInteger completed = new AtomicInteger();
+        final Runnable failingAction = () -> {
+            throw new IllegalStateException("action failed");
+        };
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            final TransactionSynchronization synchronization = (TransactionSynchronization) JdbcUtil.participationSynchronization();
+            final Object savepoint = new Object();
+
+            if ("commit".equals(mode)) {
+                JdbcUtil.runAfterCommit(mockDataSource, null, failingAction);
+                JdbcUtil.runAfterCommit(mockDataSource, null, completed::incrementAndGet);
+            } else {
+                if ("savepoint".equals(mode)) {
+                    synchronization.savepoint(savepoint);
+                }
+                JdbcUtil.registerSpringRollbackAction(mockDataSource, completed::incrementAndGet);
+                JdbcUtil.registerSpringRollbackAction(mockDataSource, failingAction);
+            }
+
+            FailingLogAppender.withLoggerFailingOn("Failed to run", failures, () -> {
+                switch (mode) {
+                    case "commit" -> synchronization.afterCommit();
+                    case "rollback" -> synchronization.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK);
+                    default -> synchronization.savepointRollback(savepoint);
+                }
+            });
+
+            assertEquals(1, failures.get());
+            assertEquals(1, completed.get());
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
     }
 
     // sqlPerfLogThresholdMillis with custom maxLogLength

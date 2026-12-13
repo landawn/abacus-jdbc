@@ -308,10 +308,10 @@ public class JdbcUtilDeepReviewTest extends TestBase {
      * ({@code null}: no handler, and SQL performance logging disabled on this thread), restoring both settings afterwards.
      */
     private static void withSqlLogHandling(final TriConsumer<String, Long, Long> handler, final Throwables.Runnable<Exception> action) throws Exception {
-        final TriConsumer<String, Long, Long> previousHandler = JdbcUtil._sqlLogHandler;
+        final TriConsumer<String, Long, Long> previousHandler = JdbcUtil.getSqlLogHandler();
         final SqlLogConfig previousPerfLogConfig = JdbcUtil.sqlPerfLogThresholdMillis_TL.get();
 
-        JdbcUtil._sqlLogHandler = handler;
+        JdbcUtilTestSupport.restoreSqlLogHandler(handler);
 
         if (handler == null) {
             JdbcUtil.setSqlPerfLogThresholdMillis(-1);
@@ -321,7 +321,7 @@ public class JdbcUtilDeepReviewTest extends TestBase {
             assertEquals(handler != null, JdbcUtil.isToHandleSqlLog(JdbcUtil.sqlPerfLogConfig()));
             action.run();
         } finally {
-            JdbcUtil._sqlLogHandler = previousHandler;
+            JdbcUtilTestSupport.restoreSqlLogHandler(previousHandler);
 
             if (previousPerfLogConfig == null) {
                 JdbcUtil.sqlPerfLogThresholdMillis_TL.remove();
@@ -886,6 +886,11 @@ public class JdbcUtilDeepReviewTest extends TestBase {
         assertFalse(JdbcUtil.isTableNotExistsException(new SQLException("Statement canceled: target not found", "57014")));
         assertFalse(JdbcUtil.isTableNotExistsException(new SQLException("Query timeout: result not found", "HYT00")));
         assertFalse(JdbcUtil.isTableNotExistsException(new SQLException("permission denied: relation not found", "42501")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new java.sql.SQLTransientConnectionException("Host not found")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new java.sql.SQLNonTransientConnectionException("Connection does not exist")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new java.sql.SQLInvalidAuthorizationSpecException("Login not found")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new java.sql.SQLTimeoutException("Result not found before timeout")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new java.sql.SQLRecoverableException("Session no longer exists: connection not found")));
 
         assertTrue(JdbcUtil.isTableNotExistsException(new SQLException("relation \"t\" does not exist", "42P01")));
         assertTrue(JdbcUtil.isTableNotExistsException(new SQLException("ORA-00942: table or view does not exist", "42000", 942)));
@@ -1614,8 +1619,8 @@ public class JdbcUtilDeepReviewTest extends TestBase {
             assertEquals(0, createFailure.getSuppressed().length);
             verify(pgConn).rollback(spCreate);
             verify(pgConn).releaseSavepoint(spCreate);
-            // Only the existence check before the CREATE read the metadata (3 case variants).
-            verify(pgMeta, times(3)).getTables(org.mockito.ArgumentMatchers.any(), anyString(), anyString(), org.mockito.ArgumentMatchers.any());
+            // Only the existence check before the CREATE read the metadata (p4_tbl and P4_TBL).
+            verify(pgMeta, times(2)).getTables(org.mockito.ArgumentMatchers.any(), anyString(), anyString(), org.mockito.ArgumentMatchers.any());
         }
     }
 
@@ -1634,16 +1639,16 @@ public class JdbcUtilDeepReviewTest extends TestBase {
         when(existsRs.next()).thenReturn(true);
         when(existsRs.getString("TABLE_NAME")).thenReturn("p4_tbl");
         when(existsRs.getString("TABLE_SCHEM")).thenReturn("public");
-        // A re-check after the 3 lookups of the existence check would find the table.
+        // A re-check after the two distinct spellings of p4_tbl would find the table.
         when(pgMeta.getTables(org.mockito.ArgumentMatchers.any(), anyString(), anyString(), org.mockito.ArgumentMatchers.any())).thenReturn(notExistsRs,
-                notExistsRs, notExistsRs, existsRs);
+                notExistsRs, existsRs);
 
         final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
                 () -> JdbcUtil.createTableIfNotExists(pgConn, "p4_tbl", "CREATE TABLE p4_tbl (id INT)"));
         assertSame(alreadyExists, thrown.getCause());
         assertTrue(thrown.getMessage().contains("Failed to create table: p4_tbl"), thrown.getMessage());
         assertEquals(0, alreadyExists.getSuppressed().length);
-        verify(pgMeta, times(3)).getTables(org.mockito.ArgumentMatchers.any(), anyString(), anyString(), org.mockito.ArgumentMatchers.any());
+        verify(pgMeta, times(2)).getTables(org.mockito.ArgumentMatchers.any(), anyString(), anyString(), org.mockito.ArgumentMatchers.any());
         verify(pgConn, times(2)).setSavepoint();
         verify(pgConn, never()).rollback();
     }

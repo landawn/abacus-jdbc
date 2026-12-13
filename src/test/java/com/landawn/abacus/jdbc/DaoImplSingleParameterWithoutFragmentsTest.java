@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.Table;
+import com.landawn.abacus.jdbc.annotation.Bind;
 import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.jdbc.dao.CrudDao;
 
@@ -73,6 +74,11 @@ public class DaoImplSingleParameterWithoutFragmentsTest extends TestBase {
         List<String> findNames(String name) throws SQLException;
     }
 
+    public interface ExtraBindDao extends CrudDao<SpfRow, Long, ExtraBindDao> {
+        @Query(value = "SELECT name FROM spf_row WHERE name = :n", fragmentsContainNamedParameters = true)
+        List<String> findNames(@Bind("n") String name, @Bind("unused") long unused) throws SQLException;
+    }
+
     public interface OneParamDao extends CrudDao<SpfRow, Long, OneParamDao> {
         @Query(value = "UPDATE spf_row SET score = score + 1 WHERE name = :n OR CONCAT(:n, '') = name", batch = true, collectionAsSingleParameter = true, fragmentsContainNamedParameters = true)
         int bump(List<String> names) throws SQLException;
@@ -108,6 +114,12 @@ public class DaoImplSingleParameterWithoutFragmentsTest extends TestBase {
 
         e = assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(NoParamBatchDao.class, dataSource));
         assertTrue(e.getMessage().contains("but found: []"), e.getMessage());
+    }
+
+    @Test
+    void extraBindingCannotBeSuppliedWhenTheMethodHasNoFragments() {
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(ExtraBindDao.class, dataSource));
+        assertTrue(failure.getMessage().contains("unused"));
     }
 
     @Test

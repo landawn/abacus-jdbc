@@ -59,6 +59,17 @@ public enum CacheSerialization {
      * serializers take precedence. Class/ID-only registrations of library immutable wrappers are supported;
      * explicitly registered application subclasses need a suitable application serializer. Other object
      * types and backing containers must be supported by Kryo.</p>
+     *
+     * <p>A JDBC {@link java.sql.Timestamp} retains its nanoseconds in both keys and copies. The DAO adapts
+     * Kryo's stock date serializer only in its own parsers, preserving application-provided serializers.</p>
+     *
+     * <p>The DAO's default record copier calls the record accessors, copies the components in the same
+     * object graph, and invokes the canonical constructor. This isolates mutable components and retains
+     * shared references. The accessors and constructor must be accessible and support reconstruction from
+     * the copied values. A cycle requiring a reference to a record before its constructor can run fails
+     * with {@code UnsupportedOperationException}. Explicit record registrations retain their configured
+     * serializer. Kryo's own stock record serializer shares the record unchanged, so a record registered
+     * by class or ID alone should have only deeply immutable components.</p>
      */
     KRYO,
 
@@ -123,10 +134,18 @@ public enum CacheSerialization {
      * is not a {@code Set} (for example the one {@code N.slice(Collection, int, int)} returns for a collection that is
      * not a {@code List}) is rebuilt as an {@code ImmutableList} instead. Such a container held by an optional/nullable wrapper
      * whose declared value type is not resolved beyond {@code Object}, or is a type variable that the DAO interface binds
-     * to a parameterized collection or map type accepting that container, is rebuilt the same way. An {@code EnumSet},
+     * to a parameterized collection or map type accepting that container, is rebuilt the same way even when the
+     * wrapper is nested in another wrapper, array, collection or map. An {@code EnumSet},
      * as the result, as a wrapper's value or anywhere in a container, is copied as an {@code EnumSet} holding the same
      * enum constants, and an {@code EnumMap} in any of those positions is likewise copied as an {@code EnumMap} of the
      * same key type with JSON-copied values (also where a plain {@code Map} or {@code Object} is declared).</p>
+     *
+     * <p>Through arrays, collections, maps and nested wrappers, the copy preserves each
+     * {@code java.util.Optional}, {@code u.Optional} and {@code u.Nullable} and copies its contents.
+     * An empty outer wrapper stays distinct from a present wrapper holding an empty one. A
+     * {@code u.Nullable} also distinguishes a present SQL {@code NULL} from no row. A null reference
+     * in a slot declared as {@code u.Nullable} follows the parser's convention and becomes an empty
+     * wrapper. Bean properties still follow the JSON parser's own rules.</p>
      *
      * <p>A {@code Dataset} is copied together with its column types (the common class of each column's non-null
      * values). Other values typed only as {@code Object}, such as the values of a {@code Map<String, Object>} row,
@@ -171,8 +190,8 @@ public enum CacheSerialization {
      * Detected changes in size, comparison keys or order, or an inability to verify the copied values, cause
      * {@code UnsupportedOperationException}. This validates the current contents, not comparator equivalence
      * for other values; copied values must be accepted by the source comparator. Arbitrary subclass fields
-     * are not copied beyond the parser's existing behavior. Natural-order container trees without a custom
-     * comparator or one of those plain immutable wrappers follow the ordinary JSON parser path.</p>
+     * are not copied beyond the parser's existing behavior. Natural ordering alone does not require
+     * the comparator-preserving copy path.</p>
      *
      * <p>JSON writes map keys as strings. A {@code null} key of a map reached through the result's array,
      * collection, map or optional/nullable container tree is copied as a {@code null} key, rather than read back

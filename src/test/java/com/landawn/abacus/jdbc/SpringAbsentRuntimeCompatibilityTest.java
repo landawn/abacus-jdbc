@@ -1,5 +1,6 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -62,6 +63,45 @@ class SpringAbsentRuntimeCompatibilityTest {
     @Test
     void jdbcUtilAndDaosWorkWithoutSpringOnTheClasspath() throws Exception {
         runInChildJvm(springFreeClasspath(), Probe.class, "SPRING-ABSENT RUNTIME PASSED");
+    }
+
+    @Test
+    void aTrackedJdbcTransactionDoesNotNeedSpringContextOrJpa() throws Exception {
+        runInChildJvm(classpathWithout("(?:spring-(?:context|aop|orm|expression)|(?:jakarta|javax)\\.persistence-api)-[^/]+\\.jar"), SpringJdbcOnlyProbe.class,
+                "SPRING-JDBC-ONLY RUNTIME PASSED");
+    }
+
+    public static final class SpringJdbcOnlyProbe {
+        public static void main(final String[] args) throws Exception {
+            assertThrows(ClassNotFoundException.class, () -> Class.forName("org.springframework.context.ApplicationContext"));
+            assertThrows(ClassNotFoundException.class, () -> Class.forName("org.springframework.orm.jpa.JpaTransactionManager"));
+            assertThrows(ClassNotFoundException.class, () -> Class.forName("jakarta.persistence.EntityTransaction"));
+            assertTrue(JdbcUtil.isInSpring);
+
+            final JdbcDataSource ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:jdbc_only_" + UUID.randomUUID());
+            try (Connection keeper = ds.getConnection();
+                 Statement statement = keeper.createStatement()) {
+                statement.execute("CREATE TABLE spring_absent_item (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(10))");
+                final var manager = SpringTestTransactions.manager(ds);
+                final var dao = JdbcUtil.createDao(Probe.ItemDao.class, ds);
+                final Probe.Item item = Probe.item("one");
+                final List<String> committed = new ArrayList<>();
+                new org.springframework.transaction.support.TransactionTemplate(manager).executeWithoutResult(status -> {
+                    try (SqlTransaction participant = JdbcUtil.beginTransaction(ds)) {
+                        final Object mark = status.createSavepoint();
+                        assertNotNull(assertDoesNotThrow(() -> dao.insert(item)));
+                        status.rollbackToSavepoint(mark);
+                        assertNull(item.getId());
+                        JdbcUtil.runAfterCommit(ds, null, () -> committed.add("done"));
+                        participant.commit();
+                    }
+                });
+                assertEquals(List.of("done"), committed);
+                assertEquals(0, JdbcUtil.prepareQuery(keeper, "SELECT COUNT(*) FROM spring_absent_item").queryForInt().orElse(-1));
+            }
+            System.out.println("SPRING-JDBC-ONLY RUNTIME PASSED");
+        }
     }
 
     // A partial Spring installation: spring-jdbc without spring-tx or without spring-core. A LinkageError at run time no longer

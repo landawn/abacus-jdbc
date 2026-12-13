@@ -13,6 +13,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -21,6 +22,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.function.Consumer;
 
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
@@ -32,8 +34,11 @@ import com.landawn.abacus.jdbc.Jdbc;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Condition;
+import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 import com.landawn.abacus.util.stream.Stream;
+import com.landawn.abacus.util.u.Nullable;
+import com.landawn.abacus.util.u.OptionalInt;
 
 /**
  * Regression tests for the default methods of {@link ReadOps}: argument validation happens before any
@@ -172,33 +177,86 @@ public class ReadOpsTest extends TestBase {
     interface UncheckedPersonDao extends UncheckedDao<ReadOpsPerson, UncheckedPersonDao> {
     }
 
+    private static JdbcDataSource people() {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:read_ops_types_" + System.nanoTime());
+        return ds;
+    }
+
+    private static void insertPerson(final JdbcDataSource ds) throws SQLException {
+        JdbcUtil.executeUpdate(ds, "CREATE TABLE read_ops_person (id BIGINT PRIMARY KEY, age INT, score INT)");
+        JdbcUtil.executeUpdate(ds, "INSERT INTO read_ops_person (id, age, score) VALUES (1, NULL, NULL)");
+    }
+
+    @Test
+    public void targetTypeControlsSqlNullButMissingRowsAlwaysHaveEmptyResults() throws SQLException {
+        final JdbcDataSource ds = people();
+        try (Connection keepAlive = ds.getConnection()) {
+            insertPerson(ds);
+            final Condition match = Filters.eq("id", 1L);
+            final Condition missing = Filters.eq("id", 2L);
+
+            for (final ReadOps<ReadOpsPerson, ?> dao : List.of(JdbcUtil.createDao(PersonDao.class, ds), JdbcUtil.createDao(UncheckedPersonDao.class, ds))) {
+                assertEquals(Nullable.of(null), dao.queryForSingleValue("score", match, Integer.class));
+                assertEquals(Nullable.of(0), dao.queryForSingleValue("score", match, int.class));
+                assertEquals(Nullable.of(OptionalInt.empty()), dao.queryForSingleValue("score", match, OptionalInt.class));
+                assertEquals(Nullable.empty(), dao.queryForSingleValue("score", missing, OptionalInt.class));
+                assertEquals(Nullable.of(null), dao.queryForUniqueValue("score", match, Integer.class));
+                assertEquals(Nullable.of(0), dao.queryForUniqueValue("score", match, int.class));
+                assertEquals(Nullable.of(OptionalInt.empty()), dao.queryForUniqueValue("score", match, OptionalInt.class));
+                assertEquals(Nullable.empty(), dao.queryForUniqueValue("score", missing, OptionalInt.class));
+            }
+        }
+    }
+
+    @Test
+    public void keysetPaginationExampleUsesTheLastRowOfEachPage() throws SQLException {
+        final JdbcDataSource ds = people();
+        try (Connection keepAlive = ds.getConnection()) {
+            insertPerson(ds);
+            JdbcUtil.executeUpdate(ds, "INSERT INTO read_ops_person (id) VALUES (3), (7), (9), (10)");
+            final PersonDao dao = JdbcUtil.createDao(PersonDao.class, ds);
+
+            final List<Long> ids = new ArrayList<>();
+            try (Stream<Dataset> pages = dao.paginate(List.of("id", "age"), Filters.expr("id > ? ORDER BY id"), 2,
+                    (query, previous) -> query.setLong(1, previous == null ? 0L : previous.<Number> get(previous.size() - 1, 0).longValue()))) {
+                pages.forEach(page -> {
+                    for (int i = 0; i < page.size(); i++) {
+                        ids.add(page.<Number> get(i, 0).longValue());
+                    }
+                });
+            }
+            assertEquals(List.of(1L, 3L, 7L, 9L, 10L), ids);
+        }
+    }
+
     // Pins the documented value typing of the single-property list/stream and the foreach defaults on a real DAO: a
     // property's column is read with the property's type (SQL NULL of a primitive property as its default), any other
     // select item with JdbcUtil.getColumnValue.
     @Test
     public void testSingleProp_ListStreamAndForeach_ReadWithPropertyTypes() throws SQLException {
-        final org.h2.jdbcx.JdbcDataSource ds = new org.h2.jdbcx.JdbcDataSource();
-        ds.setURL("jdbc:h2:mem:read_ops_property_types_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1");
-        JdbcUtil.executeUpdate(ds, "CREATE TABLE read_ops_person (id BIGINT PRIMARY KEY, age INT, score INT)");
-        JdbcUtil.executeUpdate(ds, "INSERT INTO read_ops_person (id, age, score) VALUES (1, NULL, NULL)");
+        final JdbcDataSource ds = people();
+        try (Connection keepAlive = ds.getConnection()) {
+            insertPerson(ds);
 
-        final PersonDao dao = JdbcUtil.createDao(PersonDao.class, ds);
-        final UncheckedPersonDao uncheckedDao = JdbcUtil.createDao(UncheckedPersonDao.class, ds);
-        final Condition cond = Filters.eq("id", 1L);
+            final PersonDao dao = JdbcUtil.createDao(PersonDao.class, ds);
+            final UncheckedPersonDao uncheckedDao = JdbcUtil.createDao(UncheckedPersonDao.class, ds);
+            final Condition cond = Filters.eq("id", 1L);
 
-        assertEquals(List.of(0), dao.list("age", cond));
-        assertEquals(Collections.singletonList(null), dao.list("score", cond));
-        assertEquals(List.of(0), uncheckedDao.list("age", cond));
-        assertEquals(List.of(1L), dao.list("COUNT(*)", cond));
+            assertEquals(List.of(0), dao.list("age", cond));
+            assertEquals(Collections.singletonList(null), dao.list("score", cond));
+            assertEquals(List.of(0), uncheckedDao.list("age", cond));
+            assertEquals(List.of(1L), dao.list("COUNT(*)", cond));
 
-        try (Stream<Object> ages = dao.stream("age", cond)) {
-            assertEquals(List.of(0), ages.toList());
+            try (Stream<Object> ages = dao.stream("age", cond)) {
+                assertEquals(List.of(0), ages.toList());
+            }
+
+            final List<Object> values = new ArrayList<>();
+            dao.foreach(List.of("age", "score"), cond, row -> values.addAll(row.toList()));
+            uncheckedDao.foreach(List.of("age", "score"), cond, row -> values.addAll(row.toList()));
+            assertEquals(Arrays.asList(0, null, 0, null), values);
         }
-
-        final List<Object> values = new ArrayList<>();
-        dao.foreach(List.of("age", "score"), cond, row -> values.addAll(row.toList()));
-        uncheckedDao.foreach(List.of("age", "score"), cond, row -> values.addAll(row.toList()));
-        assertEquals(Arrays.asList(0, null, 0, null), values);
     }
 
     @Test

@@ -149,11 +149,11 @@ class JdbcUtilResultAdvanceTest {
         final Statement statement = streamingStatement("MySQL Connector/J");
         final ResultSet first = mock(ResultSet.class);
         final ResultSet second = mock(ResultSet.class);
-        // The caller reads one row, closing the wrapper reads to the end, and the discard reads past the end once more.
-        when(first.next()).thenReturn(true, false);
+        // A forward-only cursor can reject next() once it has already reported the end.
+        when(first.next()).thenReturn(true, false).thenThrow(new SQLException("Read past the end of the first result"));
         when(second.next()).thenReturn(true, true, false);
-        // Delivery, then the discard reads the current (delivered) result and the one after it.
-        when(statement.getResultSet()).thenReturn(first, first, second);
+        // JDBC permits only one getResultSet() per result, including the one already delivered.
+        when(statement.getResultSet()).thenReturn(first, second).thenThrow(new SQLException("Fetched a result twice"));
         when(statement.getMoreResults()).thenReturn(true, false);
         when(statement.getUpdateCount()).thenReturn(-1);
 
@@ -165,7 +165,7 @@ class JdbcUtilResultAdvanceTest {
         }
 
         final org.mockito.InOrder order = org.mockito.Mockito.inOrder(first, second, statement);
-        order.verify(first, times(3)).next();
+        order.verify(first, times(2)).next();
         order.verify(statement).getMoreResults();
         order.verify(second, times(3)).next();
         order.verify(statement).getMoreResults();
@@ -303,6 +303,36 @@ class JdbcUtilResultAdvanceTest {
         verify(delegate).close();
     }
 
+    // The statement was executed by the caller. A null current cursor can mean an update count or the end.
+    @Test
+    void closingUntraversedStreamStopsAtTheInitialEndMarker() throws SQLException {
+        final Statement statement = streamingStatement("MySQL Connector/J");
+        when(statement.getUpdateCount()).thenReturn(-1);
+        when(statement.getMoreResults()).thenThrow(new SQLException("Advanced past the end"));
+
+        JdbcUtil.streamAllResultSets(statement).close();
+
+        verify(statement, never()).getMoreResults();
+        verify(statement, never()).close();
+    }
+
+    @Test
+    void closingUntraversedStreamDrainsResultsAfterAZeroUpdateCount() throws SQLException {
+        final Statement statement = streamingStatement("MySQL Connector/J");
+        final ResultSet last = mock(ResultSet.class);
+        when(statement.getResultSet()).thenReturn(null, last);
+        when(statement.getUpdateCount()).thenReturn(0, -1);
+        when(statement.getMoreResults()).thenReturn(true, false).thenThrow(new SQLException("Advanced past the end"));
+        when(last.next()).thenReturn(true, false);
+
+        JdbcUtil.streamAllResultSets(statement).close();
+
+        verify(last, times(2)).next();
+        verify(last).close();
+        verify(statement, times(2)).getMoreResults();
+        verify(statement, never()).close();
+    }
+
     @Test
     void connectorJStreamingEarlyCloseReportsReadFailure() throws Exception {
         final Statement statement = streamingStatement("MySQL Connector/J");
@@ -310,7 +340,7 @@ class JdbcUtilResultAdvanceTest {
         final ResultSet second = mock(ResultSet.class);
         final SQLException signal = new SQLException("procedure failed", "45000");
         when(second.next()).thenThrow(signal);
-        when(statement.getResultSet()).thenReturn(first, first, second);
+        when(statement.getResultSet()).thenReturn(first, second);
         when(statement.getMoreResults()).thenReturn(true, false);
         when(statement.getUpdateCount()).thenReturn(-1);
 
@@ -359,8 +389,8 @@ class JdbcUtilResultAdvanceTest {
         final SQLException signal = new SQLException("procedure failed", "45000");
         when(third.next()).thenThrow(signal);
         when(statement.execute()).thenReturn(true);
-        // Delivery of the first two results, then the discard reads the second (current) one and the third.
-        when(statement.getResultSet()).thenReturn(first, second, second, third);
+        // The discard must advance from the already delivered second result to the third.
+        when(statement.getResultSet()).thenReturn(first, second, third);
         when(statement.getMoreResults()).thenReturn(true, true);
         when(statement.getUpdateCount()).thenReturn(-1);
 

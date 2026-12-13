@@ -678,6 +678,7 @@ public class CrudDaoTest extends TestBase {
 
         // The classification query finds only the "existing" row -> one update + one insert -> transactional path.
         Mockito.doReturn(List.of(dbEntity)).when(dao).list(ArgumentMatchers.any(Condition.class));
+        Mockito.doReturn(Optional.empty()).when(dao).findOnlyOne(ArgumentMatchers.any(Condition.class));
 
         DataSource ds = Mockito.mock(DataSource.class);
         Connection conn = Mockito.mock(Connection.class);
@@ -714,6 +715,7 @@ public class CrudDaoTest extends TestBase {
         dbEntity.setName("existing");
 
         Mockito.doReturn(List.of(dbEntity)).when(dao).list(ArgumentMatchers.any(Condition.class));
+        Mockito.doReturn(Optional.empty()).when(dao).findOnlyOne(ArgumentMatchers.any(Condition.class));
         final DataSource dataSource = Mockito.mock(DataSource.class);
         final SqlTransaction tran = Mockito.mock(SqlTransaction.class);
         Mockito.doReturn(dataSource).when(dao).dataSource();
@@ -722,7 +724,9 @@ public class CrudDaoTest extends TestBase {
         Mockito.doThrow(primary).when(dao).batchInsert(ArgumentMatchers.anyCollection(), ArgumentMatchers.anyInt());
         Mockito.doThrow(primary).when(tran).rollbackIfNotCommitted();
 
+        final var columns = JdbcUtil.getSelectPropNames(IdAnnotatedEntity.class);
         try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class)) {
+            jdbcUtil.when(() -> JdbcUtil.getSelectPropNames(IdAnnotatedEntity.class)).thenReturn(columns);
             jdbcUtil.when(() -> JdbcUtil.beginTransaction(dataSource)).thenReturn(tran);
 
             final IllegalStateException thrown = assertThrows(IllegalStateException.class,
@@ -750,6 +754,7 @@ public class CrudDaoTest extends TestBase {
         dbEntity.setName("existing");
 
         Mockito.doReturn(List.of(dbEntity)).when(dao).list(ArgumentMatchers.any(Condition.class));
+        Mockito.doReturn(Optional.empty()).when(dao).findOnlyOne(ArgumentMatchers.any(Condition.class));
         final DataSource dataSource = Mockito.mock(DataSource.class);
         final SqlTransaction tran = Mockito.mock(SqlTransaction.class);
         Mockito.doReturn(dataSource).when(dao).dataSource();
@@ -761,7 +766,9 @@ public class CrudDaoTest extends TestBase {
         }).when(dao).batchInsert(ArgumentMatchers.anyCollection(), ArgumentMatchers.anyInt());
         Mockito.doThrow(primary).when(dao).batchUpdate(ArgumentMatchers.anyCollection(), ArgumentMatchers.anyInt());
 
+        final var columns = JdbcUtil.getSelectPropNames(IdAnnotatedEntity.class);
         try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class)) {
+            jdbcUtil.when(() -> JdbcUtil.getSelectPropNames(IdAnnotatedEntity.class)).thenReturn(columns);
             jdbcUtil.when(() -> JdbcUtil.beginTransaction(dataSource)).thenReturn(tran);
 
             assertSame(primary, assertThrows(SQLException.class, () -> dao.batchUpsert(List.of(toUpdate, toInsert), List.of("name"), 10)));

@@ -13,7 +13,10 @@ import java.io.Closeable;
 import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
+import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.List;
@@ -23,6 +26,7 @@ import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.Type;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
@@ -30,6 +34,7 @@ import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.type.AbstractType;
 import com.landawn.abacus.type.ObjectType;
 import com.landawn.abacus.type.TypeFactory;
+import com.landawn.abacus.util.EnumType;
 
 class DaoUtilTypedParameterTest extends TestBase {
 
@@ -77,6 +82,45 @@ class DaoUtilTypedParameterTest extends TestBase {
 
     private static PropInfo prop(final String name) {
         return ParserUtil.getBeanInfo(Row.class).getPropInfo(name);
+    }
+
+    public enum Code {
+        FIRST, SECOND
+    }
+
+    public record OrdinalKey(Long id, @Type(enumerated = EnumType.ORDINAL) Code code) {
+    }
+
+    public record NameKey(Long id, Code code) {
+    }
+
+    public record AnotherNameKey(Long id, Code code) {
+    }
+
+    @Test
+    void distinctCompositeKeysCompareTheBindingAsWellAsTheJavaValue() throws SQLException {
+        final OrdinalKey byOrdinal = new OrdinalKey(4L, Code.SECOND);
+        final NameKey byName = new NameKey(4L, Code.SECOND);
+        final AnotherNameKey sameName = new AnotherNameKey(4L, Code.SECOND);
+        final DaoUtil.LookupIds keys = DaoUtil.distinctIds(List.of(byOrdinal, byName, byOrdinal, sameName), List.of("id", "code"),
+                ParserUtil.getBeanInfo(Row.class));
+        assertEquals(2, keys.size());
+
+        final List<Object> params = keys.condition(0, 2).parameters();
+        assertEquals(4, params.size());
+        assertNotEquals(params.get(1), params.get(3));
+
+        // Inspect what actually reaches JDBC. Both records hold the very same enum instance.
+        try (Connection connection = DriverManager.getConnection("jdbc:h2:mem:");
+             PreparedStatement stmt = connection.prepareStatement("SELECT ?, ?")) {
+            ((DaoUtil.TypedParameter) params.get(1)).setTo(stmt, 1);
+            ((DaoUtil.TypedParameter) params.get(3)).setTo(stmt, 2);
+            try (ResultSet rs = stmt.executeQuery()) {
+                assertTrue(rs.next());
+                assertEquals(1, rs.getObject(1));
+                assertEquals("SECOND", rs.getObject(2));
+            }
+        }
     }
 
     // Two conditions over equal array contents (e.g. DAO cache keys) must compare equal: the arrays are distinct instances.

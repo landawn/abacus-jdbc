@@ -56,6 +56,43 @@ class JdbcUtilAllResultSetsIteratorCloseTest extends TestBase {
         return stmt;
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "drain", "advance", "count" })
+    void failedTraversalStillClosesTheLastStreamingDelegate(final String phase) throws SQLException {
+        final ResultSet result = mock(ResultSet.class);
+        final Statement stmt = streamingStatement(result);
+        final SQLException failure = new SQLException(phase);
+        switch (phase) {
+            case "drain" -> when(result.next()).thenThrow(failure).thenReturn(false);
+            case "advance" -> when(stmt.getMoreResults()).thenThrow(failure).thenReturn(false);
+            case "count" -> when(stmt.getUpdateCount()).thenThrow(failure).thenReturn(-1);
+            default -> throw new AssertionError(phase);
+        }
+        final var iterator = JdbcUtil.iterateAllResultSets(stmt, true);
+        iterator.next();
+        assertSame(failure, assertThrows(com.landawn.abacus.exception.UncheckedSQLException.class, iterator::hasNext).getCause());
+        iterator.closeResource();
+        iterator.closeResource();
+        verify(stmt, times(phase.equals("advance") ? 2 : 1)).getMoreResults();
+        verify(result).close();
+    }
+
+    @Test
+    void failingDiagnosticCannotPreventDrainingAStreamingCursor() throws SQLException {
+        final ResultSet current = mock(ResultSet.class);
+        final Statement stmt = streamingStatement(current);
+        when(stmt.isClosed()).thenThrow(new SQLFeatureNotSupportedException("isClosed"));
+        final var failures = new java.util.concurrent.atomic.AtomicInteger();
+
+        FailingLogAppender.withLoggerFailingOn("Failed to check whether the statement is closed", failures,
+                () -> JdbcUtil.iterateAllResultSets(stmt, true).closeResource());
+
+        assertTrue(failures.get() > 0);
+        verify(current).next();
+        verify(stmt).getMoreResults();
+        verify(current).close();
+    }
+
     // BUG FIX (also in 4.10.0): closeResource() asked the raw isClosed() before reading the remaining streamed results; one
     // that throws (an older driver or pool proxy) was logged as a failure to close the unconsumed result set and the remaining
     // results were never read, leaving them on the connection (an AbstractMethodError escaped). It now counts as "not closed".

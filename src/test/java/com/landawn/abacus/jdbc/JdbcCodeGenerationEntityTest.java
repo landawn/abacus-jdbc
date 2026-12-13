@@ -45,6 +45,55 @@ import com.landawn.abacus.util.Tuple;
 
 public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupport {
 
+    @Test
+    void unusedImportPruningLeavesTextBlocksAndCommentsIntact() {
+        final String additionalBody = "    private static final String SOURCE = \"\"\"\n" + "        import com.landawn.abacus.annotation.Type;\n"
+                + "        import com.landawn.abacus.util.NamingPolicy;\n" + "        \"\"\";\n" + "    // import com.landawn.abacus.annotation.ReadOnly;\n";
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .additionalClassBodySource(additionalBody)
+                .build();
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+        assertTrue(source.contains(additionalBody), source);
+        final String header = source.substring(0, source.indexOf("public class"));
+        assertFalse(header.contains("import com.landawn.abacus.annotation.Type;"), source);
+        assertFalse(header.contains("import com.landawn.abacus.util.NamingPolicy;"), source);
+        assertFalse(header.contains("import com.landawn.abacus.annotation.ReadOnly;"), source);
+    }
+
+    @Test
+    void additionalFieldsCannotRedeclareGeneratedFields() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .additionalClassBodySource("private String extra,\n    sta" + (char) 0x200B + "tus;\nstatic class Nested { long id; }")
+                .build();
+
+        final IllegalArgumentException conflict = assertThrows(IllegalArgumentException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config));
+        assertTrue(conflict.getMessage().contains("Additional field 'status'"), conflict.getMessage());
+
+        config.setExcludedFields(List.of("status"));
+        final String source = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+        assertTrue(source.contains("private long id;"), source);
+        assertTrue(source.contains("static class Nested { long id; }"), source);
+    }
+
+    @Test
+    void propertyNameTableReservesItsMemberTypeNameOnlyWhenEnabled() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .additionalClassBodySource("static class x {}")
+                .generatePropNameTable(true)
+                .build();
+
+        final IllegalArgumentException conflict = assertThrows(IllegalArgumentException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config));
+        assertTrue(conflict.getMessage().contains("Additional member type 'x'"), conflict.getMessage());
+
+        config.setGeneratePropNameTable(false);
+        assertTrue(JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config).contains("static class x {}"));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = { "private transient int extra = 1;", "private volatile long extra;", "private int extra[] = new int[0];",
             "private java.util.List<String> extra = java.util.Collections.<String>emptyList();",

@@ -84,19 +84,23 @@ import com.landawn.abacus.jdbc.Propagation;
  * method, where it would have no effect; one such a method would inherit is ignored, as it is not run as a DB
  * operation.</p>
  *
- * <p><b>Lazy stream limitation:</b> {@link Propagation#REQUIRED},
+ * <p>{@link Propagation#REQUIRED},
  * {@link Propagation#REQUIRES_NEW}, {@link Propagation#NOT_SUPPORTED}, and
  * {@link Propagation#NEVER} cannot be used on a method returning an
  * Abacus {@link com.landawn.abacus.util.stream.BaseStream} (including
  * {@link com.landawn.abacus.util.stream.Stream}), a {@link java.util.stream.BaseStream}, a
- * {@link com.landawn.abacus.util.Seq} or an {@link java.util.Iterator}. Such a lazy result
- * performs work after the method returns: an invocation-owned transaction may already have
+ * {@link com.landawn.abacus.util.Seq}, an {@link java.util.Iterator} or an
+ * {@link com.landawn.abacus.jdbc.AbstractQuery}. Such a live result
+ * performs work after the method returns, when an invocation-owned transaction may already have
  * completed, while a temporarily suspended or prohibited transaction context may have changed.
  * The DAO rejects those combinations at initialization with {@code UnsupportedOperationException}.
- * Consume the stream inside a transactional,
- * non-stream-returning {@code default} method instead. {@link Propagation#SUPPORTS} and
+ * If a broad declaration such as {@code Object} or an {@code Optional} or {@code Nullable} wrapper
+ * hides a live result, the proxy rejects it with the same exception after the method body returns,
+ * before committing an invocation-owned transaction.
+ * It closes the undelivered result under the same rules as {@link Handler#impl()}.
+ * Consume the result inside a transactional {@code default} method. {@link Propagation#SUPPORTS} and
  * {@link Propagation#MANDATORY} remain valid because the proxy neither owns nor suspends their
- * context; the caller must consume and close the stream before changing or completing that context.
+ * context. The caller must consume the result and close any resources before changing or completing that context.
  * {@code MANDATORY} still requires a caller-owned active transaction.</p>
  *
  * <p><b>Usage Examples:</b></p>
@@ -164,7 +168,7 @@ public @interface Transactional {
      * <p>The two context-demanding policies are enforced before an uncached method execution, before the method
      * body runs, and both report an {@link IllegalStateException}: {@link Propagation#MANDATORY} when the
      * calling thread has no active transaction on the DAO's {@code DataSource}, and
-     * {@link Propagation#NEVER} when it does. A stream-, {@code Seq}- or {@code Iterator}-returning method combined
+     * {@link Propagation#NEVER} when it does. A method declared to return a query, stream, {@code Seq} or {@code Iterator} combined
      * with a propagation other than {@link Propagation#SUPPORTS}/{@link Propagation#MANDATORY} is instead rejected at DAO
      * initialization with {@code UnsupportedOperationException} (see the type-level documentation).</p>
      *

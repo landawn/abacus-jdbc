@@ -12,7 +12,9 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -22,6 +24,7 @@ import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.function.Executable;
@@ -45,6 +48,7 @@ import com.landawn.abacus.query.Filters;
  * {@code generateId()} was skipped.
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
+@Tag("integration")
 public class DaoImplPropNameSpellingTest extends TestBase {
 
     private final JdbcDataSource dataSource = new JdbcDataSource();
@@ -323,6 +327,89 @@ public class DaoImplPropNameSpellingTest extends TestBase {
         assertEquals(1, aliasedDao.update(aliased, List.of("fname")));
         assertEquals("v3/null", aliasedRow(1));
         assertNull(JdbcUtil.prepareQuery(keeper, "SELECT first_name FROM psn_aliased WHERE id = 1").queryForString().orElse(null));
+    }
+
+    @Test
+    void mapKeysUseTheMappedColumnForLiteralsExpressionsAndNulls() throws SQLException {
+        JdbcUtil.executeUpdate(keeper, "INSERT INTO psn_aliased (id, fname, first_name) VALUES (1, 'original', 'keep')");
+        final Map<String, Object> changes = new LinkedHashMap<>();
+        changes.put("first_name", "changed");
+
+        assertEquals(1, aliasedDao.update(changes, 1L));
+        assertEquals("changed/keep", aliasedRow(1));
+        assertEquals(Map.of("first_name", "changed"), changes);
+
+        assertEquals(1, aliasedDao.update("FIRSTNAME", Filters.expr("UPPER(fname)"), Filters.eq("id", 1L)));
+        assertEquals("CHANGED/keep", aliasedRow(1));
+
+        assertEquals(1, aliasedDao.update("first_name", null, 1L));
+        assertNull(JdbcUtil.prepareQuery(keeper, "SELECT fname FROM psn_aliased WHERE id = 1").queryForString().get());
+        assertEquals("keep", JdbcUtil.prepareQuery(keeper, "SELECT first_name FROM psn_aliased WHERE id = 1").queryForString().get());
+    }
+
+    @Test
+    void checkedAndUncheckedMapUpdatesStillAcceptUnmappedDatabaseColumns() throws SQLException {
+        assertEquals(1, checkedDao.update(Map.of("FIRSTNAME", "renamed", "visits", 9), Filters.eq("id", 1L)));
+        assertEquals("renamed/c1", row(1));
+        assertEquals(9, JdbcUtil.prepareQuery(keeper, "SELECT visits FROM psn_person WHERE id = 1").queryForInt().orElseThrow());
+
+        assertEquals(1, dao.update("FIRSTNAME", "again", 1L));
+        assertEquals("again/c1", row(1));
+    }
+
+    @Test
+    void conflictingMapKeysAreRejectedBeforePreparingTheUpdate() {
+        final Map<String, Object> changes = new LinkedHashMap<>();
+        changes.put("firstName", null);
+        changes.put("first_name", "other");
+
+        final int before = connectionCount.get();
+        assertThrows(IllegalArgumentException.class, () -> checkedDao.update(changes, 1L));
+        assertThrows(IllegalArgumentException.class, () -> dao.update(changes, Filters.eq("id", 1L)));
+        assertEquals(before, connectionCount.get(), "a null value is still an assignment");
+    }
+
+    @Test
+    void rawAssignmentsCannotRepeatTheSameColumn() {
+        final Person target = person(1L, "new", "code");
+        final int before = connectionCount.get();
+        for (final List<String> repeated : List.of(List.of("code", "code = 'duplicate'"), List.of("code = 'x'", "code = 'y'"),
+                List.of("first_name = 'duplicate'", "FIRSTNAME"), List.of("firstName", "firstName = 'duplicate'"))) {
+            assertThrows(IllegalArgumentException.class, () -> dao.update(target, repeated));
+            assertThrows(IllegalArgumentException.class, () -> checkedDao.update(target, repeated, Filters.eq("id", 1L)));
+            assertThrows(IllegalArgumentException.class, () -> dao.batchUpdate(List.of(), repeated));
+        }
+        assertThrows(IllegalArgumentException.class, () -> aliasedDao.batchUpdate(List.of(), List.of("firstName", "fname = 'duplicate'")));
+        assertEquals(before, connectionCount.get());
+    }
+
+    @Test
+    void rawAssignmentToADifferentPhysicalColumnStillWorks() throws SQLException {
+        JdbcUtil.executeUpdate(keeper, "INSERT INTO psn_aliased (id, fname, first_name) VALUES (1, 'original', 'old')");
+        final Aliased target = new Aliased();
+        target.setId(1L);
+        target.setFirstName("changed");
+        assertEquals(1, aliasedDao.update(target, List.of("firstName", "first_name = 'other'")));
+        assertEquals("changed/other", aliasedRow(1));
+    }
+
+    @Test
+    void duplicateWriteNamesAreRejectedEvenForEmptyBatches() {
+        final Person target = person(1L, "new", "code");
+        final List<Person> none = List.of();
+        final int before = connectionCount.get();
+
+        for (final List<String> repeated : List.of(List.of("firstName", "firstName"), List.of("first_name", "FIRSTNAME"))) {
+            assertThrows(IllegalArgumentException.class, () -> dao.insert(target, repeated));
+            assertThrows(IllegalArgumentException.class, () -> checkedDao.save(target, repeated));
+            assertThrows(IllegalArgumentException.class, () -> dao.batchSave(none, repeated));
+            assertThrows(IllegalArgumentException.class, () -> checkedDao.batchInsert(none, repeated));
+            assertThrows(IllegalArgumentException.class, () -> dao.update(target, repeated));
+            assertThrows(IllegalArgumentException.class, () -> checkedDao.update(target, repeated, Filters.eq("id", 1L)));
+            assertThrows(IllegalArgumentException.class, () -> dao.batchUpdate(none, repeated));
+        }
+
+        assertEquals(before, connectionCount.get(), "validation must precede statement preparation");
     }
 
     private String aliasedRow(final long id) throws SQLException {

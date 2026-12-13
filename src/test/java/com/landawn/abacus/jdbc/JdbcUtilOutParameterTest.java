@@ -189,6 +189,94 @@ class JdbcUtilOutParameterTest extends JdbcUtilTestSupport {
     }
 
     @Test
+    void repeatedOutputsAreReadOnceUsingTheLastDefinition() throws SQLException {
+        final java.sql.Array array = mock(java.sql.Array.class);
+        when(mockCallableStatement.getArray(1)).thenReturn(array);
+        when(mockCallableStatement.getString("status")).thenReturn("ready");
+        final List<OutParam> parameters = List.of(OutParam.of(1, Types.ARRAY), OutParam.of("status", Types.SQLXML), OutParam.of("status", Types.VARCHAR),
+                OutParam.of(1, Types.ARRAY));
+
+        final OutParamResult result = JdbcUtil.getOutParameters(mockCallableStatement, parameters);
+
+        assertEquals(parameters, result.getOutParams());
+        assertEquals(List.of(1, "status"), List.copyOf(result.getOutParamValues().keySet()));
+        assertSame(array, result.getOutParamValue(1));
+        assertEquals("ready", result.getOutParamValue("status"));
+        verify(mockCallableStatement).getArray(1);
+        verify(mockCallableStatement, never()).getSQLXML("status");
+        verify(array, never()).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void sqlNullCursorIsClosedAndASoleCloseFailureIsReported(final boolean closeFails) throws SQLException {
+        final SQLException failure = new SQLException("cannot close SQL NULL cursor");
+        when(mockCallableStatement.getObject(1)).thenReturn(mockResultSet);
+        when(mockCallableStatement.wasNull()).thenReturn(true);
+
+        final List<OutParam> outputs = List.of(OutParam.of(1, Types.REF_CURSOR));
+        if (closeFails) {
+            org.mockito.Mockito.doThrow(failure).when(mockResultSet).close();
+            assertSame(failure, assertThrows(SQLException.class, () -> JdbcUtil.getOutParameters(mockCallableStatement, outputs)));
+        } else {
+            assertNull(JdbcUtil.getOutParameters(mockCallableStatement, outputs).getOutParamValue(1));
+        }
+        verify(mockResultSet).close();
+        verify(mockResultSet, never()).next();
+        verify(mockCallableStatement, never()).close();
+    }
+
+    @Test
+    void nullCheckFailureReleasesCursorAndPreservesBothErrors() throws SQLException {
+        final SQLException failure = new SQLException("cannot check null");
+        final SQLException closeFailure = new SQLException("cannot close cursor");
+        when(mockCallableStatement.getObject("rows")).thenReturn(mockResultSet);
+        when(mockCallableStatement.wasNull()).thenThrow(failure);
+        org.mockito.Mockito.doThrow(closeFailure).when(mockResultSet).close();
+
+        final List<OutParam> outputs = List.of(OutParam.of("rows", Types.REF_CURSOR));
+        assertSame(failure, assertThrows(SQLException.class, () -> JdbcUtil.getOutParameters(mockCallableStatement, outputs)));
+        assertArrayEquals(new Throwable[] { closeFailure }, failure.getSuppressed());
+        verify(mockResultSet, never()).next();
+        verify(mockCallableStatement, never()).close();
+    }
+
+    @Test
+    void laterNullCheckFailureReleasesCurrentLobAndEarlierUndeliveredResources() throws SQLException {
+        final java.sql.Array array = mock(java.sql.Array.class);
+        final java.sql.SQLXML xml = mock(java.sql.SQLXML.class);
+        final SQLException failure = new SQLException("null check failed");
+        when(mockCallableStatement.getArray(1)).thenReturn(array);
+        when(mockCallableStatement.getSQLXML(2)).thenReturn(xml);
+        when(mockCallableStatement.getBlob(3)).thenReturn(mockBlob);
+        when(mockCallableStatement.wasNull()).thenReturn(false, false).thenThrow(failure);
+        final List<OutParam> outputs = List.of(OutParam.of(1, Types.ARRAY), OutParam.of(2, Types.SQLXML), OutParam.of(3, Types.BLOB));
+
+        assertSame(failure, assertThrows(SQLException.class, () -> JdbcUtil.getOutParameters(mockCallableStatement, outputs)));
+        verify(mockBlob).free();
+        verify(mockBlob, never()).length();
+        verify(array).free();
+        verify(xml).free();
+    }
+
+    @Test
+    void nullLocatorIsFreedAndDeliveredArrayRemainsUsable() throws SQLException {
+        final java.sql.Clob clob = mock(java.sql.Clob.class);
+        final java.sql.Array array = mock(java.sql.Array.class);
+        when(mockCallableStatement.getClob(1)).thenReturn(clob);
+        when(mockCallableStatement.getArray("items")).thenReturn(array);
+        when(mockCallableStatement.wasNull()).thenReturn(true, false);
+
+        final OutParamResult result = JdbcUtil.getOutParameters(mockCallableStatement, List.of(OutParam.of(1, Types.CLOB), OutParam.of("items", Types.ARRAY)));
+
+        assertNull(result.getOutParamValue(1));
+        assertSame(array, result.getOutParamValue("items"));
+        verify(clob).free();
+        verify(clob, never()).length();
+        verify(array, never()).free();
+    }
+
+    @Test
     public void testGetOutParameters_BlobSizeOverflowThrowsAndFreesBlob() throws SQLException {
         final OutParam blobParam = OutParam.of("blob_out", Types.BLOB);
 

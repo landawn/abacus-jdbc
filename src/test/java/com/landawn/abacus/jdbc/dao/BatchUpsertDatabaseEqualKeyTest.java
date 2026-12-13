@@ -13,7 +13,9 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.AbstractCollection;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
@@ -21,10 +23,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.sql.DataSource;
 
+import org.h2.api.Trigger;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
@@ -36,16 +42,16 @@ import com.landawn.abacus.jdbc.SqlTransaction;
 import com.landawn.abacus.query.Filters;
 
 /**
- * {@code batchUpsert} pairs the rows it loads with the entities by Java equality of the match key. A key the database
- * considers equal but Java does not (a {@code BigDecimal} of another scale, a {@code CHAR(n)} value the database pads, a
- * case-insensitive collation) left its row unpaired, and the entity was inserted as a duplicate, where {@code upsert} updates
- * the row. Such entities are now looked up one by one, as {@code upsert} does: first those whose key differs from a loaded
- * row's only in case, trailing spaces or scale, then the others while a loaded row is still unpaired; each distinct key once.
+ * Checks that each input keeps its position and that SQL-equivalent spellings share
+ * one stored row across batches. Query counts distinguish targeted lookups from
+ * repeated queries for each new entity.
  */
+@Tag("integration")
 class BatchUpsertDatabaseEqualKeyTest extends TestBase {
     private JdbcDataSource h2;
     private Connection keeper;
     private final AtomicInteger selectCount = new AtomicInteger();
+    private Runnable onFirstSelect;
     private DataSource ds;
 
     @BeforeEach
@@ -79,7 +85,7 @@ class BatchUpsertDatabaseEqualKeyTest extends TestBase {
     }
 
     // Counts the SELECT statements prepared through the data source: the lookups of batchUpsert.
-    private static DataSource countingSelects(final DataSource target, final AtomicInteger counter) {
+    private DataSource countingSelects(final DataSource target, final AtomicInteger counter) {
         final InvocationHandler dsHandler = (proxy, method, args) -> {
             final Object result = invoke(target, method, args);
 
@@ -90,7 +96,9 @@ class BatchUpsertDatabaseEqualKeyTest extends TestBase {
                         (connProxy, connMethod, connArgs) -> {
                             if ("prepareStatement".equals(connMethod.getName()) && connArgs != null && connArgs[0] instanceof String sql
                                     && sql.trim().toUpperCase(Locale.ROOT).startsWith("SELECT")) {
-                                counter.incrementAndGet();
+                                if (counter.incrementAndGet() == 1 && onFirstSelect != null) {
+                                    onFirstSelect.run();
+                                }
                             }
 
                             return invoke(conn, connMethod, connArgs);
@@ -182,6 +190,120 @@ class BatchUpsertDatabaseEqualKeyTest extends TestBase {
 
     private List<String> rows(final CrudDao<DeqItem, Long, ?> dao) throws SQLException {
         return dao.list(Filters.expr("1 = 1 ORDER BY id")).stream().map(it -> it.getId() + "/" + it.getName()).toList();
+    }
+
+    @Test
+    void aliasesShareRowCommittedDuringVerification() throws SQLException {
+        execute("CREATE UNIQUE INDEX deq_unique ON deq_item(code)");
+        final DeqItemDao real = JdbcUtil.createDao(DeqItemDao.class, ds);
+        final AtomicInteger reads = new AtomicInteger();
+        final DeqItemDao racing = (DeqItemDao) Proxy.newProxyInstance(DeqItemDao.class.getClassLoader(), new Class<?>[] { DeqItemDao.class },
+                (proxy, method, args) -> {
+                    final Object result = method.invoke(real, args);
+                    if (method.getName().equals("list") && reads.incrementAndGet() == 1) {
+                        execute("INSERT INTO deq_item(id, code, name, amount) VALUES(3, 'ALIAS', 'old', 1.00)");
+                    }
+                    return result;
+                });
+        final List<DeqItem> saved = BatchUpsert.execute(racing,
+                List.of(item("abc", null, null, "changed"), item("alias", null, null, "one"), item("Alias", null, "2.50", null)),
+                List.of("code", "code", "CODE"), 100);
+        assertSame(saved.get(1), saved.get(2));
+        final DeqItem row = real.get(3L).get();
+        assertEquals("one", row.getName());
+        assertEquals(new BigDecimal("2.50"), row.getAmount());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void defaultMatchPropertiesSnapshotNonListOnce(final boolean unchecked) throws SQLException {
+        final CrudDao<DeqItem, Long, ?> dao = dao(unchecked);
+        for (final boolean explicitSize : new boolean[] { false, true }) {
+            final DeqItem first = item("abc", null, null, "a");
+            first.setId(1L);
+            final DeqItem second = item("def", null, null, "b");
+            second.setId(2L);
+            final var input = new java.util.AbstractCollection<DeqItem>() {
+                int passes;
+
+                @Override
+                public int size() {
+                    return 2;
+                }
+
+                @Override
+                public java.util.Iterator<DeqItem> iterator() {
+                    assertEquals(1, ++passes);
+                    return List.of(first, second).iterator();
+                }
+            };
+            assertEquals(2, (explicitSize ? dao.batchUpsert(input, 2) : dao.batchUpsert(input)).size());
+        }
+    }
+
+    @Test
+    void singleNordicAliasNeedsOnlyOneGroupedMissProbe() throws SQLException {
+        final JdbcDataSource source = new JdbcDataSource();
+        source.setURL("jdbc:h2:mem:swedish_single_" + UUID.randomUUID());
+        try (Connection connection = source.getConnection();
+             Statement stmt = connection.createStatement()) {
+            stmt.execute("SET COLLATION SWEDISH STRENGTH PRIMARY");
+            stmt.execute("CREATE TABLE deq_item(id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, code VARCHAR(50) UNIQUE, "
+                    + "tag CHAR(5), amount NUMERIC(10,2), name VARCHAR(50))");
+            stmt.execute("INSERT INTO deq_item(code, name) VALUES('Y', 'old')");
+            final DeqItemDao dao = JdbcUtil.createDao(DeqItemDao.class, countingSelects(source, selectCount));
+            selectCount.set(0);
+            final List<DeqItem> saved = dao.batchUpsert(
+                    List.of(item("new", null, null, "inserted"), item("\u00dc", null, null, "updated"), item("other", null, null, "inserted")), List.of("code"),
+                    10);
+            assertEquals(1L, saved.get(1).getId());
+            assertEquals(2, selectCount.get());
+        }
+    }
+
+    // A database-equality fallback must bind the values used in the batch lookup. Reading the key again
+    // can select a different row, for example when an application callback updates the source.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void fallbackUsesTheOriginalMatchValues(final boolean composite) throws SQLException {
+        final CrudDao<DeqItem, Long, ?> dao = dao(false);
+        final DeqItem changing = item("ABC", null, "1.50", "first");
+        onFirstSelect = () -> changing.setCode("def");
+        if (composite) {
+            execute("UPDATE deq_item SET amount = 1.50 WHERE id = 2");
+        }
+
+        final List<DeqItem> result = dao.batchUpsert(List.of(changing), composite ? List.of("code", "amount") : List.of("code"));
+
+        assertEquals(1L, result.getFirst().getId());
+        assertEquals(List.of("1/first", "2/old-2"), rows(dao));
+    }
+
+    // Collection promises no common order for distinct iterators. The key, payload and returned
+    // position must always refer to the same entity.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void matchAndMergeUseOneInputOrder(final boolean unchecked) throws SQLException {
+        final CrudDao<DeqItem, Long, ?> dao = dao(unchecked);
+        final List<DeqItem> input = List.of(item("abc", null, null, "first"), item("def", null, null, "second"));
+        final AbstractCollection<DeqItem> alternating = new AbstractCollection<>() {
+            private boolean reversed;
+
+            @Override
+            public Iterator<DeqItem> iterator() {
+                reversed = !reversed;
+                return (reversed ? input : input.reversed()).iterator();
+            }
+
+            @Override
+            public int size() {
+                return input.size();
+            }
+        };
+
+        final List<DeqItem> saved = dao.batchUpsert(alternating, List.of("code"), 1);
+        assertEquals(List.of("1/first", "2/second"), rows(dao));
+        assertEquals(List.of(1L, 2L), saved.stream().map(DeqItem::getId).toList());
     }
 
     // Each kind of database-equal key, for one entity (no transaction of its own) and with a new entity next to it.
@@ -359,7 +481,318 @@ class BatchUpsertDatabaseEqualKeyTest extends TestBase {
         assertEquals(List.of("1/y", "2/w"), rows(dao));
     }
 
-    // Two rows sharing a key are still reported, also when the lookup of each batch returns both of them.
+    public static final class CountUpdate implements Trigger {
+        @Override
+        public void fire(final Connection conn, final Object[] oldRow, final Object[] newRow) throws SQLException {
+            try (Statement stmt = conn.createStatement()) {
+                stmt.executeUpdate("INSERT INTO update_audit VALUES (1)");
+            }
+        }
+    }
+
+    private void recordUpdates(final String table) throws SQLException {
+        execute("CREATE TABLE update_audit (hits INT)");
+        execute("CREATE TRIGGER count_updates AFTER UPDATE ON " + table + " FOR EACH ROW CALL \"" + CountUpdate.class.getName() + "\"");
+    }
+
+    private int updates() throws SQLException {
+        try (Statement stmt = keeper.createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM update_audit")) {
+            rs.next();
+            return rs.getInt(1);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void repeatedKeysMergeInOrderAndUpdateEachExistingRowOnce(final boolean unchecked) throws SQLException {
+        recordUpdates("deq_item");
+        final CrudDao<DeqItem, Long, ?> dao = dao(unchecked);
+        final List<DeqItem> result = dao.batchUpsert(List.of(item("abc", null, "3.00", "first"), item("def", null, null, "unchanged"),
+                item("new", null, null, "inserted"), item("ABC", null, null, "second"), item("abc", null, null, "last")), List.of("code"), 1);
+        assertSame(result.get(0), result.get(3));
+        assertSame(result.get(0), result.get(4));
+        assertEquals("last", result.get(0).getName());
+        assertEquals(new BigDecimal("3.00"), result.get(0).getAmount());
+        assertEquals(List.of("1/last", "2/unchanged", "100/inserted"), rows(dao));
+        assertEquals(2, updates());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void nullableIdUpdatesByMatchKeyAreAlsoWrittenOnlyOnce(final boolean unchecked) throws SQLException {
+        recordUpdates("deq_nid");
+        final CrudDao<DeqNid, Long, ?> dao = unchecked ? JdbcUtil.createDao(UncheckedDeqNidDao.class, ds) : JdbcUtil.createDao(DeqNidDao.class, ds);
+        final DeqNid first = new DeqNid();
+        first.setCode("ABC");
+        first.setName("first");
+        final DeqNid second = new DeqNid();
+        second.setCode("Abc");
+        second.setName("last");
+        final List<DeqNid> result = dao.batchUpsert(List.of(first, second), List.of("code"), 1);
+        assertSame(result.getFirst(), result.getLast());
+        assertEquals(List.of("null/abc/last"), query("SELECT id, code, name FROM deq_nid"));
+        assertEquals(1, updates());
+    }
+
+    // A later lookup can return the same row as an earlier lookup. A second occurrence in
+    // that later result, or a different ID for the same key, still makes the match ambiguous.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void laterLookupCannotHideDuplicateRows(final boolean conflictingId) throws SQLException {
+        final DeqItemDao delegate = JdbcUtil.createDao(DeqItemDao.class, ds);
+        final AtomicInteger lookups = new AtomicInteger();
+        final DeqItemDao duplicate = (DeqItemDao) Proxy.newProxyInstance(DeqItemDao.class.getClassLoader(), new Class<?>[] { DeqItemDao.class },
+                (proxy, method, args) -> {
+                    final Object result = invoke(delegate, method, args);
+                    if ("list".equals(method.getName()) && lookups.incrementAndGet() == 2) {
+                        final DeqItem row = (DeqItem) ((List<?>) result).getFirst();
+                        if (conflictingId) {
+                            row.setId(3L);
+                        } else {
+                            return List.of(row, row);
+                        }
+                    }
+                    return result;
+                });
+
+        final List<DeqItem> input = List.of(item("abc", null, null, "first"), item("ABC", null, null, "last"));
+        assertThrows(IllegalStateException.class, () -> BatchUpsert.execute(duplicate, input, List.of("code"), 1));
+        assertEquals(2, lookups.get());
+        assertEquals(List.of("1/old-1", "2/old-2"), rows(delegate));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void exactMatchCannotHideAnAdditionalDatabaseMatch(final boolean unchecked) throws SQLException {
+        final CrudDao<DeqItem, Long, ?> dao = dao(unchecked);
+        execute("INSERT INTO deq_item(id, code, name) VALUES(3, 'Abc', 'old-3')");
+
+        assertThrows(IllegalStateException.class, () -> dao.batchUpsert(List.of(item("abc", null, null, "new")), List.of("code")));
+        // An unrelated missing key can make the result count equal the number of distinct inputs.
+        final DeqItem missing = item("other", null, null, "other");
+        assertThrows(IllegalStateException.class, () -> dao.batchUpsert(List.of(item("abc", null, null, "new"), missing), List.of("code")));
+        assertNull(missing.getId());
+        assertEquals(List.of("1/old-1", "2/old-2", "3/old-3"), rows(dao));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void ambiguousMatchCannotUpdateMultipleRowsWithNullIds(final boolean unchecked) throws SQLException {
+        execute("DROP TABLE deq_nid");
+        execute("CREATE TABLE deq_nid(id BIGINT, code VARCHAR_IGNORECASE(50), name VARCHAR(50))");
+        execute("INSERT INTO deq_nid VALUES(NULL, 'abc', 'old-1'), (NULL, 'Abc', 'old-2')");
+        final CrudDao<DeqNid, Long, ?> dao = unchecked ? JdbcUtil.createDao(UncheckedDeqNidDao.class, ds) : JdbcUtil.createDao(DeqNidDao.class, ds);
+        final DeqNid first = new DeqNid();
+        first.setCode("abc");
+        first.setName("new");
+        final DeqNid second = new DeqNid();
+        second.setCode("Abc");
+        second.setName("newer");
+
+        assertThrows(IllegalStateException.class, () -> dao.batchUpsert(List.of(first), List.of("code")));
+        assertThrows(DuplicateResultException.class, () -> dao.batchUpsert(List.of(first, second), List.of("code"), 1));
+        assertEquals(List.of("null/abc/old-1", "null/Abc/old-2"), query("SELECT id, code, name FROM deq_nid ORDER BY name"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void databaseConfirmsUnicodeCasePairsAcrossBatches(final boolean unchecked) throws SQLException {
+        final CrudDao<DeqItem, Long, ?> dao = dao(unchecked);
+        execute("UPDATE deq_item SET code = 'i' WHERE id = 1");
+        final List<DeqItem> saved = dao.batchUpsert(List.of(item("i", null, null, "first"), item("\u0131", null, null, "second")), List.of("code"), 1);
+        assertSame(saved.get(0), saved.get(1));
+        assertEquals(List.of("1/second", "2/old-2"), rows(dao));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 16, 128 })
+    void mixedTextKeysRecheckOnlyBatchesThatHadHits(final int batchSize) throws SQLException {
+        final CrudDao<DeqItem, Long, ?> dao = dao(false);
+        final List<DeqItem> input = new ArrayList<>();
+        input.add(item("abc", null, null, "existing"));
+        for (int i = 0; i < 64; i++) {
+            input.add(item("fresh-" + i, null, null, "new"));
+        }
+
+        selectCount.set(0);
+        final List<DeqItem> saved = dao.batchUpsert(input, List.of("code"), batchSize);
+        // Only the first query found a row. Its other keys need one collation check
+        // together. With a single key per query there are no undecided keys at all.
+        final int batches = Math.ceilDiv(input.size(), batchSize);
+        assertEquals(batches + (batchSize == 1 ? 0 : 1), selectCount.get());
+        assertEquals(1L, saved.getFirst().getId());
+        assertSame(input.getLast(), saved.getLast());
+        assertEquals(66, rows(dao).size());
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "1, false", "10, false", "1, true", "10, true" })
+    void matchingTwoExactSpellingsMustStillRejectANonUniqueMatchKey(final int batchSize, final boolean composite) throws SQLException {
+        final JdbcDataSource source = new JdbcDataSource();
+        source.setURL("jdbc:h2:mem:swedish_non_unique_match_" + UUID.randomUUID());
+        try (Connection connection = source.getConnection();
+             Statement stmt = connection.createStatement()) {
+            stmt.execute("SET COLLATION SWEDISH STRENGTH PRIMARY");
+            stmt.execute("CREATE TABLE deq_item(id BIGINT PRIMARY KEY, code VARCHAR(50), tag CHAR(5), amount NUMERIC(10,2), name VARCHAR(50))");
+            stmt.execute("INSERT INTO deq_item(id, code, name) VALUES(1, 'Y', 'old-1'), (2, '\u00dc', 'old-2')");
+            final DeqItemDao dao = JdbcUtil.createDao(DeqItemDao.class, source);
+            final List<DeqItem> input = List.of(item("Y", null, null, "new"), item("\u00dc", null, null, "newer"));
+            // A second, null component must keep the collation check on the other component.
+            final List<String> properties = composite ? List.of("tag", "code") : List.of("code");
+            assertThrows(DuplicateResultException.class, () -> dao.batchUpsert(input, properties, batchSize));
+            assertEquals(List.of("1/old-1", "2/old-2"), rows(dao));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 10 })
+    void twoExactSpellingsCannotOverwriteBothRowsWithNullIds(final int batchSize) throws SQLException {
+        final JdbcDataSource source = new JdbcDataSource();
+        source.setURL("jdbc:h2:mem:ambiguous_swedish_upsert_" + UUID.randomUUID());
+        try (Connection connection = source.getConnection();
+             Statement stmt = connection.createStatement()) {
+            stmt.execute("SET COLLATION SWEDISH STRENGTH PRIMARY");
+            stmt.execute("CREATE TABLE deq_nid(id BIGINT, code VARCHAR(50), name VARCHAR(50))");
+            stmt.execute("INSERT INTO deq_nid VALUES(NULL, 'Y', 'old-1'), (NULL, '\u00dc', 'old-2')");
+            final DeqNidDao dao = JdbcUtil.createDao(DeqNidDao.class, source);
+            final DeqNid first = new DeqNid();
+            first.setCode("Y");
+            first.setName("new");
+            final DeqNid second = new DeqNid();
+            second.setCode("\u00dc");
+            second.setName("newer");
+
+            assertThrows(DuplicateResultException.class, () -> dao.batchUpsert(List.of(first, second), List.of("code"), batchSize));
+            assertEquals(List.of("old-1", "old-2"), dao.list(Filters.isNotNull("name")).stream().map(DeqNid::getName).sorted().toList());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 10 })
+    void distinctMatchesWithNullIdsAreVerifiedOnlyWhenNeeded(final int batchSize) throws SQLException {
+        execute("INSERT INTO deq_nid VALUES(NULL, 'other', 'old-2')");
+        final DeqNidDao dao = JdbcUtil.createDao(DeqNidDao.class, ds);
+        final DeqNid first = new DeqNid();
+        first.setCode("abc");
+        first.setName("first");
+        final DeqNid second = new DeqNid();
+        second.setCode("other");
+        second.setName("last");
+
+        selectCount.set(0);
+        dao.batchUpsert(List.of(first, second), List.of("code"), batchSize);
+        assertEquals(batchSize == 1 ? 2 : 3, selectCount.get());
+        assertEquals(List.of("null/abc/first", "null/other/last"), query("SELECT id, code, name FROM deq_nid ORDER BY code"));
+    }
+
+    @Test
+    void multipleUpdatedRowsAfterAConcurrentInsertRollBackTheBatch() throws SQLException {
+        execute("DROP TABLE deq_nid");
+        execute("CREATE TABLE deq_nid(id BIGINT, code VARCHAR_IGNORECASE(50), name VARCHAR(50))");
+        execute("INSERT INTO deq_nid VALUES(NULL, 'abc', 'old-1'), (NULL, 'xyz', 'old-2')");
+        final DeqNidDao delegate = JdbcUtil.createDao(DeqNidDao.class, ds);
+        final AtomicInteger writes = new AtomicInteger();
+        final DeqNidDao racing = (DeqNidDao) Proxy.newProxyInstance(DeqNidDao.class.getClassLoader(), new Class<?>[] { DeqNidDao.class },
+                (proxy, method, args) -> {
+                    if ("update".equals(method.getName()) && writes.incrementAndGet() == 2) {
+                        // Commit a conflicting spelling on a separate connection after both lookups.
+                        execute("INSERT INTO deq_nid VALUES(NULL, 'XYZ', 'old-3')");
+                    }
+                    return invoke(delegate, method, args);
+                });
+        final DeqNid first = new DeqNid();
+        first.setCode("abc");
+        first.setName("new-1");
+        final DeqNid second = new DeqNid();
+        second.setCode("xyz");
+        second.setName("new-2");
+
+        assertThrows(DuplicateResultException.class, () -> BatchUpsert.execute(racing, List.of(first, second), List.of("code"), 1));
+        assertEquals(2, writes.get());
+        assertEquals(List.of("null/abc/old-1", "null/xyz/old-2", "null/XYZ/old-3"), query("SELECT id, code, name FROM deq_nid ORDER BY name"));
+    }
+
+    // Swedish primary-strength collation equates Y and \u00dc. An exact match for Y must not
+    // turn a second spelling into an insert, even when both lookups returned the same row.
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 2, 10 })
+    void databaseConfirmsAliasesOutsideTheUsualTextComparisons(final int batchSize) throws SQLException {
+        final JdbcDataSource source = new JdbcDataSource();
+        source.setURL("jdbc:h2:mem:swedish_upsert_" + UUID.randomUUID());
+
+        try (Connection connection = source.getConnection();
+             Statement stmt = connection.createStatement()) {
+            stmt.execute("SET COLLATION SWEDISH STRENGTH PRIMARY");
+            stmt.execute("CREATE TABLE deq_item(id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, code VARCHAR(50) UNIQUE, "
+                    + "tag CHAR(5), amount NUMERIC(10,2), name VARCHAR(50))");
+            stmt.execute("INSERT INTO deq_item(code, name) VALUES('Y', 'old')");
+
+            final DeqItemDao dao = JdbcUtil.createDao(DeqItemDao.class, source);
+            final List<DeqItem> saved = dao.batchUpsert(
+                    List.of(item("Y", null, null, "first"), item("new", null, null, "inserted"), item("\u00dc", null, null, "second")), List.of("code"),
+                    batchSize);
+            assertSame(saved.getFirst(), saved.getLast());
+            assertEquals(List.of("1/second", "2/inserted"), rows(dao));
+
+            final List<DeqItem> reversed = dao.batchUpsert(List.of(item("\u00dc", null, null, "alias"), item("Y", null, null, "last")), List.of("code"),
+                    batchSize);
+            assertSame(reversed.getFirst(), reversed.getLast());
+            assertEquals(List.of("1/last", "2/inserted"), rows(dao));
+
+            // Neither input has the spelling stored in the table.
+            final List<DeqItem> aliases = dao.batchUpsert(List.of(item("y", null, null, "one"), item("\u00dc", null, null, "two")), List.of("code"), batchSize);
+            assertSame(aliases.getFirst(), aliases.getLast());
+            assertEquals(List.of("1/two", "2/inserted"), rows(dao));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 10 })
+    void collationVariantsShareAnExistingRowAcrossLookups(final int batchSize) throws SQLException {
+        final JdbcDataSource source = new JdbcDataSource();
+        source.setURL("jdbc:h2:mem:accent_upsert_" + UUID.randomUUID());
+
+        try (Connection connection = source.getConnection();
+             Statement stmt = connection.createStatement()) {
+            stmt.execute("SET COLLATION ENGLISH STRENGTH PRIMARY");
+            stmt.execute("CREATE TABLE deq_item(id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, code VARCHAR(50), "
+                    + "tag CHAR(5), amount NUMERIC(10,2), name VARCHAR(50))");
+            stmt.execute("INSERT INTO deq_item(code, name) VALUES('\u00e1bc', 'old')");
+
+            final DeqItemDao dao = JdbcUtil.createDao(DeqItemDao.class, source);
+            final List<DeqItem> saved = dao.batchUpsert(List.of(item("\u00e1bc", null, null, "first"), item("abc", null, null, "second")), List.of("code"),
+                    batchSize);
+            assertSame(saved.get(0), saved.get(1));
+            assertEquals(List.of("1/second"), rows(dao));
+
+            stmt.execute("UPDATE deq_item SET code = 'foo-bar'");
+            final List<DeqItem> aliases = dao.batchUpsert(
+                    List.of(item("foo-bar", null, null, "exact"), item("foobar", null, null, "no dash"), item("foo bar", null, null, "space")), List.of("code"),
+                    batchSize);
+            assertSame(aliases.getFirst(), aliases.get(1));
+            assertSame(aliases.getFirst(), aliases.getLast());
+            assertEquals(List.of("1/space"), rows(dao));
+
+            stmt.execute("UPDATE deq_item SET code = 'arch\u00e6ology'");
+            final List<DeqItem> expanded = dao.batchUpsert(List.of(item("arch\u00e6ology", null, null, "exact"), item("archaeology", null, null, "expanded")),
+                    List.of("code"), batchSize);
+            assertSame(expanded.getFirst(), expanded.getLast());
+            assertEquals(List.of("1/expanded"), rows(dao));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void caseSensitiveMatchesRemainDistinct(final boolean unchecked) throws SQLException {
+        final CrudDao<DeqItem, Long, ?> dao = dao(unchecked);
+        execute("UPDATE deq_item SET name = 'Case' WHERE id = 1");
+        execute("UPDATE deq_item SET name = 'case' WHERE id = 2");
+        final List<DeqItem> saved = dao.batchUpsert(List.of(item("a", null, null, "case"), item("b", null, null, "Case")), List.of("name"));
+        assertEquals(List.of(2L, 1L), saved.stream().map(DeqItem::getId).toList());
+        assertEquals(List.of("1/b/Case", "2/a/case"), query("SELECT id, code, name FROM deq_item ORDER BY id"));
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
     void twoRowsSharingAKeyAreStillReported(final boolean unchecked) throws SQLException {

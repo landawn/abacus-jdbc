@@ -10,7 +10,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
@@ -28,10 +27,9 @@ import java.util.List;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.mockito.MockedStatic;
 
 import com.landawn.abacus.TestBase;
-import com.landawn.abacus.type.Type;
+import com.landawn.abacus.jdbc.JdbcUtilStreamBindingTest.EncodedInput;
 
 @Tag("2025")
 public class AbstractQueryRepeatedStreamTest extends TestBase {
@@ -188,19 +186,15 @@ public class AbstractQueryRepeatedStreamTest extends TestBase {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
     void customStreamTypeKeepsItsOwnBindingSemantics() throws Exception {
         final PreparedStatement statement = mock(PreparedStatement.class);
-        final Type<CustomInputStream> customType = mock(Type.class);
-        final CustomInputStream input = new CustomInputStream();
-        final PreparedQuery query = new PreparedQuery(statement);
-        try (MockedStatic<Type> types = mockStatic(Type.class);
-             query) {
-            types.when(() -> Type.of(CustomInputStream.class)).thenReturn(customType);
+        try (EncodedInput input = new EncodedInput();
+             PreparedQuery query = new PreparedQuery(statement)) {
             query.setObjectForIndices(input, 1, 2);
-            verify(customType).set(statement, 1, input);
-            verify(customType).set(statement, 2, input);
-            assertEquals(3, input.available());
+            verify(statement).setString(1, "converted");
+            verify(statement).setString(2, "converted");
+            assertEquals(2, input.bindings);
+            assertEquals(1, input.read());
         }
     }
 
@@ -239,9 +233,4 @@ public class AbstractQueryRepeatedStreamTest extends TestBase {
         }
     }
 
-    private static final class CustomInputStream extends ByteArrayInputStream {
-        CustomInputStream() {
-            super(new byte[] { 1, 2, 3 });
-        }
-    }
 }

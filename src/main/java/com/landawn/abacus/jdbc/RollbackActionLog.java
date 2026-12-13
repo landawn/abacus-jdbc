@@ -16,10 +16,16 @@
 package com.landawn.abacus.jdbc;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Array;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Calendar;
 import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
@@ -46,7 +52,7 @@ final class RollbackActionLog {
     /** The size at which obsolete ID snapshots are first purged; afterwards, twice the size that the last purge left. */
     static final int MIN_PURGE_THRESHOLD = 256;
 
-    private final ArrayList<Entry> entries = new ArrayList<>();
+    private ArrayList<Entry> entries = new ArrayList<>();
 
     private int purgeThreshold = MIN_PURGE_THRESHOLD;
 
@@ -61,6 +67,7 @@ final class RollbackActionLog {
      * Appends an action without a tag.
      *
      * @param action the action to run if the transaction rolls back; must not be {@code null}
+     * @throws IllegalArgumentException if {@code action} is {@code null}
      */
     void add(final Runnable action) {
         add(null, action);
@@ -72,8 +79,10 @@ final class RollbackActionLog {
      *
      * @param tag the tag, compared by identity; {@code null} for none
      * @param action the action to run if the transaction rolls back; must not be {@code null}
+     * @throws IllegalArgumentException if {@code action} is {@code null}
      */
     void add(final Object tag, final Runnable action) {
+        N.checkArgNotNull(action, cs.action);
         purgeIfNeeded();
 
         entries.add(new Entry(tag, action));
@@ -84,54 +93,59 @@ final class RollbackActionLog {
      */
     private void purgeIfNeeded() {
         if (entries.size() >= purgeThreshold) {
-            // A snapshot of entities that nothing references any more has nothing left to restore. Dropping such snapshots keeps
-            // a long transaction that inserts many short-lived entities from retaining one entry per insert; the threshold
-            // doubles with the entries that remain, so the purges cost amortized constant time per entry.
-            // WHY the marks go too: a savepoint is released without notice (Spring reports no release), so a transaction that
-            // loops over nested scopes kept one mark per scope for its whole life. A mark whose savepoint object has been
-            // garbage collected can't be rolled back to any more (see SavepointMark) and is dropped with the snapshots.
-            entries.removeIf(RollbackActionLog::isObsolete);
-            marks = countMarks();
-            purgeThreshold = Math.max(MIN_PURGE_THRESHOLD, entries.size() * 2);
+            // Purge ID payloads for collected entities and marks for released savepoints in the same pass.
+            // Manual savepoints have no release callback, but a collected savepoint can no longer be rolled back to.
+            entries.removeIf(entry -> {
+                if (entry.action() instanceof final SavepointMark mark && mark.isObsolete()) {
+                    marks--;
+                    return true;
+                }
+                return entry.action() instanceof final IdSnapshot snapshot && snapshot.purgeCollectedEntities();
+            });
+            purgeThreshold = Math.clamp(2L * entries.size(), MIN_PURGE_THRESHOLD, Integer.MAX_VALUE);
         }
     }
 
     /**
      * Records the position of a savepoint created now: {@link #runNewestFirstSince(Object, Consumer)} runs the actions added
      * after this point. A mark takes no part in {@link #size()}. It holds the savepoint weakly and is purged (with the
-     * obsolete ID snapshots, see {@link #add(Object, Runnable)}) once the savepoint object has been garbage collected, which
-     * no rollback can name any more; a savepoint still referenced (held by an open nested transaction, or by the application
-     * for a later rollback to it) keeps its mark.
+     * obsolete ID snapshots, see {@link #add(Object, Runnable)}) once the savepoint object has been garbage collected or
+     * the enclosing nested status has reported its release. A manual savepoint has no release callback, so a retained
+     * manual savepoint keeps its mark.
      *
      * @param savepoint the savepoint, compared by identity; must not be {@code null}
+     * @return this log's mark, which can be transferred to the actual owner of a nested transaction
      * @throws IllegalArgumentException if {@code savepoint} is {@code null}
      */
-    void mark(final Object savepoint) {
-        N.checkArgNotNull(savepoint, cs.savepoint);
+    SavepointMark mark(final Object savepoint) {
+        return mark(savepoint, true);
+    }
 
+    /** An inactive mark reserves the exact boundary until Spring confirms which manager owns it. */
+    SavepointMark mark(final Object savepoint, final boolean active) {
+        final SavepointMark mark = new SavepointMark(savepoint, active);
+        addMark(mark);
+        return mark;
+    }
+
+    /** Several local participants in the same transaction can share one pending decision. */
+    void addMark(final SavepointMark mark) {
         // Purged here too: a transaction that loops over nested scopes without inserting anything only adds marks, which grew
         // without limit, as the purge ran only when an action was added.
         purgeIfNeeded();
 
-        entries.add(new Entry(null, new SavepointMark(new WeakReference<>(savepoint))));
+        entries.add(new Entry(null, mark));
         marks++;
     }
 
-    private int countMarks() {
-        int count = 0;
-
-        for (final Entry entry : entries) {
-            if (entry.action() instanceof SavepointMark) {
-                count++;
+    /** A completed nested status and its JDBC savepoint may both remain reachable. Neither protects earlier actions. */
+    void releaseMark(final Object scope) {
+        for (int i = entries.size() - 1; i >= 0; i--) {
+            if (entries.get(i).action() instanceof final SavepointMark mark && (mark.isFor(scope) || mark.belongsTo(scope))) {
+                mark.discard();
+                return;
             }
         }
-
-        return count;
-    }
-
-    private static boolean isObsolete(final Entry entry) {
-        return entry.action() instanceof final IdSnapshot snapshot ? snapshot.isObsolete()
-                : entry.action() instanceof final SavepointMark mark && mark.isObsolete();
     }
 
     /**
@@ -144,8 +158,8 @@ final class RollbackActionLog {
     }
 
     /**
-     * Returns the number of savepoint marks held, those of collected savepoints included until the next purge (see
-     * {@link #mark(Object)}); for tests of the purge, which {@link #size()} does not show.
+     * Returns the number of savepoint marks held, including obsolete marks until the next purge.
+     * A zero count lets a participating transaction drain the entire log directly.
      *
      * @return the number of marks among the entries
      */
@@ -156,13 +170,16 @@ final class RollbackActionLog {
     /**
      * Runs the actions newest first and empties the log, so that each action runs at most once. A failing action does not
      * stop the remaining ones: its failure (any {@code Throwable}, also a checked exception thrown without being declared)
-     * is passed to {@code failureHandler}, after re-setting the thread's interrupt flag for an {@link InterruptedException}.
+     * is passed to {@code failureHandler}, after restoring the thread's interrupt flag for an {@link InterruptedException}.
+     * If the handler itself fails, its first failure is rethrown after all actions have been attempted.
      *
      * @param failureHandler receives the failure of each action that throws
      */
     void runNewestFirst(final Consumer<? super Throwable> failureHandler) {
-        final Entry[] toRun = entries.toArray(new Entry[0]);
-        entries.clear();
+        // Detach the log before callbacks can register more actions. This also avoids copying the entire log.
+        final ArrayList<Entry> toRun = entries;
+        entries = new ArrayList<>();
+        purgeThreshold = MIN_PURGE_THRESHOLD;
         marks = 0;
 
         run(toRun, failureHandler);
@@ -183,18 +200,33 @@ final class RollbackActionLog {
     void runNewestFirstSince(final Object savepoint, final Consumer<? super Throwable> failureHandler) {
         // WHY: no savepoint identifies the work to undo, and running every action (as for a missing mark) would also put back
         // the IDs of work before the savepoint, whose rows survive. Spring never reports a rollback to a null savepoint.
-        if (savepoint == null) {
-            return;
+        if (savepoint != null && !runNewestFirstSinceKnownMark(savepoint, failureHandler)) {
+            runNewestFirst(failureHandler);
+        }
+    }
+
+    /** A tracked owner sees each savepoint. A missing mark can belong to another owner's log. */
+    boolean runNewestFirstSinceKnownMark(final Object savepoint, final Consumer<? super Throwable> failureHandler) {
+        return runNewestFirstSinceKnownMark(savepoint, false, failureHandler);
+    }
+
+    boolean runNewestFirstSinceKnownMark(final Object savepoint, final boolean matchScope, final Consumer<? super Throwable> failureHandler) {
+        if (marks == 0) {
+            return false;
         }
 
         for (int i = entries.size() - 1; i >= 0; i--) {
-            if (entries.get(i).action() instanceof final SavepointMark mark && mark.isFor(savepoint)) {
+            if (entries.get(i).action() instanceof final SavepointMark mark
+                    && (mark.isFor(savepoint) || matchScope && mark.active && mark.belongsTo(savepoint))) {
                 // WHY: the mark was removed with the actions, so a second rollback to the same (programmatic) savepoint found no
                 // mark and ran every remaining action, including those of work before the savepoint, whose rows survive.
                 final List<Entry> since = entries.subList(i + 1, entries.size());
-                final Entry[] toRun = since.toArray(new Entry[0]);
+                // Detach the suffix before invoking callbacks, which may append actions or roll back again.
+                // Copy and count marks in one pass, avoiding the intermediate array of a sublist copy.
+                final ArrayList<Entry> toRun = new ArrayList<>(since.size());
 
-                for (final Entry entry : toRun) {
+                for (final Entry entry : since) {
+                    toRun.add(entry);
                     if (entry.action() instanceof SavepointMark) {
                         marks--; // marks of savepoints created after it (released or rolled back with it)
                     }
@@ -203,11 +235,11 @@ final class RollbackActionLog {
                 since.clear();
                 run(toRun, failureHandler);
 
-                return;
+                return true;
             }
         }
 
-        runNewestFirst(failureHandler);
+        return false;
     }
 
     /**
@@ -222,29 +254,24 @@ final class RollbackActionLog {
      * <p>For a participating transaction rolled back inside an open savepoint scope: the savepoint scope is doomed, so the
      * work since the savepoint is undone right away, while the enclosing transaction may still commit the work before the
      * savepoint (a rollback to the savepoint clears the rollback-only mark it set, except on a JPA transaction), whose actions
-     * therefore wait.</p>
+     * therefore wait. An untagged local log has no owner synchronization to complete it. If a savepoint
+     * turns out to belong to a different transaction, cancelling its reservation resumes the local rollback.</p>
      *
      * @param tag the tag of the actions to run
      * @param failureHandler receives the failure of each action that throws
      */
     void runNewestFirstSinceNewestMark(final Object tag, final Consumer<? super Throwable> failureHandler) {
         for (int i = entries.size() - 1; i >= 0; i--) {
+            // A savepoint callback can mark its owner rollback-only before the nested begin has
+            // returned. Even an unconfirmed mark must protect earlier rows that may still commit.
             if (entries.get(i).action() instanceof final SavepointMark mark && !mark.isObsolete()) {
-                final List<Entry> since = entries.subList(i + 1, entries.size());
-                final List<Entry> toRun = new ArrayList<>();
-                final List<Entry> kept = new ArrayList<>(since.size());
-
-                for (final Entry entry : since) {
-                    // A savepoint mark is no action: it stays where it is (a mark since the newest live one is an obsolete one).
-                    (!(entry.action() instanceof SavepointMark) && entry.tag() == tag ? toRun : kept).add(entry);
+                if (!mark.active && tag == null) {
+                    // A participant with local actions detaches this log permanently on rollback. If a
+                    // listener aborted begin and this was another manager's savepoint, finish the rollback
+                    // when that reservation is cancelled. Synchronized logs still follow the owner's outcome.
+                    mark.onCancellation(() -> runNewestFirstSinceNewestMark(null, failureHandler));
                 }
-
-                if (!toRun.isEmpty()) {
-                    since.clear();
-                    entries.addAll(kept);
-                    run(toRun.toArray(new Entry[0]), failureHandler);
-                }
-
+                runMatching(entries.subList(i + 1, entries.size()), it -> it == tag, failureHandler);
                 return;
             }
         }
@@ -272,52 +299,48 @@ final class RollbackActionLog {
      * @param failureHandler receives the failure of each action that throws
      */
     void runNewestFirstWhere(final Predicate<Object> tagFilter, final Consumer<? super Throwable> failureHandler) {
-        final List<Entry> toRun = new ArrayList<>();
-        final List<Entry> kept = new ArrayList<>(entries.size());
-
-        for (final Entry entry : entries) {
-            // A savepoint mark is no action: it stays where it is.
-            (!(entry.action() instanceof SavepointMark) && tagFilter.test(entry.tag()) ? toRun : kept).add(entry);
-        }
-
-        if (!toRun.isEmpty()) {
-            entries.clear();
-            entries.addAll(kept);
-            run(toRun.toArray(new Entry[0]), failureHandler);
-        }
+        runMatching(entries, tagFilter, failureHandler);
     }
 
-    private static void run(final Entry[] toRun, final Consumer<? super Throwable> failureHandler) {
-        for (int i = toRun.length - 1; i >= 0; i--) {
-            try {
-                toRun[i].action().run();
-            } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-                // WHY: an ID setter (e.g. a Kotlin one, through @AccessFieldByMethod) can throw a checked exception it does not
-                // declare; escaping here, it skipped the remaining actions and, from a rollback's finally block, the connection
-                // cleanup. Every handler logs it (or attaches it to a failure), so an interrupt is not lost.
-                if (e instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
-                }
+    private static void runMatching(final List<Entry> candidates, final Predicate<Object> tagFilter, final Consumer<? super Throwable> failureHandler) {
+        final ArrayList<Entry> toRun = new ArrayList<>();
 
-                failureHandler.accept(e);
+        // Compact the ArrayList in place. Keep marks and unmatched entries in order, and detach every
+        // match before invoking callbacks so a reentrant rollback cannot run the same action twice.
+        candidates.removeIf(entry -> {
+            if (entry.action() instanceof SavepointMark || !tagFilter.test(entry.tag())) {
+                return false;
+            }
+
+            toRun.add(entry);
+            return true;
+        });
+
+        run(toRun, failureHandler);
+    }
+
+    private static void run(final ArrayList<Entry> toRun, final Consumer<? super Throwable> failureHandler) {
+        Throwable reportingFailure = null;
+        while (!toRun.isEmpty()) {
+            try {
+                toRun.removeLast().action().run();
+            } catch (final Throwable e) { // NOSONAR - also an undeclared checked exception from an ID accessor
+                JdbcFailures.restoreInterruptIfInterrupted(e);
+                try {
+                    failureHandler.accept(e);
+                } catch (final Throwable failure) { // NOSONAR
+                    // The actions are already detached. If a diagnostic callback aborts this loop, the
+                    // remaining entities would keep generated IDs for rows that were just rolled back.
+                    if (failure != e) {
+                        failure.addSuppressed(e);
+                    }
+                    reportingFailure = JdbcFailures.withSuppressed(reportingFailure, failure);
+                }
             }
         }
-    }
-
-    /**
-     * Throws {@code failure} as it is: a runtime exception or an error, or a checked exception that an accessor threw without
-     * declaring it (Kotlin, a sneaky throw), rethrown undeclared rather than cast (the cast failed with a
-     * {@link ClassCastException} that replaced it).
-     *
-     * @param failure the failure to throw, never {@code null}
-     */
-    private static void throwUnchecked(final Throwable failure) {
-        RollbackActionLog.<RuntimeException> throwUndeclared(failure);
-    }
-
-    @SuppressWarnings("unchecked")
-    private static <E extends Throwable> void throwUndeclared(final Throwable failure) throws E {
-        throw (E) failure;
+        if (reportingFailure != null) {
+            throw JdbcFailures.rethrow(reportingFailure);
+        }
     }
 
     /** A registered action and its tag. */
@@ -329,7 +352,64 @@ final class RollbackActionLog {
      * held weakly: Spring's transaction status drops it when the savepoint is released or rolled back to, and the JDBC
      * drivers do not retain their savepoint objects, so a collected savepoint is one no rollback can name any more.
      */
-    private record SavepointMark(WeakReference<Object> savepointRef) implements Runnable {
+    static final class SavepointMark implements Runnable {
+        private final WeakReference<Object> savepointRef;
+        private WeakReference<Object> nestedScope;
+        private boolean active;
+        private List<Runnable> cancellations;
+
+        SavepointMark(final Object savepoint, final boolean active) {
+            savepointRef = new WeakReference<>(N.checkArgNotNull(savepoint, cs.savepoint));
+            this.active = active;
+        }
+
+        private void onCancellation(final Runnable action) {
+            if (cancellations == null) {
+                cancellations = new ArrayList<>(1);
+            }
+            cancellations.add(action);
+        }
+
+        /** Removes an unused reservation without changing any later positions in the log. */
+        void discard() {
+            savepointRef.clear();
+            nestedScope = null;
+            if (cancellations != null) {
+                final List<Runnable> pending = cancellations;
+                cancellations = null;
+                Throwable failure = null;
+                for (final Runnable cancellation : pending) {
+                    try {
+                        cancellation.run();
+                    } catch (final Throwable e) {
+                        failure = JdbcFailures.withSuppressed(failure, e);
+                    }
+                }
+                if (failure != null) {
+                    throw JdbcFailures.rethrow(failure);
+                }
+            }
+        }
+
+        // A savepoint rollback names the JDBC object, whereas Spring reports nested completion
+        // with its transaction status. Keep both identities weak until either event arrives.
+        void bindToScope(final WeakReference<Object> scope) {
+            nestedScope = scope;
+        }
+
+        private boolean belongsTo(final Object scope) {
+            return scope != null && nestedScope != null && nestedScope.refersTo(scope);
+        }
+
+        // A null target means no other log needs this boundary.
+        void transferTo(final SavepointMark target) {
+            discard();
+            if (target != null) {
+                target.active = true;
+                target.cancellations = null;
+            }
+        }
+
         @Override
         public void run() {
             // A position, not an action.
@@ -342,16 +422,19 @@ final class RollbackActionLog {
          * @return {@code true} if this mark was recorded for it
          */
         boolean isFor(final Object savepoint) {
-            return savepoint != null && savepointRef.get() == savepoint;
+            return active && savepoint != null && savepointRef.refersTo(savepoint);
         }
 
         /**
-         * Returns whether the savepoint has been garbage collected, so that no rollback can name it any more.
+         * Returns whether the savepoint has been collected, its provisional scope has been
+         * abandoned, or its mark was explicitly discarded.
          *
          * @return {@code true} if this mark can be dropped
          */
         boolean isObsolete() {
-            return savepointRef.get() == null;
+            // A provisional cross-manager reservation cannot be confirmed after its begin
+            // status has been collected. A confirmed savepoint still follows its JDBC identity.
+            return savepointRef.refersTo(null) || (!active && nestedScope != null && nestedScope.refersTo(null));
         }
     }
 
@@ -361,7 +444,10 @@ final class RollbackActionLog {
      * transaction it runs in rolls back, those rows no longer exist. Register the action with the transaction before the
      * insert first writes an ID (a generated one before the statement runs, or the database's keys after it), and record the
      * values each write leaves ({@link IdSnapshot#recordWrittenValues()}). The entities are only weakly referenced: an entity
-     * that nothing references any more needs no restore.
+     * that nothing references any more needs no restore. Both snapshots copy arrays recursively, including
+     * {@link java.util.Date} values (also JDBC dates, times and timestamps), {@link Calendar}, {@link StringBuilder},
+     * {@link StringBuffer}, {@link AtomicInteger}, {@link AtomicLong} and {@link AtomicBoolean}. Arrays must be acyclic.
+     * Other ID values, including elements of object arrays, must be immutable.
      *
      * @param entities the entities whose ID values are captured
      * @param idPropNameList the ID property names of the entity class
@@ -379,18 +465,20 @@ final class RollbackActionLog {
     static final class IdSnapshot implements Runnable {
         private final PropInfo[] idPropInfos;
         private final WeakReference<?>[] entityRefs;
-        private final Object[][] idValues;
+        // Store ID parts consecutively. Large batches previously needed a separate array per entity
+        // for both the original and the written values, even for a single-column key.
+        private final Object[] idValues;
 
         /**
          * The ID values the insert wrote, per entity, once recorded (see {@link #recordWrittenValues()}); {@code null} before.
          */
-        private Object[][] writtenValues;
+        private Object[] writtenValues;
 
         /**
          * Marks, in {@link #writtenValues}, an entity whose ID values could not be read when they were recorded: {@link #run()}
          * leaves it alone, as it can't tell whether the application has set another ID since.
          */
-        private static final Object[] UNKNOWN = {};
+        private static final Object UNKNOWN = new Object();
 
         /**
          * Captures the current ID values while retaining only weak references to their entities.
@@ -408,7 +496,7 @@ final class RollbackActionLog {
             }
 
             entityRefs = new WeakReference<?>[entities.size()];
-            idValues = new Object[entityRefs.length][];
+            idValues = new Object[Math.multiplyExact(entityRefs.length, idPropInfos.length)];
             int i = 0;
 
             for (final Object entity : entities) {
@@ -416,30 +504,105 @@ final class RollbackActionLog {
                 // failed with a NullPointerException.
                 N.checkArgNotNull(entity, cs.entity);
 
-                final Object[] values = new Object[idPropInfos.length];
-
-                for (int j = 0; j < values.length; j++) {
-                    values[j] = idPropInfos[j].getPropValue(entity);
-                }
-
                 entityRefs[i] = new WeakReference<>(entity);
-                idValues[i++] = values;
+                readIdValues(entity, idValues, i++ * idPropInfos.length);
             }
         }
 
-        /**
-         * Returns whether every captured entity has been garbage collected, leaving nothing to restore.
-         *
-         * @return {@code true} if this snapshot can be dropped
-         */
-        boolean isObsolete() {
-            for (final WeakReference<?> entityRef : entityRefs) {
-                if (entityRef.get() != null) {
-                    return false;
+        private void readIdValues(final Object entity, final Object[] target, final int offset) {
+            for (int j = 0; j < idPropInfos.length; j++) {
+                target[offset + j] = copyIdValue(idPropInfos[j].getPropValue(entity));
+            }
+        }
+
+        private static Object copyIdValue(final Object value) {
+            if (value == null) {
+                return null;
+            } else if (value instanceof final byte[] bytes) {
+                return bytes.clone();
+            } else if (value instanceof final java.util.Date date) {
+                // Date.clone preserves JDBC subtypes and Timestamp's sub-millisecond precision.
+                return date.clone();
+            } else if (value instanceof final Calendar calendar) {
+                return calendar.clone();
+            } else if (value instanceof final StringBuilder text) {
+                return new StringBuilder(text);
+            } else if (value instanceof final StringBuffer text) {
+                return new StringBuffer(text);
+            } else if (value.getClass() == AtomicInteger.class) {
+                return new AtomicInteger(((AtomicInteger) value).get());
+            } else if (value.getClass() == AtomicLong.class) {
+                return new AtomicLong(((AtomicLong) value).get());
+            } else if (value.getClass() == AtomicBoolean.class) {
+                return new AtomicBoolean(((AtomicBoolean) value).get());
+            } else if (value instanceof final Object[] parts) {
+                // A shallow clone of e.g. byte[][] would still track in-place edits to its inner arrays.
+                final Object[] copy = parts.clone();
+                for (int i = 0; i < copy.length; i++) {
+                    copy[i] = copyIdValue(copy[i]);
                 }
+                return copy;
+            } else if (value.getClass().isArray()) {
+                final int length = Array.getLength(value);
+                final Object copy = Array.newInstance(value.getClass().getComponentType(), length);
+                System.arraycopy(value, 0, copy, 0, length);
+                return copy;
             }
 
-            return true;
+            return value;
+        }
+
+        // Builders and atomic scalars use identity equality. Keeping the original reference loses
+        // in-place edits, but comparing a copy by identity would skip every legitimate rollback.
+        private static boolean sameIdValue(final Object current, final Object saved) {
+            if (current == saved) {
+                return true;
+            } else if (current == null || saved == null) {
+                return false;
+            } else if (saved instanceof final StringBuilder text && current instanceof final StringBuilder other) {
+                return text.compareTo(other) == 0;
+            } else if (saved instanceof final StringBuffer text && current instanceof final StringBuffer other) {
+                return text.compareTo(other) == 0;
+            } else if (saved.getClass() == AtomicInteger.class && current.getClass() == AtomicInteger.class) {
+                return ((AtomicInteger) saved).get() == ((AtomicInteger) current).get();
+            } else if (saved.getClass() == AtomicLong.class && current.getClass() == AtomicLong.class) {
+                return ((AtomicLong) saved).get() == ((AtomicLong) current).get();
+            } else if (saved.getClass() == AtomicBoolean.class && current.getClass() == AtomicBoolean.class) {
+                return ((AtomicBoolean) saved).get() == ((AtomicBoolean) current).get();
+            } else if (saved instanceof final Object[] parts && current instanceof final Object[] other) {
+                if (parts.length != other.length) {
+                    return false;
+                }
+                for (int i = 0; i < parts.length; i++) {
+                    if (!sameIdValue(other[i], parts[i])) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return Objects.deepEquals(current, saved);
+        }
+
+        /**
+         * Drops ID values belonging to collected entities, including those in a partially live batch.
+         *
+         * @return {@code true} if the entire snapshot can be dropped
+         */
+        private boolean purgeCollectedEntities() {
+            boolean empty = true;
+            for (int i = 0; i < entityRefs.length; i++) {
+                if (entityRefs[i].refersTo(null)) {
+                    // One live entity used to retain both copies of every other key, including large binary IDs.
+                    final int offset = i * idPropInfos.length;
+                    Arrays.fill(idValues, offset, offset + idPropInfos.length, null);
+                    if (writtenValues != null) {
+                        Arrays.fill(writtenValues, offset, offset + idPropInfos.length, null);
+                    }
+                } else {
+                    empty = false;
+                }
+            }
+            return empty;
         }
 
         /**
@@ -454,26 +617,21 @@ final class RollbackActionLog {
          * @throws Error the first such {@code Error}, likewise
          */
         void recordWrittenValues() {
-            final Object[][] written = new Object[entityRefs.length][];
+            final Object[] written = new Object[idValues.length];
             Throwable firstFailure = null;
 
             for (int i = 0; i < entityRefs.length; i++) {
                 final Object entity = entityRefs[i].get();
 
                 if (entity != null) {
-                    final Object[] values = new Object[idPropInfos.length];
-
                     try {
-                        for (int j = 0; j < values.length; j++) {
-                            values[j] = idPropInfos[j].getPropValue(entity);
-                        }
-
-                        written[i] = values;
+                        readIdValues(entity, written, i * idPropInfos.length);
                     } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                         // WHY Throwable: an undeclared checked exception of a getter escaped at once, leaving nothing recorded,
                         // so a rollback put back the captured IDs of every entity, also those the application had set since.
-                        written[i] = UNKNOWN;
-                        firstFailure = accumulateFailure(firstFailure, e);
+                        // A getter failure implies at least one ID part. Mark the entire entity in its first slot.
+                        written[i * idPropInfos.length] = UNKNOWN;
+                        firstFailure = JdbcFailures.withSuppressed(firstFailure, e);
                     }
                 }
             }
@@ -481,7 +639,7 @@ final class RollbackActionLog {
             writtenValues = written;
 
             if (firstFailure != null) {
-                throwUnchecked(firstFailure);
+                throw JdbcFailures.rethrow(firstFailure);
             }
         }
 
@@ -505,57 +663,43 @@ final class RollbackActionLog {
                     continue;
                 }
 
+                final int offset = i * idPropInfos.length;
                 try {
-                    if (writtenValues != null && writtenValues[i] != null && (writtenValues[i] == UNKNOWN || !holdsValues(entity, writtenValues[i]))) {
+                    if (writtenValues != null && !holdsWrittenValues(entity, offset)) {
                         continue;
                     }
                 } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                     // Without a readable current ID, this entity cannot safely be distinguished from an application edit.
-                    firstFailure = accumulateFailure(firstFailure, e);
+                    firstFailure = JdbcFailures.withSuppressed(firstFailure, e);
                     continue;
                 }
 
-                final Object[] values = idValues[i];
-
-                for (int j = 0; j < values.length; j++) {
+                for (int j = 0; j < idPropInfos.length; j++) {
                     try {
-                        // Compare arrays (e.g. byte[] IDs) by content rather than reference identity.
-                        if (!Objects.deepEquals(idPropInfos[j].getPropValue(entity), values[j])) {
-                            idPropInfos[j].setPropValue(entity, values[j]);
+                        // holdsWrittenValues already verified the whole key. A second getter call may
+                        // allocate a defensive copy of a binary ID, or even fail after the successful read.
+                        final Object current = writtenValues == null ? idPropInfos[j].getPropValue(entity) : writtenValues[offset + j];
+                        final Object original = idValues[offset + j];
+                        if (!sameIdValue(current, original)) {
+                            idPropInfos[j].setPropValue(entity, original);
                         }
                     } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                         // One batch snapshot covers many IDs; a broken accessor must not leave all later IDs assigned. WHY
                         // Throwable: an undeclared checked exception of an accessor skipped the remaining IDs and entities.
-                        firstFailure = accumulateFailure(firstFailure, e);
+                        firstFailure = JdbcFailures.withSuppressed(firstFailure, e);
                     }
                 }
             }
 
             if (firstFailure != null) {
-                throwUnchecked(firstFailure);
+                throw JdbcFailures.rethrow(firstFailure);
             }
         }
 
-        private static Throwable accumulateFailure(final Throwable first, final Throwable next) {
-            if (first == null) {
-                return next;
-            }
-
-            if (first != next) {
-                // Attached, not thrown: the interrupt it reported would otherwise be lost.
-                if (next instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
-                }
-
-                first.addSuppressed(next);
-            }
-
-            return first;
-        }
-
-        private boolean holdsValues(final Object entity, final Object[] values) {
-            for (int j = 0; j < values.length; j++) {
-                if (!Objects.deepEquals(idPropInfos[j].getPropValue(entity), values[j])) {
+        private boolean holdsWrittenValues(final Object entity, final int offset) {
+            for (int j = 0; j < idPropInfos.length; j++) {
+                final Object written = writtenValues[offset + j];
+                if (written == UNKNOWN || !sameIdValue(idPropInfos[j].getPropValue(entity), written)) {
                     return false;
                 }
             }

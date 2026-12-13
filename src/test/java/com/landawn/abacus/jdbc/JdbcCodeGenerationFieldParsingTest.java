@@ -13,22 +13,25 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
-import com.landawn.abacus.TestBase;
-import com.landawn.abacus.util.Tuple.Tuple3;
+import com.landawn.abacus.util.Tuple.Tuple2;
 
-class JdbcCodeGenerationFieldParsingTest extends TestBase {
+class JdbcCodeGenerationFieldParsingTest extends JdbcCodeGenerationUtilTestSupport {
 
     @ParameterizedTest
     @MethodSource("constructorExclusionCases")
-    void hasOnlyFieldsExcludedFromAllArgsConstructor_validatesDeclarations(final String source, final boolean expected) throws Exception {
-        final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("hasOnlyFieldsExcludedFromAllArgsConstructor", String.class);
-        method.setAccessible(true);
+    void generatedConstructorReflectsTheAdditionalFields(final String source, final boolean omitConstructor) {
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .excludedFields(List.of("id", "created_at", "status"))
+                .generateBuilder(true)
+                .additionalClassBodySource(source)
+                .build();
 
-        assertEquals(expected, (boolean) method.invoke(null, source));
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+        assertEquals(omitConstructor, !code.contains("@AllArgsConstructor"), code);
     }
 
     private static Stream<Arguments> constructorExclusionCases() {
-        return Stream.of(Arguments.of("\n \n", true), Arguments.of(";", false), Arguments.of("private static final ;", false),
+        return Stream.of(Arguments.of("\n \n", true), Arguments.of(";", true), Arguments.of("int unfinished", false),
                 Arguments.of("private final String x;", false),
                 // Comments are ignored, also when they span lines or hold an '@' (a javadoc tag); they used to reject the body.
                 Arguments.of("private static final long version = 1L; /* note */", true),
@@ -44,17 +47,17 @@ class JdbcCodeGenerationFieldParsingTest extends TestBase {
                 Arguments.of("private static final String SQL = \"\"\"\n  SELECT * FROM t\n  \"\"\";", true),
                 Arguments.of("private final String note = \"\"\"\r\n  @Deprecated { private int ghost; } \\\"\"\"\r\n  \"\"\"; // c", true),
                 Arguments.of("private static final String A = \"\"\"\r  a\r  \"\"\", B = \"b\"; private static final long V = 1L;", true),
-                // Delimiters in comments and literals open no text block; a statement continued on the next line stays rejected.
+                // An initializer may continue on the next line after a text block.
                 Arguments.of("// \"\"\"\nprivate static final String Q = \"\\\"\\\"\\\"\"; /* \"\"\" */", true),
-                Arguments.of("private static final String S = \"\"\"\n  x\n  \"\"\"\n  .strip();", false),
-                Arguments.of("/** doc */ @Deprecated private static final long version = 1L;", false),
+                Arguments.of("private static final String S = \"\"\"\n  x\n  \"\"\"\n  .strip();", true),
+                Arguments.of("/** doc */ @Deprecated private static final long version = 1L;", true),
                 // An '@' or a brace inside a string or character literal is neither an annotation nor a body; such a
                 // constant kept @AllArgsConstructor (two no-argument constructors when every column is excluded).
                 Arguments.of("public static final String ADMIN = \"admin@example.com\";", true),
                 Arguments.of("public static final String TEMPLATE = \"{}\", OPEN = \"\\\"{\"; private static final char AT = '@', CLOSE = '}';", true),
-                // Outside a literal they still do.
-                Arguments.of("public static final String ADMIN = \"admin@example.com\"; @Deprecated private static final int N = 1;", false),
-                Arguments.of("private static final String[] NAMES = { \"a\" };", false), Arguments.of("private static final Runnable R = () -> { };", false));
+                // Annotations, array initializers and lambda bodies do not turn constants into instance fields.
+                Arguments.of("public static final String ADMIN = \"admin@example.com\"; @Deprecated private static final int N = 1;", true),
+                Arguments.of("private static final String[] NAMES = { \"a\" };", true), Arguments.of("private static final Runnable R = () -> { };", true));
     }
 
     // BUG FIX: of a line that begins inside a text block, the code after the end of the text block's statement was dropped
@@ -146,11 +149,11 @@ class JdbcCodeGenerationFieldParsingTest extends TestBase {
     @MethodSource("instanceCreationDeclarations")
     void parseAdditionalFieldDeclaration_keepsTypeArgumentsOfInstanceCreations(final String declaration, final List<String> expectedFieldNames)
             throws Exception {
-        final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFieldDeclaration", String.class, boolean.class);
+        final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFieldDeclaration", String.class);
         method.setAccessible(true);
 
         @SuppressWarnings("unchecked")
-        final List<Tuple3<String, String, Boolean>> fields = (List<Tuple3<String, String, Boolean>>) method.invoke(null, declaration, false);
+        final List<Tuple2<String, String>> fields = (List<Tuple2<String, String>>) method.invoke(null, declaration);
 
         assertEquals(expectedFieldNames, fields.stream().map(it -> it._2).toList());
         assertTrue(fields.stream().allMatch(it -> it._1.equals(fields.get(0)._1)));
@@ -166,6 +169,12 @@ class JdbcCodeGenerationFieldParsingTest extends TestBase {
                 Arguments.of("private Gen<String, Integer> g = new <Long> Gen<String, Integer>(), h = null", List.of("g", "h")),
                 Arguments.of("private Object o = new Outer<String>. @NonNull Inner<String, Integer>()", List.of("o")),
                 Arguments.of("private Object o = outer.new @NonNull Inner<String, Integer>()", List.of("o")),
+                // Annotation elements are expressions and literals. Their delimiters never split a declarator.
+                Arguments.of("Map<@Flag(value = 2 > 1) String, Long> first = null, last", List.of("first", "last")),
+                Arguments.of("String first @Text(\")\") [] = new String[0], last @Flag(1 < 2) []", List.of("first", "last")),
+                Arguments.of("Object a = new @Text(\")\") Outer<@Flag(1 < 2) String>.Inner<String, Long>(), b", List.of("a", "b")),
+                Arguments.of("String a = \"@Flag(1 < 2)\", b = \"(x), @Tag\"", List.of("a", "b")),
+                Arguments.of("Object a = new " + Character.toString(0x10400) + "1<Integer, String>(), b", List.of("a", "b")),
                 // Comparisons are still split as before.
                 Arguments.of("private boolean a = x < y, b = y > x", List.of("a", "b")),
                 Arguments.of("private boolean a = f(x) < y, b = y > x", List.of("a", "b")));
@@ -176,12 +185,12 @@ class JdbcCodeGenerationFieldParsingTest extends TestBase {
     // and their comma split the declaration. A numeric literal starts with a digit.
     @Test
     void parseAdditionalFieldDeclaration_keepsTypeArgumentsOfAGenericCallOnAnUnderscoreDigitClassName() throws Exception {
-        final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFieldDeclaration", String.class, boolean.class);
+        final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFieldDeclaration", String.class);
         method.setAccessible(true);
 
         @SuppressWarnings("unchecked")
-        final List<Tuple3<String, String, Boolean>> fields = (List<Tuple3<String, String, Boolean>>) method.invoke(null,
-                "private Map<String, Integer> m = _1.<String, Integer>of(), n = null", false);
+        final List<Tuple2<String, String>> fields = (List<Tuple2<String, String>>) method.invoke(null,
+                "private Map<String, Integer> m = _1.<String, Integer>of(), n = null");
 
         assertEquals(List.of("m", "n"), fields.stream().map(it -> it._2).toList());
 
@@ -199,11 +208,11 @@ class JdbcCodeGenerationFieldParsingTest extends TestBase {
     @MethodSource("methodReferenceDeclarations")
     void parseAdditionalFieldDeclaration_keepsTypeArgumentsOfMethodReferences(final String declaration, final List<String> expectedFieldNames)
             throws Exception {
-        final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFieldDeclaration", String.class, boolean.class);
+        final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFieldDeclaration", String.class);
         method.setAccessible(true);
 
         @SuppressWarnings("unchecked")
-        final List<Tuple3<String, String, Boolean>> fields = (List<Tuple3<String, String, Boolean>>) method.invoke(null, declaration, false);
+        final List<Tuple2<String, String>> fields = (List<Tuple2<String, String>>) method.invoke(null, declaration);
 
         assertEquals(expectedFieldNames, fields.stream().map(it -> it._2).toList());
         assertTrue(fields.stream().allMatch(it -> it._1.equals(fields.get(0)._1)));
@@ -218,6 +227,7 @@ class JdbcCodeGenerationFieldParsingTest extends TestBase {
                 Arguments.of("java.util.function.IntFunction<java.util.Map<?, ?>[]> af = java.util.Map<?, ?>[]::new, ag = null", List.of("af", "ag")),
                 Arguments.of("java.util.function.IntFunction<Map<?, ?>[][]> af = Map<?, ?> [] [ ] :: new, ag", List.of("af", "ag")),
                 Arguments.of("java.util.function.IntFunction<Map<?, ?>[][]> af = Map<?, ?> @NonNull [] @Size(max = 3) []::new, ag", List.of("af", "ag")),
+                Arguments.of("Object af = Map<@Flag(1 < 2) ?, ?> @Text(\")\") []::new, ag", List.of("af", "ag")),
                 // Comparisons are still split as before, also next to an array access or a method reference.
                 Arguments.of("boolean a = x < y, b = y > x", List.of("a", "b")),
                 Arguments.of("boolean a = x < y, b = y > z[0], c = Objects::isNull == null", List.of("a", "b", "c")),

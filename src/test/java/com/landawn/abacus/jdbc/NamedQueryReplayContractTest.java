@@ -32,6 +32,53 @@ import com.landawn.abacus.util.EntityId;
 public class NamedQueryReplayContractTest extends TestBase {
     @Tag("integration")
     @Test
+    void oneReaderCanSupplySeveralNamesInAnyOrder() throws Exception {
+        try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:reader_aliases")) {
+            for (final String sql : List.of("select :a, :b", "select :a, :b, :b", "select :a, :b, :b, :a", "select :b, :a, :a, :b")) {
+                final int count = ParsedSql.parse(sql).parameterCount();
+                final List<String> expected = java.util.Collections.nCopies(count, "shared");
+                final Reader direct = new StringReader("shared");
+                assertEquals(expected, JdbcUtil.executeQuery(conn, sql, Map.of("a", direct, "b", direct)).getRow(0));
+
+                try (NamedQuery query = JdbcUtil.prepareNamedQuery(conn, sql)) {
+                    final Reader named = new StringReader("shared");
+                    assertEquals(expected, query.setParameters(Map.of("a", named, "b", named)).query().getRow(0));
+                }
+            }
+        }
+    }
+
+    @Tag("integration")
+    @Test
+    void sharedStreamKeepsEachPropertyTypeAndEachBatchRowsContent() throws Exception {
+        try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:binary_aliases");
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("create table t(a varbinary, b clob, c varbinary)");
+            final String sql = "insert into t values (:p, :text, :p)";
+            final InputStream first = new ByteArrayInputStream(new byte[] { 65 });
+            final InputStream second = new ByteArrayInputStream(new byte[] { 66 });
+            final InputStream third = new ByteArrayInputStream(new byte[] { 67 });
+            try (NamedQuery query = JdbcUtil.prepareNamedQuery(conn, sql)) {
+                query.setParameters(new AnnotatedBean(first, first), List.of("text", "p", "text")).update();
+            }
+            try (NamedQuery query = JdbcUtil.prepareNamedQuery(conn, sql)) {
+                query.addBatchParameters(List.of(new AnnotatedBean(second, second), new AnnotatedBean(third, third))).batchUpdate();
+            }
+            final InputStream fourth = new ByteArrayInputStream(new byte[] { 68 });
+            JdbcUtil.executeBatchUpdate(conn, sql, List.of(new AnnotatedBean(fourth, fourth)));
+            try (ResultSet rows = stmt.executeQuery("select * from t order by a")) {
+                for (byte expected = 65; expected <= 68; expected++) {
+                    assertTrue(rows.next());
+                    assertArrayEquals(new byte[] { expected }, rows.getBytes(1));
+                    assertEquals(String.valueOf((char) expected), rows.getString(2));
+                    assertArrayEquals(new byte[] { expected }, rows.getBytes(3));
+                }
+            }
+        }
+    }
+
+    @Tag("integration")
+    @Test
     void entityIdReplayWorksThroughBothSettersAndBatches() throws Exception {
         for (int mode = 0; mode < 4; mode++) {
             try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:entity_id_replay");

@@ -1,5 +1,6 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -112,6 +113,62 @@ public class DaoImplGenericIntermediateResultMappingTest extends TestBase {
         assertEquals(2, dao.mapAllDeclared().size());
         assertEquals(2, dao.merged().size());
         assertEquals("b", dao.mergedOne(2L).map(GimUser::getName).orElseThrow());
+    }
+
+    @Test
+    void boundComponentTypeIsUsedForArrayRowsAndListsOfArrayRows() {
+        final ArrayDao dao = JdbcUtil.createDao(ArrayDao.class, dataSource);
+        final String[] row = dao.findPair();
+        final List<String[]> rows = dao.listPairs();
+
+        assertArrayEquals(new String[] { "a", "A" }, row);
+        assertEquals(2, rows.size());
+        assertArrayEquals(new String[] { "b", "B" }, rows.get(1));
+    }
+
+    public interface ArrayRows<T> {
+        @Query("SELECT name, UPPER(name) FROM gim_user WHERE id = 1")
+        T[] findPair();
+
+        @Query("SELECT name, UPPER(name) FROM gim_user ORDER BY id")
+        List<T[]> listPairs();
+    }
+
+    public interface ArrayDao extends UncheckedCrudDao<GimUser, Long, ArrayDao>, ArrayRows<String> {
+    }
+
+    @Test
+    void arrayRowsUseTheRawClassOfAParameterizedComponent() {
+        final MapArrayDao dao = JdbcUtil.createDao(MapArrayDao.class, dataSource);
+        final Map<String, Object>[] pair = dao.findDetails();
+        assertEquals(Map[].class, pair.getClass());
+        assertEquals(Map.of("name", "a"), pair[0]);
+        assertEquals(2, pair.length);
+    }
+
+    @Test
+    void collectionRowsCanContainArraysOfAnInheritedMapType() {
+        final MapArrayListDao dao = JdbcUtil.createDao(MapArrayListDao.class, dataSource);
+        final List<Map<String, Object>[]> pairs = dao.listDetails();
+        assertEquals(2, pairs.size());
+        assertEquals(Map[].class, pairs.get(1).getClass());
+        assertEquals(Map.of("name", "b"), pairs.get(1)[1]);
+    }
+
+    public interface SingleDetails<T> {
+        @Query("SELECT '{\"name\":\"a\"}', NULL FROM gim_user WHERE id = 1")
+        T[] findDetails();
+    }
+
+    public interface MultipleDetails<T> {
+        @Query("SELECT NULL, '{\"name\":\"b\"}' FROM gim_user ORDER BY id")
+        List<T[]> listDetails();
+    }
+
+    public interface MapArrayDao extends UncheckedCrudDao<GimUser, Long, MapArrayDao>, SingleDetails<Map<String, Object>> {
+    }
+
+    public interface MapArrayListDao extends UncheckedCrudDao<GimUser, Long, MapArrayListDao>, MultipleDetails<Map<String, Object>> {
     }
 
     // The rejected bindings; every message names the bound type, not the type variable the method declares.

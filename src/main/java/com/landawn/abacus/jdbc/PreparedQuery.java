@@ -24,8 +24,22 @@ import java.sql.PreparedStatement;
  * <p>{@code PreparedQuery} exposes the generic execution and mapping operations defined by
  * {@link AbstractQuery} for SQL that already uses positional JDBC parameters. The wrapped
  * statement is closed after a materializing execution unless {@link #closeAfterExecution(boolean)}
- * is used to keep it open for reuse. Lazy streams retain the statement until the stream is closed,
- * and asynchronous operations retain it until the task completes.</p>
+ * is used to keep it open for reuse. Lazy streams retain the statement until the stream is closed.
+ * Executions within an asynchronous action follow the same automatic closing rules. When automatic
+ * closing is enabled, the task also closes a still-open query when it finishes.</p>
+ *
+ * <p>The query supplied to a {@link DataTransferUtil} parameter setter borrows the target statement.
+ * Closing that query leaves the statement open for the transfer or its caller.</p>
+ *
+ * <p>Open the query in a try-with-resources block before setting parameters so a failure in a JDBC
+ * setter also releases the statement. Bind all parameters again before each non-batch execution
+ * when reusing a query.</p>
+ *
+ * <pre>{@code
+ * try (PreparedQuery query = JdbcUtil.prepareQuery(connection, "SELECT name FROM users WHERE id = ?")) {
+ *     return query.setLong(1, id).queryForString();
+ * }
+ * }</pre>
  *
  * @see AbstractQuery
  * @see NamedQuery
@@ -52,6 +66,20 @@ public final class PreparedQuery extends AbstractQuery<PreparedStatement, Prepar
      */
     PreparedQuery(final PreparedStatement stmt) throws IllegalArgumentException {
         super(stmt);
+    }
+
+    private PreparedQuery(final PreparedStatement stmt, final boolean ownsStatement) {
+        super(stmt, ownsStatement);
+    }
+
+    /**
+     * Wraps the target statement for a transfer's parameter setter.
+     *
+     * @param stmt the statement managed by the transfer or its caller
+     * @return a binding query that can be closed independently of the statement
+     */
+    static PreparedQuery borrow(final PreparedStatement stmt) {
+        return new PreparedQuery(stmt, false);
     }
 
 }

@@ -23,13 +23,11 @@ import java.util.Collection;
 import java.util.List;
 
 import org.springframework.beans.factory.config.BeanPostProcessor;
-import org.springframework.core.Ordered;
 import org.springframework.jdbc.datasource.JdbcTransactionObjectSupport;
 import org.springframework.transaction.ConfigurableTransactionManager;
 import org.springframework.transaction.TransactionExecution;
 import org.springframework.transaction.TransactionExecutionListener;
 import org.springframework.transaction.support.DefaultTransactionStatus;
-import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
@@ -44,10 +42,35 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * <p>Participating scopes require the owner recorded when the transaction began. Synchronizations first registered in
  * {@code beforeCompletion} miss Spring's snapshot, and worker threads cannot observe their owner's thread-local phase.
  * A scope therefore cannot infer its lifetime from synchronization ordering or another manager's transaction.
- * Ordinary SQL and scope-free queries remain usable without tracking. The tracker does not prevent asynchronous handoff
+ * With synchronization enabled, generated-ID restoration and cache invalidation follow this same owner even when
+ * another transaction manager suspends its callbacks. Synchronization disabled on the owner still prevents observing
+ * those callbacks. Ordinary SQL and scope-free queries remain usable without tracking.
+ * The tracker does not prevent asynchronous handoff
  * of scope-free queries or propagate Spring transactions to worker threads; see {@link AbstractQuery} for the caller's
  * responsibilities. Untracked DAO caches retain the holder/synchronization limits described in
  * {@link com.landawn.abacus.jdbc.annotation.CacheResult}.</p>
+ *
+ * <p><b>Savepoints.</b> With synchronization enabled on the owner, Spring 6.2 and later report
+ * savepoint rollbacks. Prefer {@code PROPAGATION_NESTED} when two transaction managers are active.
+ * The execution listener identifies which manager started that scope and installs a callback before
+ * savepoint creation, even inside the other manager's {@code PROPAGATION_NOT_SUPPORTED} scope.
+ * When that nested scope completes, its savepoint no longer delays ID restoration on a later
+ * participating rollback, even if an application callback retains the savepoint object. If a
+ * listener creates additional manual savepoints during the same begin notification, identifying
+ * the held one requires reflective access to Spring's protected {@code AbstractTransactionStatus.getSavepoint()}.
+ * Avoid mixing these calls when that package is closed to reflection. Otherwise callbacks can remain
+ * associated with the manager dispatching them. A listener that aborts a nested begin can
+ * prevent Spring from reporting the failure. While the failed status is reachable, savepoints
+ * on another manager can then delay ID restoration until that manager completes.</p>
+ *
+ * <p>For a manual {@code TransactionStatus.createSavepoint()}, create the savepoint while its own
+ * manager controls synchronization. The creation callback supplies only the savepoint object, so
+ * creating one under a different manager can associate ID restoration with the wrong transaction.
+ * Roll back a manual savepoint while the owner or another tracked transaction controls synchronization.
+ * A nontransactional scope can have active synchronization with no tracker callback. Spring sends
+ * no execution-listener notification for a manual rollback, so the entity may keep an ID for a row
+ * that was rolled back. Manual savepoint release is also unreported. Retaining a released manual
+ * savepoint may delay restoration until the transaction rolls back.</p>
  *
  * <p>The tracker marks the owner as deciding in its {@code beforeCommit}/{@code beforeRollback} listener. Participating
  * scopes and queries associated with them use that boundary even before the physical commit/rollback starts. The tracker
@@ -56,25 +79,26 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * guidance for both {@code afterCommit} and {@code afterCompletion}. Work on the completing transaction has no SQL safety
  * or cache-consistency guarantee. See {@link JdbcUtil} for the callback contract and Spring documentation.</p>
  *
- * <p><b>Registration requirements.</b> Register it <i>first</i>, before the other execution listeners of a transaction
- * manager: Spring calls them in order, and one that throws from {@code afterCommit} or {@code afterRollback} keeps Spring
- * from calling those after it, so a tracker after it does not hear of the completion from its own callbacks.
- * {@link #register(ConfigurableTransactionManager...)} does that, and a {@link Registrar} bean does it for every transaction
- * manager of a Spring application context. Registering it first does not cover every failing listener: one that throws
- * from {@code beforeRollback}, or throws a {@code TransactionException} other than an
- * {@code UnexpectedRollbackException} (such as a {@code TransactionSystemException}) from {@code beforeCommit} (unless
- * {@code rollbackOnCommitFailure} is set), keeps Spring from calling every listener's {@code afterRollback} or
- * {@code afterCommit}, wherever the tracker is registered. In these cases the tracker's synchronization still reports the
- * completion, unless synchronization is disabled (see below). A listener or synchronization that throws an
- * {@code UnexpectedRollbackException} from {@code beforeCommit} is unsupported: Spring then reports a clean rollback to
- * every listener and synchronization, although it neither committed nor rolled back, and its cleanup may then commit the
- * work (restoring auto-commit commits it). The tracker cannot tell this from a real rollback, so it releases the caches,
- * and a read before that commit can store rows that the work then changes. Register it with <i>every</i> transaction
- * manager on a data source: registered with some only, it is unsupported (the transactions of a transaction manager
- * without a recorded owner cannot be joined by a scope; one on a connection holder bound to the data source before a
- * tracked transaction, which it reuses, is taken for that completed transaction: work in it runs apart from it, and
- * survives its rollback). A transaction begun before the tracker is registered is not tracked; nor is a participating
- * scope or a savepoint of a tracked transaction, which completes with it.</p>
+ * <p><b>Registration requirements.</b> Register the tracker first on every transaction manager for
+ * a data source. {@link #register(ConfigurableTransactionManager...)} places it before other execution
+ * listeners. A {@link Registrar} bean applies this to every manager in a Spring context. A transaction
+ * begun before registration is untracked. Participating scopes and savepoints share the enclosing
+ * owner's completion record.</p>
+ *
+ * <p>Registering only some managers for a data source is unsupported. A participating scope cannot join
+ * a transaction whose owner is unknown. Reusing a previously bound holder can make an untracked
+ * transaction appear complete, causing work to use a separate connection and survive rollback.</p>
+ *
+ * <p>Spring stops notifying execution listeners if one throws. Registering first protects completion
+ * reports from later failures in {@code afterCommit} or {@code afterRollback}. A failure in
+ * {@code beforeRollback} can skip every completion listener. The same applies when {@code beforeCommit}
+ * throws a {@code TransactionException} such as {@code TransactionSystemException}, unless rollback on
+ * commit failure is enabled. With synchronization enabled, the tracker still receives a completion callback.</p>
+ *
+ * <p>Do not throw {@code UnexpectedRollbackException} from a {@code beforeCommit} listener or
+ * synchronization. Spring can then report a clean rollback without having committed or rolled back.
+ * Restoring auto-commit during cleanup can still commit the work. The tracker releases cache blocks on
+ * the reported rollback, so a concurrent read could cache values from before that commit.</p>
  *
  * <p>Each report applies to the record of the transaction it is about, made when that transaction began: a later
  * transaction with the same connection holder gets a record of its own. The completion is also reported by a transaction
@@ -186,8 +210,12 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
      * @return unresolved transactions, ordered by ID
      */
     public static List<UnresolvedTransaction> unresolvedTransactions() {
-        return SpringTransactionOwners.unresolvedTransactions()
-                .stream()
+        final List<SpringTransactionOwners.Unresolved> unresolved = SpringTransactionOwners.unresolvedTransactions();
+        if (unresolved.isEmpty()) {
+            return List.of();
+        }
+
+        return unresolved.stream()
                 .map(record -> new UnresolvedTransaction(record.id(), record.transactionName(), record.tables(), Instant.ofEpochMilli(record.beganAt()),
                         Instant.ofEpochMilli(record.unresolvedSince()), record.failure()))
                 .toList();
@@ -230,8 +258,8 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
      * Acknowledges the externally verified settlement of each of the given unresolved transactions, and of no other (see
      * {@link #confirmSettled(long)} for what the caller must establish first). Pass the IDs of a snapshot from
      * {@link #unresolvedTransactions()} whose transactions were verified: a transaction that becomes unresolved meanwhile is
-     * not among them, and stays blocked. An ID unknown or resolved already is skipped. Nothing is confirmed if one of them
-     * belongs to a transaction still active with no failure report.
+     * not among them, and stays blocked. The input is traversed once. Unknown and completed IDs are
+     * skipped. Nothing is confirmed if any ID belongs to a transaction still active with no failure report.
      *
      * @param transactionIds the IDs, from {@link #unresolvedTransactions()} or the warning log
      * @return the IDs this call resolved, in the order given, without duplicates
@@ -241,12 +269,6 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
     public static List<Long> confirmSettled(final Collection<Long> transactionIds) throws IllegalArgumentException, IllegalStateException {
         if (transactionIds == null) {
             throw new IllegalArgumentException("'transactionIds' cannot be null");
-        }
-
-        for (final Long transactionId : transactionIds) {
-            if (transactionId == null) {
-                throw new IllegalArgumentException("An element of 'transactionIds' cannot be null");
-            }
         }
 
         return SpringTransactionOwners.confirmSettled(transactionIds);
@@ -310,7 +332,33 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
     }
 
     @Override
+    public void beforeBegin(final TransactionExecution transaction) {
+        final SpringTransactionOwners.Owner owner = ownerOfNestedScope(transaction);
+        if (owner != null) {
+            JdbcUtil.SpringRollbackActions.preparingNestedScope(owner, transaction);
+        }
+    }
+
+    // A nested scope shares a holder. Only its execution listener identifies the manager that created
+    // its savepoint when Spring is dispatching synchronization callbacks to another transaction.
+    private static SpringTransactionOwners.Owner ownerOfNestedScope(final TransactionExecution transaction) {
+        if (transaction instanceof final DefaultTransactionStatus status && status.isNested() && !status.isNewTransaction() && status.hasTransaction()
+                && status.getTransaction() instanceof final JdbcTransactionObjectSupport tx && tx.hasConnectionHolder()) {
+            return SpringTransactionOwners.of(tx.getConnectionHolder());
+        }
+
+        return null;
+    }
+
+    @Override
     public void afterBegin(final TransactionExecution transaction, final Throwable beginFailure) {
+        final SpringTransactionOwners.Owner nestedOwner = ownerOfNestedScope(transaction);
+        if (nestedOwner != null) {
+            final boolean savepointHeld = beginFailure == null && ((DefaultTransactionStatus) transaction).hasSavepoint();
+            JdbcUtil.SpringRollbackActions.nestedScopeStarted(nestedOwner, transaction, savepointHeld);
+            return;
+        }
+
         if (beginFailure == null) {
             final Object holder = connectionHolderOf(transaction);
 
@@ -330,19 +378,10 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
                 // whatever the others throw, once the outcome is decided: with STATUS_COMMITTED or STATUS_ROLLED_BACK before
                 // the afterCommit or afterRollback listeners, and with STATUS_UNKNOWN in the beforeRollback and beforeCommit
                 // cases named here.
-                if (TransactionSynchronizationManager.isSynchronizationActive()) {
-                    // A failing beforeCommit synchronization can skip every execution-listener decision notification.
-                    // Publish the outcome before application afterCompletion callbacks so a scope cannot claim COMMITTED
-                    // after rollback. Highest precedence alone loses ties to callbacks preinstalled by the manager.
-                    // Preserve their relative order while placing this owner's report first; no callbacks run here.
-                    final List<TransactionSynchronization> existing = TransactionSynchronizationManager.getSynchronizations();
-                    if (!existing.isEmpty()) {
-                        TransactionSynchronizationManager.clearSynchronization();
-                        TransactionSynchronizationManager.initSynchronization();
-                    }
-                    TransactionSynchronizationManager.registerSynchronization(new CompletionSynchronization(owner));
-                    existing.forEach(TransactionSynchronizationManager::registerSynchronization);
-                }
+                // A failing beforeCommit synchronization can skip every execution-listener decision notification.
+                // Publish the outcome before application afterCompletion callbacks so a scope cannot claim COMMITTED
+                // after rollback, even when another callback has the same priority.
+                JdbcUtil.SpringRollbackActions.registerFirst(owner);
             }
         }
     }
@@ -359,40 +398,18 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
 
     @Override
     public void beforeRollback(final TransactionExecution transaction) {
+        final SpringTransactionOwners.Owner nestedOwner = ownerOfNestedScope(transaction);
+        if (nestedOwner != null) {
+            // A scope begun without synchronization has a status-keyed mark even if synchronization has resumed.
+            JdbcUtil.SpringRollbackActions.rollbackNestedScope(nestedOwner, transaction, !TransactionSynchronizationManager.isSynchronizationActive());
+        }
+
         deciding(transaction);
     }
 
     @Override
     public void afterRollback(final TransactionExecution transaction, final Throwable rollbackFailure) {
         completed(transaction, rollbackFailure);
-    }
-
-    /**
-     * Reports the completion of a tracked transaction from its {@code afterCompletion} callback, to the owner recorded when
-     * the transaction began (not to the holder's owner at that time, which may be a later transaction's). An unknown outcome
-     * ({@code STATUS_UNKNOWN}) comes without its exception: the listener report that follows, if it comes, adds the failure's
-     * description.
-     */
-    private static final class CompletionSynchronization implements TransactionSynchronization {
-        private final SpringTransactionOwners.Owner owner;
-
-        CompletionSynchronization(final SpringTransactionOwners.Owner owner) {
-            this.owner = owner;
-        }
-
-        @Override
-        public int getOrder() {
-            return Ordered.HIGHEST_PRECEDENCE;
-        }
-
-        @Override
-        public void afterCompletion(final int status) {
-            if (status == STATUS_UNKNOWN) {
-                owner.uncertain();
-            } else {
-                owner.completed();
-            }
-        }
     }
 
     private static void deciding(final TransactionExecution transaction) {
@@ -411,6 +428,18 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
      * confirmation of its settlement; reported as completed, the caches stored rows that the pending work then changed.
      */
     private static void completed(final TransactionExecution transaction, final Throwable failure) {
+        final SpringTransactionOwners.Owner nestedOwner = ownerOfNestedScope(transaction);
+        if (nestedOwner != null) {
+            if (nestedOwner.synchronization() instanceof final JdbcUtil.SpringRollbackActions actions) {
+                if (failure == null) {
+                    actions.nestedScopeCompleted(transaction);
+                }
+            } else if (failure == null) {
+                nestedOwner.forEachParticipantLog(log -> log.releaseMark(transaction));
+            }
+            return;
+        }
+
         final SpringTransactionOwners.Owner owner = SpringTransactionOwners.ofTransaction(transaction);
 
         if (owner != null) {

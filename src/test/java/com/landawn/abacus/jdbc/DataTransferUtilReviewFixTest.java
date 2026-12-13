@@ -2,8 +2,6 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotSame;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -12,6 +10,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.StringReader;
 import java.io.StringWriter;
 import java.sql.SQLException;
@@ -27,9 +26,7 @@ import com.landawn.abacus.util.Throwables;
 /**
  * Pinning tests for {@link DataTransferUtil} contracts verified during a deep review: caller-supplied
  * Reader/Writer ownership, pending-batch cleanup on callback failure, CSV record framing (quoted line
- * breaks), and builder validation. The CSV framing tests also guard the {@code CsvRecordReader} record
- * buffer reuse (the buffer must be reset per record, {@code toString()} must copy, and a buffer grown by an
- * unusually long record must not be retained).
+ * breaks), and builder validation. The CSV framing tests cover records spanning several buffer refills.
  */
 class DataTransferUtilReviewFixTest extends DataTransferUtilTestSupport {
 
@@ -173,37 +170,27 @@ class DataTransferUtilReviewFixTest extends DataTransferUtilTestSupport {
         }
     }
 
-    // The reused record buffer must not keep the capacity of one unusually long record for the rest of the import:
-    // it is replaced before the next record once it has grown past the retained-capacity limit, while a buffer grown
-    // only by ordinary records keeps being reused.
     @Test
-    public void csvRecordReaderDropsBufferGrownByAnUnusuallyLongRecord() throws Exception {
+    void importCsvReadsInBlocksAndResumesAfterAnOversizedMultilineRecord() throws Exception {
         final String longRecord = "x".repeat(100_000);
-        final Class<?> readerClass = Class.forName(DataTransferUtil.class.getName() + "$CsvRecordReader");
-        final java.lang.reflect.Constructor<?> constructor = readerClass.getDeclaredConstructor(BufferedReader.class);
-        constructor.setAccessible(true);
-        final java.lang.reflect.Method readRecord = readerClass.getDeclaredMethod("readRecord", boolean.class, boolean.class);
-        readRecord.setAccessible(true);
-        final java.lang.reflect.Field recordBuilder = readerClass.getDeclaredField("recordBuilder");
-        recordBuilder.setAccessible(true);
+        final String csv = "\uFEFF\"a,\r\nb\",c\r\n1,\"" + longRecord + "\"\"x\r\ny\"\r\n2,end";
+        final List<String[]> rows = new ArrayList<>();
+        final BufferedReader reader = new BufferedReader(new StringReader(csv)) {
+            @Override
+            public int read() {
+                throw new AssertionError("CSV input must be read in blocks");
+            }
 
-        final Object records = constructor.newInstance(new BufferedReader(new StringReader("a,b\n" + longRecord + "\nc,d\ne,f\n")));
+            @Override
+            public int read(final char[] buffer, final int offset, final int length) throws IOException {
+                return super.read(buffer, offset, Math.min(length, 7));
+            }
+        };
 
-        assertEquals("a,b", readRecord.invoke(records, true, false));
-        final StringBuilder ordinaryBuffer = (StringBuilder) recordBuilder.get(records);
-
-        assertEquals(longRecord, readRecord.invoke(records, true, false));
-        assertSame(ordinaryBuffer, recordBuilder.get(records), "an ordinary buffer is reused for the next record");
-        assertTrue(ordinaryBuffer.capacity() >= longRecord.length());
-
-        assertEquals("c,d", readRecord.invoke(records, true, false));
-        final StringBuilder replacedBuffer = (StringBuilder) recordBuilder.get(records);
-        assertNotSame(ordinaryBuffer, replacedBuffer, "the oversized buffer must be replaced");
-        assertTrue(replacedBuffer.capacity() < longRecord.length(), "capacity=" + replacedBuffer.capacity());
-
-        assertEquals("e,f", readRecord.invoke(records, true, false));
-        assertSame(replacedBuffer, recordBuilder.get(records), "the small replacement buffer is reused again");
-        assertNull(readRecord.invoke(records, true, false));
+        assertEquals(2, DataTransferUtil.importCsv(reader, mockPreparedStatement, capturingSetter(rows)));
+        assertEquals(List.of("1", longRecord + "\"x\r\ny"), List.of(rows.get(0)));
+        assertEquals(List.of("2", "end"), List.of(rows.get(1)));
+        assertEquals(-1, reader.read(new char[1], 0, 1), "The caller still owns the exhausted reader");
     }
 
     @Test

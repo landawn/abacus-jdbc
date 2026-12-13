@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -23,10 +24,9 @@ class PreparedQueryExecutionTest extends PreparedQueryTestSupport {
 
     @Test
     public void testAddBatch() throws SQLException {
-        PreparedQuery result = query.addBatch();
+        PreparedQuery result = query.addBatch().addBatch();
         assertSame(query, result);
-        verify(mockStmt).addBatch();
-        assertTrue(query.isBatch);
+        verify(mockStmt, times(2)).addBatch();
     }
 
     @Test

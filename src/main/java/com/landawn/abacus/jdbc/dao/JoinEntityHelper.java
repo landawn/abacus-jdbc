@@ -24,6 +24,10 @@ package com.landawn.abacus.jdbc.dao;
  * See those interfaces for the individual operations; read-only DAOs mix in only
  * {@link JoinEntityReadOps} (via {@link ReadOnlyJoinEntityHelper}).</p>
  *
+ * <p>Many-to-many reads count each owner and target key pair in the junction table once.
+ * Distinct target rows remain separate even when their selected properties are identical.
+ * Batch reads may check ambiguous keys with additional single-owner queries.</p>
+ *
  * @param <T> the entity type that this helper manages
  * @param <TD> the companion {@link Dao} type that owns this helper
  *

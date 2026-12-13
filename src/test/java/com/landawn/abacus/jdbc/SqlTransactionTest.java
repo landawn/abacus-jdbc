@@ -75,10 +75,11 @@ public class SqlTransactionTest extends TestBase {
 
     @Test
     public void testId() throws SQLException {
-        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-
-        assertNotNull(transaction.id());
-        assertTrue(transaction.id().contains(String.valueOf(System.identityHashCode(dataSource))));
+        try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+            assertTrue(transaction.id()
+                    .startsWith(System.identityHashCode(dataSource) + "_" + Thread.currentThread().threadId() + "_"
+                            + SqlTransaction.CreatedBy.JDBC_UTIL.ordinal() + "_"));
+        }
     }
 
     @Test
@@ -93,9 +94,9 @@ public class SqlTransactionTest extends TestBase {
 
     @Test
     public void testConnection() throws SQLException {
-        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-
-        assertSame(connection, transaction.connection());
+        try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+            assertSame(connection, transaction.connection());
+        }
     }
 
     @SuppressWarnings("deprecation")
@@ -193,9 +194,9 @@ public class SqlTransactionTest extends TestBase {
 
     @Test
     public void testIsolationLevel() throws SQLException {
-        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-
-        assertEquals(IsolationLevel.READ_COMMITTED, transaction.isolationLevel());
+        try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+            assertEquals(IsolationLevel.READ_COMMITTED, transaction.isolationLevel());
+        }
     }
 
     @Test
@@ -340,9 +341,9 @@ public class SqlTransactionTest extends TestBase {
 
     @Test
     public void testStatus() throws SQLException {
-        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-
-        assertEquals(SqlTransaction.Status.ACTIVE, transaction.status());
+        try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+            assertEquals(SqlTransaction.Status.ACTIVE, transaction.status());
+        }
     }
 
     @Test
@@ -355,9 +356,9 @@ public class SqlTransactionTest extends TestBase {
 
     @Test
     public void testIsActive() throws SQLException {
-        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-
-        assertTrue(transaction.isActive());
+        try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+            assertTrue(transaction.isActive());
+        }
     }
 
     @Test
@@ -685,29 +686,30 @@ public class SqlTransactionTest extends TestBase {
 
     @Test
     public void testRunOutsideTransaction() throws Exception {
-        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-        final boolean[] executed = { false };
+        try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+            final boolean[] executed = { false };
 
-        transaction.runOutsideTransaction(() -> executed[0] = true);
+            transaction.runOutsideTransaction(() -> executed[0] = true);
 
-        assertTrue(executed[0]);
+            assertTrue(executed[0]);
+        }
     }
 
     @Test
     public void testRunOutsideTransactionRejectsNullCommand() throws Exception {
-        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-
-        assertThrows(IllegalArgumentException.class, () -> transaction.runOutsideTransaction(null));
-        assertSame(transaction.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+        try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+            assertThrows(IllegalArgumentException.class, () -> transaction.runOutsideTransaction(null));
+            assertSame(transaction.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+        }
     }
 
     @Test
     public void testCallOutsideTransaction() throws Exception {
-        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+            final String result = transaction.callOutsideTransaction(() -> "test result");
 
-        final String result = transaction.callOutsideTransaction(() -> "test result");
-
-        assertEquals("test result", result);
+            assertEquals("test result", result);
+        }
     }
 
     @Test
@@ -726,10 +728,10 @@ public class SqlTransactionTest extends TestBase {
 
     @Test
     public void testCallOutsideTransactionRejectsNullCommand() throws Exception {
-        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-
-        assertThrows(IllegalArgumentException.class, () -> transaction.callOutsideTransaction(null));
-        assertSame(transaction.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+        try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+            assertThrows(IllegalArgumentException.class, () -> transaction.callOutsideTransaction(null));
+            assertSame(transaction.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+        }
     }
 
     @Test
@@ -786,48 +788,47 @@ public class SqlTransactionTest extends TestBase {
 
     @Test
     public void testHashCode() throws SQLException {
-        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-
-        // Scopes are distinct handles: identity-based equality and hash code.
-        assertEquals(System.identityHashCode(transaction), transaction.hashCode());
+        try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+            // Scopes are distinct handles: identity-based equality and hash code.
+            assertEquals(System.identityHashCode(transaction), transaction.hashCode());
+        }
     }
 
     @Test
     public void testEquals() throws SQLException {
-        final SqlTransaction transaction1 = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-        final SqlTransaction transaction2 = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-
-        // A nested scope is a different handle of the same transaction.
-        assertNotEquals(transaction1, transaction2);
-        assertEquals(transaction1.id(), transaction2.id());
-        assertSame(transaction1.context(), transaction2.context());
-        assertEquals(transaction1, transaction1);
-        assertNotEquals(transaction1, null);
-        assertNotEquals(transaction1, "not a transaction");
+        try (SqlTransaction transaction1 = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+             SqlTransaction transaction2 = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+            // A nested scope is a different handle of the same transaction.
+            assertNotEquals(transaction1, transaction2);
+            assertEquals(transaction1.id(), transaction2.id());
+            assertSame(transaction1.context(), transaction2.context());
+            assertEquals(transaction1, transaction1);
+            assertNotEquals(transaction1, null);
+            assertNotEquals(transaction1, "not a transaction");
+        }
     }
 
     @Test
     public void testToString() throws SQLException {
-        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-
-        final String toString = transaction.toString();
-        assertNotNull(toString);
-        assertTrue(toString.contains("SqlTransaction"));
-        assertTrue(toString.contains("id="));
+        try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+            final String toString = transaction.toString();
+            assertNotNull(toString);
+            assertTrue(toString.contains("SqlTransaction"));
+            assertTrue(toString.contains("id="));
+        }
     }
 
     @Test
     public void testEnterNestedScope() throws SQLException {
-        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-
-        final SqlTransaction nested = transaction.context().enterScope(IsolationLevel.SERIALIZABLE);
-
-        assertNotSame(transaction, nested);
-        assertEquals(2, transaction.context().depth());
-        assertEquals(IsolationLevel.SERIALIZABLE, nested.isolationLevel());
-        assertEquals(IsolationLevel.READ_COMMITTED, transaction.isolationLevel());
-        assertEquals(IsolationLevel.SERIALIZABLE, transaction.context().isolationLevel());
-        verify(connection).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+        try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+             SqlTransaction nested = transaction.context().enterScope(IsolationLevel.SERIALIZABLE)) {
+            assertNotSame(transaction, nested);
+            assertEquals(2, transaction.context().depth());
+            assertEquals(IsolationLevel.SERIALIZABLE, nested.isolationLevel());
+            assertEquals(IsolationLevel.READ_COMMITTED, transaction.isolationLevel());
+            assertEquals(IsolationLevel.SERIALIZABLE, transaction.context().isolationLevel());
+            verify(connection).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+        }
     }
 
     @Test
@@ -1038,56 +1039,120 @@ public class SqlTransactionTest extends TestBase {
     }
 
     @Test
+    public void failedIsolationChangeAndRecoveryPreventOuterCommit() throws SQLException {
+        try (SqlTransaction outer = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+            final AtomicInteger restores = new AtomicInteger();
+            outer.context().addRollbackAction(restores::incrementAndGet);
+            final SQLException recovery = new SQLException("could not restore original isolation");
+            doThrow(new SQLException("failed after changing isolation")).when(connection).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+            doThrow(recovery).doNothing().when(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+
+            final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class,
+                    () -> JdbcUtil.beginTransaction(dataSource, IsolationLevel.SERIALIZABLE));
+            assertArrayEquals(new Throwable[] { recovery }, failure.getSuppressed());
+            assertEquals(SqlTransaction.Status.MARKED_ROLLBACK, outer.status());
+            assertEquals(1, restores.get(), "pending IDs must be restored before the caller resumes");
+            assertThrows(RollbackOnlyException.class, outer::commit);
+            assertEquals(1, restores.get(), "the outer rollback must not repeat the action");
+            verify(connection).rollback();
+            verify(connection, never()).commit();
+        }
+    }
+
+    @Test
     public void testFailedNestedExitPreservesIsolationRecoveryFailure() throws SQLException {
         final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
         final SqlTransaction nested = transaction.context().enterScope(IsolationLevel.SERIALIZABLE);
         final SQLException failure = new SQLException("cannot restore outer isolation");
         final IllegalStateException recoveryFailure = new IllegalStateException("cannot recover nested isolation");
+        final IllegalStateException actionFailure = new IllegalStateException("ID setter failed");
+        final AtomicInteger restores = new AtomicInteger();
+        transaction.context().addRollbackAction(restores::incrementAndGet);
+        transaction.context().addRollbackAction(() -> {
+            throw actionFailure;
+        });
         doThrow(failure).when(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
         doThrow(recoveryFailure).when(connection).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
 
         try {
             final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, nested::commit);
             assertSame(failure, thrown.getCause());
-            assertArrayEquals(new Throwable[] { recoveryFailure }, thrown.getSuppressed());
+            assertArrayEquals(new Throwable[] { recoveryFailure, actionFailure }, thrown.getSuppressed());
+            assertEquals(1, restores.get());
             assertEquals(IsolationLevel.SERIALIZABLE, transaction.context().isolationLevel());
+            assertEquals(SqlTransaction.Status.MARKED_ROLLBACK, transaction.status());
         } finally {
             doNothing().when(connection).setTransactionIsolation(ArgumentMatchers.anyInt());
             nested.rollbackIfNotCommitted();
             transaction.rollbackIfNotCommitted();
         }
+        assertEquals(1, restores.get());
     }
 
     @Test
-    public void testGetTransactionId() {
-        final String id = TransactionContext.getTransactionId(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL);
-        assertNotNull(id);
-        assertTrue(id.contains(String.valueOf(System.identityHashCode(dataSource))));
-        assertTrue(id.contains(String.valueOf(Thread.currentThread().getId())));
-    }
+    public void testRegistrySeparatesEqualDataSourcesAndSuspendsOnlyTheRequestedSource() throws Exception {
+        final class EqualSource extends org.springframework.jdbc.datasource.DelegatingDataSource {
+            EqualSource() {
+                super(dataSource);
+            }
 
-    @Test
-    public void testTransactionRegistryUsesCollisionSafeCompositeKey() throws Exception {
-        clearThreadTransactionMap();
-        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+            @Override
+            public boolean equals(final Object other) {
+                return other instanceof EqualSource;
+            }
 
-        try {
-            final Field mapField = TransactionContext.class.getDeclaredField("threadTransactionMap");
-            mapField.setAccessible(true);
-            final java.util.Map<?, ?> registry = (java.util.Map<?, ?>) mapField.get(null);
-            final Object key = registry.entrySet()
-                    .stream()
-                    .filter(entry -> entry.getValue() == transaction.context())
-                    .map(java.util.Map.Entry::getKey)
-                    .findFirst()
-                    .orElse(null);
-
-            assertNotNull(key);
-            assertFalse(key instanceof String, "Transaction lookup must not depend on a concatenated identity-hash string");
-            assertSame(transaction.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
-        } finally {
-            transaction.rollbackIfNotCommitted();
+            @Override
+            public int hashCode() {
+                return 1;
+            }
         }
+
+        final DataSource left = new EqualSource();
+        final DataSource right = new EqualSource();
+        final Connection second = Mockito.mock(Connection.class);
+        when(dataSource.getConnection()).thenReturn(connection, second);
+
+        try (SqlTransaction firstTx = JdbcUtil.beginTransaction(left);
+             SqlTransaction secondTx = JdbcUtil.beginTransaction(right)) {
+            assertSame(connection, firstTx.connection());
+            assertSame(second, secondTx.connection());
+            firstTx.runOutsideTransaction(() -> {
+                assertNull(TransactionContext.getTransaction(left, SqlTransaction.CreatedBy.JDBC_UTIL));
+                assertSame(secondTx.context(), TransactionContext.getTransaction(right, SqlTransaction.CreatedBy.JDBC_UTIL));
+            });
+            assertSame(firstTx.context(), TransactionContext.getTransaction(left, SqlTransaction.CreatedBy.JDBC_UTIL));
+            firstTx.commit();
+            assertSame(secondTx.context(), TransactionContext.getTransaction(right, SqlTransaction.CreatedBy.JDBC_UTIL));
+        }
+        verify(connection).commit();
+        verify(second).rollback();
+        assertNull(TransactionContext.getTransaction(left, SqlTransaction.CreatedBy.JDBC_UTIL));
+        assertNull(TransactionContext.getTransaction(right, SqlTransaction.CreatedBy.JDBC_UTIL));
+    }
+
+    @Test
+    public void testRegistryRejectsForeignRegistrationAndKeepsVirtualThreadsIndependent() throws Exception {
+        final Connection second = Mockito.mock(Connection.class);
+        when(dataSource.getConnection()).thenReturn(connection, second);
+
+        try (SqlTransaction first = JdbcUtil.beginTransaction(dataSource)) {
+            final java.util.concurrent.FutureTask<Void> work = new java.util.concurrent.FutureTask<>(() -> {
+                assertNull(TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+                assertThrows(IllegalStateException.class, () -> TransactionContext.putTransaction(first.context()));
+
+                try (SqlTransaction independent = JdbcUtil.beginTransaction(dataSource)) {
+                    assertSame(second, independent.connection());
+                    independent.commit();
+                }
+                assertNull(TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+                return null;
+            });
+            Thread.startVirtualThread(work);
+            work.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertSame(first.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+        }
+        verify(connection).rollback();
+        verify(second).commit();
     }
 
     // commit() may be called only once per scope, as in Spring: a second commit() of a committed scope throws (it was logged
@@ -1418,19 +1483,12 @@ public class SqlTransactionTest extends TestBase {
     @Test
     public void testRunOutsideTransaction_WhenAnotherTransactionOpenedInsideCmd_ThrowsISE() throws SQLException {
         final AtomicReference<SqlTransaction> opened = new AtomicReference<>();
-        final SqlTransaction outerTx = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-
-        try {
+        try (SqlTransaction outerTx = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
             // cmd starts another transaction for the same registry slot → conflict in finally
             assertThrows(IllegalStateException.class, () -> outerTx.runOutsideTransaction(() -> {
                 opened.set(JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED));
             }));
-        } finally {
-            // A no-op: the transaction left open has been rolled back (see testRunOutsideTransactionRollsBackTheTransactionItsCmdLeftOpen...).
-            final SqlTransaction remaining = opened.get();
-            if (remaining != null) {
-                remaining.rollbackIfNotCommitted();
-            }
+            assertEquals(SqlTransaction.Status.ROLLED_BACK, opened.get().status());
         }
     }
 
@@ -1438,18 +1496,12 @@ public class SqlTransactionTest extends TestBase {
     @Test
     public void testCallOutsideTransaction_WhenAnotherTransactionOpenedInsideCmd_ThrowsISE() throws SQLException {
         final AtomicReference<SqlTransaction> opened = new AtomicReference<>();
-        final SqlTransaction outerTx = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-
-        try {
+        try (SqlTransaction outerTx = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
             assertThrows(IllegalStateException.class, () -> outerTx.callOutsideTransaction(() -> {
                 opened.set(JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED));
                 return null;
             }));
-        } finally {
-            final SqlTransaction remaining = opened.get();
-            if (remaining != null) {
-                remaining.rollbackIfNotCommitted();
-            }
+            assertEquals(SqlTransaction.Status.ROLLED_BACK, opened.get().status());
         }
     }
 
@@ -1459,8 +1511,6 @@ public class SqlTransactionTest extends TestBase {
     // command ran outside is registered again.
     @Test
     public void testRunOutsideTransactionRollsBackTheTransactionItsCmdLeftOpenAndRegistersThisOneAgain() throws Exception {
-        clearThreadTransactionMap();
-
         final Connection connection2 = Mockito.mock(Connection.class);
         when(connection2.getAutoCommit()).thenReturn(true);
         when(connection2.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
@@ -1501,8 +1551,6 @@ public class SqlTransactionTest extends TestBase {
     // by a ROLLBACK). It is worded after the outcome, as the failure of a commit that exits a leaked scope is.
     @Test
     public void testRunOutsideTransactionDoesNotClaimTheRollbackOfTheTransactionItsCmdLeftOpenWhenThatRollbackFails() throws Exception {
-        clearThreadTransactionMap();
-
         final Connection connection2 = Mockito.mock(Connection.class);
         when(connection2.getAutoCommit()).thenReturn(true);
         when(connection2.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
@@ -1535,8 +1583,6 @@ public class SqlTransactionTest extends TestBase {
     // ends in FAILED_ROLLBACK, and the IllegalStateException, carrying the rollback failure, is suppressed on cmd's exception.
     @Test
     public void testRunOutsideTransactionWhoseCmdThrowsAttachesTheFailedRollbackOfTheTransactionItLeftOpen() throws Exception {
-        clearThreadTransactionMap();
-
         final Connection connection2 = Mockito.mock(Connection.class);
         when(connection2.getAutoCommit()).thenReturn(true);
         when(connection2.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
@@ -1575,20 +1621,14 @@ public class SqlTransactionTest extends TestBase {
     @Test
     public void testRunOutsideTransaction_WhenCmdThrowsAndAnotherTransactionOpened_AddSuppressesISE() throws Exception {
         final AtomicReference<SqlTransaction> opened = new AtomicReference<>();
-        clearThreadTransactionMap();
-        final SqlTransaction outerTx = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-        try {
+        try (SqlTransaction outerTx = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
             final RuntimeException ex = assertThrows(RuntimeException.class, () -> outerTx.runOutsideTransaction(() -> {
                 opened.set(JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED));
                 throw new RuntimeException("cmd error");
             }));
             assertTrue(ex.getSuppressed().length > 0);
             assertTrue(ex.getSuppressed()[0] instanceof IllegalStateException);
-        } finally {
-            final SqlTransaction inner = opened.get();
-            if (inner != null) {
-                inner.rollbackIfNotCommitted();
-            }
+            assertEquals(SqlTransaction.Status.ROLLED_BACK, opened.get().status());
         }
     }
 
@@ -1596,27 +1636,15 @@ public class SqlTransactionTest extends TestBase {
     @Test
     public void testCallOutsideTransaction_WhenCmdThrowsAndAnotherTransactionOpened_AddSuppressesISE() throws Exception {
         final AtomicReference<SqlTransaction> opened = new AtomicReference<>();
-        clearThreadTransactionMap();
-        final SqlTransaction outerTx = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-        try {
+        try (SqlTransaction outerTx = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
             final RuntimeException ex = assertThrows(RuntimeException.class, () -> outerTx.callOutsideTransaction(() -> {
                 opened.set(JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED));
                 throw new RuntimeException("cmd error");
             }));
             assertTrue(ex.getSuppressed().length > 0);
             assertTrue(ex.getSuppressed()[0] instanceof IllegalStateException);
-        } finally {
-            final SqlTransaction inner = opened.get();
-            if (inner != null) {
-                inner.rollbackIfNotCommitted();
-            }
+            assertEquals(SqlTransaction.Status.ROLLED_BACK, opened.get().status());
         }
-    }
-
-    private static void clearThreadTransactionMap() throws Exception {
-        final Field mapField = TransactionContext.class.getDeclaredField("threadTransactionMap");
-        mapField.setAccessible(true);
-        ((java.util.Map<?, ?>) mapField.get(null)).clear();
     }
 
     @Test

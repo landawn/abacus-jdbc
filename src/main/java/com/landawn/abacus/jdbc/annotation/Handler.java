@@ -43,7 +43,13 @@ import com.landawn.abacus.jdbc.dao.DaoBase;
  *
  * <p>This annotation is {@link java.lang.annotation.Repeatable @Repeatable}: multiple {@code @Handler}
  * declarations may be placed on the same method or type, in which case they are collected into a
- * {@link Handlers} container and each handler is applied in declaration order.</p>
+ * {@link Handlers} container. The proxy calls {@code beforeInvoke()} in declaration order
+ * and {@code afterInvoke()} in reverse order.</p>
+ *
+ * <p>When creating a proxy, the framework resolves handlers on the thread calling
+ * {@link com.landawn.abacus.jdbc.JdbcUtil#createDao(Class, javax.sql.DataSource) createDao}.
+ * The proxy retains its handlers across calls, including calls from other threads. A handler that
+ * needs request-specific state should look it up during invocation.</p>
  *
  * <p>Handlers wrap the whole proxied invocation: the result-cache lookup, any
  * {@link Transactional @Transactional} transaction and the SQL/performance-logging scopes run inside
@@ -125,10 +131,16 @@ public @interface Handler {
      * is looked up first, then {@code Jdbc.HandlerFactory}. If neither yields a handler, DAO
      * initialization fails with {@code IllegalArgumentException}.</p>
      *
+     * <p>For a selected field, DAO initialization checks both the field's declared handler type and
+     * the implementation's handler type. For example, a field declared as {@code Jdbc.Handler<UserDao>}
+     * requires a proxy implementing {@code UserDao}, even if a factory created the handler and its
+     * runtime class no longer identifies {@code UserDao}. An incompatible type causes
+     * {@code IllegalArgumentException} before the DAO can execute a statement.</p>
+     *
      * <p>Those {@link Jdbc.Handler}-typed fields are collected whether or not any qualifier references
-     * them, and each must be {@code static final} (automatic for an interface field, but not for one
+     * them, and each must be non-null and {@code static final} (automatic for an interface field, but not for one
      * declared in a nested class) with a name unique across the DAO, its super-interfaces and their
-     * nested classes; violating either rule also fails DAO initialization with
+     * nested classes. Violating any of these rules fails DAO initialization with
      * {@code IllegalArgumentException}.</p>
      *
      * @return the handler qualifier name; empty (default) means resolve a handler by {@link #impl()} instead
@@ -137,11 +149,11 @@ public @interface Handler {
 
     /**
      * Specifies the handler implementation class.
-     * The class must implement {@link Jdbc.Handler} with the appropriate DAO type parameter: the
-     * proxy is passed to its typed {@code beforeInvoke}/{@code afterInvoke} methods, so a handler typed
-     * for one DAO interface fails with {@code ClassCastException} when applied to another DAO type. A
-     * handler shared by several DAO types should be typed for a common supertype such as
-     * {@code DaoBase<?, ?>}.
+     * The class must implement {@link Jdbc.Handler} for a type that accepts the DAO proxy.
+     * When the handler class exposes a concrete proxy type, initialization rejects an incompatible
+     * DAO with {@link IllegalArgumentException}. If neither the implementation nor a selected
+     * field exposes the proxy type, an incompatible callback can still fail at invocation time. Use a common
+     * supertype such as {@code DaoBase<?, ?>} for a handler shared by multiple DAO types.
      * It is resolved through {@code Jdbc.HandlerFactory} at DAO initialization time and shared by
      * declarations referencing the same class. If no instance is already registered, the class
      * must be concrete and have a usable no-argument constructor; invalid construction requirements
@@ -160,8 +172,13 @@ public @interface Handler {
      * <p>When the invocation or a {@code beforeInvoke()} call fails, that failure remains primary
      * while distinct {@code afterInvoke()} failures are attached as suppressed exceptions, unless an
      * {@code afterInvoke()} throws a {@code VirtualMachineError}, which propagates with the primary failure
-     * suppressed. Rethrowing
-     * that same primary failure from a handler does not add it to a suppression chain.</p>
+     * suppressed. Rethrowing that same primary failure from a handler does not add it to a suppression chain.</p>
+     *
+     * <p>If an {@code afterInvoke()} failure prevents the caller from receiving a JDBC query or an
+     * {@code AutoCloseable} lazy result (a JDK or Abacus stream, {@code Seq} or iterator), the proxy
+     * closes that result. The same rules apply through {@code Optional} and {@code Nullable} wrappers.
+     * A resource supplied as a method argument
+     * remains under the caller's control.</p>
      *
      * <p>Example handler implementation:</p>
      * <pre>{@code

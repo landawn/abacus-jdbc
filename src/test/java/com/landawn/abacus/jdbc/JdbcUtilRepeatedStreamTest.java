@@ -7,11 +7,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -25,6 +24,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
@@ -32,11 +32,11 @@ import java.util.Map;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.mockito.MockedStatic;
+import org.mockito.ArgumentCaptor;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.jdbc.JdbcUtilStreamBindingTest.EncodedInput;
 import com.landawn.abacus.query.ParsedSql;
-import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.EntityId;
 
 @Tag("2025")
@@ -94,16 +94,117 @@ public class JdbcUtilRepeatedStreamTest extends TestBase {
             return null;
         }).when(stmt).setBinaryStream(anyInt(), any(InputStream.class));
         ByteArrayInputStream input = new ByteArrayInputStream(new byte[] { 1, 2, 3 });
-        JdbcUtil.setParameters(ParsedSql.parse("select :p, :p"), stmt, new Object[] { Map.of("p", input) });
-        assertEquals(2, bound.size());
-        for (InputStream stream : bound) {
-            assertArrayEquals(new byte[] { 1, 2, 3 }, stream.readAllBytes());
+        ByteArrayInputStream other = new ByteArrayInputStream(new byte[] { 9 });
+        JdbcUtil.setParameters(ParsedSql.parse("select :p, :q, :p, :p, :q"), stmt, new Object[] { Map.of("p", input, "q", other) });
+        assertEquals(5, bound.size());
+        for (int i = 0; i < bound.size(); i++) {
+            assertArrayEquals(i == 1 || i == 4 ? new byte[] { 9 } : new byte[] { 1, 2, 3 }, bound.get(i).readAllBytes());
         }
         bound.clear();
         ByteArrayInputStream single = new ByteArrayInputStream(new byte[] { 4 });
         JdbcUtil.setParameters(ParsedSql.parse("select :p"), stmt, new Object[] { Map.of("p", single) });
         assertSame(single, bound.get(0));
         assertEquals(1, single.available());
+    }
+
+    @Test
+    void aliasesUseIdentityAndLeaveUnsharedStreamsLazy() throws Exception {
+        for (final boolean named : List.of(false, true)) {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final ParsedSql sql = ParsedSql.parse("select :a, :b, :scalar, :other, :b");
+            final InputStream shared = new EqualStream(1);
+            final InputStream single = new EqualStream(2);
+            final Map<String, Object> parameters = Map.of("a", shared, "b", shared, "scalar", 42, "other", single);
+            if (named) {
+                try (NamedQuery query = new NamedQuery(stmt, sql)) {
+                    query.setParameters(parameters);
+                }
+            } else {
+                JdbcUtil.setParameters(sql, stmt, new Object[] { parameters });
+            }
+
+            final ArgumentCaptor<InputStream> contents = ArgumentCaptor.forClass(InputStream.class);
+            verify(stmt).setInt(3, 42);
+            verify(stmt, times(4)).setBinaryStream(anyInt(), contents.capture());
+            final List<InputStream> streams = contents.getAllValues();
+            assertSame(single, streams.get(2));
+            assertEquals(1, single.available());
+            for (int i = 0; i < streams.size(); i++) {
+                assertEquals(i == 2 ? 2 : 1, streams.get(i).read());
+            }
+        }
+    }
+
+    @Test
+    void lateLookupFailureLeavesSharedSourcesUnread() throws Exception {
+        final ParsedSql sql = ParsedSql.parse("select :a, :b, :last");
+        final ByteArrayInputStream input = new ByteArrayInputStream(new byte[] { 1, 2 });
+        final IllegalStateException expected = new IllegalStateException("last value unavailable");
+        final Map<String, Object> values = new java.util.HashMap<>(Map.of("a", input, "b", input, "last", 3)) {
+            @Override
+            public Object get(final Object key) {
+                if ("last".equals(key)) {
+                    throw expected;
+                }
+
+                return super.get(key);
+            }
+        };
+
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final NamedQuery query = new NamedQuery(stmt, sql);
+        assertSame(expected, assertThrows(IllegalStateException.class, () -> query.setParameters(values)));
+        assertEquals(2, input.available());
+        verify(stmt, never()).setBinaryStream(anyInt(), any(InputStream.class));
+        verify(stmt).close();
+    }
+
+    @Test
+    void closedStatementsRejectAliasedNamesWithoutReadingTheSource() throws Exception {
+        final ParsedSql sql = ParsedSql.parse("select :a, :b");
+        final ByteArrayInputStream input = new ByteArrayInputStream(new byte[] { 1, 2 });
+        final Map<String, InputStream> values = Map.of("a", input, "b", input);
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        when(stmt.isClosed()).thenReturn(true);
+        assertThrows(SQLException.class, () -> JdbcUtil.setParameters(sql, stmt, new Object[] { values }));
+
+        final NamedQuery query = new NamedQuery(stmt, sql);
+        query.close();
+        assertThrows(IllegalStateException.class, () -> query.setParameters(values));
+        assertEquals(2, input.available());
+        verify(stmt, never()).setBinaryStream(anyInt(), any(InputStream.class));
+    }
+
+    private static final class EqualStream extends ByteArrayInputStream {
+        EqualStream(final int value) {
+            super(new byte[] { (byte) value });
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof EqualStream;
+        }
+
+        @Override
+        public int hashCode() {
+            return 1;
+        }
+    }
+
+    @Test
+    void unsupportedStatementStateCheckStillAllowsIndependentReplayCursors() throws Exception {
+        final byte[] bytes = { 1, 2, 3 };
+        for (final Throwable unsupported : List.of(new SQLFeatureNotSupportedException(), new UnsupportedOperationException(), new AbstractMethodError())) {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            when(stmt.isClosed()).thenThrow(unsupported);
+
+            JdbcUtil.setParameters(ParsedSql.parse("select :p, :p"), stmt, new Object[] { Map.of("p", new ByteArrayInputStream(bytes)) });
+
+            final ArgumentCaptor<InputStream> bound = ArgumentCaptor.forClass(InputStream.class);
+            verify(stmt, times(2)).setBinaryStream(anyInt(), bound.capture());
+            assertArrayEquals(bytes, bound.getAllValues().get(0).readAllBytes());
+            assertArrayEquals(bytes, bound.getAllValues().get(1).readAllBytes());
+        }
     }
 
     @Test
@@ -115,6 +216,11 @@ public class JdbcUtilRepeatedStreamTest extends TestBase {
         assertEquals(3, input.available());
         when(stmt.isClosed()).thenReturn(true);
         assertThrows(SQLException.class, () -> JdbcUtil.setParameters(ParsedSql.parse("select :p, :p"), stmt, new Object[] { Map.of("p", input) }));
+        assertEquals(3, input.available());
+        final SQLException failure = new SQLException("connection lost");
+        when(stmt.isClosed()).thenThrow(failure);
+        assertSame(failure,
+                assertThrows(SQLException.class, () -> JdbcUtil.setParameters(ParsedSql.parse("select :p, :p"), stmt, new Object[] { Map.of("p", input) })));
         assertEquals(3, input.available());
         verify(stmt, never()).setBinaryStream(anyInt(), any(InputStream.class));
     }
@@ -154,25 +260,15 @@ public class JdbcUtilRepeatedStreamTest extends TestBase {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
     void customTypesReceiveTheOriginalStreamWithoutBuffering() throws Exception {
-        PreparedStatement stmt = mock(PreparedStatement.class);
-        CustomInputStream input = new CustomInputStream();
-        Type<CustomInputStream> custom = mock(Type.class);
-        ParsedSql sql = ParsedSql.parse("select :p, :p");
-        Object[] parameters = { Map.of("p", input) };
-        try (MockedStatic<Type> types = mockStatic(Type.class, CALLS_REAL_METHODS)) {
-            types.when(() -> Type.of(CustomInputStream.class)).thenReturn(custom);
-            JdbcUtil.setParameters(sql, stmt, parameters);
-            verify(custom).set(stmt, 1, input);
-            verify(custom).set(stmt, 2, input);
-            assertEquals(3, input.available());
-        }
-    }
-
-    private static final class CustomInputStream extends ByteArrayInputStream {
-        CustomInputStream() {
-            super(new byte[] { 1, 2, 3 });
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final ParsedSql sql = ParsedSql.parse("select :p, :p");
+        try (EncodedInput input = new EncodedInput()) {
+            JdbcUtil.setParameters(sql, stmt, new Object[] { Map.of("p", input) });
+            verify(stmt).setString(1, "converted");
+            verify(stmt).setString(2, "converted");
+            assertEquals(2, input.bindings);
+            assertEquals(1, input.read());
         }
     }
 

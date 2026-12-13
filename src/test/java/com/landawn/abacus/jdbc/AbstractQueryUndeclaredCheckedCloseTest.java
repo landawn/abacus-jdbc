@@ -291,6 +291,8 @@ class AbstractQueryUndeclaredCheckedCloseTest extends AbstractQueryTestSupport {
         final ResultSet rs1 = mockResultSet();
         mockConnectorJStreaming();
         when(preparedStatement.execute()).thenReturn(true);
+        // The failure occurs fetching the next result, after advancing past the delivered one.
+        when(preparedStatement.getMoreResults()).thenReturn(true);
         when(preparedStatement.getResultSet()).thenReturn(rs1).thenAnswer(invocation -> {
             throw drainFailure;
         });
@@ -348,6 +350,7 @@ class AbstractQueryUndeclaredCheckedCloseTest extends AbstractQueryTestSupport {
         final ResultSet rs1 = mockResultSet();
         mockConnectorJStreaming();
         when(preparedStatement.execute()).thenReturn(true);
+        when(preparedStatement.getMoreResults()).thenReturn(true);
         when(preparedStatement.getResultSet()).thenReturn(rs1).thenAnswer(invocation -> {
             throw drainFailure;
         });

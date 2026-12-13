@@ -18,6 +18,8 @@ package com.landawn.abacus.jdbc.dao;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -26,9 +28,9 @@ import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.AbstractQuery;
-import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.jdbc.Jdbc;
 import com.landawn.abacus.jdbc.JdbcUtil;
+import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
@@ -40,6 +42,7 @@ import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Strings;
+import com.landawn.abacus.util.function.Function;
 import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.u.OptionalBoolean;
@@ -364,9 +367,10 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
 
     /**
      * Queries for a single value of the specified type from a property of the entity with the specified ID.
-     * The column value is read with the {@code Type} handler for {@code targetValueType}. For a non-primitive
-     * target type the returned {@code Nullable} holds {@code null} when the value is SQL {@code null}; a
-     * primitive type such as {@code int.class} maps SQL {@code null} to its primitive default.
+     * The type handler for {@code targetValueType} determines how SQL {@code NULL} is represented.
+     * For example, {@code Integer.class} preserves it as a present {@code null} value, while {@code int.class}
+     * yields zero and {@code OptionalInt.class} yields an empty {@code OptionalInt}.
+     * An empty {@code Nullable} always means that no row matched.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -448,10 +452,10 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     /**
      * Queries for a unique single result of the specified type.
      * Throws {@link DuplicateResultException} if more than one record matches the given {@code id}.
-     * For a non-primitive target type the returned {@code Nullable} holds {@code null} when the value is SQL
-     * {@code null}; a primitive type such as {@code int.class} maps SQL {@code null} to its primitive default.
-     *
-     * <p>This method ensures that at most one record matches the query.</p>
+     * The type handler for {@code targetValueType} determines how SQL {@code NULL} is represented.
+     * For example, {@code Integer.class} preserves it as a present {@code null} value, while {@code int.class}
+     * yields zero and {@code OptionalInt.class} yields an empty {@code OptionalInt}.
+     * An empty {@code Nullable} always means that no row matched.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -641,8 +645,8 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
 
     /**
      * Retrieves multiple entities by their IDs using the default batch size
-     * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}). All properties are loaded for the matching entities.
-     * The returned list may be smaller than the input ID collection if some entities are not found.
+     * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}). Loads all mapped non-join properties.
+     * See {@link #batchGet(Collection, Collection, int)} for ID matching rules.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -650,18 +654,11 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * List<User> users = userDao.batchGet(userIds);
      * }</pre>
      *
-     * @param ids the collection of IDs to retrieve
-     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids,
-     *         and ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation,
-     *         are treated as one)
-     * @throws IllegalArgumentException if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
-     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
-     *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
-     *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
-     *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
-     *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
-     *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
-     *                                  or selected result columns cannot be mapped to the entity type
+     * @param ids IDs to retrieve, or {@code null} for an empty result
+     * @return matching entities in database result order within each batch. Duplicate IDs and IDs that the
+     *         database matches to one row are treated as one.
+     * @throws IllegalArgumentException for invalid IDs as described in {@link #batchGet(Collection, Collection, int)},
+     *         or if selected columns cannot be mapped to the entity type
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -674,8 +671,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
 
     /**
      * Retrieves multiple entities by their IDs with a specified batch size.
-     * All properties are loaded for the matching entities.
-     * Large ID collections will be processed in batches to avoid database query size limits.
+     * Loads all mapped non-join properties. See {@link #batchGet(Collection, Collection, int)} for ID matching rules.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -684,20 +680,12 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * List<User> users = userDao.batchGet(largeIdList, 1000);
      * }</pre>
      *
-     * @param ids the collection of IDs to retrieve
-     * @param batchSize the number of IDs to query for in each batch. The operation will split
-     *                  large collections into chunks of this size.
-     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids,
-     *         and ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation,
-     *         are treated as one)
-     * @throws IllegalArgumentException if {@code batchSize} is not positive, or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
-     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
-     *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
-     *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
-     *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
-     *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
-     *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
-     *                                  or selected result columns cannot be mapped to the entity type
+     * @param ids IDs to retrieve, or {@code null} for an empty result
+     * @param batchSize maximum number of distinct, matchable IDs per query
+     * @return matching entities in database result order within each batch. Duplicate IDs and IDs that the
+     *         database matches to one row are treated as one.
+     * @throws IllegalArgumentException if {@code batchSize} is not positive, IDs violate the rules in
+     *         {@link #batchGet(Collection, Collection, int)} or selected columns cannot be mapped to the entity type
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -710,7 +698,8 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
 
     /**
      * Retrieves multiple entities by their IDs with only selected properties populated.
-     * Uses the default batch size ({@link JdbcUtil#DEFAULT_BATCH_SIZE}).
+     * Uses the default batch size ({@link JdbcUtil#DEFAULT_BATCH_SIZE}) and the ID matching rules of
+     * {@link #batchGet(Collection, Collection, int)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -718,21 +707,12 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * List<User> users = userDao.batchGet(userIds, Arrays.asList("id", "name", "email"));
      * }</pre>
      *
-     * @param ids the collection of IDs to retrieve
-     * @param selectPropNames the properties to select, excluding properties of joining entities.
-     *                        All non-join properties will be selected if {@code null} or empty
-     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
-     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
-     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
-     * @throws IllegalArgumentException if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
-     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
-     *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
-     *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
-     *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
-     *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
-     *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
-     *                                  if {@code selectPropNames} contains a {@code null}, empty, or blank property name,
-     *                                  or selected result columns cannot be mapped to the entity type
+     * @param ids IDs to retrieve, or {@code null} for an empty result
+     * @param selectPropNames properties to load, or {@code null} or empty for all mapped non-join properties
+     * @return matching entities, with duplicate IDs treated as one. If the projection omits an ID property,
+     *         a row matched by different IDs can appear in more than one batch.
+     * @throws IllegalArgumentException for invalid IDs as described in {@link #batchGet(Collection, Collection, int)},
+     *         null or blank property names, or selected columns that cannot be mapped to the entity type
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -744,13 +724,26 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     }
 
     /**
-     * Retrieves multiple entities by their IDs with only selected properties populated and custom batch size.
-     * This provides the most control over batch retrieval operations.
+     * Retrieves selected properties for a collection of IDs. The result order may differ from the input order.
      *
-     * <p>A composite id given as an {@code EntityId}, a {@code Map} keyed by id property name, or an id bean/record is
-     * matched on every declared id property of the entity, as {@link #getOrNull(Object)} matches it: an id that lacks
-     * one of them (an {@code EntityId} or {@code Map} without that key), or holds {@code null} for one, matches no row
-     * (not {@code IS NULL}), and keys or properties it carries beyond the id properties are ignored.</p>
+     * <p>IDs are checked and de-duplicated by value and JDBC conversion before the first query. For a single-column key,
+     * supply scalar values, including records registered with {@code Beans.registerNonBeanClass}.
+     * A {@link java.util.Calendar} ID binds as a scalar timestamp. Arrays, {@link StringBuilder},
+     * {@link StringBuffer}, {@link java.util.concurrent.atomic.AtomicInteger}, {@link java.util.concurrent.atomic.AtomicLong}
+     * and {@link java.util.concurrent.atomic.AtomicBoolean} compare by content, including as components of a composite ID.
+     * A null scalar selects rows where the column is SQL {@code NULL}.</p>
+     *
+     * <p>For composite keys, use one representation throughout the collection. Supply nonempty
+     * {@link EntityId} instances, maps keyed by property name, or beans and records exposing every
+     * declared ID property. A null element is skipped for maps and beans, and rejected for entity IDs.
+     * Each component is read once per input element. An absent or null component cannot match a row.
+     * Extra properties are ignored. Beans and records use their own JDBC type mappings, while maps and
+     * entity IDs use the entity's mappings. Equal components with different conversions, such as an enum
+     * bound by name in one ID and by ordinal in another, remain distinct.</p>
+     *
+     * <p>Different IDs can select the same row, for example {@code "abc"} and {@code "ABC"} under a
+     * case-insensitive collation. Such a row is returned once across batches when all ID properties are
+     * selected. Otherwise it can appear once per matching batch.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -761,23 +754,13 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      *                                     2000);
      * }</pre>
      *
-     * @param ids the collection of IDs to retrieve
-     * @param selectPropNames the properties to select, excluding properties of joining entities.
-     *                        All non-join properties will be selected if {@code null} or empty
-     * @param batchSize the number of IDs to query for in each batch. The operation will split
-     *                  large collections into chunks of this size.
-     * @return a list of found entities (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
-     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
-     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
-     * @throws IllegalArgumentException if {@code batchSize} is not positive, or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
-     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
-     *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
-     *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
-     *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
-     *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
-     *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
-     *                                  if {@code selectPropNames} contains a {@code null}, empty, or blank property name,
-     *                                  or selected result columns cannot be mapped to the entity type
+     * @param ids IDs to retrieve, or {@code null} for an empty result
+     * @param selectPropNames properties to load, or {@code null} or empty for all mapped non-join properties
+     * @param batchSize maximum number of distinct, matchable IDs per query
+     * @return matching entities, with duplicate IDs treated as one
+     * @throws IllegalArgumentException if {@code batchSize} is not positive, the ID representations are invalid
+     *         or mixed, a nonempty composite ID collection contains only nulls, a property name is null or blank,
+     *         or selected columns cannot be mapped to the entity type
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -797,78 +780,41 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
 
         final Class<T> entityClass = targetEntityClass();
         final List<String> idPropNameList = entityClass == null ? N.emptyList() : QueryUtil.idPropNames(entityClass);
-        final Object firstId = firstNonNull(ids);
-        final boolean isEntityId = firstId instanceof EntityId;
-        final boolean isMap = firstId instanceof Map;
-
-        if (idPropNameList.size() > 1) {
-            // Validated before the de-duplication below: an invalid id sharing its key with a valid one was dropped silently.
-            DaoUtil.checkCompositeIds(ids, idPropNameList, isEntityId, isMap);
-        } else {
-            checkSingleIds(ids);
-        }
-
-        // De-duplicated (like count(Collection)) so the result doesn't depend on how duplicate ids
-        // happen to fall across chunk boundaries: duplicates inside one chunk collapse via the IN
-        // list, but duplicates straddling chunks would return the same entity twice.
-        // Shared by the de-duplication and the matchable-id filter: the id property metadata of the last id bean/record class.
-        final Object[] idPropInfoCache = new Object[2];
-        final List<ID> idList = distinctIds(ids, idPropNameList, idPropInfoCache);
-
-        if (idPropNameList.size() > 1) {
-            // Drop null and incomplete composite ids (missing or holding null for a declared id property) before slicing into
-            // batches so batch.size() reflects only matchable ids for DuplicateResultException detection and chunks stay full.
-            idList.removeIf(id -> !isMatchableCompositeId(id, idPropNameList, isEntityId, isMap, idPropInfoCache));
-        }
-
-        final List<T> resultList = new ArrayList<>(idList.size());
-        // The id values are bound with the id property types (an enum id stored as its ordinal, for example).
         final BeanInfo entityInfo = entityClass == null ? null : ParserUtil.getBeanInfo(entityClass);
+        final DaoUtil.LookupIds idList = DaoUtil.distinctIds(ids, idPropNameList, entityInfo);
+        final List<T> resultList = new ArrayList<>(idList.size());
 
-        // WHY: two ids the database matches to one row (a case-insensitive collation matches "abc" and "ABC" to the row "abc")
-        // that fall into different chunks made each chunk's query return that row, so it was returned twice; inside one chunk
-        // the IN list returns it once. With more than one chunk, a row whose id an earlier chunk returned is skipped, as
-        // batchRefresh merges such a row once. It can be told only by the id it was read with, so only when the id properties
-        // are selected.
-        final com.landawn.abacus.util.function.Function<T, ID> rowIdExtractor = idList.size() > batchSize
-                && selectsIdProps(selectPropNames, idPropNameList, entityInfo) ? DaoUtil.createIdExtractor(idPropNameList, entityInfo) : null;
-        final Set<Object> earlierChunkRowIds = rowIdExtractor == null ? null : N.newHashSet(idList.size());
+        // A case-insensitive database can return one row for "abc" in one query and for "ABC" in another.
+        // Track the first batch for each returned ID only when all ID properties are available.
+        final Function<T, ID> rowIdExtractor = idList.size() > batchSize && selectsIdProps(selectPropNames, idPropNameList, entityInfo)
+                ? DaoUtil.createIdExtractor(idPropNameList, entityInfo)
+                : null;
+        final Map<Object, Object> firstBatchById = rowIdExtractor == null ? null : N.newHashMap(idList.size());
 
-        for (int i = 0, size = idList.size(); i < size; i += batchSize) {
-            final List<ID> batch = idList.subList(i, Math.min(i + batchSize, size));
-            final Condition idsCond = DaoUtil.idsToCondition(batch, idPropNameList, isEntityId, isMap, entityInfo);
+        for (int i = 0, end, size = idList.size(); i < size; i = end) {
+            end = i + Math.min(batchSize, size - i);
+            final List<T> entities = list(selectPropNames, idList.condition(i, end));
 
-            // Defensive: idsToCondition returns null only for a chunk of composite ids none of which can match a row, and the
-            // matchable-id filter above has already dropped those.
-            if (idsCond == null) {
-                continue;
+            if (entities.size() > end - i) {
+                throw new DuplicateResultException("The size of result: " + entities.size() + " is bigger than the size of the current id batch: " + (end - i)
+                        + " (batchSize=" + batchSize + ", total distinct ids=" + idList.size() + ")");
             }
 
-            final List<T> entities = list(selectPropNames, idsCond);
-
-            if (entities.size() > batch.size()) {
-                throw new DuplicateResultException("The size of result: " + entities.size() + " is bigger than the size of the current id batch: "
-                        + batch.size() + " (batchSize=" + batchSize + ", total distinct ids=" + idList.size() + ")");
-            }
-
-            if (earlierChunkRowIds == null) {
+            if (firstBatchById == null) {
                 resultList.addAll(entities);
-            } else {
-                final List<Object> chunkRowIds = new ArrayList<>(entities.size());
+            } else if (!entities.isEmpty()) {
+                // Keep different rows with the same ID within a batch. A token identifies the batch without
+                // retaining its rows or collecting a temporary list of keys for a second pass.
+                final Object batch = new Object();
 
                 for (final T entity : entities) {
-                    // DaoUtil.valueKey: an array-typed id (a byte[] binary UUID) is compared by content.
                     final Object rowId = DaoUtil.valueKey(rowIdExtractor.apply(entity));
+                    final Object firstBatch = firstBatchById.putIfAbsent(rowId, batch);
 
-                    if (!earlierChunkRowIds.contains(rowId)) {
+                    if (firstBatch == null || firstBatch == batch) {
                         resultList.add(entity);
                     }
-
-                    chunkRowIds.add(rowId);
                 }
-
-                // Added after the chunk: rows of one chunk sharing an id are distinct rows, returned as before.
-                earlierChunkRowIds.addAll(chunkRowIds);
             }
         }
 
@@ -876,7 +822,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     }
 
     // Whether a batchGet selection reads every id property, so that the id of a loaded row is known: the default selection
-    // (null or empty) does; an explicit one must name each id property, in any spelling the entity's bean info resolves to it.
+    // (null or empty) does. As for join keys, a mapped column spelling may be recognized only by the column map.
     private static boolean selectsIdProps(final Collection<String> selectPropNames, final List<String> idPropNameList, final BeanInfo entityInfo) {
         if (entityInfo == null || idPropNameList.isEmpty()) {
             return false;
@@ -886,14 +832,13 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
             return true;
         }
 
-        final Set<String> selected = N.newHashSet(selectPropNames.size());
-
-        for (final String propName : selectPropNames) {
-            final PropInfo propInfo = entityInfo.getPropInfo(propName);
-            selected.add(propInfo == null ? propName : propInfo.name);
+        for (final String idPropName : idPropNameList) {
+            if (!DaoUtil.containsSourceProp(entityInfo, selectPropNames, idPropName)) {
+                return false;
+            }
         }
 
-        return selected.containsAll(idPropNameList);
+        return true;
     }
 
     /**
@@ -943,13 +888,11 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     }
 
     /**
-     * Counts how many of the specified IDs exist in the database.
-     * This is useful for validating bulk operations.
-     *
-     * <p>A composite id given as an {@code EntityId}, a {@code Map} keyed by id property name, or an id bean/record is
-     * matched on every declared id property of the entity, as {@link #exists(Object)} matches it: an id that lacks
-     * one of them (an {@code EntityId} or {@code Map} without that key), or holds {@code null} for one, matches no row
-     * (not {@code IS NULL}), and keys or properties it carries beyond the id properties are ignored.</p>
+     * Counts matching rows in batches of distinct IDs.
+     * Uses the ID matching rules of {@link #batchGet(Collection, Collection, int)}.
+     * Queries use batches of up to {@link JdbcUtil#DEFAULT_BATCH_SIZE} distinct, matchable IDs.
+     * A row matched by different IDs in separate batches, for example under a case-insensitive collation,
+     * contributes once per matching batch.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -958,18 +901,9 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * System.out.println(existingCount + " users exist out of " + userIds.size());
      * }</pre>
      *
-     * @param ids the collection of IDs to count
-     * @return the number of records in the database whose IDs are contained in {@code ids}
-     *         (duplicate ids are counted once; a row that several ids match in the database, such as {@code "abc"} and
-     *         {@code "ABC"} under a case-insensitive collation, is counted once per query batch of
-     *         {@link JdbcUtil#DEFAULT_BATCH_SIZE} ids matching it)
-     * @throws IllegalArgumentException if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
-     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
-     *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
-     *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
-     *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
-     *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
-     *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw)
+     * @param ids IDs to count, or {@code null} to return zero
+     * @return the sum of the matching row counts across all batches
+     * @throws IllegalArgumentException for invalid IDs as described in {@link #batchGet(Collection, Collection, int)}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -984,107 +918,16 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
 
         final Class<T> entityClass = targetEntityClass();
         final List<String> idPropNameList = entityClass == null ? N.emptyList() : QueryUtil.idPropNames(entityClass);
-        final Object firstId = firstNonNull(ids);
-        final boolean isEntityId = firstId instanceof EntityId;
-        final boolean isMap = firstId instanceof Map;
-
-        if (idPropNameList.size() > 1) {
-            // Validated before the de-duplication below: an invalid id sharing its key with a valid one was dropped silently.
-            DaoUtil.checkCompositeIds(ids, idPropNameList, isEntityId, isMap);
-        } else {
-            checkSingleIds(ids);
-        }
-
-        final Object[] idPropInfoCache = new Object[2]; // as in batchGet
-        final List<ID> idList = distinctIds(ids, idPropNameList, idPropInfoCache);
-
-        if (idPropNameList.size() > 1) {
-            // Same as batchGet: drop null and incomplete composite ids before chunking so batches contain only matchable ids.
-            idList.removeIf(id -> !isMatchableCompositeId(id, idPropNameList, isEntityId, isMap, idPropInfoCache));
-        }
-
-        final int batchSize = JdbcUtil.DEFAULT_BATCH_SIZE;
-        final BeanInfo entityInfo = entityClass == null ? null : ParserUtil.getBeanInfo(entityClass); // binds ids with their property types
+        final BeanInfo entityInfo = entityClass == null ? null : ParserUtil.getBeanInfo(entityClass);
+        final DaoUtil.LookupIds idList = DaoUtil.distinctIds(ids, idPropNameList, entityInfo);
         long result = 0;
 
-        for (int i = 0, size = idList.size(); i < size; i += batchSize) {
-            final List<ID> batch = idList.subList(i, Math.min(i + batchSize, size));
-            final Condition idsCond = DaoUtil.idsToCondition(batch, idPropNameList, isEntityId, isMap, entityInfo);
-
-            // Defensive, as in batchGet: the matchable-id filter above leaves no chunk without a condition.
-            if (idsCond != null) {
-                result += count(idsCond);
-            }
+        for (int i = 0, end, size = idList.size(); i < size; i = end) {
+            end = i + Math.min(JdbcUtil.DEFAULT_BATCH_SIZE, size - i);
+            result += count(idList.condition(i, end));
         }
 
         return Math.toIntExact(result);
-    }
-
-    private static Object firstNonNull(final Collection<?> values) {
-        for (final Object value : values) {
-            if (value != null) {
-                return value;
-            }
-        }
-
-        return null;
-    }
-
-    // WHY every element (per distinct class): only the first non-null id used to be tested, so an EntityId, Map or bean after a
-    // scalar id ([1L, Map.of("id", 1L)]) slipped through to the SQL binding instead of being rejected here.
-    private static void checkSingleIds(final Collection<?> ids) {
-        Class<?> checkedScalarClass = null;
-
-        for (final Object id : ids) {
-            if (id == null) {
-                continue;
-            }
-
-            final Class<?> cls = id.getClass();
-
-            if (cls == checkedScalarClass) {
-                continue;
-            }
-
-            // No Beans.isRecordClass term: isBeanClass already covers records, and a record registered with
-            // Beans.registerNonBeanClass (bound by a custom Type) is a scalar id here, as for get/exists/deleteById.
-            if (id instanceof EntityId || id instanceof Map || Beans.isBeanClass(cls)) {
-                throw new IllegalArgumentException("Input 'ids' can not be EntityIds/Maps or entities for single id");
-            }
-
-            checkedScalarClass = cls;
-        }
-    }
-
-    private static boolean isMatchableCompositeId(final Object id, final List<String> idPropNameList, final boolean isEntityId, final boolean isMap,
-            final Object[] idPropInfoCache) {
-        if (id == null) {
-            return false;
-        }
-
-        if (isEntityId) {
-            return isMatchableExtractedCompositeId((EntityId) id, idPropNameList);
-        } else if (isMap) {
-            final Map<?, ?> map = (Map<?, ?>) id;
-
-            for (final String idPropName : idPropNameList) {
-                if (map.get(idPropName) == null) {
-                    return false;
-                }
-            }
-
-            return true;
-        } else {
-            // WHY: cached per class (shared with distinctIds) instead of resolving the bean info and id properties again per id.
-            for (final PropInfo idPropInfo : idPropInfos(id.getClass(), idPropNameList, idPropInfoCache)) {
-                // Never null: DaoUtil.checkCompositeIds rejected an id class lacking a declared id property.
-                if (idPropInfo.getPropValue(id) == null) {
-                    return false;
-                }
-            }
-
-            return true;
-        }
     }
 
     private static boolean isMatchableExtractedCompositeId(final EntityId entityId, final List<String> idPropNameList) {
@@ -1097,95 +940,6 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
         return true;
     }
 
-    // De-duplicates the ids for batchGet/count(Collection), so the result doesn't depend on how duplicate ids fall across
-    // chunk boundaries: duplicates inside one chunk collapse in the condition, but duplicates straddling chunks returned/counted
-    // the same row twice. Composite ids are compared by their declared id property values, as DaoUtil.idsToCondition matches
-    // them: ids given as beans/entities usually don't override equals() (or compare non-id properties too), and an EntityId key,
-    // a Map entry or a bean property beyond the id properties is ignored by the condition, so two ids agreeing on the id
-    // properties but differing there select the same row and used to be kept both (by content). Values are compared by content,
-    // so a byte[] component still matches. Elements that are null or not composite ids are passed through unchanged: an invalid
-    // one (a null EntityId, a value that is no composite id) was already rejected by DaoUtil.checkCompositeIds, which the callers run
-    // BEFORE this de-duplication (rejecting it afterwards depended on the order of the ids), and a null Map/bean id is skipped.
-    private static <ID> List<ID> distinctIds(final Collection<? extends ID> ids, final List<String> idPropNameList, final Object[] idPropInfoCache) {
-        if (idPropNameList.size() <= 1) {
-            // Separate arrays can represent the same database ID, even in a Set. Compare their contents before splitting into batches.
-            return N.distinctBy(ids, DaoUtil::valueKey);
-        }
-
-        return N.distinctBy(ids, id -> declaredIdValuesKey(id, idPropNameList, idPropInfoCache));
-    }
-
-    /**
-     * Builds a de-duplication key from only the declared ID properties of an {@link EntityId}, map, bean, or record.
-     * The values follow {@code idPropNameList} order and are compared by content, including array-valued components,
-     * consistently with the properties matched by {@link DaoUtil#idsToCondition}. Missing properties contribute
-     * {@code null}; callers validate composite IDs before de-duplicating them.
-     *
-     * @param id the composite identifier; may be {@code null}
-     * @param idPropNameList the declared ID property names, in comparison order; must not be {@code null}
-     * @return the content-comparison key, or {@code id} itself when it is {@code null} or is not an entity ID, map, bean, or record
-     */
-    static Object declaredIdValuesKey(final Object id, final List<String> idPropNameList) {
-        // WHY: the key batchGet/count(Collection) de-duplicate by (one implementation; distinctIds passes its class cache).
-        return declaredIdValuesKey(id, idPropNameList, new Object[2]);
-    }
-
-    // The key batchGet/count(Collection) de-duplicate composite ids by (see distinctIds); idPropInfoCache holds the id property
-    // metadata of the last id bean/record class (see idPropInfos), so a batch of ids of one class resolves it once.
-    private static Object declaredIdValuesKey(final Object id, final List<String> idPropNameList, final Object[] idPropInfoCache) {
-        if (id == null) {
-            return null;
-        }
-
-        final int propCount = idPropNameList.size();
-        final Object[] idPropValues = new Object[propCount];
-
-        if (id instanceof final EntityId entityId) {
-            for (int i = 0; i < propCount; i++) {
-                idPropValues[i] = entityId.get(idPropNameList.get(i));
-            }
-        } else if (id instanceof final Map<?, ?> map) {
-            for (int i = 0; i < propCount; i++) {
-                idPropValues[i] = map.get(idPropNameList.get(i));
-            }
-        } else {
-            final Class<?> cls = id.getClass();
-
-            if (cls != idPropInfoCache[0] && !Beans.isBeanClass(cls) && !Beans.isRecordClass(cls)) {
-                return id;
-            }
-
-            final PropInfo[] propInfos = idPropInfos(cls, idPropNameList, idPropInfoCache);
-
-            for (int i = 0; i < propCount; i++) {
-                final PropInfo idPropInfo = propInfos[i];
-                // A bean lacking a declared id property is rejected by DaoUtil.checkCompositeIds before the de-duplication, so this
-                // is reached only by a direct caller; keyed by what it has here.
-                idPropValues[i] = idPropInfo == null ? null : idPropInfo.getPropValue(id);
-            }
-        }
-
-        return new DaoUtil.IdValuesKey(idPropValues);
-    }
-
-    // Returns the PropInfos (null for a missing one) of the declared id properties of id bean/record class 'cls', in
-    // idPropNameList order. idPropInfoCache ({class, PropInfo[]}) keeps them for the last class seen.
-    private static PropInfo[] idPropInfos(final Class<?> cls, final List<String> idPropNameList, final Object[] idPropInfoCache) {
-        if (cls != idPropInfoCache[0]) {
-            final BeanInfo idInfo = ParserUtil.getBeanInfo(cls);
-            final PropInfo[] propInfos = new PropInfo[idPropNameList.size()];
-
-            for (int i = 0; i < propInfos.length; i++) {
-                propInfos[i] = idInfo.getPropInfo(idPropNameList.get(i));
-            }
-
-            idPropInfoCache[0] = cls;
-            idPropInfoCache[1] = propInfos;
-        }
-
-        return (PropInfo[]) idPropInfoCache[1];
-    }
-
     // The class whose properties name the columns to refresh: the DAO's entity class, not entity.getClass() (a property only
     // a subclass declares is not a column of the DAO's table); the class of fallbackEntity only for a DAO that reports none
     // (a DAO double).
@@ -1195,15 +949,14 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
         return targetClass != null ? targetClass : fallbackEntity.getClass();
     }
 
-    // Returns the canonical property names of propNamesToRefresh (the names that are selected and then merged into the
-    // entities, whatever spelling the caller used); a null, empty, blank or unknown name is rejected.
-    private static List<String> normalizeRefreshPropNames(final Collection<String> propNamesToRefresh, final BeanInfo entityInfo) {
-        final List<String> result = new ArrayList<>(propNamesToRefresh.size());
+    // Select and merge a column only once even when the request includes several spellings of its name.
+    private static Set<String> normalizeRefreshPropNames(final Collection<String> propNamesToRefresh, final BeanInfo entityInfo) {
+        final Set<String> result = LinkedHashSet.newLinkedHashSet(propNamesToRefresh.size());
 
         for (final String propName : propNamesToRefresh) {
             checkRefreshPropName(propName, propNamesToRefresh);
 
-            final PropInfo propInfo = entityInfo.getPropInfo(propName);
+            final PropInfo propInfo = DaoUtil.mappedProperty(entityInfo, propName);
 
             if (propInfo == null) {
                 throw new IllegalArgumentException(
@@ -1280,11 +1033,12 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * }</pre>
      *
      * @param entity the entity to refresh (must not be {@code null} and must have its ID populated)
-     * @param propNamesToRefresh the properties to refresh from the database (must not be {@code null} or empty)
+     * @param propNamesToRefresh mapped property or column names to reload, excluding joins. Equivalent spellings
+     *        are merged once in encounter order. Must be nonempty.
      * @return {@code true} if the matching database row was found and {@code entity} was updated;
      *         {@code false} if no matching row exists
      * @throws IllegalArgumentException if {@code entity} is {@code null}, {@code propNamesToRefresh} is {@code null} or empty,
-     *                                  {@code propNamesToRefresh} contains a {@code null}, empty or blank property name, or one unknown to the DAO's entity class,
+     *                                  {@code propNamesToRefresh} contains a null, blank, unknown or unmapped property name,
      *                                  or the entity's single ID value is {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
@@ -1303,7 +1057,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
         final Class<?> cls = resolveEntityClass(entity);
         final List<String> idPropNameList = QueryUtil.idPropNames(cls); // guaranteed non-empty for a CRUD entity class.
         final BeanInfo entityInfo = ParserUtil.getBeanInfo(cls);
-        final List<String> canonicalPropNames = normalizeRefreshPropNames(propNamesToRefresh, entityInfo);
+        final Set<String> canonicalPropNames = normalizeRefreshPropNames(propNamesToRefresh, entityInfo);
 
         final ID id = DaoUtil.extractId(entity, idPropNameList, entityInfo);
         final Collection<String> selectPropNames = DaoUtil.getRefreshSelectPropNames(canonicalPropNames, idPropNameList);
@@ -1377,8 +1131,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * }</pre>
      *
      * @param entities the collection of entities to refresh
-     * @param batchSize the number of entities to process in each batch. The operation will split
-     *                     large collections into chunks of this size for optimal performance.
+     * @param batchSize maximum number of distinct, matchable IDs per query, including follow-up queries
      * @return the number of entities (input elements) that were updated from a matching database row.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element, or {@code batchSize} is not positive
@@ -1420,12 +1173,13 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * }</pre>
      *
      * @param entities the collection of entities to refresh
-     * @param propNamesToRefresh the properties to refresh from the database (must not be {@code null} or empty)
+     * @param propNamesToRefresh mapped property or column names to reload, excluding joins. Equivalent spellings
+     *        are merged once in encounter order. Must be nonempty.
      * @return the number of entities (input elements) that were updated from a matching database row.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element,
      *                                  {@code propNamesToRefresh} is {@code null} or empty,
-     *                                  or {@code propNamesToRefresh} contains a {@code null}, empty or blank property name, or one unknown to the DAO's entity class
+     *                                  or {@code propNamesToRefresh} contains a null, blank, unknown or unmapped property name
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if selecting the current database values or reading the result fails
@@ -1441,15 +1195,91 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     }
 
     /**
-     * Refreshes specific properties of multiple entities with a custom batch size.
-     * This provides the most control over batch refresh operations.
+     * SQL may match values that differ in collation, numeric scale, time zone or timestamp precision. A single-ID query
+     * already identifies the target. For a larger batch ask the database about ambiguous
+     * spellings before assigning a row. Applying a case-insensitive comparison locally would
+     * update unrelated entities when the column actually distinguishes case.
+     */
+    private void matchRefreshIds(final List<ID> ids, final Collection<String> selectPropNames, final int batchSize, final List<String> idNames,
+            final List<ID> pending, final Map<Object, T> rows) throws SQLException {
+        if (ids.size() == 1) {
+            if (rows.size() != 1) {
+                throw new DuplicateResultException("More than one record found for id: " + ids.getFirst());
+            }
+            rows.putIfAbsent(DaoUtil.valueKey(ids.getFirst()), rows.values().iterator().next());
+            return;
+        }
+
+        final Map<Object, Integer> counts = N.newHashMap(ids.size());
+        final Function<Object, Object> componentHint = pending == null ? DaoUtil::normalizedMatchCandidate
+                : DaoUtil.matchHintForBatch(rows.keySet(), idNames.size() > 1);
+        final Object[] hints = new Object[ids.size()];
+        for (int i = 0; i < ids.size(); i++) {
+            hints[i] = DaoUtil.normalizedMatchKey(DaoUtil.valueKey(ids.get(i)), idNames, componentHint);
+            counts.put(hints[i], 0);
+        }
+
+        boolean verifyAll = false;
+        for (final Object key : rows.keySet()) {
+            if (counts.computeIfPresent(DaoUtil.normalizedMatchKey(key, idNames, componentHint), (hint, count) -> count + 1) == null) {
+                // The database matched a spelling outside our hints (for example, it ignored
+                // punctuation). Any ID could have selected this row, even one with an exact hit.
+                verifyAll = true;
+                break;
+            }
+        }
+
+        // A row with an exact ID can also match a spelling or a rounded time outside the hints. Pool those
+        // possible aliases across batches. If a returned row has no hint at all, keep this
+        // batch separate so the original result can establish a hit for the whole group.
+        final List<ID> unresolved = verifyAll && pending != null ? new ArrayList<>() : pending;
+        for (int i = 0; i < ids.size(); i++) {
+            final ID id = ids.get(i);
+            final int matches = counts.get(hints[i]);
+            final Object key = DaoUtil.valueKey(id);
+            final boolean exact = rows.containsKey(key);
+            if (unresolved != null && !exact && (verifyAll || matches == 0)) {
+                unresolved.add(id);
+            } else if (verifyAll || matches > 1 || (matches == 1 && !exact)) {
+                rows.put(key, loadRefreshId(id, selectPropNames, batchSize));
+            }
+        }
+
+        if (verifyAll && N.notEmpty(unresolved)) {
+            // If every ID is unresolved, the first query already established that the full group has a hit.
+            DaoUtil.verifyMissingKeys(unresolved, group -> group.size() == ids.size() || N.notEmpty(batchGet(group, selectPropNames, batchSize)),
+                    id -> rows.put(DaoUtil.valueKey(id), loadRefreshId(id, selectPropNames, batchSize)));
+        }
+    }
+
+    // Reuse the same binding path for scalar, EntityId and bean/record DAO identifiers.
+    private T loadRefreshId(final ID id, final Collection<String> selectPropNames, final int batchSize) throws SQLException {
+        final List<T> verified = batchGet(List.of(id), selectPropNames, batchSize);
+        if (N.isEmpty(verified)) {
+            return null;
+        }
+
+        if (verified.size() > 1) {
+            throw new DuplicateResultException("More than one record found for id: " + id);
+        }
+
+        return verified.getFirst();
+    }
+
+    /**
+     * Reloads the selected properties of each matching entity in batches of distinct IDs.
      *
-     * <p>Loaded rows are matched to the entities by ID; array-typed ID values (e.g. a {@code byte[]} binary
-     * UUID) are matched by content. An entity whose single ID is {@code null}, or whose composite ID holds
-     * {@code null} for a declared id property, is not queried: it is left unrefreshed and not counted.
-     * Duplicate rows are detected per query batch: a row that the queries of two batches both return (a case-insensitive
-     * collation matches the IDs {@code "abc"} and {@code "ABC"} to the same row) is not a duplicate; it refreshes the
-     * entities whose ID equals the row's ID, once.</p>
+     * <p>Rows are matched by ID. Arrays, text builders and atomic scalar values compare by content. An entity with a
+     * null ID or a null component of a composite ID is skipped and excluded from the count.
+     * The same stored row can refresh multiple inputs, including IDs that the database considers equal
+     * despite differences in case, accents, spaces, dashes, decimal scale, signed zero or time zone.
+     * For time and timestamp IDs the driver can also round or truncate fractional seconds.
+     * The DAO can combine unresolved text and temporal IDs from several batches and recheck them in groups.
+     * It can also query individual IDs to confirm matches under the database collation, for example
+     * {@code Y} and {@code Ü} under Swedish primary collation.
+     * All lookups finish before any entity is changed. Each matching input counts once,
+     * including repeated IDs across batches. Only requested properties are changed, so
+     * selecting just non-ID properties preserves the original spelling of each ID.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1461,14 +1291,14 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * }</pre>
      *
      * @param entities the collection of entities to refresh
-     * @param propNamesToRefresh the properties to refresh from the database (must not be {@code null} or empty)
-     * @param batchSize the number of entities to process in each batch. The operation will split
-     *                     large collections into chunks of this size for optimal performance.
+     * @param propNamesToRefresh mapped property or column names to reload, excluding joins. Equivalent spellings
+     *        are merged once in encounter order. Must be nonempty.
+     * @param batchSize maximum number of distinct, matchable IDs per query, including follow-up queries
      * @return the number of entities (input elements) that were updated from a matching database row.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element,
      *                                  {@code propNamesToRefresh} is {@code null} or empty,
-     *                                  {@code propNamesToRefresh} contains a {@code null}, empty or blank property name, or one unknown to the DAO's entity class,
+     *                                  {@code propNamesToRefresh} contains a null, blank, unknown or unmapped property name,
      *                                  or {@code batchSize} is not positive (the property names are validated against the DAO's
      *                                  entity class also when {@code entities} is empty)
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
@@ -1509,25 +1339,48 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
         final Class<?> cls = resolveEntityClass(first);
         final List<String> idPropNameList = QueryUtil.idPropNames(cls); // guaranteed non-empty for a CRUD entity class.
         final BeanInfo entityInfo = ParserUtil.getBeanInfo(cls);
-        final List<String> canonicalPropNames = normalizeRefreshPropNames(propNamesToRefresh, entityInfo);
+        final Set<String> canonicalPropNames = normalizeRefreshPropNames(propNamesToRefresh, entityInfo);
         final boolean isCompositeId = idPropNameList.size() > 1;
 
-        final com.landawn.abacus.util.function.Function<T, ID> idExtractorFunc = DaoUtil.createIdExtractor(idPropNameList, entityInfo);
-        // An entity whose single id is null (or whose composite id holds null for a declared id property) matches no row,
-        // so it is left unrefreshed; grouping a null key used to fail the whole batch with a NullPointerException.
-        // Entities are grouped by DaoUtil.valueKey(id): a single array-typed id (e.g. a byte[] binary UUID) has identity
-        // equals/hashCode, so the loaded rows, which carry their own array instances, never matched and nothing was refreshed.
-        final Map<Object, List<T>> idEntityMap = N.newHashMap(entities.size());
+        final Function<T, ID> idExtractorFunc = DaoUtil.createIdExtractor(idPropNameList, entityInfo);
+
+        // Stage one source row per distinct ID. Most IDs have one target, so allocate a list
+        // only for repeated IDs. Iterating the groups later preserves the first occurrence order
+        // even when a lookup completes out of order or merging changes an entity's ID.
+        final class RefreshGroup {
+            final T firstTarget;
+            List<T> additionalTargets;
+            T source;
+
+            RefreshGroup(final T target) {
+                firstTarget = target;
+            }
+
+            void add(final T target) {
+                if (additionalTargets == null) {
+                    additionalTargets = new ArrayList<>(1);
+                }
+                additionalTargets.add(target);
+            }
+        }
+
+        final Map<Object, RefreshGroup> targets = LinkedHashMap.newLinkedHashMap(entities.size());
         final List<ID> idsToLoad = new ArrayList<>(entities.size());
 
         for (final T entity : entities) {
             final ID id = idExtractorFunc.apply(entity);
 
+            // A null ID component cannot match a row. Array components compare by content.
             if (id != null && (!isCompositeId || isMatchableExtractedCompositeId((EntityId) id, idPropNameList))) {
-                idEntityMap.computeIfAbsent(DaoUtil.valueKey(id), k -> {
+                final Object key = DaoUtil.valueKey(id);
+                final RefreshGroup group = targets.get(key);
+
+                if (group == null) {
                     idsToLoad.add(id);
-                    return new ArrayList<>(1);
-                }).add(entity);
+                    targets.put(key, new RefreshGroup(entity));
+                } else {
+                    group.add(entity);
+                }
             }
         }
 
@@ -1537,54 +1390,66 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
 
         final Collection<String> selectPropNames = DaoUtil.getRefreshSelectPropNames(canonicalPropNames, idPropNameList);
 
-        // Guard against duplicate database rows for the same ID: when some IDs in a batch have no row while another ID
-        // has duplicate rows, rows.size() <= batch.size() does not fire in batchGet, so check uniqueness per ID key here.
-        // WHY two passes: the duplicate was detected in the middle of the merge loop, after the entities of earlier rows had
-        // already been refreshed, so the caller got the exception with its input partly modified.
-        // WHY per query batch (one batchGet call per chunk of idsToLoad): two rows for one id always come back from the
-        // query of that id's batch, but one row can come back from the queries of two batches, when a case-insensitive
-        // collation (MySQL) matches it by the ids "abc" and "ABC" queried in different batches. Checked across all batches,
-        // that row was reported as a duplicate although the table holds it once; it is now merged once.
-        final List<T> dbEntities = new ArrayList<>(idsToLoad.size());
-        final List<Object> dbKeys = new ArrayList<>(idsToLoad.size());
-        final Set<Object> seenDbKeys = N.newHashSet(idsToLoad.size());
+        // Check the whole input for ambiguous rows before mutating any target. Index each
+        // query separately so the same stored row can satisfy different IDs in two batches.
+        final boolean checkAliases = DaoUtil.mayHaveKeyAliases(entityInfo, idPropNameList);
+        final boolean checkMisses = checkAliases && N.anyMatch(idPropNameList, name -> DaoUtil.mayMatchOutsideHint(entityInfo.getPropInfo(name).clazz));
+        final List<ID> pending = checkMisses ? new ArrayList<>() : null;
 
-        for (int i = 0, size = idsToLoad.size(); i < size; i += batchSize) {
-            final List<T> batchRows = batchGet(idsToLoad.subList(i, Math.min(i + batchSize, size)), selectPropNames, batchSize);
+        for (int i = 0, end, size = idsToLoad.size(); i < size; i = end) {
+            end = i + Math.min(batchSize, size - i);
+            final List<ID> batch = idsToLoad.subList(i, end);
+            final List<T> batchRows = batchGet(batch, selectPropNames, batchSize);
 
-            if (N.isEmpty(batchRows)) {
-                continue;
-            }
-
-            final Set<Object> batchKeys = N.newHashSet(batchRows.size());
-
-            for (final T dbEntity : batchRows) {
-                final ID id = idExtractorFunc.apply(dbEntity);
-                final Object key = DaoUtil.valueKey(id);
-
-                if (!batchKeys.add(key)) {
-                    throw new DuplicateResultException("More than one record found for id: " + id);
+            if (N.notEmpty(batchRows)) {
+                final Map<Object, T> rows = N.newHashMap(batchRows.size());
+                for (final T row : batchRows) {
+                    final ID id = idExtractorFunc.apply(row);
+                    if (rows.putIfAbsent(DaoUtil.valueKey(id), row) != null) {
+                        throw new DuplicateResultException("More than one record found for id: " + id);
+                    }
                 }
 
-                if (seenDbKeys.add(key)) {
-                    dbEntities.add(dbEntity);
-                    dbKeys.add(key);
+                // Even one returned row must match the requested ID for exact types. In particular,
+                // a custom list implementation can return the same row for two separate batches.
+                if (checkAliases) {
+                    matchRefreshIds(batch, selectPropNames, batchSize, idPropNameList, pending, rows);
+                }
+
+                for (final ID id : batch) {
+                    final Object key = DaoUtil.valueKey(id);
+                    final T row = rows.get(key);
+                    if (row != null) {
+                        targets.get(key).source = row;
+                    }
+                }
+            }
+
+            // Combine misses from different batches, draining a full group as soon as possible.
+            // The last batch can be empty, so flush the tail even when it returns no rows.
+            if (pending != null) {
+                while (pending.size() >= batchSize || (end == size && !pending.isEmpty())) {
+                    final List<ID> group = pending.subList(0, Math.min(pending.size(), batchSize));
+                    DaoUtil.verifyMissingKeys(group, part -> N.notEmpty(batchGet(part, selectPropNames, batchSize)),
+                            id -> targets.get(DaoUtil.valueKey(id)).source = loadRefreshId(id, selectPropNames, batchSize));
+                    group.clear();
                 }
             }
         }
 
         int refreshedCount = 0;
-        int idx = 0;
+        for (final RefreshGroup group : targets.values()) {
+            if (group.source == null) {
+                continue;
+            }
 
-        for (final T dbEntity : dbEntities) {
-            final List<T> matchingEntities = idEntityMap.get(dbKeys.get(idx++));
-
-            if (N.notEmpty(matchingEntities)) {
-                for (final T entity : matchingEntities) {
-                    Beans.mergeInto(dbEntity, entity, canonicalPropNames, Fn.selectFirst());
+            Beans.mergeInto(group.source, group.firstTarget, canonicalPropNames, Fn.selectFirst());
+            refreshedCount++;
+            if (group.additionalTargets != null) {
+                for (final T target : group.additionalTargets) {
+                    Beans.mergeInto(group.source, target, canonicalPropNames, Fn.selectFirst());
                 }
-
-                refreshedCount += matchingEntities.size();
+                refreshedCount += group.additionalTargets.size();
             }
         }
 

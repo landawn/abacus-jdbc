@@ -77,8 +77,8 @@ public @interface OutParameter {
      * at DAO initialization time. Named parameters are generally preferred for readability and
      * maintainability when the JDBC driver and procedure support them.</p>
      *
-     * <p>The parameter name is forwarded directly to {@link CallableStatement#registerOutParameter(String, int)}
-     * and must match the parameter name defined by the stored procedure in the database.</p>
+     * <p>A supplied name must be nonblank. The proxy passes it directly to
+     * {@link CallableStatement#registerOutParameter(String, int)}, so it must match the procedure's parameter name.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

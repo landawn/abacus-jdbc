@@ -4,11 +4,14 @@ import static com.landawn.abacus.query.Dsl.PSC;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
 import java.lang.reflect.Type;
 import java.lang.reflect.TypeVariable;
 import java.sql.Connection;
@@ -178,6 +181,35 @@ public class DaoImplJoinDaoRetargetTest extends TestBase {
         assertSame(retargeting, DaoImpl.getApplicableDaoForJoinEntity(RetargetEntityB.class, ds, fallback));
     }
 
+    @Test
+    void aJoinMissDoesNotKeepAnApplicationClassLoaderAlive() throws Exception {
+        final DataSource ds = mockDataSourceForDaoCreation();
+        final RetargetFallbackDao fallback = DaoImpl.createDao(RetargetFallbackDao.class, null, ds, PSC, null, null, null);
+        final WeakReference<ClassLoader> loader = recordMissingClass(ds, fallback);
+
+        for (int attempt = 0; attempt < 50 && loader.get() != null; attempt++) {
+            System.gc();
+            Thread.sleep(20);
+        }
+
+        assertNull(loader.get(), "The miss cache must release a retired target class even while the fallback DAO and data source remain live");
+        java.lang.ref.Reference.reachabilityFence(fallback);
+    }
+
+    private static WeakReference<ClassLoader> recordMissingClass(final DataSource ds, final RetargetFallbackDao fallback) throws Exception {
+        final ClassLoader loader = new ClassLoader(null) {
+        };
+        final Class<?> target = Proxy.newProxyInstance(loader, new Class<?>[] { Runnable.class }, (proxy, method, args) -> null).getClass();
+        assertSame(loader, target.getClassLoader());
+        assertSame(fallback, DaoImpl.getApplicableDaoForJoinEntity(target, ds, fallback));
+
+        final Map<?, ?> misses = joinEntityDaoMisses();
+        synchronized (misses) {
+            assertEquals(Boolean.TRUE, missFor(misses, target, ds));
+        }
+        return new WeakReference<>(loader);
+    }
+
     private static Map<?, ?> joinEntityDaoPool() throws Exception {
         final Field field = DaoImpl.class.getDeclaredField("joinEntityDaoPool");
         field.setAccessible(true);
@@ -190,20 +222,8 @@ public class DaoImplJoinDaoRetargetTest extends TestBase {
         return (Map<?, ?>) field.get(null);
     }
 
-    private static Object missFor(final Map<?, ?> misses, final Class<?> entityClass, final DataSource ds) throws Exception {
-        for (final Map.Entry<?, ?> entry : misses.entrySet()) {
-            final Object key = entry.getKey();
-            final Field field = key.getClass().getDeclaredField("entityClass");
-            field.setAccessible(true);
-            final java.lang.reflect.Method dataSource = key.getClass().getDeclaredMethod("dataSource");
-            dataSource.setAccessible(true);
-
-            if (field.get(key) == entityClass && dataSource.invoke(key) == ds) {
-                return entry.getValue();
-            }
-        }
-
-        return null;
+    private static Object missFor(final Map<?, ?> misses, final Class<?> entityClass, final DataSource ds) {
+        return misses.get(new DaoImpl.JoinEntityDaoCacheKey(entityClass, ds, false));
     }
 
     private static DataSource mockDataSourceForDaoCreation() throws SQLException {

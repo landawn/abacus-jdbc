@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
@@ -130,6 +131,29 @@ class DataTransferCsvUndeclaredIOExceptionTest extends DataTransferUtilTestSuppo
                 () -> DataTransferUtil.importCsvFrom(new StringReader("id\n1\n")).parameterSetter(setter).to(mockPreparedStatement)));
     }
 
+    @Test
+    void clearingPendingRowsRethrowsTheBindingInterruptionWithoutSettingTheFlag() throws SQLException {
+        final InterruptedException failure = new InterruptedException("binding");
+        doAnswer(call -> {
+            throw failure;
+        }).when(mockPreparedStatement).clearBatch();
+
+        try {
+            final StringReader input = new StringReader("id\n1\n2\n");
+            assertSame(failure, assertThrows(InterruptedException.class, () -> DataTransferUtil.importCsvFrom(input).parameterSetter((query, row) -> {
+                if ("2".equals(row[0])) {
+                    throwUndeclared(failure);
+                }
+                query.setInt(1, 1);
+            }).to(mockPreparedStatement)));
+            verify(mockPreparedStatement).clearBatch();
+            assertEquals(0, failure.getSuppressed().length);
+            assertFalse(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
     // A failure of the Reader itself is still reported as the declared UncheckedIOException.
     @Test
     void readerImport_readFails_throwsUncheckedIOException() throws Exception {
@@ -235,6 +259,18 @@ class DataTransferCsvUndeclaredIOExceptionTest extends DataTransferUtilTestSuppo
         closeCsvFileReader(readerFailingOnClose(importFailure), importFailure);
 
         assertEquals(0, importFailure.getSuppressed().length);
+    }
+
+    @Test
+    void rethrowingAnImportInterruptionDoesNotRestoreItTwice() throws Throwable {
+        final InterruptedException failure = new InterruptedException("import");
+        try {
+            closeCsvFileReader(readerFailingOnClose(failure), failure);
+            assertFalse(Thread.currentThread().isInterrupted());
+            assertEquals(0, failure.getSuppressed().length);
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     @Test

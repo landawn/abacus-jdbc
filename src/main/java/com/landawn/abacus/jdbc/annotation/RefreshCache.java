@@ -34,7 +34,9 @@ import com.landawn.abacus.annotation.Beta;
  * {@code Jdbc.DaoCache.update(...)} invalidation hook. The built-in caches invalidate the entries of
  * the DAO's own table, the table name embedded in the cache keys (or clear the cache when no table
  * can be determined); the table a custom {@code INSERT} actually writes to is not inspected. A custom
- * cache controls its own invalidation policy. A method-level {@code @RefreshCache} can override the
+ * cache controls its own invalidation policy. If an immediate invalidation fails and the caller cannot
+ * receive the method's result, the proxy closes a live result under the same rules as {@link Handler#impl()}.
+ * A method-level {@code @RefreshCache} can override the
  * type-level one — most importantly, {@code @RefreshCache(enabled = false)} <em>opts a single
  * method back out</em> of the cache-invalidation set declared at the type level.</p>
  *
@@ -50,7 +52,8 @@ import com.landawn.abacus.annotation.Beta;
  * innermost transaction only (while such a transaction runs, the results of a table it wrote are kept out of the caches,
  * see {@link CacheResult}), and one that may commit on its own (a {@code default} method of the
  * application, or one whose propagation leaves the transaction: {@code REQUIRES_NEW}, {@code NOT_SUPPORTED} or
- * {@code NEVER}).</p>
+ * {@code NEVER}). Even if an immediate invalidation fails, the proxy still registers the after-commit
+ * invalidation because the caller can catch that failure and commit the write.</p>
  *
  * <p>Database work in Spring's {@code afterCommit} and {@code afterCompletion} callbacks must use an independent
  * transaction, such as Spring's {@code PROPAGATION_REQUIRES_NEW} or DAO {@code REQUIRES_NEW}. Statement execution does not

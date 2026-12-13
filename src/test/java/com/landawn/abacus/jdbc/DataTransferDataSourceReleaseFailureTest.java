@@ -4,8 +4,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -20,6 +22,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.List;
@@ -72,7 +76,7 @@ class DataTransferDataSourceReleaseFailureTest extends TestBase {
     @SuppressWarnings("deprecation")
     static Stream<Arguments> singleDataSourceTransfers() {
         return Stream.of(
-                single("importData(Dataset, DataSource, insertSql)", (ds, csvFile, directory) -> DataTransferUtil.importData(Dataset.empty(), ds, INSERT_SQL)),
+                single("importData(Dataset, DataSource, insertSql)", (ds, csvFile, directory) -> DataTransferUtil.importData(oneRow(), ds, INSERT_SQL)),
                 single("importData(Iterator, DataSource, insertSql, setter)",
                         (ds, csvFile, directory) -> DataTransferUtil.importData(List.of("x").iterator(), ds, INSERT_SQL, (q, v) -> q.setString(1, v))),
                 single("importCsv(Reader, DataSource, insertSql, setter)",
@@ -82,8 +86,7 @@ class DataTransferDataSourceReleaseFailureTest extends TestBase {
                 single("exportCsv(DataSource, selectSql, File)",
                         (ds, csvFile, directory) -> DataTransferUtil.exportCsv(ds, SELECT_SQL, directory.resolve("out.csv").toFile())),
                 single("exportCsv(DataSource, selectSql, Writer)", (ds, csvFile, directory) -> DataTransferUtil.exportCsv(ds, SELECT_SQL, new StringWriter())),
-                single("importFrom(Dataset).to(DataSource, insertSql)",
-                        (ds, csvFile, directory) -> DataTransferUtil.importFrom(Dataset.empty()).to(ds, INSERT_SQL)),
+                single("importFrom(Dataset).to(DataSource, insertSql)", (ds, csvFile, directory) -> DataTransferUtil.importFrom(oneRow()).to(ds, INSERT_SQL)),
                 single("importFrom(Iterator).to(DataSource, insertSql)", (ds, csvFile,
                         directory) -> DataTransferUtil.importFrom(List.of("x").iterator()).parameterSetter((q, v) -> q.setString(1, v)).to(ds, INSERT_SQL)),
                 single("importCsvFrom(File).to(DataSource, insertSql)",
@@ -121,18 +124,99 @@ class DataTransferDataSourceReleaseFailureTest extends TestBase {
                         (sourceDs, targetDs) -> DataTransferUtil.copyTable(sourceDs, "s").columns(columns).to(targetDs, "t")));
     }
 
-    /** A connection whose every statement preparation fails with {@code prepareFailure} and whose close fails with {@code closeFailure}. */
-    private static Connection failingConnection(final SQLException prepareFailure, final Throwable closeFailure) throws SQLException {
+    private static Dataset oneRow() {
+        return Dataset.rows(List.of("id"), new Object[][] { { 1 } });
+    }
+
+    private static Connection connection() throws SQLException {
         final Connection conn = mock(Connection.class);
         final DatabaseMetaData metaData = mock(DatabaseMetaData.class);
         when(conn.getMetaData()).thenReturn(metaData);
         when(metaData.getDatabaseProductName()).thenReturn("H2");
         when(metaData.getIdentifierQuoteString()).thenReturn("\"");
         when(metaData.getDatabaseProductVersion()).thenReturn("2.2");
+        return conn;
+    }
+
+    /** A connection whose every statement preparation fails with {@code prepareFailure} and whose close fails with {@code closeFailure}. */
+    private static Connection failingConnection(final SQLException prepareFailure, final Throwable closeFailure) throws SQLException {
+        final Connection conn = connection();
         when(conn.prepareStatement(anyString())).thenThrow(prepareFailure);
         when(conn.prepareStatement(anyString(), anyInt(), anyInt())).thenThrow(prepareFailure);
         doThrow(closeFailure).when(conn).close();
         return conn;
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("singleDataSourceTransfers")
+    void repeatedDriverFailureWhileClosingDoesNotMaskTheImportOrExportFailure(final String name, final SingleDataSourceTransfer transfer,
+            @TempDir final Path directory) throws Exception {
+        final File csv = Files.writeString(directory.resolve("in.csv"), "a\n1", StandardCharsets.UTF_8).toFile();
+        final SQLException failure = new SQLException("connection lost");
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = connection();
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.prepareStatement(anyString())).thenReturn(stmt);
+        when(conn.prepareStatement(anyString(), anyInt(), anyInt())).thenReturn(stmt);
+        doThrow(failure).when(stmt).addBatch();
+        when(stmt.executeQuery()).thenReturn(rows);
+        when(rows.getMetaData()).thenThrow(failure);
+        doThrow(failure).when(rows).close();
+        doThrow(failure).when(stmt).close();
+
+        JdbcUtil.runIgnoringSpringTransaction(() -> {
+            assertSame(failure, assertThrows(SQLException.class, () -> transfer.run(ds, csv, directory)), name);
+            assertEquals(0, failure.getSuppressed().length);
+        });
+        verify(stmt).close();
+        verify(conn).close();
+        if (name.startsWith("export")) {
+            verify(rows).close();
+            assertFalse(Files.exists(directory.resolve("out.csv")));
+        }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("twoDataSourceTransfers")
+    void copyKeepsTheReadFailureAndClosesEveryResourceInOrder(final String name, final TwoDataSourceTransfer transfer) throws SQLException {
+        final SQLException failure = new SQLException("read failed");
+        final InterruptedException interrupted = new InterruptedException("target close");
+        final SQLException sourceClose = new SQLException("source close");
+        final DataSource sourceDs = mock(DataSource.class);
+        final DataSource targetDs = mock(DataSource.class);
+        final Connection source = connection();
+        final Connection target = connection();
+        final PreparedStatement select = mock(PreparedStatement.class);
+        final PreparedStatement insert = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        when(sourceDs.getConnection()).thenReturn(source);
+        when(targetDs.getConnection()).thenReturn(target);
+        when(source.prepareStatement(anyString(), anyInt(), anyInt())).thenReturn(select);
+        when(target.prepareStatement(anyString())).thenReturn(insert);
+        when(select.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenThrow(failure);
+        doThrow(failure).when(rows).close();
+        doAnswer(invocation -> {
+            throw interrupted;
+        }).when(insert).close();
+        doThrow(sourceClose).when(select).close();
+
+        try {
+            JdbcUtil.runIgnoringSpringTransaction(() -> {
+                assertSame(failure, assertThrows(SQLException.class, () -> transfer.run(sourceDs, targetDs)), name);
+                assertEquals(List.of(interrupted, sourceClose), Arrays.asList(failure.getSuppressed()));
+                assertTrue(Thread.currentThread().isInterrupted());
+            });
+        } finally {
+            Thread.interrupted();
+        }
+        verify(rows).close();
+        verify(insert).close();
+        verify(select).close();
+        verify(source).close();
+        verify(target).close();
     }
 
     @ParameterizedTest(name = "{0}")

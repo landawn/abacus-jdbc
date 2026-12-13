@@ -35,6 +35,16 @@ public class SqlIdentifierUtilTest extends TestBase {
     private static final ProductInfo POSTGRES = ProductInfo.of("PostgreSQL", "16");
 
     @Test
+    void simpleIdentifiersPassThroughWithoutSplittingOrJoining() {
+        final String name = "owner_id";
+        assertSame(name, SqlIdentifierUtil.renderTableNameWithQuote(name, "\""));
+        assertSame(name, SqlIdentifierUtil.renderColumnNameWithQuote(name, "\""));
+        assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderTableNameWithQuote("OrDeR", "\""));
+        assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderColumnNameWithQuote("wHeRe", "\""));
+        assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderColumnNameWithQuote("db.owner_id", "\""));
+    }
+
+    @Test
     public void testQuoteString_StandardAndMySqlFallbacks() {
         assertEquals("\"", SqlIdentifierUtil.quoteString(null));
         assertEquals("\"", SqlIdentifierUtil.quoteString(POSTGRES));
@@ -285,7 +295,8 @@ public class SqlIdentifierUtilTest extends TestBase {
 
     @Test
     public void bareExpressionNamesRequireQuotingRegardlessOfCase() {
-        for (final String name : java.util.List.of("ROWNUM", "rownum", "RowNum", "CURRENT_PATH", "current_path", "Current_Path")) {
+        for (final String name : java.util.List.of("ROWNUM", "rownum", "RowNum", "CURRENT_PATH", "current_path", "Current_Path", "UNKNOWN", "Unknown",
+                "_ROWID_", "_rowid_")) {
             assertFalse(SqlIdentifierUtil.isUnquotedIdentifier(name), name);
             assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderStoredIdentifier(name, null), name);
             assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderColumnName(name, null), name);

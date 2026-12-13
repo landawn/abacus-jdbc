@@ -51,11 +51,11 @@ import com.landawn.abacus.jdbc.dao.CrudDao;
  *     //     com.landawn.abacus.util.u.Optional<User> user = userDao.findFirst(Filters.eq("email", email)); // LIMIT 1 added automatically
  *     // User-supplied SQL in @Query methods is left untouched.
  *
- *     // Client-side ID generation: generateId() must be overridden, because the inherited
- *     // default implementation throws UnsupportedOperationException.
+ *     // Override generateId() to get a different ID for each row, including rows in the same batch.
+ *     // This example assumes an existing user_ids sequence.
  *     @Override
- *     default Long generateId() {
- *         return System.currentTimeMillis();
+ *     default Long generateId() throws SQLException {
+ *         return prepareQuery("SELECT NEXT VALUE FOR user_ids").queryForLong().get();
  *     }
  *
  *     // generateId() will be called if user.id is null or 0
@@ -104,7 +104,10 @@ public @interface DaoConfig {
      *
      * <p>On SQL Server the limit renders as {@code OFFSET/FETCH}, whose grammar requires an
      * {@code ORDER BY} clause, so this best-effort limit is only added when the supplied condition
-     * carries one; conditions without {@code ORDER BY} execute unchanged.</p>
+     * carries one, including in a literal predicate. An existing outer row limit is preserved.
+     * When the DAO dialect specifies MySQL or MariaDB, the check recognizes backslash escapes
+     * and {@code #} line comments, and treats {@code --} as a comment only before whitespace,
+     * a control character or the end of the literal.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -126,8 +129,14 @@ public @interface DaoConfig {
      *
      * <p>This applies to {@code CrudDao.insert(T entity)} and {@code CrudDao.batchInsert(Collection<T> entities)}
      * methods (including the {@code batchSize} overloads), and to their {@code propNamesToInsert} overloads
-     * when the ID property is among the properties to insert. The ID is considered "not set" when it's null
-     * or has the default value for its type (0 for numeric types, {@code null} for objects).</p>
+     * when the ID property is among the properties to insert. A null or default ID (for example, numeric
+     * zero) is treated as unset. A composite ID is unset only if all its components are unset.
+     * If the ID is still unset after generation, single and batch inserts omit its columns when other
+     * insertable properties exist. An explicit property list or SQL statement fixes the columns to bind.</p>
+     *
+     * <p>The proxy writes generated IDs to the entities before binding them. If generation or statement
+     * preparation fails, the proxy attempts to restore the original IDs. A rollback of an enclosing
+     * transaction also restores IDs still holding the values written by the insert.</p>
      *
      * <p>The DAO must override {@code generateId()}: the inherited default implementation throws
      * {@code UnsupportedOperationException}, so with this flag enabled an insert of an entity whose ID is
@@ -138,9 +147,9 @@ public @interface DaoConfig {
      * @DaoConfig(callGenerateIdForInsertIfIdNotSet = true)
      * public interface UserDao extends CrudDao<User, Long, UserDao> {
      *     @Override
-     *     default Long generateId() {
-     *         // Custom ID generation logic
-     *         return System.currentTimeMillis() + ThreadLocalRandom.current().nextInt(1000);
+     *     default Long generateId() throws SQLException {
+     *         // Requires an existing user_ids sequence.
+     *         return prepareQuery("SELECT NEXT VALUE FOR user_ids").queryForLong().get();
      *     }
      * }
      *
@@ -168,8 +177,9 @@ public @interface DaoConfig {
      * @DaoConfig(callGenerateIdForInsertWithSqlIfIdNotSet = true)
      * public interface OrderDao extends CrudDao<Order, Long, OrderDao> {
      *     @Override
-     *     default Long generateId() {
-     *         return System.currentTimeMillis();
+     *     default Long generateId() throws SQLException {
+     *         // Requires an existing order_ids sequence.
+     *         return prepareQuery("SELECT NEXT VALUE FOR order_ids").queryForLong().get();
      *     }
      *
      *     default void insertWithAudit(Order order) throws SQLException {

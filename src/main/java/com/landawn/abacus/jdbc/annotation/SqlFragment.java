@@ -34,13 +34,15 @@ import java.lang.annotation.Target;
  * whitelisted strings; otherwise the framework offers no protection against SQL injection at
  * this layer.</p>
  *
- * <p><b>Restriction:</b> {@code @SqlFragment} is for a single (typically {@code String}) value. A
- * {@code Collection} or array parameter must use {@link SqlFragmentList @SqlFragmentList} or
- * {@link BindList @BindList} instead; annotating one with {@code @SqlFragment} fails DAO
- * initialization with {@code UnsupportedOperationException}.</p>
+ * <p>Use {@code @SqlFragment} for a single value, typically a {@code String}. A collection or array
+ * requires {@link SqlFragmentList} or {@link BindList}. Combining {@code @SqlFragment} with another
+ * fragment annotation or {@link Bind} on the same argument, or using it on an array or collection,
+ * fails DAO creation with {@code UnsupportedOperationException}.</p>
  *
  * <p>The DAO proxy ({@code DaoImpl}) resolves these substitutions when building the SQL for a
- * call. If the replacement text itself introduces named parameter placeholders (e.g.,
+ * call. Only tokens in the original SQL template are expanded. If a fragment contains text such
+ * as {@code {other}}, that text is preserved even when another parameter supplies {@code {other}}.
+ * If the replacement text itself introduces named parameter placeholders (e.g.,
  * {@code "discount >= :minDiscount"}) that are not declared in the static SQL, set
  * {@link Query#fragmentsContainNamedParameters() @Query(fragmentsContainNamedParameters = true)}
  * so DAO initialization accepts their {@link Bind @Bind} bindings and the proxy parses and binds

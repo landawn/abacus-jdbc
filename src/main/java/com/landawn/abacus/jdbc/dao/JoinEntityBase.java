@@ -24,8 +24,26 @@ import com.landawn.abacus.jdbc.annotation.NonDBOperation;
  * Sealed accessor root shared by the join-entity read and delete capabilities
  * ({@link JoinEntityReadOps} and {@link JoinEntityDeleteOps}). It declares only the internal accessor
  * methods ({@code targetDaoInterface()}, {@code targetEntityClass()}, {@code targetTableName()},
- * {@code executor()}) that those op-interfaces rely on; it contains no join-load or join-delete
- * operation itself.
+ * {@code executor()}) used by those interfaces.
+ *
+ * <p>When associating loaded rows with source entities, {@link java.math.BigDecimal} join keys
+ * compare by numeric value. For example, {@code 1.0} and {@code 1.00} match. Arrays, text builders and
+ * atomic scalars compare by content. Batch loads can issue additional queries to confirm aliases such
+ * as {@code Y} and {@code Ü} under Swedish primary collation or timestamps that the driver
+ * binds with reduced precision. Use consistent key spellings for custom
+ * collations. Two distinct stored keys that compare equal under an unrecognized rule can otherwise
+ * split one association across two owners.</p>
+ *
+ * <p>Materialized reads check required keys before loading multiple associations. Streams check
+ * each batch as it arrives. A database or mapping failure can leave earlier associations populated.
+ * In a transaction on the DAO's data source, parallel loaders run on the calling thread so they see
+ * uncommitted changes. They also stay on that thread when transaction ownership cannot be determined.
+ * If the ownership check reports an interruption of the caller, its interrupt status is restored.</p>
+ *
+ * <p>Parallel joins wait for started actions to finish, even if a later submission fails or the
+ * executor cancels a running task. Cancellation cannot undo a completed database write. A supplied
+ * executor must run or explicitly reject each task, or cancel its future. Silently discarding
+ * queued work can leave the caller waiting indefinitely.</p>
  *
  * @param <T> the entity type managed by this DAO
  * @param <TD> the self-referencing DAO type

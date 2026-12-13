@@ -4,13 +4,17 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayInputStream;
+import java.io.StringReader;
 import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Timestamp;
 import java.sql.Types;
 import java.util.HashMap;
 import java.util.List;
@@ -28,12 +32,23 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.JoinedBy;
+import com.landawn.abacus.annotation.Table;
+import com.landawn.abacus.jdbc.annotation.DaoConfig;
+import com.landawn.abacus.jdbc.annotation.Query;
+import com.landawn.abacus.jdbc.dao.CrudDao;
+import com.landawn.abacus.jdbc.dao.CrudJoinEntityHelper;
+import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.query.SqlDialect;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.Tuple.Tuple3;
 import com.landawn.abacus.util.Tuple.Tuple4;
 import com.landawn.abacus.util.stream.Stream;
 import com.zaxxer.hikari.HikariDataSource;
+
+import lombok.Data;
 
 /**
  * Integration coverage against a live MySQL database for paths that mock-based unit tests
@@ -46,6 +61,9 @@ import com.zaxxer.hikari.HikariDataSource;
  *       (plus update counts), so the drain behaviour can actually fail if broken.</li>
  *   <li>Multiple results streamed by Connector/J ({@code fetchSize = Integer.MIN_VALUE}), which leave the connection
  *       unusable if any of them is closed early or left unread.</li>
+ *   <li>Batch refresh, joins and upsert with timestamp precision loss and text IDs under different collations.</li>
+ *   <li>Generated-key selection and rollback for a custom INSERT into another table.</li>
+ *   <li>Row limits in the presence of MySQL comments and escapes, and repeated JDBC stream parameters.</li>
  * </ul>
  *
  * <p>Enable explicitly with the {@code mysql-tests} Maven profile and configure an isolated
@@ -1148,8 +1166,98 @@ public class JdbcMySQLTest extends TestBase {
         return n;
     }
 
-    // Mirror of cq_drain_widget's column shape — used by the reflective list(Class) overload.
+    @Test
+    void literalRowClausesRespectMySqlCommentsAndEscapes() throws SQLException {
+        final SqlDialect dialect = SqlDialect.builder().productInfo(JdbcUtil.getDBProductInfo(ds)).build();
+        final WidgetDao dao = JdbcUtil.createDao(WidgetDao.class, ds, dialect);
+        final String filter = "qty > 0 # ' ignored LIMIT 0\n AND qty > 1 ORDER BY qty DESC";
+        assertEquals(2, dao.count(Filters.expr(filter + " LIMIT 1")));
+        assertEquals(3, dao.findFirst(Filters.expr(filter + " LIMIT 1")).get().getQty());
+        try (var pages = dao.paginate(Filters.expr(filter), 1, (q, last) -> {
+        })) {
+            assertEquals(List.of(3), pages.first().orElseThrow().getColumn("qty"));
+        }
+
+        // Backslash quoting is valid only in sessions that enable it.
+        try (Connection conn = ds.getConnection();
+             Statement stmt = conn.createStatement();
+             var modes = stmt.executeQuery("SELECT @@session.sql_mode")) {
+            assertTrue(modes.next());
+            if (!modes.getString(1).contains("NO_BACKSLASH_ESCAPES")) {
+                final String escaped = "name <> 'O\\'Brien LIMIT 0' ORDER BY qty DESC";
+                assertEquals(3, dao.count(Filters.expr(escaped + " LIMIT 1")));
+                assertEquals(3, dao.findFirst(Filters.expr(escaped)).get().getQty());
+                try (var pages = dao.paginate(Filters.expr(escaped), 2, (q, last) -> {
+                })) {
+                    assertEquals(2, pages.first().orElseThrow().size());
+                }
+            }
+        }
+    }
+
+    @Test
+    void twoMinusSignsInMySqlArithmeticDoNotHideTheOuterRowClauses() throws SQLException {
+        final SqlDialect dialect = SqlDialect.builder().productInfo(JdbcUtil.getDBProductInfo(ds)).build();
+        final WidgetDao dao = JdbcUtil.createDao(WidgetDao.class, ds, dialect);
+        // There is no space after the second minus sign. MySQL evaluates qty - (-1).
+        final String expression = "qty--1 > 2 ORDER BY qty DESC";
+        assertEquals(2, dao.count(Filters.expr(expression + " LIMIT 1")));
+        assertEquals(3, dao.findFirst(Filters.expr(expression)).get().getQty());
+        try (var pages = dao.paginate(Filters.expr(expression), 1, (query, previous) -> {
+        })) {
+            assertEquals(List.of(3), pages.first().orElseThrow().getColumn("qty"));
+        }
+    }
+
+    @Test
+    void repeatedPositionalInputsKeepTheirContentsWithConnectorJ() throws SQLException {
+        final StringReader text = new StringReader("same text");
+        final ByteArrayInputStream bytes = new ByteArrayInputStream(new byte[] { 0, -1, 127 });
+        try (PreparedQuery query = JdbcUtil.prepareQuery(ds, "SELECT ?, HEX(?), ?, HEX(?)")) {
+            final List<String> values = query.setParameters(text, bytes, text, bytes).query(rs -> {
+                assertTrue(rs.next());
+                return List.of(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4));
+            });
+            assertEquals(List.of("same text", "00FF7F", "same text", "00FF7F"), values);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 3 })
+    void customInsertUsesTheOtherTablesIdentityAndRollsBackFailedBatches(final int batchSize) throws SQLException {
+        try (Connection connection = ds.getConnection();
+             Statement statement = connection.createStatement()) {
+            // The caller supplies the primary key. The generated identity cannot fit in the DAO's Integer ID.
+            statement.execute("CREATE TABLE abacus_key_log (name VARCHAR(40) PRIMARY KEY, log_id BIGINT AUTO_INCREMENT UNIQUE) "
+                    + "ENGINE=InnoDB AUTO_INCREMENT=3000000000");
+            try {
+                final WidgetDao dao = JdbcUtil.createDao(WidgetDao.class, ds);
+                final long first = dao.log("first");
+                assertTrue(first > Integer.MAX_VALUE);
+                final List<Long> next = dao.logBatch(List.of("second", "third"), batchSize);
+                assertEquals(2, next.size());
+                assertThrows(SQLException.class, () -> dao.logBatch(List.of("fourth", "first"), batchSize));
+                assertEquals(List.of(first, next.get(0), next.get(1)),
+                        JdbcUtil.prepareQuery(connection, "SELECT log_id FROM abacus_key_log ORDER BY name").list(rs -> rs.getLong(1)));
+            } finally {
+                statement.execute("DROP TABLE abacus_key_log");
+            }
+        }
+    }
+
+    @DaoConfig(addLimitForSingleQuery = true)
+    public interface WidgetDao extends CrudDao<Widget, Integer, WidgetDao> {
+        @Query("INSERT INTO abacus_key_log(name) VALUES (?)")
+        long log(String name) throws SQLException;
+
+        @Query(value = "INSERT INTO abacus_key_log(name) VALUES (?)", batch = true, collectionAsSingleParameter = true)
+        List<Long> logBatch(List<String> names, int batchSize) throws SQLException;
+    }
+
+    // Both sars_widget and cq_drain_widget use this column layout.
+    @Table("sars_widget")
     public static class Widget {
+        @Id
         private int id;
         private String name;
         private int qty;
@@ -1179,9 +1287,128 @@ public class JdbcMySQLTest extends TestBase {
         }
     }
 
-    // Silence unused-import-style warnings: keep an assertNotNull reference handy.
-    @SuppressWarnings("unused")
-    private static void touchAssert() {
-        assertNotNull("");
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void exactIdInTheBatchDoesNotHideAnAliasOrMergeDistinctRows(final boolean binary) throws SQLException {
+        try (Connection connection = ds.getConnection();
+             Statement statement = connection.createStatement()) {
+            final boolean modern = connection.getMetaData().getDatabaseMajorVersion() >= 8;
+            final String collation = binary ? "utf8mb4_bin" : modern ? "utf8mb4_0900_ai_ci" : "utf8mb4_unicode_ci";
+            // The older Unicode collation handles full-width forms but can distinguish O and O with stroke.
+            final String alias = modern ? "code-\u00d8" : "code-\uff2f";
+            statement.execute("CREATE TABLE abacus_text_id (id VARCHAR(40) PRIMARY KEY, name VARCHAR(40)) CHARACTER SET utf8mb4 COLLATE " + collation);
+            try {
+                statement.execute("INSERT INTO abacus_text_id VALUES ('code-O', 'original')");
+                final TextIdDao dao = JdbcUtil.createDao(TextIdDao.class, ds);
+                final TextIdRow exact = new TextIdRow();
+                exact.setId("code-O");
+                final TextIdRow alternate = new TextIdRow();
+                alternate.setId(alias);
+                final List<TextIdRow> batch = List.of(exact, alternate);
+
+                assertEquals(binary ? 1 : 2, dao.batchRefresh(batch, List.of("name")));
+                assertEquals("original", exact.getName());
+                assertEquals(binary ? null : "original", alternate.getName());
+                assertEquals(alias, alternate.getId());
+
+                exact.setName("first");
+                alternate.setName("last");
+                dao.batchUpsert(batch, List.of("id"));
+                assertEquals(binary ? "first" : "last", dao.getOrNull("code-O").getName());
+                assertEquals("last", dao.getOrNull(alias).getName());
+                try (var rows = statement.executeQuery("SELECT COUNT(*) FROM abacus_text_id")) {
+                    assertTrue(rows.next());
+                    assertEquals(binary ? 2 : 1, rows.getInt(1));
+                }
+
+                if (modern) {
+                    // MySQL's 0900 accent-insensitive collation ignores Arabic tatweel.
+                    // It survives Java normalization, so this exercises the grouped SQL check.
+                    final TextIdRow extended = new TextIdRow();
+                    extended.setId("code-O\u0640");
+                    final TextIdRow fresh = new TextIdRow();
+                    fresh.setId("another");
+                    final List<TextIdRow> mixed = List.of(exact, fresh, extended);
+                    assertEquals(binary ? 1 : 2, dao.batchRefresh(mixed, List.of("name")));
+                    assertEquals(binary ? null : "last", extended.getName());
+                    assertNull(fresh.getName());
+
+                    extended.setName("extended");
+                    fresh.setName("new");
+                    final List<TextIdRow> saved = dao.batchUpsert(mixed, List.of("id"));
+                    assertEquals(!binary, saved.getFirst() == saved.getLast());
+                    assertEquals(binary ? "first" : "extended", dao.getOrNull("code-O").getName());
+                    assertEquals("extended", dao.getOrNull(extended.getId()).getName());
+                    assertEquals("new", dao.getOrNull(fresh.getId()).getName());
+                }
+            } finally {
+                statement.execute("DROP TABLE abacus_text_id");
+            }
+        }
+    }
+
+    @Data
+    @Table("abacus_text_id")
+    public static class TextIdRow {
+        @Id
+        private String id;
+        private String name;
+    }
+
+    public interface TextIdDao extends CrudDao<TextIdRow, String, TextIdDao> {
+    }
+
+    @Data
+    @Table("abacus_time_id")
+    public static class TimeIdRow {
+        @Id
+        private Timestamp stamp;
+        private String name;
+        @JoinedBy("stamp")
+        private List<TimeIdRow> matches;
+    }
+
+    public interface TimeIdDao extends CrudDao<TimeIdRow, Timestamp, TimeIdDao>, CrudJoinEntityHelper<TimeIdRow, Timestamp, TimeIdDao> {
+    }
+
+    // Connector/J binds at most six fractional digits. A one-nanosecond difference can disappear
+    // even when one of the input keys already matches the database value exactly.
+    @ParameterizedTest
+    @ValueSource(strings = { "refresh", "join", "upsert" })
+    void exactTimeDoesNotHideASubMicrosecondAlias(final String operation) throws SQLException {
+        try (Connection connection = ds.getConnection();
+             Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE abacus_time_id (stamp DATETIME(6) PRIMARY KEY, name VARCHAR(40))");
+            try {
+                statement.execute("INSERT INTO abacus_time_id VALUES ('2025-01-01 12:00:00', 'stored')");
+                final TimeIdDao dao = JdbcUtil.createDao(TimeIdDao.class, ds);
+                final TimeIdRow exact = dao.list(Filters.isNotNull("stamp")).getFirst();
+                final TimeIdRow alias = new TimeIdRow();
+                alias.setStamp(Timestamp.from(exact.getStamp().toInstant().plusNanos(1)));
+                assertEquals(exact.getStamp(), dao.getOrNull(alias.getStamp()).getStamp());
+                final List<TimeIdRow> batch = List.of(exact, alias);
+                switch (operation) {
+                    case "refresh" -> {
+                        assertEquals(2, dao.batchRefresh(batch, List.of("name")));
+                        assertEquals("stored", alias.getName());
+                        assertEquals(1, alias.getStamp().getNanos());
+                    }
+                    case "join" -> {
+                        dao.loadJoinEntities(batch, "matches");
+                        assertEquals("stored", exact.getMatches().getFirst().getName());
+                        assertEquals("stored", alias.getMatches().getFirst().getName());
+                    }
+                    case "upsert" -> {
+                        alias.setName("updated");
+                        final List<TimeIdRow> saved = dao.batchUpsert(batch, List.of("stamp"));
+                        assertSame(saved.getFirst(), saved.getLast());
+                        assertEquals("updated", dao.getOrNull(exact.getStamp()).getName());
+                    }
+                    default -> throw new AssertionError(operation);
+                }
+            } finally {
+                statement.execute("DROP TABLE abacus_time_id");
+            }
+        }
     }
 }

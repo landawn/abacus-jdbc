@@ -14,6 +14,7 @@ import java.util.List;
 
 import javax.tools.ToolProvider;
 
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -85,6 +86,7 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
 
     // A builder method "wa<U+200B>it(Long)" is the method wait: Lombok generates no wait(long) next to it. Its spelling
     // was compared, so the field "long wait" was rejected although the source compiles.
+    @Tag("integration")
     @Test
     void aBuilderMethodSpelledWithAnIgnorableCharacterExemptsTheField(@TempDir final Path directory) throws IOException {
         for (final String ignorable : IGNORABLES) {
@@ -111,6 +113,7 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
     }
 
     // A method "getcl<U+200B>ass()" is the method getclass, for which Lombok generates no getClass().
+    @Tag("integration")
     @Test
     void aGetterNamedMethodSpelledWithAnIgnorableCharacterExemptsAClassField(@TempDir final Path directory) throws IOException {
         for (final String ignorable : IGNORABLES) {
@@ -132,6 +135,7 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
 
     // A field "wa<U+200B>it" is the field wait to javac and Lombok, so it collides like one; so do a type written
     // "lo<U+200B>ng" and the fields Class and equals.
+    @Tag("integration")
     @Test
     void aFieldSpelledWithAnIgnorableCharacterIsCheckedAsJavacReadsIt(@TempDir final Path directory) throws IOException {
         for (final String ignorable : IGNORABLES) {
@@ -159,6 +163,7 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
 
     // Comments and literals keep their ignorable characters: a block comment doesn't end at a '*' and '/' separated by
     // one, and a string literal holding one is no declaration.
+    @Tag("integration")
     @Test
     void ignorableCharactersInCommentsAndLiteralsAreKept(@TempDir final Path directory) throws IOException {
         for (final String ignorable : List.of(ZWSP, ESCAPED_ZWSP)) {
@@ -172,6 +177,7 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
     }
 
     // The generated class name is compared as javac reads it as well: "<className>Builder" is the builder class.
+    @Tag("integration")
     @Test
     void aClassNameSpelledWithAnIgnorableCharacterNamesTheBuilderClass(@TempDir final Path directory) throws IOException {
         final String body = "private long wait;\npublic static class OrderHistoryBuilder { public OrderHistoryBuilder wait(Long value) { return this; } }";
@@ -193,6 +199,7 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
 
     // A mapped field name "wa<U+200B>it" declares the field wait. Its spelling was checked, so the collision with
     // Lombok's wait(long), getClass() or equals(Object) was missed and the generated class did not compile.
+    @Tag("integration")
     @Test
     void aMappedFieldNameSpelledWithAnIgnorableCharacterIsCheckedAsJavacReadsIt(@TempDir final Path directory) throws IOException {
         for (final String ignorable : RAW_IGNORABLES) {
@@ -237,6 +244,7 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
 
     // Any other such name is accepted and emitted as the name javac reads, whatever supplies it, so that the copy()
     // assignments and the property-name constants name the field that exists; selectors still match the supplied name.
+    @Tag("integration")
     @Test
     void aGeneratedFieldNameIsEmittedAsJavacReadsIt(@TempDir final Path directory) throws IOException {
         for (final String ignorable : RAW_IGNORABLES) {
@@ -273,6 +281,7 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
     // declared in a file named OrderHistory.java"), and a name such as "ja<U+200B>va", "Da<U+200B>ta" or "Str<U+200B>ing"
     // passed the checks against the top-level packages, the imports and the java.lang types it shadows. The name javac
     // reads is now checked, emitted and used for the file name.
+    @Tag("integration")
     @Test
     void theGeneratedClassNameIsCheckedAndEmittedAsJavacReadsIt(@TempDir final Path directory) throws IOException {
         setupFullGenerateEntityClassMockQuietly();
@@ -313,6 +322,41 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
             assertClassNameRejected("OrderHistory", List.of("com.acme.Order" + ignorable + "History"),
                     "Generated class name 'OrderHistory' collides with the imported type 'com.acme.OrderHistory'");
         }
+    }
+
+    @Tag("integration")
+    @Test
+    void packageNamesUseTheSameSpellingForAccessChecksSourceAndDirectories(@TempDir final Path directory) throws IOException {
+        setupFullGenerateEntityClassMockQuietly();
+        final EntityCodeConfig config = EntityCodeConfig.builder()
+                .className("OrderHistory")
+                .packageName("com.landawn.abacus.jd" + ZWSP + "bc")
+                .srcDir(directory.toString())
+                .customFieldMappings(List.of(new FieldMapping("status", "status", TestEntity.class)))
+                .build();
+
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+        assertTrue(code.startsWith("package com.landawn.abacus.jdbc;"), code);
+        assertEquals(code, Files.readString(directory.resolve("com/landawn/abacus/jdbc/OrderHistory.java")));
+        assertEquals("", compile(directory, code));
+    }
+
+    @Test
+    void aPackageSegmentThatJavacReadsAsAKeywordIsRejected() {
+        for (final String ignorable : RAW_IGNORABLES) {
+            final EntityCodeConfig config = EntityCodeConfig.builder().packageName("example.cl" + ignorable + "ass").build();
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config));
+            assertTrue(failure.getMessage().contains("not a valid Java package name"), failure.getMessage());
+        }
+    }
+
+    @Test
+    void aSupplementaryLetterIsPartOfTheMethodNameOrParameter() {
+        final String letter = Character.toString(0x10400);
+        // Neither method replaces the no-arg getter Lombok would generate.
+        assertRejected("private String Class; public String " + letter + "getClass() { return null; }", "to generate getClass()");
+        assertRejected("private String Class; public String getClass(int " + letter + ") { return null; }", "to generate getClass()");
     }
 
     private void assertClassNameRejected(final String className, final List<String> classNamesToImport, final String expectedMessageFragment) {
@@ -377,6 +421,7 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
     // BUG FIX (false rejection): a requested "com.acme.Obj<U+200B>ect" imports a type named Object, so the builder method
     // equals(Object) of "private Object equals;" only overloads equals(java.lang.Object), as for the plain spelling. The
     // import was compared as spelled, and the body was rejected for a collision that does not exist.
+    @Tag("integration")
     @Test
     void aRequestedImportShadowingObjectIsReadAsJavacReadsIt(@TempDir final Path directory) throws IOException {
         for (final String ignorable : RAW_IGNORABLES) {
@@ -398,6 +443,7 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
     // BUG FIX (silently wrong type): a requested "com.acme.Str<U+200B>ing" imports a type named String, which shadows
     // java.lang.String; the String field of a VARCHAR column was emitted unqualified and silently got that type. It is
     // emitted qualified now, as for the plain spelling.
+    @Tag("integration")
     @Test
     void aRequestedImportShadowingAJavaLangTypeIsReadAsJavacReadsIt(@TempDir final Path directory) throws Exception {
         setupFullGenerateEntityClassMockQuietly();
@@ -421,6 +467,7 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
     // BUG FIX: a requested "com.landawn.abacus.util.u.Opt<U+200B>ional" imports a type named Optional, so java.util.Optional
     // must not be imported for a body field "Optional<String>" (two imports of one simple name don't compile). It was, as
     // the requested import was compared as spelled.
+    @Tag("integration")
     @Test
     void aRequestedImportKeepsTheJavaUtilImportOutAsJavacReadsIt(@TempDir final Path directory) throws IOException {
         for (final String ignorable : RAW_IGNORABLES) {
@@ -439,6 +486,7 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
     // BUG FIX: the scan that decides whether a built-in import is used read the body's names as spelled, so a use written
     // "@Read<U+200B>Only" or "Naming<U+200B>Policy" (javac reads ReadOnly and NamingPolicy) lost its import and the entity
     // did not compile.
+    @Tag("integration")
     @Test
     void aBuiltInTypeUsedWithAnIgnorableCharacterKeepsItsImport(@TempDir final Path directory) throws IOException {
         for (final String ignorable : List.of(ZWSP, ESCAPED_ZWSP, String.valueOf((char) 1), String.valueOf((char) 0xAD))) {

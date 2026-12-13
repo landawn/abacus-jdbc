@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
@@ -34,18 +35,22 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.springframework.core.PriorityOrdered;
 import org.springframework.jdbc.datasource.ConnectionHolder;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DataSourceUtils;
 import org.springframework.jdbc.datasource.DelegatingDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionExecution;
+import org.springframework.transaction.TransactionExecutionListener;
 import org.springframework.transaction.UnexpectedRollbackException;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -1194,6 +1199,24 @@ class SpringTransactionParticipationTest extends TestBase {
         assertNull(TransactionContext.getTransaction(dataSourceA, SqlTransaction.CreatedBy.JDBC_UTIL));
     }
 
+    @Test
+    void repeatedCommitOfNestedParticipantReportsCompletedSpringOwner() {
+        final SqlTransaction[] scopes = new SqlTransaction[2];
+        transactionTemplate().executeWithoutResult(status -> {
+            scopes[0] = JdbcUtil.beginTransaction(dataSourceA);
+            scopes[1] = JdbcUtil.beginTransaction(dataSourceA);
+        });
+        try {
+            assertThrows(IllegalStateException.class, scopes[1]::commit);
+            final IllegalStateException repeated = assertThrows(IllegalStateException.class, scopes[1]::commit);
+            assertTrue(repeated.getMessage().contains("already completed"), repeated.getMessage());
+            assertFalse(repeated.getMessage().contains("is marked for rollback"), repeated.getMessage());
+        } finally {
+            assertThrows(IllegalStateException.class, scopes[0]::commit);
+            scopes[0].close();
+        }
+    }
+
     // Round 16 review: a query prepared in a participating transaction was not checked for completion at all, so it ran after the
     // Spring transaction had completed, on the connection Spring had released by then. It is refused once the Spring
     // transaction has completed (while it runs, also after the participating scope has, the query runs on its connection).
@@ -1554,7 +1577,7 @@ class SpringTransactionParticipationTest extends TestBase {
         SpringTransactionTracker.register(transactionManager);
         final DataSourceTransactionManager other = new DataSourceTransactionManager(dataSourceB);
         SpringTransactionTracker.register(other);
-        final java.util.concurrent.atomic.AtomicBoolean armed = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean armed = new AtomicBoolean();
         final RuntimeException[] hookFailure = new RuntimeException[1];
 
         try (Connection target = dataSourceA.getConnection()) {
@@ -1645,14 +1668,14 @@ class SpringTransactionParticipationTest extends TestBase {
     void aScopeLeftOpenInATrackedTransactionWhoseCompletionWentUnreported_cannotCommit() {
         final DataSourceTransactionManager transactionManager = new DataSourceTransactionManager(dataSourceA);
         transactionManager.setTransactionSynchronization(org.springframework.transaction.support.AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
-        transactionManager.addListener(new org.springframework.transaction.TransactionExecutionListener() {
+        transactionManager.addListener(new TransactionExecutionListener() {
             @Override
-            public void beforeCommit(final org.springframework.transaction.TransactionExecution transaction) {
+            public void beforeCommit(final TransactionExecution transaction) {
                 throw new IllegalStateException("beforeCommit listener failed");
             }
 
             @Override
-            public void afterRollback(final org.springframework.transaction.TransactionExecution transaction, final Throwable rollbackFailure) {
+            public void afterRollback(final TransactionExecution transaction, final Throwable rollbackFailure) {
                 throw new IllegalStateException("afterRollback listener failed");
             }
         });
@@ -1686,7 +1709,7 @@ class SpringTransactionParticipationTest extends TestBase {
     @ParameterizedTest(name = "synchronization={0}, beforeCleanup={1}")
     @org.junit.jupiter.params.provider.CsvSource({ "false, false", "false, true", "true, false", "true, true" })
     void aScopeLeftOpenInATrackedTransactionWhoseCommitFails_cannotCommit(final boolean synchronization, final boolean beforeCleanup) {
-        final java.util.concurrent.atomic.AtomicBoolean commitFails = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean commitFails = new AtomicBoolean();
         final DataSource failing = new DelegatingDataSource(dataSourceA) {
             @Override
             public Connection getConnection() throws SQLException {
@@ -1709,9 +1732,9 @@ class SpringTransactionParticipationTest extends TestBase {
 
         final SqlTransaction[] leftOpen = new SqlTransaction[1];
         final RuntimeException[] failure = new RuntimeException[1];
-        transactionManager.addListener(new org.springframework.transaction.TransactionExecutionListener() {
+        transactionManager.addListener(new TransactionExecutionListener() {
             @Override
-            public void afterCommit(final org.springframework.transaction.TransactionExecution transaction, final Throwable commitFailure) {
+            public void afterCommit(final TransactionExecution transaction, final Throwable commitFailure) {
                 if (beforeCleanup) {
                     failure[0] = thrownBy(leftOpen[0]::commit);
                 }
@@ -1798,9 +1821,9 @@ class SpringTransactionParticipationTest extends TestBase {
         }
 
         final Boolean[] participated = new Boolean[1];
-        final org.springframework.transaction.TransactionExecutionListener begins = new org.springframework.transaction.TransactionExecutionListener() {
+        final TransactionExecutionListener begins = new TransactionExecutionListener() {
             @Override
-            public void afterCommit(final org.springframework.transaction.TransactionExecution transaction, final Throwable commitFailure) {
+            public void afterCommit(final TransactionExecution transaction, final Throwable commitFailure) {
                 final SqlTransaction tran = JdbcUtil.beginTransaction(dataSourceA);
 
                 try {
@@ -1840,7 +1863,7 @@ class SpringTransactionParticipationTest extends TestBase {
     @Test
     void register_putsOneTrackerBeforeTheOtherListeners() {
         final DataSourceTransactionManager transactionManager = new DataSourceTransactionManager(dataSourceA);
-        final org.springframework.transaction.TransactionExecutionListener other = new org.springframework.transaction.TransactionExecutionListener() {
+        final TransactionExecutionListener other = new TransactionExecutionListener() {
         };
         transactionManager.addListener(other);
         transactionManager.addListener(new SpringTransactionTracker());
@@ -1848,8 +1871,7 @@ class SpringTransactionParticipationTest extends TestBase {
         SpringTransactionTracker.register(transactionManager);
         SpringTransactionTracker.register(transactionManager);
 
-        final List<org.springframework.transaction.TransactionExecutionListener> listeners = new ArrayList<>(
-                transactionManager.getTransactionExecutionListeners());
+        final List<TransactionExecutionListener> listeners = new ArrayList<>(transactionManager.getTransactionExecutionListeners());
         assertEquals(2, listeners.size());
         assertTrue(listeners.get(0) instanceof SpringTransactionTracker);
         assertSame(other, listeners.get(1));
@@ -1861,7 +1883,7 @@ class SpringTransactionParticipationTest extends TestBase {
 
     @Test
     void registrar_registersATrackerFirstWithEveryTransactionManagerOfTheContext() {
-        final org.springframework.transaction.TransactionExecutionListener other = new org.springframework.transaction.TransactionExecutionListener() {
+        final TransactionExecutionListener other = new TransactionExecutionListener() {
         };
 
         try (org.springframework.context.support.GenericApplicationContext context = new org.springframework.context.support.GenericApplicationContext()) {
@@ -1875,8 +1897,7 @@ class SpringTransactionParticipationTest extends TestBase {
             context.refresh();
 
             for (final DataSourceTransactionManager transactionManager : context.getBeansOfType(DataSourceTransactionManager.class).values()) {
-                final List<org.springframework.transaction.TransactionExecutionListener> listeners = new ArrayList<>(
-                        transactionManager.getTransactionExecutionListeners());
+                final List<TransactionExecutionListener> listeners = new ArrayList<>(transactionManager.getTransactionExecutionListeners());
                 assertTrue(listeners.get(0) instanceof SpringTransactionTracker, listeners.toString());
                 assertEquals(1, listeners.stream().filter(SpringTransactionTracker.class::isInstance).count());
             }
@@ -2095,12 +2116,8 @@ class SpringTransactionParticipationTest extends TestBase {
         assertEquals(List.of("action"), ran);
     }
 
-    // External review (P2): the documented limits of observing a Spring commit, pinned. With Spring's transaction synchronization
-    // disabled, the commit can't be observed: an action to run after it runs right away. For work on the data source of an
-    // enclosing transaction while another transaction manager's transaction runs inside it, only the inner transaction's
-    // synchronizations are visible: the action runs at the inner commit, before the enclosing one.
     @Test
-    void actionsToRunAfterTheCommit_followTheDocumentedLimits() {
+    void commitActionsFollowTheTrackedOwnerEvenWhenItsSynchronizationsAreSuspended() {
         final List<String> events = new ArrayList<>();
 
         unsynchronizedTemplate().executeWithoutResult(status -> {
@@ -2120,7 +2137,7 @@ class SpringTransactionParticipationTest extends TestBase {
                     .executeWithoutResult(inner -> JdbcUtil.runAfterCommit(dataSourceA, null, () -> events.add("action of the enclosing data source")));
         });
 
-        assertEquals(List.of("unsynchronized action", "end of the unsynchronized transaction", "action of the enclosing data source", "enclosing commit"),
+        assertEquals(List.of("unsynchronized action", "end of the unsynchronized transaction", "enclosing commit", "action of the enclosing data source"),
                 events);
     }
 
@@ -2163,6 +2180,24 @@ class SpringTransactionParticipationTest extends TestBase {
                 }));
 
         assertEquals(List.of("after the commit", "the application's afterCommit", "after the unknown outcome"), ran);
+    }
+
+    @Test
+    void interruptedCommitActionAllowsLaterInvalidationsToRun() {
+        final List<Boolean> laterActions = new ArrayList<>();
+
+        try {
+            assertDoesNotThrow(() -> transactionTemplate().executeWithoutResult(status -> {
+                JdbcUtil.runAfterCommit(dataSourceA, null, () -> {
+                    throw lombok.Lombok.sneakyThrow(new InterruptedException("interrupted during invalidation"));
+                });
+                JdbcUtil.runAfterCommit(dataSourceA, null, () -> laterActions.add(Thread.currentThread().isInterrupted()));
+            }));
+
+            assertEquals(List.of(true), laterActions);
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     // Round 16 review: after an unknown outcome, the Error of an action to run after the commit kept the rollback actions of the
@@ -2283,13 +2318,13 @@ class SpringTransactionParticipationTest extends TestBase {
     // synchronization had run its afterCommit, the action was added to it, and a synchronization it registered there got no
     // afterCommit call. It runs now: right away once this library's synchronization has seen the commit, or else when the
     // transaction completes.
-    @ParameterizedTest(name = "participated={0}")
-    @ValueSource(booleans = { false, true })
-    void anActionToRunAfterTheCommitRegisteredFromAnAfterCommitCallback_runs(final boolean participated) {
+    @ParameterizedTest(name = "tracked={0}, participated={1}")
+    @CsvSource({ "false,false", "true,false", "true,true" })
+    void anActionToRunAfterTheCommitRegisteredFromAnAfterCommitCallback_runs(final boolean tracked, final boolean participated) {
         final List<String> ran = new ArrayList<>();
         final List<Boolean> ranRightAway = new ArrayList<>();
 
-        transactionTemplate().executeWithoutResult(status -> {
+        template(tracked).executeWithoutResult(status -> {
             if (participated) {
                 JdbcUtil.beginTransaction(dataSourceA).commit();
             }
@@ -2304,7 +2339,9 @@ class SpringTransactionParticipationTest extends TestBase {
         });
 
         assertEquals(List.of("action"), ran);
-        assertEquals(List.of(participated), ranRightAway);
+        // A tracked transaction observes the commit from its first synchronization even without a participating scope.
+        // An untracked one installs the callback late, so the action runs at afterCompletion.
+        assertEquals(List.of(tracked), ranRightAway);
     }
 
     // Round 14 review: after a failed rollback, a transaction of its own aborts its connection. When Spring had bound that
@@ -2314,7 +2351,7 @@ class SpringTransactionParticipationTest extends TestBase {
     @ParameterizedTest(name = "proxy={0}")
     @ValueSource(booleans = { false, true })
     void workAfterAFailedRollbackInASupportsScope_getsANewConnection(final boolean proxy) {
-        final java.util.concurrent.atomic.AtomicBoolean rollbackFails = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicBoolean rollbackFails = new AtomicBoolean();
         final List<Connection> opened = new ArrayList<>();
         final DataSource failing = failingRollbackDataSource(dataSourceA, rollbackFails, opened);
         final DataSource dataSource = proxy ? new TransactionAwareDataSourceProxy(failing) : failing;
@@ -2350,8 +2387,7 @@ class SpringTransactionParticipationTest extends TestBase {
      * Wraps {@code target}: a connection's rollback fails while {@code rollbackFails} is set, and its abort closes it (H2's
      * own abort leaves it open). The connections handed out are added to {@code opened}.
      */
-    private static DataSource failingRollbackDataSource(final DataSource target, final java.util.concurrent.atomic.AtomicBoolean rollbackFails,
-            final List<Connection> opened) {
+    private static DataSource failingRollbackDataSource(final DataSource target, final AtomicBoolean rollbackFails, final List<Connection> opened) {
         return (DataSource) Proxy.newProxyInstance(SpringTransactionParticipationTest.class.getClassLoader(), new Class<?>[] { DataSource.class },
                 (dataSourceProxy, dataSourceMethod, dataSourceArgs) -> {
                     final Object result = invokeOn(target, dataSourceMethod, dataSourceArgs);
@@ -2585,6 +2621,28 @@ class SpringTransactionParticipationTest extends TestBase {
         assertEquals(1, count(keeperA, "SELECT COUNT(*) FROM spring_note"));
         assertEquals(1, count(keeperA, "SELECT COUNT(*) FROM spring_tag"));
         assertEquals(2, count(keeperA, "SELECT COUNT(*) FROM spring_item"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void anUnsetGeneratedIdUsesDatabaseGenerationForSingleAndBatchInserts(final boolean zero) throws SQLException {
+        final CrudDao<Item, Long, ?> dao = zero ? JdbcUtil.createDao(ZeroIdItemDao.class, dataSourceA)
+                : JdbcUtil.createDao(DefaultIdItemDao.class, dataSourceA);
+        final Item single = item(null, "single");
+        final Item batch = item(null, "batch");
+
+        assertEquals(1L, dao.insert(single));
+        assertEquals(List.of(2L), dao.batchInsert(List.of(batch)));
+        assertEquals(1L, single.getId());
+        assertEquals(2L, batch.getId());
+
+        final Item rolledBack = item(null, "rollback");
+        transactionTemplate().executeWithoutResult(status -> {
+            assertEquals(3L, assertDoesNotThrow(() -> dao.insert(rolledBack)));
+            status.setRollbackOnly();
+        });
+        assertNull(rolledBack.getId());
+        assertEquals(2, countItems(keeperA));
     }
 
     // Pins the documented IllegalStateException of the scope-opening writes: the upserts (whose lookup and write run in one scope
@@ -3389,6 +3447,138 @@ class SpringTransactionParticipationTest extends TestBase {
         assertFalse(TransactionSynchronizationManager.isSynchronizationActive());
     }
 
+    // The listener runs before A's savepoint is created. Spring delivers savepoint() to B immediately after creation.
+    // Both callbacks can begin another nested transaction while A's first begin is still in progress.
+    @ParameterizedTest(name = "beforeSavepoint={0}, reenterA={1}")
+    @CsvSource({ "true, true", "true, false", "false, true", "false, false" })
+    void reentrantNestedBeginPreservesTheEnclosingSavepoint(final boolean beforeSavepoint, final boolean reenterA) {
+        final DataSourceTransactionManager managerA = SpringTestTransactions.manager(dataSourceA);
+        final DataSourceTransactionManager managerB = SpringTestTransactions.manager(dataSourceB);
+        final Item callbackA = item(null, "callback");
+        final Item callbackB = item(null, "callback");
+        final Item nestedA = item(null, "nested");
+        final Item nestedB = item(null, "nested");
+        final AtomicBoolean entered = new AtomicBoolean();
+        final Runnable reenter = () -> {
+            if (entered.compareAndSet(false, true)) {
+                nestedTemplate(reenterA ? managerA : managerB).executeWithoutResult(inner -> {
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(callbackA)));
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(callbackB)));
+                });
+            }
+        };
+
+        if (beforeSavepoint) {
+            managerA.addListener(new TransactionExecutionListener() {
+                @Override
+                public void beforeBegin(final TransactionExecution transaction) {
+                    if (transaction.isNested()) {
+                        reenter.run();
+                    }
+                }
+            });
+        }
+
+        new TransactionTemplate(managerA).executeWithoutResult(a -> {
+            new TransactionTemplate(managerB).executeWithoutResult(b -> {
+                if (!beforeSavepoint) {
+                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        @Override
+                        public void savepoint(final Object savepoint) {
+                            reenter.run();
+                        }
+                    });
+                }
+                nestedTemplate(managerA).executeWithoutResult(scope -> {
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(nestedA)));
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(nestedB)));
+                    scope.setRollbackOnly();
+                });
+            });
+        });
+
+        assertEquals(beforeSavepoint ? 1 : 0, countItems(keeperA));
+        assertEquals(2, countItems(keeperB));
+        assertEquals(beforeSavepoint, callbackA.getId() != null);
+        assertNull(nestedA.getId());
+        assertNotNull(callbackB.getId());
+        assertNotNull(nestedB.getId());
+    }
+
+    // Spring skips afterBegin when a beforeBegin listener fails. The enclosing begin still needs its own savepoint.
+    @ParameterizedTest(name = "reenterA={0}")
+    @ValueSource(booleans = { true, false })
+    void failedReentrantBeginDoesNotHideTheEnclosingSavepoint(final boolean reenterA) {
+        final DataSourceTransactionManager managerA = SpringTestTransactions.manager(dataSourceA);
+        final DataSourceTransactionManager managerB = SpringTestTransactions.manager(dataSourceB);
+        final IllegalStateException expected = new IllegalStateException("reentrant begin refused");
+        final TransactionExecutionListener listener = new TransactionExecutionListener() {
+            private boolean reentered;
+
+            @Override
+            public void beforeBegin(final TransactionExecution transaction) {
+                if (transaction.isNested()) {
+                    if (reentered) {
+                        throw expected;
+                    }
+                    reentered = true;
+                    final TransactionTemplate nested = nestedTemplate(reenterA ? managerA : managerB);
+                    assertSame(expected, assertThrows(IllegalStateException.class, () -> nested.executeWithoutResult(inner -> {
+                        throw new AssertionError("reentrant scope must not begin");
+                    })));
+                }
+            }
+        };
+        managerA.addListener(listener);
+        managerB.addListener(listener);
+
+        final Item undo = item(null, "undo");
+        final Item keep = item(null, "keep");
+        new TransactionTemplate(managerA).executeWithoutResult(a -> {
+            new TransactionTemplate(managerB).executeWithoutResult(b -> {
+                nestedTemplate(managerA).executeWithoutResult(scope -> {
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(undo)));
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(keep)));
+                    scope.setRollbackOnly();
+                });
+            });
+        });
+
+        assertEquals(0, countItems(keeperA));
+        assertEquals(1, countItems(keeperB));
+        assertNull(undo.getId());
+        assertNotNull(keep.getId());
+    }
+
+    // A participating rollback can run from savepoint() itself, before afterBegin confirms which manager owns it.
+    @Test
+    void participatingRollbackDuringSavepointNotificationPreservesEarlierIds() {
+        final DataSourceTransactionManager managerA = SpringTestTransactions.manager(dataSourceA);
+        final Item earlier = item(null, "earlier");
+        final Item callback = item(null, "callback");
+
+        new TransactionTemplate(managerA).executeWithoutResult(a -> {
+            assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(earlier)));
+            new TransactionTemplate(SpringTestTransactions.manager(dataSourceB)).executeWithoutResult(b -> {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void savepoint(final Object savepoint) {
+                        try (SqlTransaction participant = JdbcUtil.beginTransaction(dataSourceA)) {
+                            assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(callback)));
+                            participant.rollbackIfNotCommitted();
+                        }
+                    }
+                });
+                assertThrows(UnexpectedRollbackException.class, () -> nestedTemplate(managerA).executeWithoutResult(scope -> {
+                }));
+            });
+        });
+
+        assertEquals(1, countItems(keeperA));
+        assertNotNull(earlier.getId());
+        assertNull(callback.getId());
+    }
+
     private static TransactionTemplate nestedTemplate(final DataSourceTransactionManager transactionManager) {
         final TransactionTemplate template = new TransactionTemplate(transactionManager);
         template.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
@@ -3622,37 +3812,629 @@ class SpringTransactionParticipationTest extends TestBase {
         assertEquals(synchronization, item.getId() == null);
     }
 
-    // Documented limitation (see CrudInsertOps): an insert on A's data source, run while another transaction manager's transaction B
-    // runs inside A, registers its ID restoration with B's synchronizations, the only ones Spring exposes (A's are suspended, and no
-    // public Spring API tells which transaction owns a bound connection). The ID therefore follows B's outcome, not A's, which
-    // decides the row's: B rolls back and A commits -> the row exists but the ID is cleared; B commits and A rolls back -> the row
-    // is gone but the ID is kept. Expectations to flip if the owner's transaction is ever tracked.
-    @ParameterizedTest(name = "innerRollsBack={0}")
+    // Spring suspends A's synchronizations while B runs but keeps A's connection holder bound. Inserts and
+    // commit actions must follow the transaction that owns each connection, even when the two outcomes differ.
+    @ParameterizedTest
     @ValueSource(booleans = { true, false })
-    void insertOnEnclosingTransactionsDataSource_followsTheInnerTransactionsOutcome(final boolean innerRollsBack) {
-        final TransactionTemplate templateB = new TransactionTemplate(SpringTestTransactions.manager(dataSourceB));
-        final Item item = item(null, "x");
+    void workOnTwoDataSourcesFollowsEachTrackedOwner(final boolean innerRollsBack) {
+        final Item first = item(null, "first");
+        final Item second = item(null, "second");
+        final List<String> committed = new ArrayList<>();
 
         transactionTemplate().executeWithoutResult(a -> {
-            templateB.executeWithoutResult(b -> {
-                try {
-                    assertNotNull(itemDaoA.insert(item));
-                } catch (final SQLException e) {
-                    throw new IllegalStateException(e);
-                }
+            new TransactionTemplate(SpringTestTransactions.manager(dataSourceB)).executeWithoutResult(b -> {
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(first)));
+                assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(second)));
+                JdbcUtil.runAfterCommit(new TransactionAwareDataSourceProxy(dataSourceA), "key", () -> committed.add("A"));
+                JdbcUtil.runAfterCommit(dataSourceB, "key", () -> committed.add("B"));
 
                 if (innerRollsBack) {
                     b.setRollbackOnly();
                 }
             });
 
+            assertNotNull(first.getId(), "A is still active");
+            assertEquals(innerRollsBack, second.getId() == null);
+            assertEquals(innerRollsBack ? List.of() : List.of("B"), committed);
+            JdbcUtil.runAfterCommit(dataSourceA, "key", () -> committed.add("duplicate"));
+
             if (!innerRollsBack) {
                 a.setRollbackOnly();
             }
         });
 
-        assertEquals(innerRollsBack ? 1 : 0, countItems(keeperA), "A decides the row");
-        assertEquals(innerRollsBack, item.getId() == null, "B decides the ID");
+        assertEquals(innerRollsBack ? 1 : 0, countItems(keeperA));
+        assertEquals(innerRollsBack ? 0 : 1, countItems(keeperB));
+        assertEquals(innerRollsBack, first.getId() != null);
+        assertEquals(innerRollsBack ? List.of("A") : List.of("B"), committed);
+    }
+
+    @Test
+    void aSavepointOnTheOwnerCoversInsertsFromAnotherManagersScope() {
+        final Item earlier = item(null, "earlier");
+        final Item later = item(null, "later");
+
+        transactionTemplate().executeWithoutResult(a -> {
+            assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(earlier)));
+            final Object savepoint = a.createSavepoint();
+            new TransactionTemplate(SpringTestTransactions.manager(dataSourceB)).executeWithoutResult(b -> {
+                try (SqlTransaction scope = JdbcUtil.beginTransaction(dataSourceA)) {
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(later)));
+                    scope.commit();
+                }
+            });
+            assertNotNull(later.getId());
+            a.rollbackToSavepoint(savepoint);
+            assertNull(later.getId());
+        });
+
+        assertNotNull(earlier.getId());
+        assertEquals(1, countItems(keeperA));
+    }
+
+    // The savepoint belongs to A even though Spring sends its savepoint notifications to B.
+    // Work from another synchronization's callback starts after creation and before the nested body.
+    @ParameterizedTest
+    @CsvSource({ "true, true", "false, true", "true, false" })
+    void nestedRollbackInsideAnotherManagersTransactionOnlyRestoresTheOwnersIds(final boolean syncA, final boolean syncB) {
+        final DataSourceTransactionManager managerA = SpringTestTransactions.manager(dataSourceA);
+        final DataSourceTransactionManager managerB = SpringTestTransactions.manager(dataSourceB);
+        if (!syncA) {
+            managerA.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+        }
+        if (!syncB) {
+            managerB.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+        }
+
+        final Item earlier = item(null, "earlier");
+        final Item callback = item(null, "callback");
+        final Item nested = item(null, "nested");
+        final Item independent = item(null, "indep");
+
+        new TransactionTemplate(managerA).executeWithoutResult(a -> {
+            assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(earlier)));
+            new TransactionTemplate(managerB).executeWithoutResult(b -> {
+                if (syncB) {
+                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        @Override
+                        public void savepoint(final Object savepoint) {
+                            assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(callback)));
+                        }
+                    });
+                }
+
+                nestedTemplate(managerA).executeWithoutResult(scope -> {
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(nested)));
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(independent)));
+                    scope.setRollbackOnly();
+                });
+            });
+        });
+
+        assertEquals(1, countItems(keeperA));
+        assertEquals(1, countItems(keeperB));
+        assertNotNull(earlier.getId());
+        assertNotNull(independent.getId());
+        assertEquals(syncA, nested.getId() == null);
+        if (syncB) {
+            assertEquals(syncA, callback.getId() == null);
+        }
+    }
+
+    // B's NOT_SUPPORTED scope starts a synchronization without starting a transaction. A's connection
+    // remains bound, but Spring sends the nested savepoint callbacks to that new synchronization.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void nestedRollbackWhileAnotherManagerIsSuspendedRestoresOnlyTheNestedIds(final boolean insertFromCallback) {
+        final DataSourceTransactionManager managerA = SpringTestTransactions.manager(dataSourceA);
+        final DataSourceTransactionManager managerB = SpringTestTransactions.manager(dataSourceB);
+        final TransactionTemplate outsideB = new TransactionTemplate(managerB);
+        outsideB.setPropagationBehavior(TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+        final Item earlier = item(null, "earlier");
+        final Item callback = item(null, "callback");
+        final Item later = item(null, "later");
+
+        new TransactionTemplate(managerA).executeWithoutResult(a -> {
+            assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(earlier)));
+            new TransactionTemplate(managerB).executeWithoutResult(b -> outsideB.executeWithoutResult(outside -> {
+                assertTrue(TransactionSynchronizationManager.isSynchronizationActive());
+                assertTrue(TransactionSynchronizationManager.getSynchronizations().isEmpty());
+                if (insertFromCallback) {
+                    // Even a callback tied for first must run after the library records the savepoint.
+                    class InsertAtSavepoint implements TransactionSynchronization, PriorityOrdered {
+                        @Override
+                        public int getOrder() {
+                            return HIGHEST_PRECEDENCE;
+                        }
+
+                        @Override
+                        public void savepoint(final Object savepoint) {
+                            assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(callback)));
+                        }
+                    }
+                    TransactionSynchronizationManager.registerSynchronization(new InsertAtSavepoint());
+                }
+
+                nestedTemplate(managerA).executeWithoutResult(nested -> {
+                    assertEquals(insertFromCallback, callback.getId() != null);
+                    try (SqlTransaction participant = JdbcUtil.beginTransaction(dataSourceA)) {
+                        assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(later)));
+                        participant.commit();
+                    }
+                    nested.setRollbackOnly();
+                });
+                assertNull(later.getId());
+                assertNull(callback.getId());
+            }));
+        });
+
+        assertNotNull(earlier.getId());
+        assertEquals(List.of("earlier"), itemNames());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void rollingBackAnOwnersSavepointInsideAnotherManagerOnlyRestoresMatchingIds(final boolean earlierInsert) {
+        final Item earlier = item(null, "earlier");
+        final Item later = item(null, "later");
+        final Item repeated = item(null, "repeated");
+        final Item independent = item(null, "indep");
+
+        transactionTemplate().executeWithoutResult(a -> {
+            if (earlierInsert) {
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(earlier)));
+            }
+            final Object mark = a.createSavepoint();
+            new TransactionTemplate(SpringTestTransactions.manager(dataSourceB)).executeWithoutResult(b -> {
+                assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(independent)));
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(later)));
+                a.rollbackToSavepoint(mark);
+                assertNull(later.getId());
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(repeated)));
+                a.rollbackToSavepoint(mark);
+                assertNull(repeated.getId());
+            });
+        });
+
+        assertEquals(earlierInsert ? 1 : 0, countItems(keeperA));
+        assertEquals(1, countItems(keeperB));
+        assertEquals(earlierInsert, earlier.getId() != null);
+        assertNotNull(independent.getId());
+    }
+
+    @Test
+    void failedNestedBeginDoesNotRedirectAnUnrelatedSavepoint() {
+        final DataSourceTransactionManager managerA = SpringTestTransactions.manager(dataSourceA);
+        final IllegalStateException expected = new IllegalStateException("nested begin refused");
+        managerA.addListener(new TransactionExecutionListener() {
+            @Override
+            public void beforeBegin(final TransactionExecution transaction) {
+                if (transaction.isNested()) {
+                    throw expected;
+                }
+            }
+        });
+
+        final Item keep = item(null, "keep");
+        final Item undo = item(null, "undo");
+        new TransactionTemplate(managerA).executeWithoutResult(a -> {
+            new TransactionTemplate(SpringTestTransactions.manager(dataSourceB)).executeWithoutResult(b -> {
+                assertSame(expected, assertThrows(IllegalStateException.class, () -> nestedTemplate(managerA).executeWithoutResult(scope -> {
+                    throw new AssertionError("nested scope must not begin");
+                })));
+
+                final Object mark = b.createSavepoint();
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(keep)));
+                assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(undo)));
+                b.rollbackToSavepoint(mark);
+            });
+        });
+
+        assertEquals(1, countItems(keeperA));
+        assertEquals(0, countItems(keeperB));
+        assertNotNull(keep.getId());
+        assertNull(undo.getId());
+    }
+
+    // Simulate collection of the failed status without depending on the JVM's GC schedule.
+    private static void clearAbandonedBeginStatus() throws ReflectiveOperationException {
+        final var observer = TransactionSynchronizationManager.getSynchronizations()
+                .stream()
+                .filter(JdbcUtil.SpringRollbackActions.class::isInstance)
+                .findFirst()
+                .orElseThrow();
+        final var begin = JdbcUtil.SpringRollbackActions.class.getDeclaredField("nestedBegin");
+        begin.setAccessible(true);
+        final Object pending = begin.get(observer);
+        final var scope = pending.getClass().getDeclaredField("scope");
+        scope.setAccessible(true);
+        ((java.lang.ref.Reference<?>) scope.get(pending)).clear();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,true", "true,false", "true,true" })
+    void anAbandonedNestedBeginCannotKeepReservingAnotherManagersSavepoints(final boolean alreadyReserved, final boolean anotherSavepoint) {
+        final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSourceA);
+        final List<TransactionExecution> refused = new ArrayList<>();
+        manager.addListener(new TransactionExecutionListener() {
+            @Override
+            public void beforeBegin(final TransactionExecution transaction) {
+                if (transaction.isNested()) {
+                    refused.add(transaction);
+                    throw new IllegalStateException("nested begin refused");
+                }
+            }
+        });
+        final Item earlier = item(null, "earlier");
+        final Item other = item(null, "other");
+        assertThrows(UnexpectedRollbackException.class, () -> new TransactionTemplate(manager).executeWithoutResult(owner -> {
+            try (SqlTransaction participant = JdbcUtil.beginTransaction(dataSourceA)) {
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(earlier)));
+                new TransactionTemplate(SpringTestTransactions.manager(dataSourceB)).executeWithoutResult(b -> {
+                    assertThrows(IllegalStateException.class, () -> nestedTemplate(manager).executeWithoutResult(scope -> {
+                    }));
+                    final Object first = alreadyReserved ? b.createSavepoint() : null;
+                    assertTrue(refused.removeFirst().isNested());
+                    assertDoesNotThrow(SpringTransactionParticipationTest::clearAbandonedBeginStatus);
+                    final Object next = anotherSavepoint ? b.createSavepoint() : null;
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(other)));
+                    participant.rollback();
+                    assertNull(earlier.getId(), "B's savepoints cannot delay the participating rollback on A");
+                    assertNotNull(other.getId());
+                    b.rollbackToSavepoint(first == null ? next : first);
+                    assertNull(other.getId());
+                });
+            }
+        }));
+        assertEquals(0, countItems(keeperA));
+        assertEquals(0, countItems(keeperB));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "synchronized", "unsynchronized", "commitFailure", "rollbackFailure" })
+    void aParticipantRollingBackInsideASpringSavepointKeepsEarlierIds(final String mode) {
+        final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSourceA);
+        if (!mode.equals("synchronized")) {
+            manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+        }
+        final Item earlier = item(null, "earlier");
+        final Item later = item(null, "later");
+
+        new TransactionTemplate(manager).executeWithoutResult(owner -> {
+            try (SqlTransaction participant = JdbcUtil.beginTransaction(dataSourceA)) {
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(earlier)));
+                assertThrows(UnexpectedRollbackException.class, () -> nestedTemplate(manager).executeWithoutResult(nested -> {
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(later)));
+                    // Exercise the completion callback while the nested status still holds the failed savepoint.
+                    if (mode.equals("rollbackFailure")) {
+                        new SpringTransactionTracker().afterRollback(nested, new SQLException("savepoint still held"));
+                    } else if (mode.equals("commitFailure")) {
+                        new SpringTransactionTracker().afterCommit(nested, new SQLException("savepoint still held"));
+                    }
+                    participant.rollbackIfNotCommitted();
+                }));
+            }
+        });
+
+        // Spring clears the JDBC rollback-only flag after rolling back just the inner work.
+        assertEquals(1, countItems(keeperA));
+        assertNotNull(earlier.getId());
+        assertNull(later.getId());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void aParticipantWithLocalActionsCanRollBackInsideAnotherManagersSavepointCallback(final boolean transactional) {
+        final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSourceA);
+        manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+        final TransactionTemplate otherManager = new TransactionTemplate(SpringTestTransactions.manager(dataSourceB));
+        if (!transactional) {
+            otherManager.setPropagationBehavior(TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+        }
+        final Item earlier = item(null, "earlier");
+        final Item callback = item(null, "callback");
+        new TransactionTemplate(manager).executeWithoutResult(owner -> {
+            try (SqlTransaction participant = JdbcUtil.beginTransaction(dataSourceA)) {
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(earlier)));
+                otherManager.executeWithoutResult(other -> {
+                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        @Override
+                        public void savepoint(final Object savepoint) {
+                            assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(callback)));
+                            participant.rollback();
+                        }
+                    });
+                    assertThrows(UnexpectedRollbackException.class, () -> nestedTemplate(manager).executeWithoutResult(scope -> {
+                    }));
+                });
+            }
+        });
+        assertEquals(1, countItems(keeperA));
+        assertNotNull(earlier.getId(), "the row written before the held savepoint was committed");
+        assertNull(callback.getId());
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "true,false", "true,true" })
+    void failedBeginDoesNotLeaveLocalActionsBehindAnotherManagersSavepoint(final boolean rollbackInsideOther, final boolean releaseStatus) {
+        final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSourceA);
+        manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+        final List<Object> retained = new ArrayList<>();
+        manager.addListener(new TransactionExecutionListener() {
+            @Override
+            public void beforeBegin(final TransactionExecution transaction) {
+                if (transaction.isNested()) {
+                    retained.add(transaction);
+                    throw new IllegalStateException("nested begin refused");
+                }
+            }
+        });
+        final Item earlier = item(null, "earlier");
+        assertThrows(UnexpectedRollbackException.class, () -> new TransactionTemplate(manager).executeWithoutResult(owner -> {
+            try (SqlTransaction participant = JdbcUtil.beginTransaction(dataSourceA)) {
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(earlier)));
+                new TransactionTemplate(SpringTestTransactions.manager(dataSourceB)).executeWithoutResult(other -> {
+                    assertThrows(IllegalStateException.class, () -> nestedTemplate(manager).executeWithoutResult(scope -> {
+                    }));
+                    retained.add(other.createSavepoint());
+                    if (rollbackInsideOther) {
+                        participant.rollback();
+                        if (releaseStatus) {
+                            // A detached participant waits for the possible boundary to be resolved.
+                            // The next manual savepoint must finish the abandoned reservation immediately.
+                            assertNotNull(earlier.getId());
+                            retained.removeFirst();
+                            assertDoesNotThrow(SpringTransactionParticipationTest::clearAbandonedBeginStatus);
+                            retained.add(other.createSavepoint());
+                            assertNull(earlier.getId());
+                        }
+                    }
+                });
+            }
+        }));
+        assertEquals(2, retained.size());
+        assertEquals(0, countItems(keeperA));
+        assertNull(earlier.getId());
+    }
+
+    @Test
+    void reentrantBeginReleasesBothHeldAndManualReservationsOnTheOtherManager() {
+        final DataSourceTransactionManager managerA = SpringTestTransactions.manager(dataSourceA);
+        managerA.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+        final DataSourceTransactionManager managerB = SpringTestTransactions.manager(dataSourceB);
+        final Item earlier = item(null, "earlier");
+        final IllegalStateException refused = new IllegalStateException("stop before A creates its savepoint");
+
+        assertThrows(UnexpectedRollbackException.class, () -> new TransactionTemplate(managerA).executeWithoutResult(owner -> {
+            try (SqlTransaction participant = JdbcUtil.beginTransaction(dataSourceA)) {
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(earlier)));
+                new TransactionTemplate(managerB).executeWithoutResult(other -> {
+                    final List<Object> savepoints = new ArrayList<>();
+                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        @Override
+                        public void savepoint(final Object savepoint) {
+                            savepoints.add(savepoint);
+                            if (savepoints.size() == 1) {
+                                other.createSavepoint();
+                            }
+                        }
+                    });
+                    managerA.addListener(new TransactionExecutionListener() {
+                        @Override
+                        public void beforeBegin(final TransactionExecution transaction) {
+                            if (transaction.isNested()) {
+                                nestedTemplate(managerB).executeWithoutResult(inner -> {
+                                });
+                                assertEquals(2, savepoints.size());
+                                participant.rollback();
+                                assertNull(earlier.getId(), "neither of B's savepoints should delay rollback on A");
+                                throw refused;
+                            }
+                        }
+                    });
+                    assertSame(refused, assertThrows(IllegalStateException.class, () -> nestedTemplate(managerA).executeWithoutResult(inner -> {
+                    })));
+                });
+            }
+        }));
+        assertEquals(0, countItems(keeperA));
+    }
+
+    @Test
+    void nestedCompletionDoesNotDiscardAManualSavepointCreatedByABeginListener() {
+        final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSourceA);
+        final Item earlier = item(null, "earlier");
+        final Item later = item(null, "later");
+        final List<Object> manual = new ArrayList<>();
+        new TransactionTemplate(manager).executeWithoutResult(owner -> {
+            assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(earlier)));
+            manager.addListener(new TransactionExecutionListener() {
+                @Override
+                public void beforeBegin(final TransactionExecution transaction) {
+                    if (transaction.isNested()) {
+                        manual.add(owner.createSavepoint());
+                    }
+                }
+            });
+            nestedTemplate(manager).executeWithoutResult(nested -> assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(later))));
+            owner.rollbackToSavepoint(manual.getFirst());
+            assertNull(later.getId());
+            assertNotNull(earlier.getId());
+        });
+        assertEquals(1, countItems(keeperA));
+    }
+
+    // Both calls to savepoint() go to B. Only the held savepoint belongs to A.
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void aManualSavepointOnAnotherManagerDuringNestedBeginKeepsItsOwnActions(final boolean manualFirst) {
+        final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSourceA);
+        final Item prior = item(null, "prior");
+        final Item rolledBack = item(null, "nested");
+        final Item independent = item(null, "other");
+        final List<Object> manual = new ArrayList<>();
+
+        new TransactionTemplate(manager).executeWithoutResult(owner -> {
+            new TransactionTemplate(SpringTestTransactions.manager(dataSourceB)).executeWithoutResult(other -> {
+                if (manualFirst) {
+                    manager.addListener(new TransactionExecutionListener() {
+                        @Override
+                        public void beforeBegin(final TransactionExecution transaction) {
+                            if (transaction.isNested()) {
+                                manual.add(other.createSavepoint());
+                                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(prior)));
+                            }
+                        }
+                    });
+                } else {
+                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        @Override
+                        public void savepoint(final Object savepoint) {
+                            if (manual.isEmpty()) {
+                                manual.add(savepoint); // Guard the reentrant callback.
+                                manual.set(0, other.createSavepoint());
+                            }
+                        }
+                    });
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(prior)));
+                }
+                nestedTemplate(manager).executeWithoutResult(nested -> {
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(rolledBack)));
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(independent)));
+                    nested.setRollbackOnly();
+                });
+                assertNotNull(prior.getId());
+                assertNull(rolledBack.getId());
+                assertNotNull(independent.getId());
+
+                other.rollbackToSavepoint(manual.getFirst());
+                assertNull(independent.getId());
+                assertNotNull(prior.getId());
+            });
+        });
+        assertEquals(1, countItems(keeperA));
+        assertEquals(0, countItems(keeperB));
+    }
+
+    // A released JDBC savepoint may remain reachable until long after its nested transaction ends.
+    // A subsequent participating rollback must use the boundary that is still open.
+    @ParameterizedTest
+    @CsvSource({ "owner,true", "owner,false", "other,true", "other,false", "disabled,true", "disabled,false" })
+    void completedNestedScopesDoNotDelayIdRestoration(final String synchronization, final boolean commitNested) {
+        final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSourceA);
+        final Item outside = item(null, "outside");
+        final Item earlier = item(null, "earlier");
+        final Item later = item(null, "later");
+        final List<Object> retained = new ArrayList<>();
+        final Runnable nestedWork = () -> {
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void savepoint(final Object savepoint) {
+                        retained.add(savepoint);
+                    }
+                });
+            }
+            nestedTemplate(manager).executeWithoutResult(nested -> {
+                retained.add(nested);
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(later)));
+                if (!commitNested) {
+                    nested.setRollbackOnly();
+                }
+            });
+        };
+
+        new TransactionTemplate(manager).executeWithoutResult(owner -> {
+            assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(outside)));
+            assertThrows(UnexpectedRollbackException.class, () -> nestedTemplate(manager).executeWithoutResult(open -> {
+                try (SqlTransaction participant = JdbcUtil.beginTransaction(dataSourceA)) {
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(earlier)));
+                    if ("owner".equals(synchronization)) {
+                        nestedWork.run();
+                    } else {
+                        final DataSourceTransactionManager other = SpringTestTransactions.manager(dataSourceB);
+                        if ("disabled".equals(synchronization)) {
+                            other.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+                        }
+                        new TransactionTemplate(other).executeWithoutResult(b -> nestedWork.run());
+                    }
+                    assertEquals(commitNested, later.getId() != null);
+                    participant.rollback();
+                    assertNull(earlier.getId(), "the completed nested scope must no longer protect this assignment");
+                    assertNull(later.getId());
+                    assertNotNull(outside.getId(), "the enclosing savepoint still protects this assignment");
+                }
+            }));
+        });
+
+        assertFalse(retained.isEmpty());
+        assertNotNull(outside.getId());
+        assertEquals(1, countItems(keeperA));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void aCompletedSavepointDoesNotLimitALaterUnsynchronizedRollback(final boolean commitNested) {
+        final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSourceA);
+        manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+        final Item earlier = item(null, "earlier");
+        final Item later = item(null, "later");
+        final List<Object> retainedStatuses = new ArrayList<>();
+
+        assertThrows(UnexpectedRollbackException.class, () -> new TransactionTemplate(manager).executeWithoutResult(owner -> {
+            try (SqlTransaction participant = JdbcUtil.beginTransaction(dataSourceA)) {
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(earlier)));
+                nestedTemplate(manager).executeWithoutResult(nested -> {
+                    retainedStatuses.add(nested);
+                    assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(later)));
+                    if (!commitNested) {
+                        nested.setRollbackOnly();
+                    }
+                });
+                participant.rollbackIfNotCommitted();
+            }
+        }));
+
+        assertEquals(1, retainedStatuses.size());
+        assertEquals(0, countItems(keeperA));
+        assertNull(earlier.getId());
+        assertNull(later.getId());
+    }
+
+    @Test
+    void aTrackedUnsynchronizedOwnerDoesNotBorrowAnotherManagersSynchronization() {
+        final Item item = item(null, "first");
+        final List<String> actions = new ArrayList<>();
+
+        unsynchronizedTemplate().executeWithoutResult(a -> new TransactionTemplate(SpringTestTransactions.manager(dataSourceB)).executeWithoutResult(b -> {
+            assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(item)));
+            JdbcUtil.runAfterCommit(dataSourceA, null, () -> actions.add("immediate"));
+            b.setRollbackOnly();
+        }));
+
+        assertEquals(1, countItems(keeperA));
+        assertNotNull(item.getId());
+        assertEquals(List.of("immediate"), actions);
+    }
+
+    @Test
+    void anUnsynchronizedInnerTransactionDoesNotHideTheOwnersActions() {
+        final Item item = item(null, "first");
+        final List<String> actions = new ArrayList<>();
+        final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSourceB);
+        manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+
+        transactionTemplate().executeWithoutResult(a -> {
+            new TransactionTemplate(manager).executeWithoutResult(b -> {
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(item)));
+                JdbcUtil.runAfterCommit(dataSourceA, null, () -> actions.add("committed"));
+            });
+            a.setRollbackOnly();
+        });
+
+        assertEquals(0, countItems(keeperA));
+        assertNull(item.getId());
+        assertTrue(actions.isEmpty());
     }
 
     // Marking the Spring transaction rollback-only can fail (here the bound holder's setRollbackOnly() throws). The rollback of
@@ -4159,7 +4941,15 @@ class SpringTransactionParticipationTest extends TestBase {
     interface DefaultIdItemDao extends CrudDao<Item, Long, DefaultIdItemDao> {
         @Override
         default Long generateId() {
-            return null; // a default ID: the insert then runs in a transaction scope
+            return null; // batchInsert then opens a transaction scope
+        }
+    }
+
+    @DaoConfig(callGenerateIdForInsertIfIdNotSet = true)
+    interface ZeroIdItemDao extends CrudDao<Item, Long, ZeroIdItemDao> {
+        @Override
+        default Long generateId() {
+            return 0L;
         }
     }
 

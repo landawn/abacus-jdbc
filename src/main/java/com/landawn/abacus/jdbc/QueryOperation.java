@@ -41,8 +41,8 @@ public enum QueryOperation {
      * Checks whether any records exist that match the query criteria.
      * Returns a {@code boolean} indicating the existence of matching records.
      *
-     * <p>The supplied query is executed as-is and {@code true} is returned as soon as it yields at least one
-     * row (the result set is not fully read). The framework does not add a {@code LIMIT} or {@code EXISTS}
+     * <p>The operation calls {@link java.sql.ResultSet#next()} once to decide the result. Closing a streamed
+     * result may still require draining unread rows. The framework does not add a {@code LIMIT} or {@code EXISTS}
      * clause, so write the SQL to be efficient for existence checks (e.g. {@code SELECT 1 ... LIMIT 1}).
      * The DAO method must return {@code boolean} or {@code Boolean}; any other return type fails DAO creation
      * with {@link UnsupportedOperationException}.</p>
@@ -339,8 +339,6 @@ public enum QueryOperation {
      * @see AbstractQuery#largeUpdate()
      */
     largeUpdate,
-
-    /* batchUpdate,*/
 
     /**
      * Default operation that lets the framework automatically determine the appropriate operation

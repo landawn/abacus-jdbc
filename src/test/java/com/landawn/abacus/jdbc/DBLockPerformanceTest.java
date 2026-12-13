@@ -254,6 +254,19 @@ class DBLockPerformanceTest {
     }
 
     @Test
+    void closeErrorTakesPrecedenceOverAnUpdateException() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.resetCounts();
+            fixture.failNextUpdate.set(true);
+            fixture.failNextStatementClose.set(true);
+            final AssertionError error = assertThrows(AssertionError.class, fixture.lock::close);
+            assertEquals("injected statement close error", error.getMessage());
+            assertEquals("injected maintenance failure", error.getSuppressed()[0].getMessage());
+            assertEquals(0, fixture.activeConnections.get());
+        }
+    }
+
+    @Test
     void statementCleanupErrorStillClosesConnectionAndPreservesExecutionFailure() throws Exception {
         try (Fixture fixture = new Fixture()) {
             fixture.resetCounts();

@@ -470,6 +470,21 @@ public class JoinNullElementAndNullKeyIntegrationTest extends TestBase {
         assertEquals(0, e.getSuppressed().length, label + ": no duplicate rejection of another task");
     }
 
+    @Test
+    public void testConditionalLoadValidatesTheOnlyMissingJoinBeforeSubmittingItsTask() {
+        final List<String> names = List.of("orders", "address");
+        final JnkAddrUser user = new JnkAddrUser(1L, null);
+        user.setOrders(List.of());
+        final List<JnkAddrUser> users = List.of(user);
+
+        assertNullAddressKeyRejected("checked entity", () -> checkedAddrDao.loadJoinEntitiesIfAbsent(user, names, REJECTING_EXECUTOR));
+        assertNullAddressKeyRejected("checked collection", () -> checkedAddrDao.loadJoinEntitiesIfAbsent(users, names, REJECTING_EXECUTOR));
+        assertNullAddressKeyRejected("unchecked entity", () -> uncheckedAddrDao.loadJoinEntitiesIfAbsent(user, names, REJECTING_EXECUTOR));
+        assertNullAddressKeyRejected("unchecked collection", () -> uncheckedAddrDao.loadJoinEntitiesIfAbsent(users, names, REJECTING_EXECUTOR));
+        assertNullAddressKeyRejected("all checked", () -> checkedAddrDao.loadAllJoinEntitiesIfAbsent(user, REJECTING_EXECUTOR));
+        assertNullAddressKeyRejected("all unchecked", () -> uncheckedAddrDao.loadAllJoinEntitiesIfAbsent(users, REJECTING_EXECUTOR));
+    }
+
     // BUG FIX: outside a transaction, the Executor (and inParallel) deletes of several join properties checked the join keys
     // only in each property's task: with a disallowed null key of one property (address, on addressId), the task of the other
     // one (orders, on id) had already deleted, and committed, the orders. The parallel deletes and loads now reject it on the

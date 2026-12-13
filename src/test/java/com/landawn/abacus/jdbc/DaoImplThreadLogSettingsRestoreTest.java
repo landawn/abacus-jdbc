@@ -15,7 +15,10 @@ import java.util.function.IntSupplier;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -30,14 +33,13 @@ import com.landawn.abacus.jdbc.annotation.Transactional;
 import com.landawn.abacus.jdbc.dao.UncheckedCrudDao;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
+import com.landawn.abacus.util.stream.Stream;
 
 /**
- * The thread's SQL-log and SQL-performance-log settings a {@code @SqlLogEnabled}/{@code @PerfLog} DAO method applies
- * are restored also when applying or restoring one of them throws (the setters log a changed setting at DEBUG level, so
- * a failing logger or appender throws from them). In 4.10.0 the settings were applied before the invocation's
- * {@code try}, and the SQL-log setting was restored after the performance-log one without a {@code finally}: a failing
- * setter left the thread with the annotation's SQL-log setting.
+ * Both temporary DAO log settings must be restored after any failure. These tests inject
+ * failures into the state change itself, separately from the diagnostic appender tests.
  */
+@Tag("integration")
 public class DaoImplThreadLogSettingsRestoreTest extends TestBase {
 
     private static final long ANNO_PERF_THRESHOLD = 7;
@@ -127,7 +129,7 @@ public class DaoImplThreadLogSettingsRestoreTest extends TestBase {
         final IllegalStateException setterFailure = new IllegalStateException("perf setter failure");
 
         try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
-            jdbcUtil.when(() -> JdbcUtil.setSqlPerfLogThresholdMillis(ANNO_PERF_THRESHOLD, ANNO_PERF_LENGTH)).thenThrow(setterFailure);
+            jdbcUtil.when(() -> JdbcUtil.setSqlLogConfig(new SqlLogConfig(ANNO_PERF_THRESHOLD, ANNO_PERF_LENGTH), true)).thenThrow(setterFailure);
             // Stubbing ran the real setter once (CALLS_REAL_METHODS): put the thread back.
             JdbcUtil.setSqlPerfLogThresholdMillis(priorPerfThreshold, priorMaxPerfSqlLogLength);
 
@@ -149,7 +151,7 @@ public class DaoImplThreadLogSettingsRestoreTest extends TestBase {
         final AtomicBoolean armed = new AtomicBoolean();
 
         try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
-            jdbcUtil.when(() -> JdbcUtil.setSqlPerfLogThresholdMillis(priorPerfThreshold, priorMaxPerfSqlLogLength)).thenAnswer(inv -> {
+            jdbcUtil.when(() -> JdbcUtil.setSqlLogConfig(new SqlLogConfig(priorPerfThreshold, priorMaxPerfSqlLogLength), true)).thenAnswer(inv -> {
                 if (armed.get()) {
                     throw new IllegalStateException("perf restore failure");
                 }
@@ -180,13 +182,24 @@ public class DaoImplThreadLogSettingsRestoreTest extends TestBase {
         }
     }
 
+    @Test
+    void failedSettingsRestoreClosesUndeliveredStreams() {
+        final AtomicBoolean closed = new AtomicBoolean();
+        final IllegalStateException failure = new IllegalStateException("sql log restore failure");
+        try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            jdbcUtil.when(() -> JdbcUtil.setSqlLogConfig(new SqlLogConfig(priorSqlLogEnabled, priorMaxSqlLogLength), true)).thenThrow(failure);
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> dao.trackedStream(closed)));
+            assertTrue(closed.get());
+        }
+    }
+
     // Restoring the @SqlLogEnabled setting fails: the @PerfLog setting is restored, and the failure propagates.
     @Test
     void failingSqlLogRestore_stillRestoresThePerfLogSetting() {
         final AtomicBoolean armed = new AtomicBoolean();
 
         try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
-            jdbcUtil.when(() -> JdbcUtil.setSqlLogEnabled(priorSqlLogEnabled, priorMaxSqlLogLength)).thenAnswer(inv -> {
+            jdbcUtil.when(() -> JdbcUtil.setSqlLogConfig(new SqlLogConfig(priorSqlLogEnabled, priorMaxSqlLogLength), true)).thenAnswer(inv -> {
                 if (armed.get()) {
                     throw new IllegalStateException("sql log restore failure");
                 }
@@ -204,6 +217,30 @@ public class DaoImplThreadLogSettingsRestoreTest extends TestBase {
                 assertPerfLogRestored(label);
                 JdbcUtil.setSqlLogEnabled(priorSqlLogEnabled, priorMaxSqlLogLength);
             }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void reusedInvocationFailureDuringLogRestoreDoesNotFormASuppressionCycle(final boolean reuseOnFirstRestore) {
+        final IllegalStateException methodFailure = new IllegalStateException("method");
+        final IllegalStateException other = new IllegalStateException("other restore");
+        try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            jdbcUtil.when(() -> JdbcUtil.setSqlLogConfig(new SqlLogConfig(priorPerfThreshold, priorMaxPerfSqlLogLength), true)).thenAnswer(inv -> {
+                inv.callRealMethod();
+                throw reuseOnFirstRestore ? methodFailure : other;
+            });
+            jdbcUtil.when(() -> JdbcUtil.setSqlLogConfig(new SqlLogConfig(priorSqlLogEnabled, priorMaxSqlLogLength), true)).thenAnswer(inv -> {
+                inv.callRealMethod();
+                throw reuseOnFirstRestore ? other : methodFailure;
+            });
+
+            assertSame(methodFailure, assertThrows(IllegalStateException.class, () -> dao.fail(methodFailure)));
+            assertEquals(1, methodFailure.getSuppressed().length);
+            assertSame(other, methodFailure.getSuppressed()[0]);
+            assertEquals(0, other.getSuppressed().length);
+            assertSqlLogRestored("reused failure");
+            assertPerfLogRestored("reused failure");
         }
     }
 
@@ -231,7 +268,7 @@ public class DaoImplThreadLogSettingsRestoreTest extends TestBase {
         final InterruptedException interrupted = new InterruptedException("sql log restore interrupted");
 
         try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
-            jdbcUtil.when(() -> JdbcUtil.setSqlPerfLogThresholdMillis(priorPerfThreshold, priorMaxPerfSqlLogLength)).thenAnswer(inv -> {
+            jdbcUtil.when(() -> JdbcUtil.setSqlLogConfig(new SqlLogConfig(priorPerfThreshold, priorMaxPerfSqlLogLength), true)).thenAnswer(inv -> {
                 inv.callRealMethod();
 
                 if (armed.get()) {
@@ -240,7 +277,7 @@ public class DaoImplThreadLogSettingsRestoreTest extends TestBase {
 
                 return null;
             });
-            jdbcUtil.when(() -> JdbcUtil.setSqlLogEnabled(priorSqlLogEnabled, priorMaxSqlLogLength)).thenAnswer(inv -> {
+            jdbcUtil.when(() -> JdbcUtil.setSqlLogConfig(new SqlLogConfig(priorSqlLogEnabled, priorMaxSqlLogLength), true)).thenAnswer(inv -> {
                 inv.callRealMethod();
 
                 if (armed.get()) {
@@ -302,7 +339,7 @@ public class DaoImplThreadLogSettingsRestoreTest extends TestBase {
         final InterruptedException interrupted = new InterruptedException("sql log restore interrupted");
 
         try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
-            jdbcUtil.when(() -> JdbcUtil.setSqlLogEnabled(priorSqlLogEnabled, priorMaxSqlLogLength)).thenAnswer(inv -> {
+            jdbcUtil.when(() -> JdbcUtil.setSqlLogConfig(new SqlLogConfig(priorSqlLogEnabled, priorMaxSqlLogLength), true)).thenAnswer(inv -> {
                 inv.callRealMethod();
 
                 if (armed.get()) {
@@ -347,7 +384,7 @@ public class DaoImplThreadLogSettingsRestoreTest extends TestBase {
 
         try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
             // The real setter runs first: it changes the setting and then fails while logging the change.
-            jdbcUtil.when(() -> JdbcUtil.setSqlPerfLogThresholdMillis(priorPerfThreshold, priorMaxPerfSqlLogLength)).thenAnswer(inv -> {
+            jdbcUtil.when(() -> JdbcUtil.setSqlLogConfig(new SqlLogConfig(priorPerfThreshold, priorMaxPerfSqlLogLength), true)).thenAnswer(inv -> {
                 inv.callRealMethod();
 
                 if (perfRestoreFailure[0] != null) {
@@ -356,7 +393,7 @@ public class DaoImplThreadLogSettingsRestoreTest extends TestBase {
 
                 return null;
             });
-            jdbcUtil.when(() -> JdbcUtil.setSqlLogEnabled(priorSqlLogEnabled, priorMaxSqlLogLength)).thenAnswer(inv -> {
+            jdbcUtil.when(() -> JdbcUtil.setSqlLogConfig(new SqlLogConfig(priorSqlLogEnabled, priorMaxSqlLogLength), true)).thenAnswer(inv -> {
                 inv.callRealMethod();
 
                 if (sqlLogRestoreFailure[0] != null) {
@@ -468,6 +505,14 @@ public class DaoImplThreadLogSettingsRestoreTest extends TestBase {
     @PerfLog(sqlPerfLogThresholdMillis = ANNO_PERF_THRESHOLD, maxSqlLogLength = ANNO_PERF_LENGTH)
     @SqlLogEnabled(value = true, maxSqlLogLength = ANNO_SQL_LOG_LENGTH)
     public interface LogSettingsDao extends UncheckedCrudDao<TlsRec, Long, LogSettingsDao> {
+        default void fail(final RuntimeException failure) {
+            throw failure;
+        }
+
+        default Stream<Integer> trackedStream(final AtomicBoolean closed) {
+            return Stream.of(Integer.valueOf(1)).onClose(() -> closed.set(true));
+        }
+
         @Query("SELECT count(*) FROM tls_rec")
         int countSupports();
 

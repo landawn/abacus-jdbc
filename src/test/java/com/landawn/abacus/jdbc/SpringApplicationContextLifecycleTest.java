@@ -14,6 +14,7 @@ import org.springframework.beans.factory.BeanCreationException;
 import org.springframework.beans.factory.annotation.AutowiredAnnotationBeanPostProcessor;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 import org.springframework.beans.factory.support.RootBeanDefinition;
+import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.event.ContextClosedEvent;
 
@@ -22,6 +23,62 @@ class SpringApplicationContextLifecycleTest {
     @AfterEach
     void resetSharedContext() {
         new SpringApplicationContext().setApplicationContext(null);
+    }
+
+    @Test
+    void movingABridgeToAnotherContextReleasesItsOldRegistration() {
+        try (AnnotationConfigApplicationContext first = new AnnotationConfigApplicationContext();
+             AnnotationConfigApplicationContext second = new AnnotationConfigApplicationContext()) {
+            first.registerBean("value", String.class, () -> "first");
+            second.registerBean("value", String.class, () -> "second");
+            first.refresh();
+            second.refresh();
+
+            final SpringApplicationContext bridge = new SpringApplicationContext();
+            bridge.setApplicationContext(first);
+            bridge.setApplicationContext(second);
+            assertEquals("second", bridge.getBean("value"));
+
+            bridge.destroy();
+            assertNull(bridge.getBean("value"));
+        }
+    }
+
+    @Test
+    void destroyingOneOfTwoBridgesKeepsTheLiveContext() {
+        try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
+            context.registerBean("value", String.class, () -> "shared");
+            context.refresh();
+
+            final SpringApplicationContext first = new SpringApplicationContext();
+            final SpringApplicationContext second = new SpringApplicationContext();
+            first.setApplicationContext(context);
+            second.setApplicationContext(context);
+            second.setApplicationContext(context);
+            first.destroy();
+
+            assertEquals("shared", first.getBean("value"));
+            second.destroy();
+            assertNull(first.getBean("value"));
+        }
+    }
+
+    @Test
+    void destroyCannotUnregisterANewerRegistrationOfTheSameObjectAfterReset() {
+        try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
+            context.registerBean("value", String.class, () -> "new");
+            context.refresh();
+            final SpringApplicationContext oldBridge = new SpringApplicationContext();
+            final SpringApplicationContext newBridge = new SpringApplicationContext();
+            oldBridge.setApplicationContext(context);
+            newBridge.setApplicationContext(null);
+            newBridge.setApplicationContext(context);
+            oldBridge.destroy();
+
+            assertEquals("new", newBridge.getBean("value"));
+            newBridge.destroy();
+            assertNull(newBridge.getBean("value"));
+        }
     }
 
     @Test
@@ -103,12 +160,13 @@ class SpringApplicationContextLifecycleTest {
             final SpringApplicationContext bridge = plainContext.getBean("bridge", SpringApplicationContext.class);
             assertSame(value, new SpringApplicationContext().getBean("value"));
 
-            final java.lang.reflect.Field injectedField = SpringApplicationContext.class.getDeclaredField("injectedContext");
+            final java.lang.reflect.Field injectedField = SpringApplicationContext.class.getDeclaredField("registration");
             injectedField.setAccessible(true);
-            assertSame(plainContext, injectedField.get(bridge));
+            final Object registration = injectedField.get(bridge);
+            assertSame(plainContext, registeredContext(registration));
 
             bridge.onApplicationEvent(new ContextClosedEvent(plainContext));
-            assertNull(injectedField.get(bridge));
+            assertNull(registeredContext(registration));
             assertNull(new SpringApplicationContext().getBean("value"));
         }
     }
@@ -154,13 +212,22 @@ class SpringApplicationContextLifecycleTest {
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private static java.util.List<org.springframework.context.ApplicationContext> registeredContexts() throws Exception {
+    private static ApplicationContext registeredContext(final Object registration) throws ReflectiveOperationException {
+        final java.lang.reflect.Field field = registration.getClass().getDeclaredField("context");
+        field.setAccessible(true);
+        return (ApplicationContext) field.get(registration);
+    }
+
+    private static java.util.List<ApplicationContext> registeredContexts() throws Exception {
         final java.lang.reflect.Field field = SpringApplicationContext.class.getDeclaredField("registeredContexts");
         field.setAccessible(true);
 
         synchronized (SpringApplicationContext.class) {
-            return new java.util.ArrayList<>((java.util.List<org.springframework.context.ApplicationContext>) field.get(null));
+            final var contexts = new java.util.ArrayList<ApplicationContext>();
+            for (final Object registration : (java.util.List<?>) field.get(null)) {
+                contexts.add(registeredContext(registration));
+            }
+            return contexts;
         }
     }
 

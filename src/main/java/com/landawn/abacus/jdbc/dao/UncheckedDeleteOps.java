@@ -34,21 +34,12 @@ sealed interface UncheckedDeleteOps<T, TD extends UncheckedDaoBase<T, TD>> exten
         permits UncheckedDao, UncheckedCrudDeleteOps {
     /**
      * Deletes all records matching the specified condition.
-     * Returns the count of deleted records.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * // Delete all inactive users
-     * int deletedCount = userDao.delete(Filters.and(
-     *     Filters.eq("status", "INACTIVE"),
-     *     Filters.lt("lastLogin", oneYearAgo)
-     * ));
-     * }</pre>
      *
      * @param cond the condition to match records for deletion
      * @return the number of records deleted, or {@code 0} if none match
      * @throws IllegalArgumentException if {@code cond} is {@code null}
-     * @throws UncheckedSQLException if acquiring a connection fails, or preparing, binding, or executing a DELETE statement fails
+     * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, preparing, binding, or executing the statement
+     * @see <a href="Dao.html#delete(com.landawn.abacus.query.condition.Condition)">Example for Dao.delete</a>
      */
     @Override
     int delete(final Condition cond) throws IllegalArgumentException, UncheckedSQLException;

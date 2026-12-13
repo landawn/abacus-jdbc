@@ -2,8 +2,11 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.sql.SQLException;
@@ -13,9 +16,12 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.ListMultimap;
@@ -51,6 +57,43 @@ class JdbcResultExtractionTest extends JdbcTestSupport {
         Jdbc.BiResultExtractor<String> extractor = (rs, cols) -> "test";
         Jdbc.BiResultExtractor<Integer> composed = extractor.andThen(String::length);
         assertEquals(4, composed.apply(mockResultSet, Arrays.asList("col1")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void groupingUsesTheSuppliedComparatorBeforeFinishing(final boolean withLabels) throws SQLException {
+        when(mockResultSet.next()).thenReturn(true, true, true, false);
+        when(mockResultSet.getString(1)).thenReturn("A", "B", "a");
+        when(mockResultSet.getString(2)).thenReturn("one", "two", "three");
+        final List<String> labels = List.of("category", "value");
+        final Map<String, String> supplied = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+
+        final Map<String, String> result;
+        if (withLabels) {
+            result = Jdbc.BiResultExtractor.groupTo((rs, columns) -> {
+                assertSame(labels, columns);
+                return rs.getString(1);
+            }, (rs, columns) -> rs.getString(2), Collectors.joining(","), () -> supplied).apply(mockResultSet, labels);
+        } else {
+            result = Jdbc.ResultExtractor.groupTo(rs -> rs.getString(1), rs -> rs.getString(2), Collectors.joining(","), () -> supplied).apply(mockResultSet);
+        }
+
+        assertSame(supplied, result);
+        assertEquals(Map.of("A", "one,three", "B", "two"), result);
+        verify(mockResultSet, never()).getMetaData();
+    }
+
+    @Test
+    void identityCollectorPreservesTheSuppliedMapsKeyEquivalenceAndRowOrder() throws SQLException {
+        when(mockResultSet.next()).thenReturn(true, true, true, false);
+        when(mockResultSet.getString(1)).thenReturn("A", "B", "a");
+        when(mockResultSet.getInt(2)).thenReturn(1, 2, 3);
+        final Map<String, List<Integer>> supplied = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        final Map<String, List<Integer>> result = Jdbc.ResultExtractor.groupTo(rs -> rs.getString(1), rs -> rs.getInt(2), Collectors.toList(), () -> supplied)
+                .apply(mockResultSet);
+
+        assertSame(supplied, result);
+        assertEquals(Map.of("A", List.of(1, 3), "B", List.of(2)), result);
     }
 
     @Test

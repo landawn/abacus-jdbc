@@ -25,102 +25,118 @@ import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.jdbc.JdbcUtil;
 
 /**
- * Enables method-level result caching for DAO query methods.
- * This annotation provides fine-grained control over caching behavior, including
- * time-to-live, idle timeout, size restrictions, and serialization strategies.
+ * Caches results of eligible DAO reads. Set {@code enabled = true} to opt in.
+ * This {@link com.landawn.abacus.annotation.Beta} API can change between releases.
  *
- * <p><strong>Note:</strong> This feature is marked as {@code @Beta} and may change in future versions.</p>
+ * <h2>Choosing which reads to cache</h2>
+ * <p>Use this annotation on a method, or on a DAO interface to select methods by {@link #filter()}.
+ * A method annotation replaces every type-level setting for that method, including defaults.
+ * Among type-level annotations, the first matching filter wins, starting at the DAO interface and
+ * continuing through its superinterfaces. A disabled annotation can therefore opt out of inherited caching.</p>
  *
- * <p>Consider carefully whether caching at the DAO layer is appropriate for your use case,
- * as it can lead to stale data issues if not managed properly.</p>
+ * <p>Only {@code NonUpdateDao} and {@code ReadOnlyDao} subtypes and their {@code Unchecked} variants
+ * support DAO caches. Use {@link Cache} to configure the shared pool and {@link RefreshCache} to
+ * invalidate reads affected by a write. Writes never use a cached result. For a custom {@link Query},
+ * the execution operation determines whether the method writes. A SELECT named {@code executeLookup}
+ * or {@code updateCount} can still be cached.</p>
  *
- * <p>The cache key is automatically derived from the fully-qualified method name, the DAO's table name,
- * the identity of the DAO proxy and its invocation's {@code DataSource} (including a source selected by an overriding
- * {@code dataSource()} method), and the serialized method arguments; when the arguments cannot be serialized, a warning is logged
- * and the result is not cached. Results are cached after the first execution and returned from cache for subsequent
- * calls with the same parameters until the cache expires or is invalidated. A {@code null}
- * method result is not cached; use an empty {@code Optional}, collection, or other non-null
- * result object when caching an explicit "no result" value is important.</p>
+ * <p>An eligible result is reused until expiration or invalidation. A {@code null} result is never
+ * stored. To cache an empty result, return a non-null empty optional or collection. Choose a
+ * {@link #serialization()} strategy appropriate to the result's mutability. The default shares the
+ * same instance with every caller.</p>
  *
- * <p>Database work in Spring completion callbacks must use an independent transaction, such as Spring's
- * {@code PROPAGATION_REQUIRES_NEW} or DAO {@code REQUIRES_NEW}. This applies to both {@code afterCommit} and
- * {@code afterCompletion}; see {@link JdbcUtil} for Spring's guidance. Statement execution does not reject SQL based on
- * Spring's completion phase, even with {@code SpringTransactionTracker}. Writes on the completing transaction are outside
- * the cache-consistency guarantee: the original outcome covers only the original work, and cleanup may commit a callback
- * write after another thread has cached old rows. Immediate invalidation at write time does not close that window.</p>
+ * <h2>Cache keys</h2>
+ * <p>A key identifies the method and overload, table, DAO proxy, and {@code DataSource} selected for
+ * this invocation, including a source selected by an overriding {@code dataSource()} method.
+ * The serialized arguments distinguish different JDBC conversions for DAO-generated conditions.
+ * For example, binding an enum by name and by ordinal can select different rows. Default serializers
+ * distinguish enum constants with identical labels and retain JDBC timestamp nanoseconds.
+ * Kryo also records the JDBC conversion when a typed predicate is nested in a container or bean.
+ * Opaque typed values, JDBC handles and binary or character streams supplied directly or in a predicate
+ * bypass caching. The default key serializers also skip streams and JDBC handles nested in parameter containers.
+ * Building the key must leave those streams unread for JDBC.</p>
  *
- * <p><strong>Transactions:</strong> inside a transaction on the DAO's data source (a {@code JdbcUtil} transaction, or a
- * Spring-managed transaction that owns its connection, read-only ones included), results are neither served from the cache
- * nor stored in it, nor in the cache of a {@code JdbcUtil.openDaoCacheScope}: they could miss the transaction's own writes,
- * or hold work it may still roll back. A {@link RefreshCache @RefreshCache} write there invalidates the cache once the
- * transaction has committed (or its commit failed, as it may have committed), and, unless it joins a {@code JdbcUtil}
- * transaction of its own (see {@link RefreshCache}), right away as well. While a Spring-managed transaction that wrote a
- * table runs, results of that table read outside it are neither served from these caches nor stored in them, as long as the
- * transaction's connection holder records its completion ({@code DataSourceTransactionManager},
- * {@code JdbcTransactionManager}), whatever transaction's synchronizations Spring runs meanwhile: the rows a read between
- * the write and the commit fetched are as they were before the write. That flag can't tell a failed cleanup: without a
- * tracker, a failed commit on a connection bound before the transaction with auto-commit already off lifts the block when
- * Spring clears the holder, although the work is still pending on the connection, so a read then may store rows that the
- * pending work later changes. Register a
- * {@link com.landawn.abacus.jdbc.SpringTransactionTracker} with the transaction managers (first, and with every one on the
- * data source: see its registration requirements) to have the transaction manager report the completion instead, for any
- * transaction manager whose transaction exposes its JDBC connection holder (JPA ones included), published so that every
- * thread sees it. Failed or unreported completion of a tracked transaction keeps affected caches disabled until a clean
- * completion report or explicit, transaction-specific
- * {@link com.landawn.abacus.jdbc.SpringTransactionTracker#confirmSettled(long)} confirmation. This applies to JDBC and JPA:
- * holder flags, entity-manager closure and garbage collection do not prove that pending work can no longer commit. Even a
- * single failed commit can leave pending work after cleanup on a pre-bound JDBC connection with auto-commit already disabled.
- * A successful rollback reported after a failed commit releases that transaction's cache block automatically:
- * {@code JdbcTransactionManager} rolls back after a commit failure it translates (such as a deadlock or a serialization
- * failure), and so does any transaction manager with {@code setRollbackOnCommitFailure(true)}, while a
- * {@code DataSourceTransactionManager} with its default settings reports every failed commit as an unknown outcome. Records
- * are retained from their first cache-affecting write, without retaining the database resources. Monitor them using
- * {@link com.landawn.abacus.jdbc.SpringTransactionTracker#unresolvedTransactions()}; without confirmed settlement the block
- * remains indefinitely. A block covers the table names written, ignoring case, for the caches of every data source in the
- * process, and the other names sharing their hashed slot (an empty table name blocks every table). For a JPA transaction
- * without a tracker, whose holder records nothing,
- * the commit is observed through Spring's transaction synchronization of the innermost Spring transaction on the thread
- * only: with synchronization disabled, the second invalidation runs right away too, and for a write to the data source of
- * an enclosing transaction while another transaction manager's transaction runs inside it, at that inner transaction's
- * commit, or not at all if it rolls back; a result read outside the transaction before the enclosing commit may then stay
- * cached, until it expires. A result whose read overlapped an invalidation of its table is not stored (it may hold the rows
- * as they were before): also one that the method's own nested write invalidated.</p>
+ * <p>A bean property can supply a JDBC value even when its serialized representation omits it.
+ * The default Kryo field serializer therefore skips caching application arguments with transient
+ * fields, including classes registered by type or numeric ID alone. If the key parser cannot inspect
+ * Kryo's class registrations, complex argument graphs bypass caching. An explicitly supplied
+ * serializer remains responsible for representing every bound value.
+ * The JSON path skips beans with transient, ignored, input-only or specially formatted properties
+ * that may lose information. An intentional cache bypass does not log a serialization error.</p>
  *
- * <p>Per its {@code @Target}, this annotation can be placed on an individual DAO method, or on a
- * DAO interface type to enable caching for every method whose name matches {@link #filter()}. A
- * method-level annotation replaces the type-level one for that method: elements it omits take their
- * defaults, not the type-level values. When several interfaces of the DAO (the DAO interface itself first, then
- * its super-interfaces) declare a type-level {@code @CacheResult}, a method uses the first one whose
- * {@link #filter()} matches its name, as for {@link PerfLog @PerfLog} and {@link SqlLogEnabled @SqlLogEnabled};
- * if that one is disabled, the method is not cached, so a sub-interface can opt matching methods out of a
- * super-interface's caching.</p>
+ * <p>Without Kryo, the key records runtime types and temporal precision in arguments and their array,
+ * collection, map and ID components. Thus {@code 2} and {@code 2L} remain distinct even though both
+ * serialize as the same JSON number. Keys also distinguish an empty {@code Nullable} from a present
+ * {@code null}, including inside nested optionals. The JSON path skips unsupported temporal values, excessively deep
+ * or large containers, and bean arguments whose complex or temporal properties may lose information.
+ * It also skips application-defined conditions and raw subqueries with bound parameters. A raw
+ * subquery renders only the SQL template, so distinct bindings can produce identical text.
+ * Kryo key serialization limits nesting to 64 levels so recursive containers cannot exhaust the stack
+ * through repeated serialization. When a serializer reports a failure, the proxy logs a warning and
+ * executes the method without caching.</p>
  *
- * <p><strong>Restriction:</strong> {@code @CacheResult} (together with {@link Cache @Cache} and
- * {@link RefreshCache @RefreshCache}) is only honored on cacheable DAOs &mdash; {@code NonUpdateDao} or
- * {@code ReadOnlyDao} subtypes (and their {@code Unchecked} variants). Applying it to a DAO that supports
- * update/delete operations at the type level, or enabling it for an eligible method on such a DAO, fails with
- * {@code UnsupportedOperationException} at DAO initialization time. Use {@link Cache @Cache} on the same
- * DAO interface to configure the shared cache pool (capacity, eviction sweep interval, and
- * implementation), and {@link RefreshCache @RefreshCache} on selected methods to invalidate cached
- * entries; {@code @CacheResult} only controls whether and how an individual result is cached. A write method (an
- * {@code UPDATE}/{@code DELETE}, or a custom {@code @Query} that executes as an update) is never served from or stored in
- * the cache; annotate it with {@link RefreshCache @RefreshCache} to invalidate the cached reads it affects.</p>
- * <p>For a custom {@code @Query}, the SQL execution operation determines whether it is a write. A SELECT whose method
- * name starts with {@code execute} or {@code update} can still be cached.</p>
+ * <h2>Transactions and invalidation</h2>
+ * <p>Inside a transaction on the DAO's data source, reads bypass both the DAO and thread-local caches.
+ * This includes read-only transactions and Spring transactions that own the JDBC connection. A write
+ * with {@link RefreshCache} invalidates affected results after commit, including an uncertain commit
+ * that failed. It also invalidates immediately unless it joins a {@code JdbcUtil} transaction of its own.
+ * See {@link RefreshCache} for the timing rules. A read that overlaps invalidation of its table,
+ * including invalidation by a nested write, cannot populate the cache.</p>
  *
- * <p><strong>Init-time validation:</strong> enabling caching (through a method-level annotation or a
- * type-level one whose {@link #filter()} matches the method) for a method whose return type is not
- * cacheable ({@code void}/{@code Void}, {@code Iterator}, or any lazy sequence type &mdash; the Abacus
- * {@code Stream}, {@code EntryStream} and {@code Seq} as well as {@code java.util.stream.BaseStream})
- * causes DAO initialization to fail with {@code UnsupportedOperationException}. In addition, {@link #maxLiveTimeMillis()}
- * and {@link #maxIdleTimeMillis()} must be {@code >= 0}, and {@code 0 <= minSize() <= maxSize()} must hold;
- * violating either range rule fails DAO initialization with {@code UnsupportedOperationException} as well.
- * These range checks run only when caching is effectively enabled for the method, so an
- * {@code @CacheResult(enabled = false)} carrying out-of-range values is ignored rather than rejected.
- * Note that the built-in {@link com.landawn.abacus.jdbc.Jdbc.DefaultDaoCache} (the default
- * {@link Cache#impl()}) requires both time limits to be <em>positive</em>: a value of {@code 0} passes
- * DAO initialization, but storing an eligible non-null result then fails with
- * {@code IllegalArgumentException}.</p>
+ * <p>Run database work in Spring's {@code afterCommit} and {@code afterCompletion} callbacks in an
+ * independent transaction. Use Spring's {@code PROPAGATION_REQUIRES_NEW} or DAO {@code REQUIRES_NEW}.
+ * See {@link JdbcUtil} for Spring's guidance. A callback write on the completing transaction can commit
+ * during cleanup after another thread has cached older rows. Statement execution permits these writes,
+ * but even a transaction tracker cannot guarantee cache consistency for them.</p>
+ *
+ * <h3>Spring transaction tracking</h3>
+ * <p>While a Spring transaction that wrote a table is pending, outside reads of that table bypass
+ * the caches when the connection holder records transaction completion. This includes
+ * {@code DataSourceTransactionManager} and {@code JdbcTransactionManager}, even while Spring runs
+ * another transaction's synchronizations. A holder flag alone cannot detect failed cleanup. For
+ * example, a failed commit can leave pending work on a pre-bound connection with auto-commit disabled,
+ * even after Spring clears the holder.</p>
+ *
+ * <p>For explicit completion reports, register {@link com.landawn.abacus.jdbc.SpringTransactionTracker}
+ * first with every manager on the data source, following its registration requirements. This works for
+ * JDBC and JPA managers that expose their JDBC connection holder. A failed or unreported completion
+ * keeps the affected caches disabled across threads until a clean completion report or explicit
+ * transaction-specific {@link com.landawn.abacus.jdbc.SpringTransactionTracker#confirmSettled(long)}
+ * confirmation. Holder flags, entity-manager closure and garbage collection cannot establish that the
+ * pending work will never commit.</p>
+ *
+ * <p>A successful rollback report following a failed commit releases the block automatically.
+ * {@code JdbcTransactionManager} rolls back failed commits that it translates, such as a deadlock or
+ * serialization failure. Managers configured with {@code setRollbackOnCommitFailure(true)} also roll
+ * back. By default {@code DataSourceTransactionManager} reports an unknown outcome for a failed commit.</p>
+ *
+ * <p>Tracking starts at the first cache-affecting write. Records retain no database resources. Monitor
+ * {@link com.landawn.abacus.jdbc.SpringTransactionTracker#unresolvedTransactions()} because unresolved
+ * blocks have no timeout. Each block covers the affected table names, ignoring case, across all data
+ * sources in the process and any other names sharing their hashed slots. An empty table name blocks
+ * every table.</p>
+ *
+ * <p>Without a tracker, JPA holders that record no outcome rely on the innermost Spring transaction's
+ * synchronization. With synchronization disabled, both invalidations run immediately. A write to an
+ * outer transaction's data source while another manager's transaction runs can therefore invalidate
+ * at the inner commit or miss the second invalidation if the inner transaction rolls back. A result
+ * fetched outside the transaction before the outer commit may then remain cached until expiration.</p>
+ *
+ * <h2>Validation at DAO creation</h2>
+ * <p>An unsupported DAO rejects any type-level {@code @CacheResult}, even when disabled.
+ * Enabling caching on a method of such a DAO or for a return type of {@code void}, {@code Void},
+ * {@link com.landawn.abacus.jdbc.AbstractQuery}, {@code Iterator}, {@code Seq},
+ * {@link java.util.stream.BaseStream} or an Abacus stream fails with {@link UnsupportedOperationException}.
+ * If a broader return type or a value holder hides a live result, the caller receives that result and
+ * both caches skip it. Both caches also skip input streams, readers and JDBC handles (connections,
+ * statements, result sets, large objects, SQL arrays and SQL XML), including inside optionals.
+ * Each call receives its own result to consume, close or free.</p>
+ *
+ * <p>The built-in {@link com.landawn.abacus.jdbc.Jdbc.DefaultDaoCache} requires positive
+ * {@link #maxLiveTimeMillis()} and {@link #maxIdleTimeMillis()}. Other implementations can accept zero.
+ * All caches require non-negative time limits and {@code 0 <= minSize() <= maxSize()}. Invalid limits
+ * on an effectively enabled method cause {@link UnsupportedOperationException} during DAO creation.
+ * Limits on disabled methods are ignored.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -195,9 +211,9 @@ public @interface CacheResult {
      * After this time expires, the entry is removed from cache and the next
      * request will execute the query again.
      *
-     * <p>The default is {@link JdbcUtil#DEFAULT_CACHE_LIVE_TIME} (30 minutes). Use a positive value: the
-     * built-in {@link com.landawn.abacus.jdbc.Jdbc.DefaultDaoCache} rejects {@code 0} when storing a
-     * result (see the type-level documentation).</p>
+     * <p>The default is {@link JdbcUtil#DEFAULT_CACHE_LIVE_TIME} (30 minutes). The built-in
+     * {@link com.landawn.abacus.jdbc.Jdbc.DefaultDaoCache} requires a positive value at DAO creation.
+     * A custom cache can define its own meaning for {@code 0}.</p>
      *
      * <p>Common time duration values:</p>
      * <ul>
@@ -228,9 +244,9 @@ public @interface CacheResult {
      * <p>The entry expires when either {@code maxLiveTimeMillis} or {@code maxIdleTimeMillis}
      * is exceeded, whichever comes first.</p>
      *
-     * <p>The default is {@link JdbcUtil#DEFAULT_CACHE_MAX_IDLE_TIME} (3 minutes). Use a positive value: the
-     * built-in {@link com.landawn.abacus.jdbc.Jdbc.DefaultDaoCache} rejects {@code 0} when storing a
-     * result (see the type-level documentation).</p>
+     * <p>The default is {@link JdbcUtil#DEFAULT_CACHE_MAX_IDLE_TIME} (3 minutes). The built-in
+     * {@link com.landawn.abacus.jdbc.Jdbc.DefaultDaoCache} requires a positive value at DAO creation.
+     * A custom cache can define its own meaning for {@code 0}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -276,8 +292,8 @@ public @interface CacheResult {
      * single-valued result, including a primitive array such as a {@code byte[]} column value, is cached
      * regardless of {@code maxSize}.
      *
-     * <p>This prevents memory issues from caching very large result sets
-     * and ensures predictable memory usage.</p>
+     * <p>This caps the number of elements per cached result. Memory usage still depends on the
+     * size of the elements and the number of entries.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -323,9 +339,9 @@ public @interface CacheResult {
      * Custom concrete sorted classes reached by this comparator-preserving copy retain their constructor-created
      * comparator and state; the copied contents are checked for changes in size, comparison keys and order.
      * Plain {@code ImmutableSet}, {@code ImmutableMap} and {@code ImmutableBiMap} copies keep the source's
-     * iteration order, and a {@code null} map key in such a container tree stays a {@code null} key. Natural-order
-     * container trees without a custom comparator, one of those wrappers or a {@code null} map key follow
-     * the ordinary JSON parser path. A {@code java.sql.Timestamp}, {@code Calendar} or {@code java.time} value is
+     * iteration order, and a {@code null} map key in such a container tree stays a {@code null} key.
+     * See {@link CacheSerialization#JSON} for the container types and values that require special copying.
+     * A {@code java.sql.Timestamp}, {@code Calendar} or {@code java.time} value is
      * copied exactly (nanos, zone and offset included) as the result, as an optional/nullable's value and anywhere
      * in such a container tree. A top-level collection or map whose non-public class the parser cannot construct
      * (for example that of {@code List.of(...)}) is rebuilt as the default container of its kind when the method's

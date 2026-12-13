@@ -25,6 +25,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -38,6 +39,21 @@ import com.landawn.abacus.exception.UncheckedSQLException;
 
 class JdbcUtilResourceCleanupTest extends JdbcUtilTestSupport {
 
+    @Test
+    void failingCloseDiagnosticsDoNotPreventRemainingCloses() throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final Statement statement = mock(Statement.class);
+        final Connection connection = mock(Connection.class);
+        doThrow(new SQLException("cursor close")).when(rows).close();
+        doThrow(new SQLException("statement close")).when(statement).close();
+        final AtomicInteger failures = new AtomicInteger();
+
+        FailingLogAppender.withLoggerFailingOn("Failed to close", failures, () -> JdbcUtil.closeQuietly(rows, statement, connection));
+
+        assertEquals(2, failures.get());
+        verify(connection).close();
+    }
+
     // close(ResultSet, boolean, boolean) — closeConnection without closeStatement throws (line 1052).
     @Test
     public void testClose_ResultSetBooleanFlags_InvalidConfig_Throws() {
@@ -50,6 +66,22 @@ class JdbcUtilResourceCleanupTest extends JdbcUtilTestSupport {
     @Test
     public void testClose_ResultSetBooleanFlags_NullResultSet_NoOp() {
         assertDoesNotThrow(() -> JdbcUtil.close((ResultSet) null, true, true));
+    }
+
+    @Test
+    void loggingACleanupWarningCannotDiscardSuccessfulUpdateOrBatchCounts() throws SQLException {
+        final AtomicInteger failures = new AtomicInteger();
+        when(mockPreparedStatement.executeUpdate()).thenReturn(3);
+        when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1, 2 });
+        doThrow(new SQLException("clear parameters")).when(mockPreparedStatement).clearParameters();
+        doThrow(new SQLException("clear batch")).when(mockPreparedStatement).clearBatch();
+
+        FailingLogAppender.withLoggerFailingOn("Failed to clear", failures, () -> assertDoesNotThrow(() -> {
+            assertEquals(3, JdbcUtil.executeUpdate(mockPreparedStatement));
+            assertArrayEquals(new int[] { 1, 2 }, JdbcUtil.executeBatch(mockPreparedStatement));
+        }));
+
+        assertEquals(2, failures.get());
     }
 
     @Test
@@ -799,12 +831,12 @@ class JdbcUtilResourceCleanupTest extends JdbcUtilTestSupport {
         assertEquals(0L, JdbcUtil.writeClobToFile(null, new File("output.txt")));
     }
 
-    @ParameterizedTest(name = "blob={0}, opening={1}")
-    @CsvSource({ "true, true", "true, false", "false, true", "false, false" })
-    void lobWritePreservesPrimaryFailureAndSuppressesCleanupFailures(final boolean binary, final boolean opening, @TempDir final Path directory)
-            throws Exception {
+    @ParameterizedTest(name = "blob={0}, opening={1}, same failure on close={2}")
+    @CsvSource({ "true, true, false", "true, false, false", "false, true, false", "false, false, false", "true, false, true", "false, false, true" })
+    void lobWritePreservesPrimaryFailureAndSuppressesCleanupFailures(final boolean binary, final boolean opening, final boolean repeated,
+            @TempDir final Path directory) throws Exception {
         final Exception primary = opening ? new SQLException("LOB stream unavailable") : new IOException("LOB read failed");
-        final IOException closeFailure = new IOException("stream close failed");
+        final IOException closeFailure = repeated ? (IOException) primary : new IOException("stream close failed");
         final SQLException freeFailure = new SQLException("LOB free failed");
         if (binary) {
             if (opening) {
@@ -852,7 +884,7 @@ class JdbcUtilResourceCleanupTest extends JdbcUtilTestSupport {
         });
 
         assertSame(primary, thrown);
-        assertArrayEquals(opening ? new Throwable[] { freeFailure } : new Throwable[] { closeFailure, freeFailure }, thrown.getSuppressed());
+        assertArrayEquals(opening || repeated ? new Throwable[] { freeFailure } : new Throwable[] { closeFailure, freeFailure }, thrown.getSuppressed());
         if (binary) {
             verify(mockBlob).free();
         } else {

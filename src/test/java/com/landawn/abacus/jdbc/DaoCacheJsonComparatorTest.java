@@ -625,7 +625,8 @@ class DaoCacheJsonComparatorTest {
         final ImmutableList<u.Nullable<ImmutableSortedSet<Key>>> nullableCopy = dao.getNestedNullable("nullableSiblings");
         assertEquals(false, nullableCopy.get(0).isPresent());
         assertEquals(false, nullableCopy.get(1).isPresent());
-        assertEquals(false, nullableCopy.get(2).isPresent());
+        // An actual SQL NULL is a present row, even beside a comparator-bearing value.
+        assertEquals(u.Nullable.of(null), nullableCopy.get(2));
         assertSame(keys.comparator(), nullableCopy.get(3).get().comparator());
         final ImmutableList<java.util.Optional<ImmutableSortedSet<Key>>> jdkCopy = dao.getNestedJdkOptional("jdkOptionalSiblings");
         assertEquals(false, jdkCopy.get(0).isPresent());

@@ -37,6 +37,7 @@ import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 
 /**
@@ -172,10 +173,12 @@ public class SqlTransactionUndeclaredCheckedCleanupTest extends TestBase {
     }
 
     // A commit action's InterruptedException was logged with the interrupt flag left cleared.
-    @Test
-    void interruptedCommitActionResetsTheInterruptFlag() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void interruptedCommitActionResetsTheInterruptFlag(final boolean wrapped) throws Exception {
         final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-        transaction.context().addCommitAction(null, () -> sneakyThrow(new InterruptedException("interrupted")));
+        final InterruptedException interrupt = new InterruptedException("interrupted");
+        transaction.context().addCommitAction(null, () -> sneakyThrow(wrapped ? new UncheckedInterruptedException(interrupt) : interrupt));
 
         assertDoesNotThrow(transaction::commit);
 
@@ -340,18 +343,53 @@ public class SqlTransactionUndeclaredCheckedCleanupTest extends TestBase {
     }
 
     // The abort's InterruptedException was logged with the interrupt flag left cleared.
-    @Test
-    void interruptedAbortResetsTheInterruptFlag() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void interruptedAbortResetsTheInterruptFlag(final boolean wrapped) throws Exception {
         final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
         doThrow(new SQLException("rollback failed")).when(connection).rollback();
         doAnswer(invocation -> {
-            throw new InterruptedException("interrupted");
+            final InterruptedException interrupt = new InterruptedException("interrupted");
+            throw wrapped ? new UncheckedInterruptedException(interrupt) : interrupt;
         }).when(connection).abort(any(Executor.class));
 
         assertThrows(UncheckedSQLException.class, transaction::rollbackIfNotCommitted);
 
         assertTrue(Thread.interrupted(), "the interrupt reported by the abort must not be lost");
         verify(connection).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void interruptedRollbackOfLeakedTransactionPreservesTheInterrupt(final boolean wrapped) throws Exception {
+        final InterruptedException interrupt = new InterruptedException("interrupted");
+        final Exception failure = wrapped ? new UncheckedInterruptedException(interrupt) : interrupt;
+        doAnswer(invocation -> {
+            throw failure;
+        }).when(connection).rollback();
+        final IllegalStateException leak = assertThrows(IllegalStateException.class, () -> JdbcUtil.runOutsideTransaction(dataSource, () -> {
+            JdbcUtil.beginTransaction(dataSource);
+        }));
+        assertArrayEquals(new Throwable[] { failure }, leak.getSuppressed());
+        assertTrue(Thread.interrupted());
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void repeatedCommandFailureDuringLeakedRollbackDoesNotFormASuppressionCycle() throws Exception {
+        final IllegalStateException failure = new IllegalStateException("command and rollback");
+        doThrow(failure).when(connection).rollback();
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> JdbcUtil.runOutsideTransaction(dataSource, () -> {
+            JdbcUtil.beginTransaction(dataSource);
+            throw failure;
+        })));
+        assertEquals(1, failure.getSuppressed().length);
+        final IllegalStateException leak = assertInstanceOf(IllegalStateException.class, failure.getSuppressed()[0]);
+        assertTrue(leak.getMessage().endsWith("it could not be rolled back"));
+        assertEquals(0, leak.getSuppressed().length);
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
     }
 
     // The cleanup after a failed rollback was a try/finally chain: an Error of the abort was replaced by a failure of the

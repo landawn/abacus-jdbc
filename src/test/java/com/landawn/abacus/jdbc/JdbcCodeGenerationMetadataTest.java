@@ -32,6 +32,9 @@ import java.sql.Types;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import javax.sql.DataSource;
+
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -45,9 +48,118 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
     private static final String QUERY = "SELECT * FROM order_history WHERE 1 > 2";
     private static final AtomicInteger EVALUATED_ROWS = new AtomicInteger();
 
+    // Some drivers reuse one exception for a failed operation and close(). A self-suppression error would
+    // hide the original failure and, for an optional probe, prevent the primary-key lookup altogether.
+    @ParameterizedTest
+    @ValueSource(strings = { "select", "insert", "namedInsert", "update", "namedUpdate", "entity", "query" })
+    void repeatedStatementFailurePreservesTheDriverException(final String generator) throws SQLException {
+        final DataSource ds = mock(DataSource.class);
+        when(ds.getConnection()).thenReturn(connection);
+        final SQLException failure = new SQLException("execute failed");
+        when(preparedStatement.executeQuery()).thenThrow(failure);
+        doThrow(failure).when(preparedStatement).close();
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> {
+            switch (generator) {
+                case "select" -> JdbcCodeGenerationUtil.generateSelectSql(ds, "order_history");
+                case "insert" -> JdbcCodeGenerationUtil.generateInsertSql(ds, "order_history");
+                case "namedInsert" -> JdbcCodeGenerationUtil.generateNamedInsertSql(ds, "order_history");
+                case "update" -> JdbcCodeGenerationUtil.generateUpdateSql(ds, "order_history");
+                case "namedUpdate" -> JdbcCodeGenerationUtil.generateNamedUpdateSql(ds, "order_history");
+                case "entity" -> JdbcCodeGenerationUtil.generateEntityClass(ds, "order_history");
+                case "query" -> JdbcCodeGenerationUtil.generateEntityClassByQuery(ds, "order_history", QUERY);
+                default -> throw new AssertionError(generator);
+            }
+        });
+        assertSame(failure, thrown.getCause());
+        assertEquals(0, failure.getSuppressed().length);
+        final InOrder order = inOrder(preparedStatement, connection);
+        order.verify(preparedStatement).close();
+        order.verify(connection).close();
+    }
+
+    @Test
+    void generatedSqlPreservesLabelFailureAndDistinctCleanupFailure() throws SQLException {
+        final SQLException failure = new SQLException("labels unavailable");
+        final SQLException cleanup = new SQLException("close statement");
+        when(resultSet.getMetaData()).thenThrow(failure);
+        doThrow(failure).when(resultSet).close();
+        doThrow(cleanup).when(preparedStatement).close();
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
+                () -> JdbcCodeGenerationUtil.generateSelectSql(connection, "order_history"));
+        assertSame(failure, thrown.getCause());
+        assertEquals(List.of(cleanup), List.of(failure.getSuppressed()));
+        verify(resultSet).close();
+        verify(preparedStatement).close();
+        verify(connection, never()).close();
+    }
+
+    @Test
+    void entityGeneratorRetainsTheOriginalRuntimeFailureAcrossAllResources() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        final DataSource ds = mock(DataSource.class);
+        when(ds.getConnection()).thenReturn(connection);
+        final IllegalStateException failure = new IllegalStateException("driver failed");
+        when(resultSet.getMetaData()).thenThrow(failure);
+        doThrow(failure).when(resultSet).close();
+        doThrow(failure).when(preparedStatement).close();
+        doThrow(failure).when(connection).close();
+
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> JdbcCodeGenerationUtil.generateEntityClass(ds, "order_history")));
+        verify(resultSet).close();
+        verify(preparedStatement).close();
+        verify(connection).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void repeatedMetadataCursorFailureKeepsTheOriginalLookupPolicy(final boolean optional) throws SQLException {
+        setupFullGenerateEntityClassMock();
+        final ResultSet metadata = mock(ResultSet.class);
+        final SQLException failure = new SQLException("metadata read failed");
+        when(metadata.next()).thenThrow(failure);
+        doThrow(failure).when(metadata).close();
+        if (optional) {
+            when(databaseMetaData.getTables(null, null, "order_history", null)).thenReturn(metadata);
+            assertTrue(JdbcCodeGenerationUtil.generateEntityClass(connection, "order_history").contains("private long id;"));
+            verify(databaseMetaData).getPrimaryKeys(null, null, "order_history");
+        } else {
+            when(databaseMetaData.getPrimaryKeys(null, null, "order_history")).thenReturn(metadata);
+            assertSame(failure,
+                    assertThrows(UncheckedSQLException.class, () -> JdbcCodeGenerationUtil.generateEntityClass(connection, "order_history")).getCause());
+        }
+        verify(metadata).close();
+        verify(resultSet).close();
+        verify(preparedStatement).close();
+        verify(connection, never()).close();
+    }
+
     public static long countRow(final long value) {
         EVALUATED_ROWS.incrementAndGet();
         return value;
+    }
+
+    @Test
+    void diagnosticsPreserveGeneratedSourceAndOriginalMetadataFailure() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(preparedStatement.getMetaData()).thenReturn(resultSetMetaData);
+        final AtomicInteger failures = new AtomicInteger();
+        FailingLogAppender.withLoggerFailingOn(JdbcCodeGenerationUtil.class, "Generated entity class", failures, () -> {
+            final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY);
+            assertTrue(source.contains("private long id;"), source);
+        });
+        assertEquals(1, failures.get());
+
+        final SQLException failure = new SQLException("metadata unavailable");
+        when(databaseMetaData.getPrimaryKeys(null, null, "order_history")).thenThrow(failure);
+        FailingLogAppender.withLoggerFailingOn(JdbcCodeGenerationUtil.class, "Failed to generate entity class", failures,
+                () -> assertSame(failure,
+                        assertThrows(UncheckedSQLException.class, () -> JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY))
+                                .getCause()));
+        assertEquals(2, failures.get());
+        verify(preparedStatement, times(2)).close();
+        verify(connection, never()).close();
     }
 
     @Test
@@ -65,6 +177,155 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
         verify(preparedStatement).close();
         verify(connection, never()).close();
         verifyNoInteractions(resultSet);
+    }
+
+    @Test
+    void executionFallbackUsesTheKnownConnectionWhenResultSetHasNoStatement() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(resultSet.getStatement()).thenThrow(new SQLFeatureNotSupportedException());
+        final ResultSet keys = mock(ResultSet.class);
+        when(databaseMetaData.getPrimaryKeys(null, null, "order_history")).thenReturn(keys);
+        when(keys.next()).thenReturn(true, false);
+        when(keys.getString("COLUMN_NAME")).thenReturn("id");
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY);
+
+        assertTrue(source.contains("@Id\n    @Column(name = \"id\")"), source);
+        verify(resultSet, never()).getStatement();
+        verify(keys).close();
+        verify(resultSet).close();
+        verify(connection, never()).close();
+    }
+
+    @Test
+    void unsupportedColumnMetadataFallsBackIndependentlyForEachName() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(preparedStatement.getMetaData()).thenReturn(resultSetMetaData);
+        when(connection.getSchema()).thenReturn("current_schema");
+        when(connection.getCatalog()).thenThrow(new UnsupportedOperationException());
+        when(resultSetMetaData.getTableName(1)).thenReturn("order_history");
+        when(resultSetMetaData.getCatalogName(1)).thenThrow(new AbstractMethodError());
+        when(resultSetMetaData.getSchemaName(1)).thenReturn("resolved_schema");
+        when(resultSetMetaData.getColumnName(1)).thenThrow(new SQLFeatureNotSupportedException());
+        when(resultSetMetaData.getColumnLabel(2)).thenThrow(new SQLException("No labels", "0A000"));
+        final ResultSet keys = mock(ResultSet.class);
+        when(databaseMetaData.getPrimaryKeys(null, "resolved_schema", "order_history")).thenReturn(keys);
+        when(keys.next()).thenReturn(true, false);
+        when(keys.getString("COLUMN_NAME")).thenReturn("ID");
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY);
+        assertTrue(source.contains("@Id\n    @Column(name = \"id\")"), source);
+        assertTrue(source.contains("@Column(name = \"created_at\")"), source);
+        verify(resultSetMetaData, times(1)).getColumnName(2);
+        verify(keys).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "first_key", "Id" })
+    void labelOnlyFallbackDoesNotGuessBetweenCaseSensitiveKeyNames(final String firstLabel) throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn(firstLabel);
+        when(resultSetMetaData.getColumnName(1)).thenReturn("Id");
+        when(resultSetMetaData.getTableName(1)).thenReturn("order_history");
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("id");
+        when(resultSetMetaData.getColumnName(2)).thenThrow(new SQLFeatureNotSupportedException());
+        when(resultSetMetaData.getTableName(2)).thenReturn("order_history");
+        final ResultSet keys = mock(ResultSet.class);
+        when(databaseMetaData.getPrimaryKeys(null, null, "order_history")).thenReturn(keys);
+        when(keys.next()).thenReturn(true, true, false);
+        when(keys.getString("COLUMN_NAME")).thenReturn("ID", "Id");
+
+        final var config = JdbcCodeGenerationUtil.EntityCodeConfig.builder().fieldNameConverter((table, name) -> "field" + name).build();
+        final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY, config);
+        assertTrue(source.contains("@Id\n    @Column(name = \"" + firstLabel + "\")"), source);
+        assertFalse(source.contains("@Id\n    @Column(name = \"id\")"), source);
+        verify(keys).close();
+    }
+
+    @Test
+    void knownForeignCatalogRulesOutAnOtherwiseMatchingKey() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(resultSetMetaData.getTableName(1)).thenReturn("order_history");
+        when(resultSetMetaData.getSchemaName(1)).thenReturn("history");
+        when(resultSetMetaData.getCatalogName(1)).thenReturn("other");
+        final ResultSet keys = mock(ResultSet.class);
+        when(databaseMetaData.getPrimaryKeys("selected", "history", "order_history")).thenReturn(keys);
+        when(keys.next()).thenReturn(true, false);
+        when(keys.getString("COLUMN_NAME")).thenReturn("id");
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "selected.history.order_history", QUERY);
+        assertFalse(source.contains("@Id\n"), source);
+        verify(keys).close();
+    }
+
+    @Test
+    void unqualifiedTablePrefersTheCurrentCatalogInAJoin() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(connection.getCatalog()).thenReturn("live");
+        when(resultSetMetaData.getTableName(1)).thenReturn("order_history");
+        when(resultSetMetaData.getCatalogName(1)).thenReturn("archive");
+        when(resultSetMetaData.getTableName(2)).thenReturn("order_history");
+        when(resultSetMetaData.getCatalogName(2)).thenReturn("live");
+        when(resultSetMetaData.getColumnName(2)).thenReturn("id");
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("live_id");
+        final ResultSet keys = mock(ResultSet.class);
+        when(databaseMetaData.getPrimaryKeys("live", null, "order_history")).thenReturn(keys);
+        when(keys.next()).thenReturn(true, false);
+        when(keys.getString("COLUMN_NAME")).thenReturn("id");
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY);
+        assertTrue(source.contains("@Id\n    @Column(name = \"live_id\")"), source);
+        assertFalse(source.contains("@Id\n    @Column(name = \"id\")"), source);
+        verify(resultSetMetaData).getTableName(1);
+        verify(resultSetMetaData).getTableName(2);
+        verify(resultSetMetaData, never()).getTableName(3);
+        verify(keys).close();
+    }
+
+    @Test
+    void missingTableOriginsStillAllowPrimaryKeysWhenTheDriverReportsNone() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(resultSetMetaData.getTableName(1)).thenReturn("");
+        when(resultSetMetaData.getTableName(2)).thenThrow(new SQLFeatureNotSupportedException());
+        final ResultSet keys = mock(ResultSet.class);
+        when(databaseMetaData.getPrimaryKeys(null, "live", "order_history")).thenReturn(keys);
+        when(keys.next()).thenReturn(true, false);
+        when(keys.getString("COLUMN_NAME")).thenReturn("id");
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "live.order_history", QUERY);
+        assertTrue(source.contains("@Id\n    @Column(name = \"id\")"), source);
+        for (int i = 1; i <= 3; i++) {
+            verify(resultSetMetaData).getTableName(i);
+        }
+        verify(keys).close();
+    }
+
+    @Test
+    void excludingEveryColumnSkipsTheKeyLookup() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        final var config = JdbcCodeGenerationUtil.EntityCodeConfig.builder().excludedFields(List.of("id", "created_at", "status")).build();
+        final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY, config);
+        assertFalse(source.contains("@Id\n"), source);
+        verify(databaseMetaData, never()).getPrimaryKeys(any(), any(), any());
+        verify(resultSetMetaData, never()).getTableName(anyInt());
+    }
+
+    @Test
+    void physicalNameReadFailureDoesNotSilentlyUseAnAlias() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        final SQLException failure = new SQLException("connection lost", "08006");
+        when(resultSetMetaData.getColumnName(1)).thenThrow(failure);
+        final ResultSet keys = mock(ResultSet.class);
+        when(databaseMetaData.getPrimaryKeys(null, null, "order_history")).thenReturn(keys);
+        when(keys.next()).thenReturn(true, false);
+        when(keys.getString("COLUMN_NAME")).thenReturn("id");
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY));
+        assertSame(failure, thrown.getCause());
+        verify(keys).close();
+        verify(resultSet).close();
+        verify(preparedStatement).close();
     }
 
     @Test
@@ -99,7 +360,7 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "0A000", "0A001" })
+    @ValueSource(strings = { "0A000", "0A001", "HYC00", "S1C00" })
     void unsupportedRowLimitSqlStateRetainsExecutionFallback(final String sqlState) throws Exception {
         setupFullGenerateEntityClassMock();
         doThrow(new SQLException("driver rejected the row limit", sqlState)).when(preparedStatement).setMaxRows(1);
@@ -229,6 +490,22 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
     }
 
     @Test
+    void blankAndPaddedColumnClassesUseTheSameFallbackBeforeAndAfterExecution() throws Exception {
+        setupFullGenerateEntityClassMock();
+        when(resultSetMetaData.getColumnClassName(1)).thenReturn("  ");
+        when(resultSetMetaData.getColumnClassName(2)).thenReturn(" java.lang.Object ");
+        when(resultSetMetaData.getColumnClassName(3)).thenReturn(" java.lang.String ");
+        when(preparedStatement.getMetaData()).thenReturn(resultSetMetaData);
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY);
+
+        verify(preparedStatement).executeQuery();
+        assertTrue(source.contains("private long id;"), source);
+        assertTrue(source.contains("private java.sql.Timestamp createdAt;"), source);
+        assertTrue(source.contains("private String status;"), source);
+    }
+
+    @Test
     void untypedColumnClassesAreDerivedFromSqlTypes() throws Exception {
         // SQLite reports a column's class from the current row's value, so a result without rows (as the WHERE 1 > 2
         // metadata query of table-name generation) reports every column as java.lang.Object, while its SQL types still
@@ -285,9 +562,8 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
     }
 
     @ParameterizedTest(name = "{0} becomes {2}")
-    @CsvSource({ "REAL, REAL, float", "FLOAT, FLOAT, double", "DOUBLE, DOUBLE, double", "DATE, DATE, java.sql.Date",
-            "TIME, TIME, java.sql.Time", "TIME_WITH_TIMEZONE, TIME_WITH_TIMEZONE, java.time.OffsetTime",
-            "TIMESTAMP_WITH_TIMEZONE, TIMESTAMP_WITH_TIMEZONE, java.time.OffsetDateTime",
+    @CsvSource({ "REAL, REAL, float", "FLOAT, FLOAT, double", "DOUBLE, DOUBLE, double", "DATE, DATE, java.sql.Date", "TIME, TIME, java.sql.Time",
+            "TIME_WITH_TIMEZONE, TIME_WITH_TIMEZONE, java.time.OffsetTime", "TIMESTAMP_WITH_TIMEZONE, TIMESTAMP_WITH_TIMEZONE, java.time.OffsetDateTime",
             "OTHER, ' time_with_timezone(3) ', java.time.OffsetTime", "OTHER, ' timestamp_with_timezone(6) ', java.time.OffsetDateTime" })
     void untypedColumnClassPreservesFloatingPointAndTemporalTypes(final JDBCType sqlType, final String typeName, final String javaType) throws SQLException {
         when(resultSetMetaData.getColumnCount()).thenReturn(1);
@@ -417,6 +693,21 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
     }
 
     @Test
+    void unquotedTableUsesMixedCaseReportedByTheProjection() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(databaseMetaData.storesMixedCaseIdentifiers()).thenReturn(true);
+        when(databaseMetaData.storesMixedCaseQuotedIdentifiers()).thenReturn(false);
+        when(resultSetMetaData.getTableName(1)).thenReturn("Order_History");
+        final ResultSet keys = mock(ResultSet.class);
+        when(keys.next()).thenReturn(true, false);
+        when(keys.getString("COLUMN_NAME")).thenReturn("id");
+        when(databaseMetaData.getPrimaryKeys(null, null, "Order_History")).thenReturn(keys);
+        final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY);
+        assertTrue(source.contains("@Id"), source);
+        verify(databaseMetaData).getPrimaryKeys(null, null, "Order_History");
+    }
+
+    @Test
     void qualifiedPrimaryKeyLookupUsesStoredCaseWhenCurrentSchemaIsUnsupported() throws SQLException {
         setupFullGenerateEntityClassMock();
         when(preparedStatement.getMetaData()).thenReturn(resultSetMetaData);
@@ -456,6 +747,7 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
         assertSame(unsupported, executionFailure.getSuppressed()[0]);
     }
 
+    @Tag("integration")
     @Test
     void h2MetadataGenerationDoesNotEvaluateQueryRows() throws Exception {
         try (Connection connection = DriverManager.getConnection("jdbc:h2:mem:metadata_only_" + System.nanoTime());
@@ -469,6 +761,7 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
         }
     }
 
+    @Tag("integration")
     @Test
     void h2ExecutionFallbackEvaluatesAtMostFirstRow() throws Exception {
         final String query = "SELECT count_row(X) AS id FROM SYSTEM_RANGE(1, 10000)";

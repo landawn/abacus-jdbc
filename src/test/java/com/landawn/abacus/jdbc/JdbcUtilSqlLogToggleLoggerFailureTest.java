@@ -1,5 +1,6 @@
 package com.landawn.abacus.jdbc;
 
+import static com.landawn.abacus.jdbc.FailingLogAppender.withLoggerFailingOn;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -11,14 +12,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
-import org.apache.logging.log4j.Level;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.core.LogEvent;
-import org.apache.logging.log4j.core.LoggerContext;
-import org.apache.logging.log4j.core.appender.AbstractAppender;
-import org.apache.logging.log4j.core.config.LoggerConfig;
-import org.apache.logging.log4j.core.config.Property;
-import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -32,8 +25,6 @@ import com.landawn.abacus.TestBase;
  * the logger fails while they disable or re-enable the SQL log.
  */
 class JdbcUtilSqlLogToggleLoggerFailureTest extends TestBase {
-
-    private static final String LOGGER_NAME = JdbcUtil.class.getName();
 
     private SqlLogConfig previousSqlLogConfig;
     private SqlLogConfig previousSqlPerfLogConfig;
@@ -57,49 +48,6 @@ class JdbcUtilSqlLogToggleLoggerFailureTest extends TestBase {
             threadLocal.remove();
         } else {
             threadLocal.set(previous);
-        }
-    }
-
-    /** Runs {@code action} while the DEBUG message containing {@code failingMessage} makes the logger throw. */
-    private static void withLoggerFailingOn(final String failingMessage, final AtomicInteger failures, final Runnable action) {
-        final AbstractAppender appender = new AbstractAppender("sql-log-toggle-failure-test", null, PatternLayout.createDefaultLayout(), false,
-                Property.EMPTY_ARRAY) {
-            @Override
-            public void append(final LogEvent event) {
-                if (event.getMessage().getFormattedMessage().contains(failingMessage)) {
-                    failures.incrementAndGet();
-                    throw new IllegalStateException("logger failure: " + failingMessage);
-                }
-            }
-        };
-        final LoggerContext context = (LoggerContext) LogManager.getContext(false);
-        final var config = context.getConfiguration();
-        final LoggerConfig previous = config.getLoggers().get(LOGGER_NAME);
-        final LoggerConfig logger = new LoggerConfig(LOGGER_NAME, Level.DEBUG, false);
-        appender.start();
-        logger.addAppender(appender, Level.DEBUG, null);
-
-        // WHY removed first: Configuration.addLogger keeps an existing LoggerConfig of that name (putIfAbsent), such as
-        // one an earlier test class left behind by setting this logger's level; the failing appender was then never
-        // installed and the test passed or failed depending on the order of the test classes.
-        if (previous != null) {
-            config.removeLogger(LOGGER_NAME);
-        }
-
-        config.addLogger(LOGGER_NAME, logger);
-        context.updateLoggers();
-
-        try {
-            action.run();
-        } finally {
-            config.removeLogger(LOGGER_NAME);
-
-            if (previous != null) {
-                config.addLogger(LOGGER_NAME, previous);
-            }
-
-            context.updateLoggers();
-            appender.stop();
         }
     }
 

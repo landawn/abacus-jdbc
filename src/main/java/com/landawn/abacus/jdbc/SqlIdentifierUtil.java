@@ -16,6 +16,7 @@
 package com.landawn.abacus.jdbc;
 
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
 import java.util.Collections;
 import java.util.Locale;
@@ -58,8 +59,8 @@ final class SqlIdentifierUtil {
     /**
      * Common SQL keywords and bare value expressions that must not be emitted as unquoted identifiers.
      * USER/CURRENT_USER, CURRENT_PATH and ROWNUM can execute successfully while reading an expression instead of
-     * the stored column. In particular, a ROWNUM key predicate can update the wrong row, so successful SQL preparation
-     * does not establish that an unquoted name still identifies the intended column.
+     * the stored column. H2 also evaluates UNKNOWN as SQL NULL and _ROWID_ as its internal row identifier, even if
+     * the table has columns with those exact names. An expression in a key predicate can update the wrong row.
      * This is deliberately not an exhaustive list of every database's reserved words.
      */
     private static final Set<String> UNQUOTED_KEYWORDS;
@@ -71,8 +72,8 @@ final class SqlIdentifierUtil {
                 "DEFAULT", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "END", "EXCEPT", "EXISTS", "FALSE", "FETCH", "FOR", "FOREIGN", "FROM", "FULL", "GRANT",
                 "GROUP", "HAVING", "IN", "INNER", "INSERT", "INTERSECT", "INTO", "IS", "JOIN", "LEFT", "LIKE", "LIMIT", "LOCALTIME", "LOCALTIMESTAMP",
                 "NATURAL", "NOT", "NULL", "OFFSET", "ON", "OR", "ORDER", "OUTER", "PRIMARY", "REFERENCES", "RETURNING", "RIGHT", "ROWNUM", "SELECT",
-                "SESSION_USER", "SET", "SOME", "SYSTEM_USER", "TABLE", "THEN", "TRUE", "UNION", "UNIQUE", "UPDATE", "USER", "USING", "VALUE", "VALUES", "WHEN",
-                "WHERE", "WITH", "YEAR");
+                "SESSION_USER", "SET", "SOME", "SYSTEM_USER", "TABLE", "THEN", "TRUE", "UNION", "UNIQUE", "UNKNOWN", "UPDATE", "USER", "USING", "VALUE",
+                "VALUES", "WHEN", "WHERE", "WITH", "YEAR", "_ROWID_");
         UNQUOTED_KEYWORDS = Collections.unmodifiableSet(keywords);
 
         int minLength = Integer.MAX_VALUE;
@@ -102,6 +103,24 @@ final class SqlIdentifierUtil {
      */
     static boolean isIdentifierQuotingEnabled() {
         return IDENTIFIER_QUOTING_ENABLED;
+    }
+
+    /**
+     * H2 accepts case variants of its catalog in SQL when DATABASE_TO_UPPER is disabled, even when
+     * metadata searches require the stored spelling. This rule does not extend to schema names.
+     *
+     * @param metadata metadata for the connection resolving the name
+     * @param requestedCatalog the decoded, case-normalized catalog from the SQL identifier
+     * @param currentCatalog the connection's catalog, or {@code null} if unknown
+     * @return the current catalog for an equivalent H2 spelling, otherwise the requested catalog
+     * @throws SQLException if the database product or identifier case rules cannot be read
+     */
+    static String metadataCatalog(final DatabaseMetaData metadata, final String requestedCatalog, final String currentCatalog) throws SQLException {
+        if (requestedCatalog != null && !requestedCatalog.equals(currentCatalog) && requestedCatalog.equalsIgnoreCase(currentCatalog)
+                && "H2".equalsIgnoreCase(metadata.getDatabaseProductName()) && !metadata.storesUpperCaseIdentifiers()) {
+            return currentCatalog;
+        }
+        return requestedCatalog;
     }
 
     /**
@@ -288,7 +307,7 @@ final class SqlIdentifierUtil {
     static boolean startsWithIdentifierDelimiter(final String identifier) {
         final String trimmed = stripAsParsed(identifier);
 
-        return !trimmed.isEmpty() && isOpeningDelimiter(trimmed.charAt(0));
+        return !trimmed.isEmpty() && closingDelimiter(trimmed.charAt(0)) != 0;
     }
 
     /**
@@ -433,8 +452,8 @@ final class SqlIdentifierUtil {
                     atPartStart = true;
                     explicitlyDelimited = false;
                 } else if (atPartStart && !Character.isWhitespace(ch)) {
-                    explicitlyDelimited = isOpeningDelimiter(ch);
-                    closingQuote = ch == '[' ? ']' : (explicitlyDelimited ? ch : 0);
+                    closingQuote = closingDelimiter(ch);
+                    explicitlyDelimited = closingQuote != 0;
                     atPartStart = false;
                 }
             } else if (ch == closingQuote) {
@@ -476,6 +495,11 @@ final class SqlIdentifierUtil {
      *         under the fixed quoting policy
      */
     static String renderTableNameWithQuote(final String tableName, final String quote) throws IllegalArgumentException {
+        // A simple non-keyword needs neither qualification parsing nor a delimiter array in either quoting mode.
+        if (isUnquotedIdentifier(tableName)) {
+            return tableName;
+        }
+
         final String[] parts = JdbcUtil.splitQualifiedSqlIdentifier(tableName, cs.tableName);
         final boolean[] explicitlyDelimitedParts = explicitlyDelimitedIdentifierParts(tableName, parts.length);
 
@@ -533,7 +557,9 @@ final class SqlIdentifierUtil {
      *         rendered under the fixed quoting policy
      */
     static String renderColumnNameWithQuote(final String columnName, final String quote) throws IllegalArgumentException {
-        N.checkArgNotBlank(columnName, cs.columnName);
+        if (isUnquotedIdentifier(columnName)) {
+            return columnName;
+        }
 
         final String[] parts = JdbcUtil.splitQualifiedSqlIdentifier(columnName, cs.columnName);
 
@@ -580,21 +606,11 @@ final class SqlIdentifierUtil {
      * @param opening the character to test
      * @return {@code "}, {@code `}, {@code ]}, or {@code 0}
      */
-    private static char closingDelimiter(final char opening) {
+    static char closingDelimiter(final char opening) {
         return switch (opening) {
             case '"', '`' -> opening;
             case '[' -> ']';
             default -> 0;
         };
-    }
-
-    /**
-     * Tests whether a character can open a delimited identifier.
-     *
-     * @param ch the character to test
-     * @return {@code true} if {@code ch} is {@code "}, {@code `} or {@code [}
-     */
-    private static boolean isOpeningDelimiter(final char ch) {
-        return ch == '"' || ch == '`' || ch == '[';
     }
 }

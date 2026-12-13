@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -22,22 +23,177 @@ import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
 import java.io.StringWriter;
+import java.sql.CallableStatement;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockMakers;
 
+import com.landawn.abacus.query.ParsedSql;
+import com.landawn.abacus.type.AbstractType;
 import com.landawn.abacus.type.BinaryStreamType;
 import com.landawn.abacus.type.CharacterStreamType;
 import com.landawn.abacus.type.InputStreamType;
 import com.landawn.abacus.type.ReaderType;
 import com.landawn.abacus.type.Type;
+import com.landawn.abacus.type.TypeFactory;
 
 @Tag("2025")
 class JdbcUtilStreamBindingTest {
+
+    private static final class ApplicationInput extends ByteArrayInputStream {
+        ApplicationInput() {
+            super(new byte[] { 7 });
+        }
+    }
+
+    private static final class ApplicationText extends StringReader {
+        ApplicationText() {
+            super("data");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "positional", "indices", "list", "named", "namedMap", "namedBind", "call", "callMap", "callBind", "jdbc", "namedSingle",
+            "namedBatch", "jdbcSingle", "iteratorSingle" })
+    void rawInputsDoNotRegisterAnApplicationTypeForEveryPlainStreamImplementation(final String path) throws Exception {
+        final CallableStatement stmt = mock(CallableStatement.class);
+        final ParsedSql sql = ParsedSql.parse("SELECT :bytes, :text");
+        try (ApplicationInput bytes = new ApplicationInput();
+             ApplicationText text = new ApplicationText()) {
+            final Object[] args = { bytes, text };
+            final int[] indexes = { 0, 1 };
+            final String[] names = { "bytes", "text" };
+            final Map<String, Object> map = Map.of("bytes", bytes, "text", text);
+
+            switch (path) {
+                case "positional" -> new PreparedQuery(stmt).setObject(1, bytes).setObject(2, text);
+                case "indices" -> new PreparedQuery(stmt).setObjectForIndices(bytes, 1, 3).setObjectForIndices(text, 2, 4);
+                case "list" -> new PreparedQuery(stmt).setParameters(List.of(bytes, text));
+                case "named" -> new NamedQuery(stmt, sql).setObject("bytes", bytes).setObject("text", text);
+                case "namedMap" -> new NamedQuery(stmt, sql).setMapParameters(map);
+                case "namedBind" -> new NamedQuery(stmt, sql).bindArguments(args, indexes, names);
+                case "call" -> new CallableQuery(stmt).setObject("bytes", bytes).setObject("text", text);
+                case "callMap" -> new CallableQuery(stmt).setMapParameters(map);
+                case "callBind" -> new CallableQuery(stmt).bindArguments(args, indexes, names);
+                case "jdbc" -> JdbcUtil.setParameters(sql, stmt, new Object[] { map });
+                case "namedSingle" -> {
+                    new NamedQuery(stmt, ParsedSql.parse("SELECT :bytes")).setParameters(bytes);
+                    new NamedQuery(stmt, ParsedSql.parse("SELECT :text")).setParameters(text);
+                }
+                case "namedBatch" -> new NamedQuery(stmt, ParsedSql.parse("SELECT :value")).addBatchParameters(List.of(bytes, text));
+                case "iteratorSingle" -> new PreparedQuery(stmt).addBatchParameters(List.of(bytes, text).iterator());
+                case "jdbcSingle" -> {
+                    JdbcUtil.setParameters(ParsedSql.parse("SELECT :bytes"), stmt, new Object[] { bytes });
+                    JdbcUtil.setParameters(ParsedSql.parse("SELECT :text"), stmt, new Object[] { text });
+                }
+                default -> throw new AssertionError(path);
+            }
+
+            if (path.startsWith("call")) {
+                verify(stmt).setBinaryStream("bytes", bytes);
+                verify(stmt).setCharacterStream("text", text);
+            } else if (path.equals("indices")) {
+                verify(stmt).setBinaryStream(org.mockito.ArgumentMatchers.eq(3), any(InputStream.class));
+                verify(stmt).setCharacterStream(org.mockito.ArgumentMatchers.eq(4), any(Reader.class));
+            } else {
+                verify(stmt).setBinaryStream(1, bytes);
+                verify(stmt).setCharacterStream(path.endsWith("Single") || path.equals("namedBatch") ? 1 : 2, text);
+            }
+            assertNull(TypeFactory.getTypeIfPresent(ApplicationInput.class.getCanonicalName()));
+            assertNull(TypeFactory.getTypeIfPresent(ApplicationText.class.getCanonicalName()));
+        }
+    }
+
+    public static final class InputWithProperties extends ByteArrayInputStream {
+        private String label = "payload";
+
+        public InputWithProperties() {
+            super(new byte[] { 1 });
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void aMatchingBeanPropertyStillTakesPrecedenceOverTheWholeStream(final boolean named) throws Exception {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        try (InputWithProperties input = new InputWithProperties()) {
+            for (final String name : List.of("label", "bytes")) {
+                final ParsedSql sql = ParsedSql.parse("SELECT :" + name);
+                if (named) {
+                    new NamedQuery(stmt, sql).setParameters(input);
+                } else {
+                    JdbcUtil.setParameters(sql, stmt, new Object[] { input });
+                }
+            }
+
+            verify(stmt).setString(1, "payload");
+            verify(stmt).setBinaryStream(1, input);
+            assertEquals(1, input.read());
+        }
+    }
+
+    static final class EncodedInput extends ByteArrayInputStream {
+        int bindings;
+
+        static {
+            // An existing handler under the canonical name must win over the default stream binding.
+            TypeFactory.registerType(EncodedInput.class.getCanonicalName(), new AbstractType<EncodedInput>("EncodedJdbcInput") {
+                @Override
+                public Class<EncodedInput> javaType() {
+                    return EncodedInput.class;
+                }
+
+                @Override
+                public String stringOf(final EncodedInput value) {
+                    return "converted";
+                }
+
+                @Override
+                public EncodedInput valueOf(final String str) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public void set(final PreparedStatement statement, final int index, final EncodedInput value) throws SQLException {
+                    value.bindings++;
+                    statement.setString(index, stringOf(value));
+                }
+            });
+        }
+
+        EncodedInput() {
+            super(new byte[] { 1 });
+        }
+    }
+
+    @Test
+    void registeredRuntimeStreamTypeStillControlsRepeatedBindings() throws Exception {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        try (EncodedInput input = new EncodedInput();
+             PreparedQuery query = new PreparedQuery(statement)) {
+            query.setParameters(List.of(input, input));
+            verify(statement).setString(1, "converted");
+            verify(statement).setString(2, "converted");
+            assertEquals(2, input.bindings);
+            assertEquals(1, input.read());
+        }
+    }
 
     @Test
     void builtInBindingsMatchTheirValueFamilyWithoutReading() throws Exception {

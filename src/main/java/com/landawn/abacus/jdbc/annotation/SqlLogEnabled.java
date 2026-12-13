@@ -33,7 +33,9 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * {@code @SqlLogEnabled} wins over a type-level one entirely: elements it omits take their defaults,
  * not the type-level values, so a method-level {@code @SqlLogEnabled(maxSqlLogLength = 500)} also
  * enables logging under a type-level {@code @SqlLogEnabled(false)}. When neither is present, logging
- * follows the current thread's setting configured on {@link JdbcUtil}.</p>
+ * follows the current thread's setting configured on {@link JdbcUtil}. The proxy restores that
+ * setting on exit. An exception while logging the temporary setting change does not interrupt
+ * the DAO operation or affect the outcome of a completed transaction.</p>
  *
  * <p>This annotation controls statement-preparation logging only. SQL performance logs and a
  * custom {@link JdbcUtil#setSqlLogHandler SQL log handler} are configured separately, so

@@ -7,9 +7,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.BeanCreationException;
@@ -26,21 +26,24 @@ public class SpringApplicationContextTest extends TestBase {
     private ApplicationContext appContext;
 
     @BeforeEach
-    public void setUp() throws Exception {
+    public void setUp() {
         target = new SpringApplicationContext();
         appContext = mock(ApplicationContext.class);
-        // The ApplicationContext is now held in a process-wide (static) holder, so reset it before each
-        // test to keep tests isolated from one another.
-        setApplicationContext(null);
+        target.setApplicationContext(null);
+    }
+
+    @AfterEach
+    void clearApplicationContext() {
+        target.setApplicationContext(null);
     }
 
     // Verifies bean lookup by name delegates to the injected ApplicationContext.
     @Test
-    public void testGetBean() throws Exception {
+    public void testGetBean() {
         Object bean = new Object();
         when(appContext.getBean("beanName")).thenReturn(bean);
 
-        setApplicationContext(appContext);
+        target.setApplicationContext(appContext);
 
         assertSame(bean, target.getBean("beanName"));
     }
@@ -58,10 +61,10 @@ public class SpringApplicationContextTest extends TestBase {
 
     // Verifies typed bean lookup delegates to the injected ApplicationContext.
     @Test
-    public void testGetBean_Class() throws Exception {
+    public void testGetBean_Class() {
         when(appContext.getBean(String.class)).thenReturn("bean");
 
-        setApplicationContext(appContext);
+        target.setApplicationContext(appContext);
 
         assertSame("bean", target.getBean(String.class));
     }
@@ -72,10 +75,10 @@ public class SpringApplicationContextTest extends TestBase {
     }
 
     @Test
-    public void testGetBean_NameAndClass() throws Exception {
+    public void testGetBean_NameAndClass() {
         when(appContext.getBean("beanName", String.class)).thenReturn("bean");
 
-        setApplicationContext(appContext);
+        target.setApplicationContext(appContext);
 
         assertSame("bean", target.getBean("beanName", String.class));
     }
@@ -260,11 +263,5 @@ public class SpringApplicationContextTest extends TestBase {
         } finally {
             target.setApplicationContext(null);
         }
-    }
-
-    private void setApplicationContext(final ApplicationContext context) throws Exception {
-        final Field field = SpringApplicationContext.class.getDeclaredField("appContext");
-        field.setAccessible(true);
-        field.set(target, context);
     }
 }

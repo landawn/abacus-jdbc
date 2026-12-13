@@ -47,53 +47,28 @@ import com.landawn.abacus.util.Throwables;
 
 class DataTransferUtilTest extends DataTransferUtilTestSupport {
 
-    // Regression: setFetchForLargeResult must enable row-by-row streaming for MariaDB too, not just
-    // MySQL. MariaDB shares MySQL's protocol-level requirement for setFetchSize(Integer.MIN_VALUE);
-    // without it, the driver buffers the entire result set in client memory. The check matches both
-    // MySQL and MariaDB by product name/version.
-    //
-    // setFetchForLargeResult is package-private; we invoke it reflectively against a connection
-    // whose metadata reports productName="MariaDB".
     @Test
-    public void testSetFetchForLargeResult_MariaDBUsesStreamingFetchSize() throws Exception {
-        final Connection conn = mock(Connection.class);
-        final DatabaseMetaData md = mock(DatabaseMetaData.class);
-        final PreparedStatement stmt = mock(PreparedStatement.class);
-        when(conn.getMetaData()).thenReturn(md);
-        when(md.getDatabaseProductName()).thenReturn("MariaDB");
-        when(md.getIdentifierQuoteString()).thenReturn("`");
-        when(md.getDatabaseProductVersion()).thenReturn("11.0");
+    public void testExportCsv_MariaDBUsesStreamingFetchSize() throws SQLException {
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("MariaDB");
+        when(mockDatabaseMetaData.getDatabaseProductVersion()).thenReturn("11.0");
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("id");
 
-        final java.lang.reflect.Method m = DataTransferUtil.class.getDeclaredMethod("setFetchForLargeResult", Connection.class, PreparedStatement.class,
-                int.class);
-        m.setAccessible(true);
-        m.invoke(null, conn, stmt, 1000);
-
-        verify(stmt).setFetchDirection(ResultSet.FETCH_FORWARD);
-        // Pre-fix: stmt.setFetchSize(1000); post-fix: stmt.setFetchSize(Integer.MIN_VALUE).
-        verify(stmt).setFetchSize(Integer.MIN_VALUE);
-        // Sanity: ensure the non-streaming branch was NOT taken.
-        verify(stmt, never()).setFetchSize(1000);
+        assertEquals(0, DataTransferUtil.exportCsvFrom(mockConnection, "SELECT id FROM src").to(new StringWriter()));
+        verify(mockPreparedStatement).setFetchDirection(ResultSet.FETCH_FORWARD);
+        verify(mockPreparedStatement).setFetchSize(Integer.MIN_VALUE);
+        verify(mockPreparedStatement, never()).setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
     }
 
     @Test
-    public void testSetFetchForLargeResult_PostgreSQLUsesProvidedFetchSize() throws Exception {
-        // Sanity check: a non-MySQL/MariaDB vendor still receives the user-supplied fetchSize.
-        final Connection conn = mock(Connection.class);
-        final DatabaseMetaData md = mock(DatabaseMetaData.class);
-        final PreparedStatement stmt = mock(PreparedStatement.class);
-        when(conn.getMetaData()).thenReturn(md);
-        when(md.getDatabaseProductName()).thenReturn("PostgreSQL");
-        when(md.getIdentifierQuoteString()).thenReturn("\"");
-        when(md.getDatabaseProductVersion()).thenReturn("16.0");
+    public void testExportCsv_PostgreSQLUsesAutomaticFetchSize() throws SQLException {
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("id");
 
-        final java.lang.reflect.Method m = DataTransferUtil.class.getDeclaredMethod("setFetchForLargeResult", Connection.class, PreparedStatement.class,
-                int.class);
-        m.setAccessible(true);
-        m.invoke(null, conn, stmt, 5000);
-
-        verify(stmt).setFetchSize(5000);
-        verify(stmt, never()).setFetchSize(Integer.MIN_VALUE);
+        assertEquals(0, DataTransferUtil.exportCsvFrom(mockConnection, "SELECT id FROM src").to(new StringWriter()));
+        verify(mockPreparedStatement).setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+        verify(mockPreparedStatement, never()).setFetchSize(Integer.MIN_VALUE);
     }
 
     // Test for resultSetParameterSetter
@@ -116,6 +91,31 @@ class DataTransferUtilTest extends DataTransferUtilTestSupport {
         // Verify
         verify(preparedQuery).setObject(1, "VALUE1");
         verify(preparedQuery).setObject(2, "VALUE2");
+    }
+
+    @Test
+    void resultSetParameterSetterRefreshesTheColumnCountWhenTheResultSetChanges() throws SQLException {
+        final PreparedQuery query = mock(PreparedQuery.class);
+        final ResultSet second = mock(ResultSet.class);
+        final ResultSetMetaData secondMetaData = mock(ResultSetMetaData.class);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSet.getString(1)).thenReturn("first");
+        when(second.getMetaData()).thenReturn(secondMetaData);
+        when(secondMetaData.getColumnCount()).thenReturn(2);
+        when(second.getString(1)).thenReturn("second");
+        when(second.getString(2)).thenReturn("additional");
+
+        final Throwables.BiConsumer<PreparedQuery, ResultSet, SQLException> setter = DataTransferUtil.newResultSetParameterSetter(ResultSet::getString);
+        setter.accept(query, mockResultSet);
+        setter.accept(query, second);
+        setter.accept(query, second);
+        setter.accept(query, mockResultSet);
+
+        verify(query, times(2)).setObject(1, "first");
+        verify(query, times(2)).setObject(1, "second");
+        verify(query, times(2)).setObject(2, "additional");
+        verify(secondMetaData).getColumnCount();
+        verify(mockResultSet, never()).getString(2);
     }
 
     @Test
@@ -497,9 +497,8 @@ class DataTransferUtilTest extends DataTransferUtilTestSupport {
             final boolean[] targetClosed = { false };
             final DataSource sourceDs = mock(DataSource.class);
             final DataSource targetDs = mock(DataSource.class);
-            when(sourceDs.getConnection()).thenReturn(
-                    closeFailingConnection(java.sql.DriverManager.getConnection("jdbc:h2:mem:p4_release_src_ok", "sa", ""),
-                            sourceCloseThrowsError ? sourceCloseError : null, sourceClosed));
+            when(sourceDs.getConnection()).thenReturn(closeFailingConnection(java.sql.DriverManager.getConnection("jdbc:h2:mem:p4_release_src_ok", "sa", ""),
+                    sourceCloseThrowsError ? sourceCloseError : null, sourceClosed));
             when(targetDs.getConnection()).thenReturn(
                     closeFailingConnection(java.sql.DriverManager.getConnection("jdbc:h2:mem:p4_release_tgt_ok", "sa", ""), targetCloseFailure, targetClosed));
 

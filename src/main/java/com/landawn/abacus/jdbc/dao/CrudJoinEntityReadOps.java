@@ -34,15 +34,17 @@ import com.landawn.abacus.util.u.Optional;
  * load related entities defined with the {@code @JoinedBy} annotation.
  *
  * <p>The interface handles one-to-one, one-to-many, and many-to-many relationships by loading
- * related entities when retrieving records from the database. Batch lookups load each join property
- * for a batch of parents, avoiding one query per parent. A {@code null} or empty source-property selection
- * loads all default source properties; a restricted selection also includes the required source join keys.</p>
+ * related entities when retrieving records from the database. Each join property is loaded for a batch
+ * of parents. Keys differing only in case, accents, spaces, dashes, time zone, fractional seconds or
+ * the sign of zero can require extra queries to check the database's comparison rules.
+ * A {@code null} or empty source selection loads the default properties. Restricted selections also
+ * include the required source join keys.</p>
  *
  * <p>Join entities are populated <i>in place</i>: the loaded related entities are set directly onto the
  * corresponding {@code @JoinedBy} properties of the entity instance returned by each {@code get},
  * {@code getOrNull}, and {@code batchGet} method. When a method accepts a collection of join entity classes,
  * a {@code null} or empty collection results in no join entities being loaded, and a class listed more than once is
- * loaded once.</p>
+ * loaded once. All requested keys are checked before loading the first batch of associations.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -404,7 +406,6 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(id, cs.id);
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
-        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
         DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
         final T result = DaoUtil.getCrudReadOps(this).getOrNull(id, DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClass));
@@ -457,17 +458,12 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(id, cs.id);
         N.checkElementNotNull(joinEntityClasses, cs.joinEntityClasses);
-        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
         DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
         final Collection<Class<?>> distinctJoinEntityClasses = JoinEntityReadOps.distinctJoinEntityClasses(joinEntityClasses);
         final T result = DaoUtil.getCrudReadOps(this).getOrNull(id, DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, distinctJoinEntityClasses));
 
-        if (result != null && N.notEmpty(distinctJoinEntityClasses)) {
-            for (final Class<?> joinEntityClass : distinctJoinEntityClasses) {
-                loadJoinEntities(result, joinEntityClass);
-            }
-        }
+        JoinLoader.load(this, result, distinctJoinEntityClasses);
 
         return result;
     }
@@ -512,7 +508,6 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
     default T getOrNull(final ID id, final Collection<String> sourceSelectPropNames, final boolean includeAllJoinEntities)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(id, cs.id);
-        // Up front, as batchGet does, naming this argument: such a name was rejected only by the main select, with its own message.
         DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
 
         final T result = DaoUtil.getCrudReadOps(this)
@@ -546,13 +541,9 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *         and ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation,
      *         are treated as one)
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null},
-     *                                  or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
-     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
-     *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
-     *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
-     *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
-     *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
-     *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  or if a single-column ID is not a scalar, composite IDs mix representations,
+     *                                  or the IDs otherwise violate the
+     *                                  <a href="CrudDao.html#batchGet(java.util.Collection,java.util.Collection,int)">ID rules for batchGet</a>,
      *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or, when matching records are found, if no join property of the specified type is found in the
      *                                  entity class, or a join being loaded has a disallowed null/default key or multiple rows for a
@@ -588,13 +579,9 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      * @return a list of entities with join entities loaded as specified (order is not guaranteed to match the input IDs; duplicate ids,
      *         and ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation,
      *         are treated as one)
-     * @throws IllegalArgumentException if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
-     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
-     *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
-     *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
-     *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
-     *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
-     *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     * @throws IllegalArgumentException if a single-column ID is not a scalar, composite IDs mix representations,
+     *                                  or the IDs otherwise violate the
+     *                                  <a href="CrudDao.html#batchGet(java.util.Collection,java.util.Collection,int)">ID rules for batchGet</a>,
      *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
@@ -635,13 +622,9 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                                  (also for empty {@code ids}),
      *                                  or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
      *                                  annotation of the entity class is invalid (also for empty {@code ids}),
-     *                                  or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
-     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
-     *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
-     *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
-     *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
-     *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
-     *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  or if a single-column ID is not a scalar, composite IDs mix representations,
+     *                                  or the IDs otherwise violate the
+     *                                  <a href="CrudDao.html#batchGet(java.util.Collection,java.util.Collection,int)">ID rules for batchGet</a>,
      *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or, when matching records are found, if no join property of the specified type is found in the
      *                                  entity class, or a join being loaded has a disallowed null/default key or multiple rows for a
@@ -684,13 +667,9 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                                  (also for empty {@code ids}),
      *                                  or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
      *                                  annotation of the entity class is invalid (also for empty {@code ids}),
-     *                                  or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
-     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
-     *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
-     *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
-     *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
-     *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
-     *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  or if a single-column ID is not a scalar, composite IDs mix representations,
+     *                                  or the IDs otherwise violate the
+     *                                  <a href="CrudDao.html#batchGet(java.util.Collection,java.util.Collection,int)">ID rules for batchGet</a>,
      *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or, when matching records are found, if no join property is found for one of the specified types
      *                                  in the entity class, or a join being loaded has a disallowed null/default key or multiple rows for
@@ -735,13 +714,9 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                                  (also for empty {@code ids}),
      *                                  or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
      *                                  annotation of the entity class is invalid (also for empty {@code ids}),
-     *                                  or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
-     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
-     *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
-     *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
-     *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
-     *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
-     *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  or if a single-column ID is not a scalar, composite IDs mix representations,
+     *                                  or the IDs otherwise violate the
+     *                                  <a href="CrudDao.html#batchGet(java.util.Collection,java.util.Collection,int)">ID rules for batchGet</a>,
      *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
@@ -785,13 +760,9 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                                  (also for empty {@code ids}),
      *                                  or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
      *                                  annotation of the entity class is invalid (also for empty {@code ids}),
-     *                                  or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
-     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
-     *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
-     *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
-     *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
-     *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
-     *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  or if a single-column ID is not a scalar, composite IDs mix representations,
+     *                                  or the IDs otherwise violate the
+     *                                  <a href="CrudDao.html#batchGet(java.util.Collection,java.util.Collection,int)">ID rules for batchGet</a>,
      *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or, when matching records are found, if no join property of the specified type is found in the
      *                                  entity class, or a join being loaded has a disallowed null/default key or multiple rows for a
@@ -818,13 +789,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
 
         final List<T> result = DaoUtil.getCrudReadOps(this).batchGet(ids, selectPropNames, batchSize);
 
-        if (N.notEmpty(result)) {
-            if (result.size() <= batchSize) {
-                loadJoinEntities(result, joinEntityClass);
-            } else {
-                N.runByBatch(result, batchSize, batchEntities -> loadJoinEntities(batchEntities, joinEntityClass));
-            }
-        }
+        JoinLoader.loadBatches(this, result, List.of(joinEntityClass), batchSize);
 
         return result;
     }
@@ -860,13 +825,9 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                                  (also for empty {@code ids}),
      *                                  or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
      *                                  annotation of the entity class is invalid (also for empty {@code ids}),
-     *                                  or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
-     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
-     *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
-     *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
-     *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
-     *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
-     *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  or if a single-column ID is not a scalar, composite IDs mix representations,
+     *                                  or the IDs otherwise violate the
+     *                                  <a href="CrudDao.html#batchGet(java.util.Collection,java.util.Collection,int)">ID rules for batchGet</a>,
      *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or, when matching records are found, if no join property is found for one of the specified types
      *                                  in the entity class, or a join being loaded has a disallowed null/default key or multiple rows for
@@ -895,19 +856,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
 
         final List<T> result = DaoUtil.getCrudReadOps(this).batchGet(ids, selectPropNames, batchSize);
 
-        if (N.notEmpty(result) && N.notEmpty(distinctJoinEntityClasses)) {
-            if (result.size() <= batchSize) {
-                for (final Class<?> joinEntityClass : distinctJoinEntityClasses) {
-                    loadJoinEntities(result, joinEntityClass);
-                }
-            } else {
-                N.runByBatch(result, batchSize, batchEntities -> {
-                    for (final Class<?> joinEntityClass : distinctJoinEntityClasses) {
-                        loadJoinEntities(batchEntities, joinEntityClass);
-                    }
-                });
-            }
-        }
+        JoinLoader.loadBatches(this, result, distinctJoinEntityClasses, batchSize);
 
         return result;
     }
@@ -944,13 +893,9 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                                  (also for empty {@code ids}),
      *                                  or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
      *                                  annotation of the entity class is invalid (also for empty {@code ids}),
-     *                                  or if, for a single-id entity, any non-null element of {@code ids} is an {@code EntityId}, a {@code Map} or a bean
-     *                                  (records included, except a record registered with {@code Beans.registerNonBeanClass}, which is bound as a scalar id),
-     *                                  or, for a composite-id entity, if an {@code EntityId} element is {@code null} or has no keys,
-     *                                  if a non-null element is not an {@code EntityId}, a {@code Map}, a bean or a record,
-     *                                  if {@code EntityId}, {@code Map} and entity elements are mixed, if an id bean/record does not expose a declared id property,
-     *                                  or, for a composite-id entity only, if every element of {@code ids} is {@code null}
-     *                                  (for a single-id entity, {@code null} elements are matched with {@code IS NULL} and never throw),
+     *                                  or if a single-column ID is not a scalar, composite IDs mix representations,
+     *                                  or the IDs otherwise violate the
+     *                                  <a href="CrudDao.html#batchGet(java.util.Collection,java.util.Collection,int)">ID rules for batchGet</a>,
      *                                  or selected result columns cannot be mapped to the entity type,
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes;
@@ -975,12 +920,8 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
 
         final List<T> result = DaoUtil.getCrudReadOps(this).batchGet(ids, selectPropNames, batchSize);
 
-        if (includeAllJoinEntities && N.notEmpty(result)) {
-            if (result.size() <= batchSize) {
-                loadAllJoinEntities(result);
-            } else {
-                N.runByBatch(result, batchSize, this::loadAllJoinEntities);
-            }
+        if (includeAllJoinEntities) {
+            JoinLoader.loadAllBatches(this, result, batchSize);
         }
 
         return result;

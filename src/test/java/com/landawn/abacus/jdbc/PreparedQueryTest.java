@@ -155,15 +155,16 @@ class PreparedQueryTest extends PreparedQueryTestSupport {
 
     @Test
     public void testcallAsyncWithExecutor() throws Exception {
-        ExecutorService executor = Executors.newSingleThreadExecutor();
         when(mockResultSet.next()).thenReturn(true, false);
         when(mockResultSet.getString(1)).thenReturn("async");
 
-        ContinuableFuture<Nullable<String>> future = query.callAsync(q -> q.queryForString(), executor);
+        try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            ContinuableFuture<Nullable<String>> future = query.callAsync(q -> q.queryForString(), executor);
 
-        Nullable<String> result = future.get();
-        assertTrue(result.isPresent());
-        assertEquals("async", result.orElse(null));
+            Nullable<String> result = future.get();
+            assertTrue(result.isPresent());
+            assertEquals("async", result.orElse(null));
+        }
     }
 
     @Test
@@ -475,16 +476,17 @@ class PreparedQueryTest extends PreparedQueryTestSupport {
 
     @Test
     public void testrunAsyncWithExecutor() throws Exception {
-        ExecutorService executor = Executors.newSingleThreadExecutor();
         when(mockStmt.execute()).thenReturn(true);
 
-        List<Boolean> captured = new ArrayList<>();
-        ContinuableFuture<Void> future = query.runAsync(q -> {
-            boolean hasResultSet = q.execute();
-            captured.add(hasResultSet);
-        }, executor);
+        try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            List<Boolean> captured = new ArrayList<>();
+            ContinuableFuture<Void> future = query.runAsync(q -> {
+                boolean hasResultSet = q.execute();
+                captured.add(hasResultSet);
+            }, executor);
 
-        future.get();
-        assertEquals(Arrays.asList(true), captured);
+            future.get();
+            assertEquals(Arrays.asList(true), captured);
+        }
     }
 }

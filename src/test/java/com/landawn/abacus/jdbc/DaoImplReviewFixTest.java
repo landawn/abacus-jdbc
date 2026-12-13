@@ -11,9 +11,6 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DatabaseMetaData;
-import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -37,6 +34,7 @@ import com.landawn.abacus.jdbc.dao.UncheckedNonUpdateDao;
 import com.landawn.abacus.jdbc.dao.UncheckedReadOnlyCrudDao;
 import com.landawn.abacus.jdbc.dao.UncheckedReadOnlyCrudJoinEntityHelper;
 import com.landawn.abacus.query.Dsl;
+import com.landawn.abacus.query.SqlMapper;
 import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.Tuple.Tuple3;
 
@@ -190,6 +188,14 @@ class DaoImplReviewFixTest extends TestBase {
             }
         }
 
+        @CacheResult(enabled = true, filter = "findOptedOut")
+        public interface NoEffectiveCacheDao extends UncheckedNonUpdateDao<TestEntity, NoEffectiveCacheDao> {
+            @CacheResult(enabled = false)
+            default String findOptedOut() {
+                return "fresh-result";
+            }
+        }
+
         public interface DisabledMethodRefreshDao extends UncheckedNonUpdateDao<TestEntity, DisabledMethodRefreshDao> {
             @RefreshCache(enabled = false)
             default int addName() {
@@ -277,15 +283,14 @@ class DaoImplReviewFixTest extends TestBase {
 
             for (final JoinInfo info : joinInfo.values()) {
                 builders.put(info, builderField.get(info));
-                builderField.set(info, (com.landawn.abacus.util.function.Consumer<Dsl>) dsl -> {
+                builderField.set(info, (com.landawn.abacus.util.function.Function<Dsl, Object>) dsl -> {
                     throw new IllegalStateException("injected join plan failure");
                 });
             }
 
             try {
-                assertNoCacheCreated("a cacheable DAO whose join plans cannot be built",
-                        () -> assertRejected(IllegalStateException.class, "injected join plan failure",
-                                () -> DaoImpl.createDao(PlanFailureCacheDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null)));
+                assertNoCacheCreated("a cacheable DAO whose join plans cannot be built", () -> assertRejected(IllegalStateException.class,
+                        "injected join plan failure", () -> DaoImpl.createDao(PlanFailureCacheDao.class, null, mock(DataSource.class), PSC, null, null, null)));
             } finally {
                 for (final Map.Entry<JoinInfo, Object> entry : builders.entrySet()) {
                     builderField.set(entry.getKey(), entry.getValue());
@@ -294,7 +299,7 @@ class DaoImplReviewFixTest extends TestBase {
 
             // Control: once its plans can be built the same DAO creates exactly one cache, so the check above is meaningful.
             final int before = shutdownHookCount();
-            final PlanFailureCacheDao dao = DaoImpl.createDao(PlanFailureCacheDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null);
+            final PlanFailureCacheDao dao = DaoImpl.createDao(PlanFailureCacheDao.class, null, mock(DataSource.class), PSC, null, null, null);
             assertCreatedCaches(1, before, "a cacheable join DAO whose plans can be built");
             assertCachedResult(dao.findValue(), dao.findValue());
         }
@@ -302,58 +307,59 @@ class DaoImplReviewFixTest extends TestBase {
         public static void main(final String[] args) throws Exception {
             // The first DAO creation in a JVM runs one-time library initialization; create a plain DAO first so the
             // "before" counts below are taken after it.
-            assertEquals("plain-result", DaoImpl.createDao(PlainDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null).findName());
+            assertEquals("plain-result", DaoImpl.createDao(PlainDao.class, null, mock(DataSource.class), PSC, null, null, null).findName());
 
             assertNoCacheCreated("method-level @CacheResult(enabled = false)", () -> assertEquals("fresh-result",
-                    DaoImpl.createDao(DisabledMethodCacheDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null).findName()));
+                    DaoImpl.createDao(DisabledMethodCacheDao.class, null, mock(DataSource.class), PSC, null, null, null).findName()));
             assertNoCacheCreated("class-level @CacheResult(enabled = false)", () -> assertEquals("fresh-result",
-                    DaoImpl.createDao(DisabledClassCacheDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null).findName()));
-            assertNoCacheCreated("method-level @RefreshCache(enabled = false)", () -> assertEquals(1,
-                    DaoImpl.createDao(DisabledMethodRefreshDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null).addName()));
-            assertNoCacheCreated("class-level @RefreshCache(enabled = false)", () -> assertEquals(1,
-                    DaoImpl.createDao(DisabledClassRefreshDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null).addName()));
+                    DaoImpl.createDao(DisabledClassCacheDao.class, null, mock(DataSource.class), PSC, null, null, null).findName()));
+            assertNoCacheCreated("all matching methods opt out", () -> assertEquals("fresh-result",
+                    DaoImpl.createDao(NoEffectiveCacheDao.class, null, mock(DataSource.class), PSC, null, null, null).findOptedOut()));
+            assertNoCacheCreated("method-level @RefreshCache(enabled = false)",
+                    () -> assertEquals(1, DaoImpl.createDao(DisabledMethodRefreshDao.class, null, mock(DataSource.class), PSC, null, null, null).addName()));
+            assertNoCacheCreated("class-level @RefreshCache(enabled = false)",
+                    () -> assertEquals(1, DaoImpl.createDao(DisabledClassRefreshDao.class, null, mock(DataSource.class), PSC, null, null, null).addName()));
 
             // Rejected DAOs must not leak a cache either.
             assertNoCacheCreated("a rejected @RefreshCache-only DAO",
                     () -> assertRejected(UnsupportedOperationException.class, "none of them is annotated with @CacheResult",
-                            () -> DaoImpl.createDao(RefreshOnlyDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null)));
+                            () -> DaoImpl.createDao(RefreshOnlyDao.class, null, mock(DataSource.class), PSC, null, null, null)));
             assertNoCacheCreated("a DAO rejected for an invalid @CacheResult setting", () -> assertRejected(UnsupportedOperationException.class,
-                    "maxLiveTimeMillis", () -> DaoImpl.createDao(InvalidEnabledCacheDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null)));
+                    "maxLiveTimeMillis", () -> DaoImpl.createDao(InvalidEnabledCacheDao.class, null, mock(DataSource.class), PSC, null, null, null)));
             assertNoCacheCreated("a @Cache implementation without an (int, long) constructor",
                     () -> assertRejected(IllegalArgumentException.class, "must declare a constructor (int capacity, long evictDelay)",
-                            () -> DaoImpl.createDao(MissingCacheConstructorDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null)));
+                            () -> DaoImpl.createDao(MissingCacheConstructorDao.class, null, mock(DataSource.class), PSC, null, null, null)));
             checkJoinPlanFailureCreatesNoCache();
 
             // Control cases: an effectively enabled @CacheResult must still create (and use) exactly one cache, so the gate
             // cannot be over-corrected into never creating one.
             int before = shutdownHookCount();
             final MethodEnabledUnderDisabledClassDao methodEnabledDao = DaoImpl.createDao(MethodEnabledUnderDisabledClassDao.class, null,
-                    mockDataSourceForDaoCreation(), PSC, null, null, null);
+                    mock(DataSource.class), PSC, null, null, null);
             assertCreatedCaches(1, before, "a method-level @CacheResult(enabled = true) under a disabled type-level one");
             assertCachedResult(methodEnabledDao.findValue(), methodEnabledDao.findValue());
 
             before = shutdownHookCount();
-            final EnabledClassCacheDao classEnabledDao = DaoImpl.createDao(EnabledClassCacheDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null,
-                    null);
+            final EnabledClassCacheDao classEnabledDao = DaoImpl.createDao(EnabledClassCacheDao.class, null, mock(DataSource.class), PSC, null, null, null);
             assertCreatedCaches(1, before, "a class-level @CacheResult(enabled = true)");
             assertCachedResult(classEnabledDao.findValue(), classEnabledDao.findValue());
 
-            // An equivalent proxy published while this createDao call is still initializing (simulated re-entrantly from
-            // the connection lookup) wins; the cache created for the discarded proxy must be released.
-            final DataSource racingDataSource = mockDataSourceForDaoCreation();
-            final Connection racingConnection = racingDataSource.getConnection();
+            // Publish a competing proxy while the first creator is copying the SQL definitions.
+            // The winner must be reused and the discarded proxy's cache must be released.
+            final DataSource racingDataSource = mock(DataSource.class);
+            final SqlMapper racingMapper = mock(SqlMapper.class);
             final AtomicBoolean competitorStarted = new AtomicBoolean();
             final AtomicReference<RacingCacheDao> competitor = new AtomicReference<>();
-            org.mockito.Mockito.when(racingDataSource.getConnection()).thenAnswer(invocation -> {
+            org.mockito.Mockito.when(racingMapper.copy()).thenAnswer(invocation -> {
                 if (competitorStarted.compareAndSet(false, true)) {
-                    competitor.set(DaoImpl.createDao(RacingCacheDao.class, null, racingDataSource, PSC, null, null, null));
+                    competitor.set(DaoImpl.createDao(RacingCacheDao.class, null, racingDataSource, PSC, racingMapper, null, null));
                 }
 
-                return racingConnection;
+                return new SqlMapper();
             });
 
             before = shutdownHookCount();
-            final RacingCacheDao racingDao = DaoImpl.createDao(RacingCacheDao.class, null, racingDataSource, PSC, null, null, null);
+            final RacingCacheDao racingDao = DaoImpl.createDao(RacingCacheDao.class, null, racingDataSource, PSC, racingMapper, null, null);
             assertCreatedCaches(1, before, "a proxy discarded in favor of a concurrently published one");
 
             if (competitor.get() == null || racingDao != competitor.get()) {
@@ -404,19 +410,6 @@ class DaoImplReviewFixTest extends TestBase {
                 throw new AssertionError(
                         "Expected " + expected + " DefaultDaoCache pool(s) (shutdown hooks) to remain registered for " + scenario + ", got " + created);
             }
-        }
-
-        private static DataSource mockDataSourceForDaoCreation() throws SQLException {
-            final DataSource ds = mock(DataSource.class);
-            final Connection conn = mock(Connection.class);
-            final DatabaseMetaData meta = mock(DatabaseMetaData.class);
-
-            org.mockito.Mockito.when(ds.getConnection()).thenReturn(conn);
-            org.mockito.Mockito.when(conn.getMetaData()).thenReturn(meta);
-            org.mockito.Mockito.when(meta.getDatabaseProductName()).thenReturn("MySQL");
-            org.mockito.Mockito.when(meta.getDatabaseProductVersion()).thenReturn("8.0");
-
-            return ds;
         }
 
         /**

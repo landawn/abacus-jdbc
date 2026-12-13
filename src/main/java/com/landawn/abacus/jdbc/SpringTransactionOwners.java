@@ -16,8 +16,6 @@
 
 package com.landawn.abacus.jdbc;
 
-import java.lang.ref.Reference;
-import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -30,6 +28,7 @@ import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
@@ -165,6 +164,36 @@ final class SpringTransactionOwners {
          */
         private final BooleanSupplier executionEnded;
 
+        // Spring retains the synchronization even during suspension. A pending owner may outlive the transaction,
+        // so it must never keep the actions (and, through them, JDBC connection holders and entities) alive.
+        private volatile WeakReference<Object> synchronization;
+
+        // A pending owner must never hold a connection, a DataSource, a participant or its thread.
+        // The enum only identifies which thread-local registry the completion callback should prune.
+        private volatile SqlTransaction.CreatedBy participantRegistry;
+
+        void participantRegistered(final SqlTransaction.CreatedBy registry) {
+            participantRegistry = registry;
+        }
+
+        // An owner with synchronization disabled still reports PROPAGATION_NESTED boundaries
+        // through its execution listener. Only a currently open participant has actions to mark.
+        void forEachParticipantLog(final Consumer<RollbackActionLog> action) {
+            final SqlTransaction.CreatedBy registry = participantRegistry;
+            if (registry != null && synchronization == null) {
+                registry.forEachParticipantLog(this, action);
+            }
+        }
+
+        private void detachParticipants() {
+            final SqlTransaction.CreatedBy registry = participantRegistry;
+
+            if (registry != null) {
+                registry.detach(this);
+                participantRegistry = null;
+            }
+        }
+
         /**
          * The tables the transaction wrote through DAOs with caches, ignoring case; {@code null} until the first such write.
          * WHY lazily: most transactions write no cached table, and every tracked transaction gets an owner. Guarded by this.
@@ -209,6 +238,15 @@ final class SpringTransactionOwners {
         Owner(final BooleanSupplier executionEnded, final String transactionName) {
             this.executionEnded = executionEnded;
             this.transactionName = transactionName == null ? "" : transactionName;
+        }
+
+        void attachSynchronization(final Object actions) {
+            synchronization = new WeakReference<>(actions);
+        }
+
+        Object synchronization() {
+            final WeakReference<Object> ref = synchronization;
+            return ref == null ? null : ref.get();
         }
 
         /**
@@ -268,6 +306,7 @@ final class SpringTransactionOwners {
          */
         void deciding() {
             deciding = true;
+            detachParticipants();
         }
 
         /**
@@ -276,7 +315,15 @@ final class SpringTransactionOwners {
          */
         synchronized void completed() {
             completed = true;
-            pending.remove(id, this);
+            // The normal decision callback can be skipped if an earlier synchronization fails.
+            detachParticipants();
+            // The owner can outlive completion while Spring keeps its holder. Release diagnostic data
+            // and avoid touching the pending map on read-only transactions or duplicate completion reports.
+            if (tables != null) {
+                pending.remove(id, this);
+                tables = null;
+            }
+            failure = null;
         }
 
         /**
@@ -296,16 +343,30 @@ final class SpringTransactionOwners {
          * @param failureReported the failure, or {@code null} if Spring reported none
          */
         void uncertain(final Throwable failureReported) {
+            final boolean describeFailure;
             synchronized (this) {
-                uncertain = true;
-
-                if (failure == null && failureReported != null) {
-                    failure = describe(failureReported);
+                if (completed) {
+                    return;
                 }
-
+                uncertain = true;
+                detachParticipants();
+                describeFailure = failure == null && failureReported != null;
+                if (describeFailure) {
+                    // Reserve the first report before invoking a potentially user-defined getMessage().
+                    // A concurrent snapshot can safely use the class name while the message is read.
+                    failure = failureReported.getClass().getName();
+                }
                 noteIfUnresolved();
             }
 
+            if (describeFailure) {
+                final String description = describe(failureReported);
+                synchronized (this) {
+                    if (!completed) {
+                        failure = description;
+                    }
+                }
+            }
             warnIfUnresolved();
         }
 
@@ -331,10 +392,13 @@ final class SpringTransactionOwners {
 
                 if (tables == null) {
                     tables = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+                    pending.put(id, this);
                 }
 
                 tables.add(table == null ? "" : table);
-                pending.put(id, this);
+                if (!needsWarning()) {
+                    return;
+                }
                 noteIfUnresolved();
             }
 
@@ -371,10 +435,10 @@ final class SpringTransactionOwners {
                 failureDescription = failureDescription();
             }
 
-            logger.warn(
+            JdbcUtil.logSafely(() -> logger.warn(
                     "Spring transaction id={} ('{}') has no confirmed settlement ({}); DAO caching is disabled for tables {} (empty name means all"
                             + " tables). After verifying that its pending work can no longer commit, call SpringTransactionTracker.confirmSettled({}).",
-                    id, transactionName, failureDescription, tablesWritten, id);
+                    id, transactionName, failureDescription, tablesWritten, id));
         }
 
         /** Returns the description of what left the outcome unresolved. Called holding the lock. */
@@ -402,8 +466,10 @@ final class SpringTransactionOwners {
         }
 
         /**
-         * Returns whether this owner currently blocks a cache with an unresolved outcome, recording {@code unresolvedSince}
-         * and logging the one-time warning as {@link #unresolvedTransactions()} does, without allocating a snapshot.
+         * Records {@code unresolvedSince} and logs the one-time warning as {@link #unresolvedTransactions()} does,
+         * without allocating a snapshot.
+         *
+         * @return whether this owner's unresolved transaction currently blocks a cache
          */
         boolean isBlockingUnresolved() {
             final boolean unresolved;
@@ -463,23 +529,34 @@ final class SpringTransactionOwners {
     }
 
     /**
-     * Returns a compact description of {@code failure}: its class name and its message, on one line, truncated to
-     * {@link #MAX_FAILURE_MESSAGE_LENGTH} characters.
+     * Returns the failure class name and a single-line message, if available. At most
+     * {@link #MAX_FAILURE_MESSAGE_LENGTH} UTF-16 code units of the message are retained.
      *
      * @param failure the failure
      * @return the description
      */
     static String describe(final Throwable failure) {
-        final String message = failure.getMessage();
-
-        if (message == null || message.isEmpty()) {
-            return failure.getClass().getName();
+        final String type = failure.getClass().getName();
+        final String message;
+        try {
+            message = failure.getMessage();
+        } catch (final Exception | LinkageError unavailable) {
+            JdbcFailures.restoreInterruptIfInterrupted(unavailable);
+            return type;
         }
 
-        final String oneLine = message.replace('\r', ' ').replace('\n', ' ');
+        if (message == null || message.isEmpty()) {
+            return type;
+        }
 
-        return failure.getClass().getName() + ": "
-                + (oneLine.length() > MAX_FAILURE_MESSAGE_LENGTH ? oneLine.substring(0, MAX_FAILURE_MESSAGE_LENGTH) + "..." : oneLine);
+        // Bound the temporary strings as well as the retained message, without cutting a surrogate pair.
+        final boolean truncated = message.length() > MAX_FAILURE_MESSAGE_LENGTH;
+        int end = truncated ? MAX_FAILURE_MESSAGE_LENGTH : message.length();
+        if (truncated && Character.isHighSurrogate(message.charAt(end - 1)) && Character.isLowSurrogate(message.charAt(end))) {
+            end--;
+        }
+
+        return type + ": " + message.substring(0, end).replace('\r', ' ').replace('\n', ' ') + (truncated ? "..." : "");
     }
 
     /**
@@ -560,14 +637,24 @@ final class SpringTransactionOwners {
      *
      * @param ids the IDs, none {@code null}
      * @return the IDs this call resolved, in the order given, without duplicates
+     * @throws IllegalArgumentException if an ID is {@code null}
      * @throws IllegalStateException if one of them belongs to a transaction still active with no failure reported
      */
     static List<Long> confirmSettled(final Collection<Long> ids) throws IllegalStateException {
-        final List<Owner> toConfirm = new ArrayList<>(ids.size());
+        // Validate the same snapshot we act on. A second traversal of a concurrent collection can include
+        // unrelated transactions that were absent when the caller's IDs were checked.
+        final Set<Long> uniqueIds = new LinkedHashSet<>(ids);
+        if (uniqueIds.contains(null)) {
+            throw new IllegalArgumentException("An element of 'transactionIds' cannot be null");
+        }
+        if (uniqueIds.isEmpty()) {
+            return List.of();
+        }
+        final List<Owner> toConfirm = new ArrayList<>(Math.min(uniqueIds.size(), pending.size()));
 
         // Checked for all first: an active transaction can only become unresolved or complete, never the reverse, so none of
         // those checked can make a later confirmation throw.
-        for (final Long id : new LinkedHashSet<>(ids)) {
+        for (final Long id : uniqueIds) {
             final Owner owner = pending.get(id);
 
             if (owner != null) {
@@ -626,79 +713,5 @@ final class SpringTransactionOwners {
      */
     static Owner of(final Object holder) {
         return holder == null || !tracking ? null : owners.get(holder);
-    }
-
-    /**
-     * Concurrent weak-keyed map using reference identity ({@code ==} / {@link System#identityHashCode(Object)}) instead of
-     * {@code equals}/{@code hashCode}, avoiding both global mutex contention on transaction lookups and value-equality
-     * collisions on custom holder or transaction status implementations.
-     */
-    private static final class WeakIdentityConcurrentMap<V> {
-        private final ConcurrentHashMap<Object, V> map = new ConcurrentHashMap<>();
-        private final ReferenceQueue<Object> queue = new ReferenceQueue<>();
-
-        V get(final Object key) {
-            if (key == null) {
-                return null;
-            }
-
-            expungeStaleEntries();
-            return map.get(new LookupKey(key, System.identityHashCode(key)));
-        }
-
-        void put(final Object key, final V value) {
-            if (key == null) {
-                return;
-            }
-
-            expungeStaleEntries();
-            map.put(new WeakKey(key, queue), value);
-        }
-
-        private void expungeStaleEntries() {
-            for (Reference<?> ref; (ref = queue.poll()) != null;) {
-                map.remove(ref);
-            }
-        }
-
-        private static final class WeakKey extends WeakReference<Object> {
-            private final int hash;
-
-            WeakKey(final Object referent, final ReferenceQueue<Object> queue) {
-                super(referent, queue);
-                this.hash = System.identityHashCode(referent);
-            }
-
-            @Override
-            public int hashCode() {
-                return hash;
-            }
-
-            @Override
-            public boolean equals(final Object obj) {
-                if (this == obj) {
-                    return true;
-                }
-
-                if (obj instanceof WeakKey other) {
-                    final Object referent = get();
-                    return referent != null && referent == other.get();
-                }
-
-                return false;
-            }
-        }
-
-        private record LookupKey(Object target, int hash) {
-            @Override
-            public int hashCode() {
-                return hash;
-            }
-
-            @Override
-            public boolean equals(final Object obj) {
-                return obj instanceof WeakKey weakKey && weakKey.get() == target;
-            }
-        }
     }
 }

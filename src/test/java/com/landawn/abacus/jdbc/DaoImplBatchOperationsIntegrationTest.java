@@ -97,6 +97,19 @@ public class DaoImplBatchOperationsIntegrationTest extends TestBase {
     }
 
     @ParameterizedTest
+    @ValueSource(ints = { 1, 8 })
+    void annotatedInsertRejectsMixedEntityAndMapRowsBeforeWritingAnyChunk(final int batchSize) throws SQLException {
+        final Record entity = new Record(null, "bean", 1);
+        final Map<String, Object> other = Map.of("name", "map", "score", 2);
+
+        for (final List<?> rows : List.of(List.of(entity, other), List.of(other, entity))) {
+            assertThrows(IllegalArgumentException.class, () -> dao.insertRows(rows, batchSize));
+            assertEquals(0, rowCount());
+            assertNull(entity.getId());
+        }
+    }
+
+    @ParameterizedTest
     @EnumSource(BatchOperation.class)
     void batchInsertOrSave_emptyInputAndInvalidBatchSize_obeyValidationContract(final BatchOperation operation) throws SQLException {
         assertEquals(List.of(), execute(operation, List.of(), false, 1));
@@ -606,6 +619,38 @@ public class DaoImplBatchOperationsIntegrationTest extends TestBase {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "default", "mixed", "annotated" })
+    void assigningCommittedKeysDoesNotHideAConnectionCleanupFailure(final String mode) throws SQLException {
+        JdbcUtil.executeUpdate(keeper, "ALTER TABLE batch_record ALTER COLUMN id RESTART WITH 1000");
+        final RejectingDatabaseKeyDao rejectingDao = JdbcUtil.createDao(RejectingDatabaseKeyDao.class, failingConnections(dataSource, "setAutoCommit", true));
+        final RejectingRecord first = new RejectingRecord();
+        final RejectingRecord second = new RejectingRecord();
+        first.setName("one");
+        second.setName("two");
+        if ("mixed".equals(mode)) {
+            second.setId(42L);
+        }
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> {
+            if ("annotated".equals(mode)) {
+                rejectingDao.addRows(List.of(first, second));
+            } else {
+                rejectingDao.batchInsert(List.of(first, second), 1);
+            }
+        });
+
+        assertEquals("injected setAutoCommit failure", failure.getMessage());
+        assertEquals(1, failure.getSuppressed().length);
+        assertEquals(1000L, first.getId(), "the setter failed after receiving the committed key");
+        assertEquals(2, rowCount());
+    }
+
+    public interface RejectingDatabaseKeyDao extends CrudDao<RejectingRecord, Long, RejectingDatabaseKeyDao> {
+        @Query(value = INSERT_VALUES, batch = true)
+        List<Long> addRows(List<RejectingRecord> records) throws SQLException;
+    }
+
     /** Wraps {@code target}: calling {@code methodName} with {@code argument} on its connections throws a RuntimeException. */
     private static javax.sql.DataSource failingConnections(final javax.sql.DataSource target, final String methodName, final Object argument) {
         return (javax.sql.DataSource) java.lang.reflect.Proxy.newProxyInstance(DaoImplBatchOperationsIntegrationTest.class.getClassLoader(),
@@ -628,17 +673,64 @@ public class DaoImplBatchOperationsIntegrationTest extends TestBase {
                 });
     }
 
+    // A driver can rethrow its original failure on close. The statement must still be closed before rollback.
+    @ParameterizedTest
+    @ValueSource(strings = { "SAVE_DEFAULT", "SAVE_COLUMNS", "SAVE_SQL", "INSERT_DEFAULT", "INSERT_COLUMNS", "INSERT_SQL", "SAVE_MIXED", "INSERT_MIXED",
+            "UPDATE", "UPDATE_COLUMNS", "DELETE", "DELETE_BY_ID", "ANNOTATED_INSERT", "ANNOTATED_UPDATE", "ANNOTATED_LARGE" })
+    void reusedBatchFailureRemainsPrimaryWhenTheStatementCloses(final String mode) throws SQLException {
+        final AssertionError failure = new AssertionError("execution and cleanup");
+        final boolean existing = mode.contains("UPDATE") || mode.startsWith("DELETE") || mode.equals("ANNOTATED_LARGE");
+        if (existing) {
+            dao.batchSave(records(true, false), 3);
+        }
+        final List<Record> rows = records(existing, false);
+        if (mode.endsWith("MIXED")) {
+            rows.get(1).setId(20L);
+        } else if (existing) {
+            rows.get(0).setScore(42);
+        }
+        dao = JdbcUtil.createDao(RecordDao.class, cleanupFailingAfterExecution(dataSource, failure));
+        final AssertionError error = assertThrows(AssertionError.class, () -> {
+            switch (mode) {
+                case "SAVE_MIXED" -> dao.batchSave(rows, 1);
+                case "INSERT_MIXED" -> dao.batchInsert(rows, 1);
+                case "UPDATE" -> dao.batchUpdate(rows, 1);
+                case "UPDATE_COLUMNS" -> dao.batchUpdate(rows, VALUE_COLUMNS, 1);
+                case "DELETE" -> dao.batchDelete(rows, 1);
+                case "DELETE_BY_ID" -> dao.batchDeleteByIds(List.of(10L, 11L, 12L), 1);
+                case "ANNOTATED_INSERT" -> dao.insertRows(rows, 1);
+                case "ANNOTATED_UPDATE" -> dao.updateNamed(rows, 1);
+                case "ANNOTATED_LARGE" -> dao.updateScalarLarge(List.of(10L, 11L, 12L), 1);
+                default -> execute(BatchOperation.valueOf(mode), rows, false, 1);
+            }
+        });
+        assertSame(failure, error);
+        assertEquals(0, error.getSuppressed().length);
+        if (existing) {
+            assertEquals(List.of(10, 20, 30), dao.list("score", Filters.expr("1 = 1 ORDER BY id")));
+        } else {
+            assertEquals(0, rowCount());
+            assertNull(rows.get(0).getId());
+            assertEquals(mode.endsWith("MIXED") ? 20L : null, rows.get(1).getId());
+            assertNull(rows.get(2).getId());
+        }
+    }
+
     /** Wraps {@code target}: clearing the parameters or the batch of a prepared statement that has executed throws an {@link AssertionError}. */
     private static javax.sql.DataSource cleanupFailingAfterExecution(final javax.sql.DataSource target) {
+        return cleanupFailingAfterExecution(target, null);
+    }
+
+    private static javax.sql.DataSource cleanupFailingAfterExecution(final javax.sql.DataSource target, final AssertionError repeated) {
         return (javax.sql.DataSource) java.lang.reflect.Proxy.newProxyInstance(DaoImplBatchOperationsIntegrationTest.class.getClassLoader(),
                 new Class<?>[] { javax.sql.DataSource.class }, (proxy, method, args) -> {
                     final Object result = invoke(target, method, args);
 
-                    return result instanceof final Connection connection ? cleanupFailingConnection(connection) : result;
+                    return result instanceof final Connection connection ? cleanupFailingConnection(connection, repeated) : result;
                 });
     }
 
-    private static Connection cleanupFailingConnection(final Connection connection) {
+    private static Connection cleanupFailingConnection(final Connection connection, final AssertionError repeated) {
         return (Connection) java.lang.reflect.Proxy.newProxyInstance(DaoImplBatchOperationsIntegrationTest.class.getClassLoader(),
                 new Class<?>[] { Connection.class }, (proxy, method, args) -> {
                     final Object result = invoke(connection, method, args);
@@ -653,15 +745,20 @@ public class DaoImplBatchOperationsIntegrationTest extends TestBase {
                             new Class<?>[] { java.sql.PreparedStatement.class }, (statementProxy, statementMethod, statementArgs) -> {
                                 final String name = statementMethod.getName();
 
-                                if (executed[0] && (name.equals("clearParameters") || name.equals("clearBatch"))) {
+                                if (repeated == null && executed[0] && (name.equals("clearParameters") || name.equals("clearBatch"))) {
                                     throw new AssertionError("injected cleanup failure");
                                 }
 
                                 final Object statementResult = invoke(statement, statementMethod, statementArgs);
 
                                 // Only the insert itself: the application ID generator's query runs on its own statement.
-                                if (name.equals("executeUpdate") || name.equals("executeBatch")) {
+                                if (name.equals("executeUpdate") || name.equals("executeBatch") || name.equals("executeLargeBatch")) {
                                     executed[0] = true;
+                                    if (repeated != null) {
+                                        throw repeated;
+                                    }
+                                } else if (repeated != null && executed[0] && name.equals("close")) {
+                                    throw repeated;
                                 }
 
                                 return statementResult;
@@ -899,6 +996,9 @@ public class DaoImplBatchOperationsIntegrationTest extends TestBase {
     }
 
     public interface RecordDao extends CrudDao<Record, Long, RecordDao> {
+        @Query(value = INSERT_VALUES, batch = true)
+        List<Long> insertRows(List<?> rows, int batchSize) throws SQLException;
+
         @Query(value = "UPDATE batch_record SET score = :score WHERE id = :id", batch = true)
         int updateNamed(List<Record> parameters, int batchSize) throws SQLException;
 

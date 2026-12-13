@@ -34,6 +34,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -1053,6 +1054,39 @@ class DaoImplTransactionIntegrationTest extends TestBase {
         assertEquals(42L, record.getId(), "the ID the application set is kept");
     }
 
+    // Reading the generated ID to record the enclosing rollback or choose the batch SQL can fail before
+    // any statement has run. The entity must be restored immediately, even if the caller handles that error.
+    @ParameterizedTest
+    @ValueSource(strings = { "insert", "insertColumns", "insertSql", "batch", "batchColumns", "batchSql", "batchWithoutTransaction" })
+    void aFailedReadAfterIdGenerationRestoresTheOriginalId(final String mode) throws SQLException {
+        final FailingIdReadDao dao = JdbcUtil.createDao(FailingIdReadDao.class, dataSource);
+        final FailingSetterRecord record = FailingSetterRecord.named("retry");
+        final String sql = "INSERT INTO generated_record (id, name) VALUES (:id, :name)";
+        final List<String> columns = List.of("id", "name");
+
+        try (SqlTransaction ignored = "batchWithoutTransaction".equals(mode) ? null : JdbcUtil.beginTransaction(dataSource)) {
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> {
+                switch (mode) {
+                    case "insert" -> dao.insert(record);
+                    case "insertColumns" -> dao.insert(record, columns);
+                    case "insertSql" -> dao.insert(sql, record);
+                    case "batchColumns" -> dao.batchInsert(List.of(record), columns, 1);
+                    case "batchSql" -> dao.batchInsert(sql, List.of(record), 1);
+                    default -> dao.batchInsert(List.of(record), 1);
+                }
+            });
+
+            assertEquals("the ID getter failed", thrown.getMessage());
+            assertNull(record.id);
+            record.id = 42L;
+        } finally {
+            FailingSetterRecord.resetFailures();
+        }
+
+        assertEquals(42L, record.id);
+        assertEquals(0, count(keeper, "SELECT COUNT(*) FROM generated_record"));
+    }
+
     // External review: a key setter that failed after assigning the key the database generated (a custom setter, through
     // @AccessFieldByMethod; in a batch, the setter of a later entity, after those of the earlier ones) recorded no write, so a
     // rollback put back every captured ID, also one the application had set since. The values the failed setter left count
@@ -1714,6 +1748,15 @@ class DaoImplTransactionIntegrationTest extends TestBase {
             }
 
             return 1000L;
+        }
+    }
+
+    @com.landawn.abacus.jdbc.annotation.DaoConfig(callGenerateIdForInsertIfIdNotSet = true, callGenerateIdForInsertWithSqlIfIdNotSet = true)
+    interface FailingIdReadDao extends CrudDao<FailingSetterRecord, Long, FailingIdReadDao> {
+        @Override
+        default Long generateId() {
+            FailingSetterRecord.getterFailures.set(1);
+            return 777L;
         }
     }
 

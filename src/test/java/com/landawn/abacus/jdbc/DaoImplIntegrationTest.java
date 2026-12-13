@@ -30,6 +30,8 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Id;
@@ -412,6 +414,104 @@ public class DaoImplIntegrationTest extends TestBase {
         }
 
         assertEquals(ids, pagedIds);
+    }
+
+    @Test
+    void paginateAndCountHonorOnlyOuterClausesInLiteralPredicates() throws SQLException {
+        for (int i = 0; i < 4; i++) {
+            dao.insert(newUser("P" + i, "Page", 20 + i));
+        }
+        // H2 supports both dollar quoting and nested block comments. Neither changes the page limit.
+        for (final String literal : List.of("first_name <> $$ LIMIT 99 $$ ORDER BY id", "id > 0 /* a /* b */ LIMIT 99 */ ORDER BY id",
+                "id > 0 ORDER /* a /* b */ */ BY id", "id > 0 /* a /* b */ */ AND age > 1 /* c /* d */ */ ORDER BY id")) {
+            final var expression = Filters.expr(literal);
+            for (final Condition cond : List.of(expression, Filters.where(expression), Criteria.builder().where(expression).build())) {
+                try (var pages = dao.paginate(cond, 2, (query, previous) -> {
+                })) {
+                    assertEquals(2, pages.first().orElseThrow().size(), literal);
+                }
+            }
+        }
+        assertEquals(4, dao.count(Filters.expr("age > 1. ORDER BY id")));
+        assertEquals(4, dao.count(Filters.expr("age > 1 /* a /* b */ */ AND id > 0")));
+        assertEquals(4, dao.count(Filters.where(Filters.expr("age > 1 /* a /* b */ */ AND id > 0 ORDER BY id"))));
+        assertEquals(4, dao.count(Criteria.builder().where("age > 1 /* a /* b */ */ AND id > 0").orderBy("age").build()));
+        final String nested = "/* a /* b */ */";
+        dao.insert(newUser(nested, "Page", 24));
+        final String predicate = "first_name = '" + nested + "' /* x /* y */ */ AND age = 24";
+        assertEquals(1, dao.count(Filters.expr(predicate)));
+        final Criteria criteria = Criteria.builder().where(predicate).orderBy("id").limit(1).build();
+        try (var pages = dao.paginate(criteria, 2, (query, previous) -> {
+        })) {
+            assertEquals(1, pages.first().orElseThrow().size());
+        }
+        assertEquals(predicate, ((com.landawn.abacus.query.condition.SqlExpression) criteria.where().condition()).literal());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "MySQL", "MariaDB" })
+    void hashCommentsAndEscapedQuotesAreRecognizedAcrossDaoRowQueries(final String product) throws SQLException {
+        final BindDao mysql = JdbcUtil.createDao(BindDao.class, ds, SqlDialect.builder().productInfo(ProductInfo.of(product, "8")).build());
+        for (int i = 0; i < 4; i++) {
+            dao.insert(newUser("P" + i, "Page", 20 + i));
+        }
+        assertThrows(IllegalArgumentException.class, () -> mysql.paginate(Filters.expr("age >= 20 # ORDER BY id"), 2, (q, prev) -> {
+        }));
+        for (final String separator : List.of(" ", "\t", "\f")) {
+            assertThrows(IllegalArgumentException.class, () -> mysql.paginate(Filters.expr("age >= 20 --" + separator + "ORDER BY id"), 2, (q, prev) -> {
+            }));
+        }
+        final var arithmetic = Filters.expr("age--1 > 20 ORDER BY age");
+        assertThrows(IllegalArgumentException.class, () -> dao.paginate(arithmetic, 2, (q, prev) -> {
+        }));
+        try (var pages = mysql.paginate(arithmetic, 2, (q, prev) -> {
+        })) {
+            assertNotNull(pages);
+        }
+        // H2 cannot execute MySQL's backslash-escaped quote. Building the lazy query still checks its outer ORDER BY.
+        try (var pages = mysql.paginate(Filters.expr("first_name <> 'O\\'Brien' ORDER BY age"), 2, (q, prev) -> {
+        })) {
+            assertNotNull(pages);
+        }
+
+        final String filter = "age >= 20 # LIMIT 0\n AND age > 20 ORDER BY age";
+        final String limited = "age > 20 # ' ignored\n ORDER BY age DESC LIMIT 1";
+        try (var pages = mysql.paginate(Filters.expr(filter), 2, (q, prev) -> {
+        })) {
+            assertEquals(2, pages.first().orElseThrow().size());
+        }
+        assertEquals(23, mysql.findFirst(Filters.expr(limited)).get().getAge());
+        for (final String expr : List.of(filter, limited)) {
+            assertEquals(3, mysql.count(Filters.expr(expr)));
+            assertEquals(3, mysql.count(Filters.where(Filters.expr(expr))));
+            assertEquals(3, mysql.count(Criteria.builder().where(expr).build()));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "H2", "SQL Server" })
+    void literalOrderBySupportsPagingWithOrWithoutAPredicate(final String product) throws SQLException {
+        final BindDao ordered = JdbcUtil.createDao(BindDao.class, ds, SqlDialect.builder().productInfo(ProductInfo.of(product, "12")).build());
+        for (int i = 0; i < 4; i++) {
+            dao.insert(newUser("P" + i, "Page", 20 + i));
+        }
+        for (final String prefix : List.of("", "age > 20 ", "id IN (SELECT id FROM user_account WHERE age > 20) ")) {
+            final String literal = prefix + "ORDER /* note */ BY (age + 1) DESC, id ASC";
+            final var expr = Filters.expr(literal);
+            // A bare ORDER BY is a standalone clause. The query builder rejects it inside WHERE.
+            final List<Condition> conditions = prefix.isEmpty() ? List.of(expr) : List.of(expr, Filters.where(expr), Criteria.builder().where(expr).build());
+            for (final Condition cond : conditions) {
+                try (var pages = ordered.paginate(List.of("age"), cond, 2, (q, prev) -> {
+                })) {
+                    final Dataset page = pages.first().orElseThrow();
+                    assertEquals(2, page.size(), literal);
+                    assertEquals(23, ((Number) page.get(0, 0)).intValue(), literal);
+                    assertEquals(22, ((Number) page.get(1, 0)).intValue(), literal);
+                }
+                assertEquals(23, ordered.findFirst(cond).get().getAge(), literal);
+            }
+            assertEquals(literal, expr.literal());
+        }
     }
 
     private static List<Long> idsOf(final Dataset page) {
@@ -1013,6 +1113,52 @@ public class DaoImplIntegrationTest extends TestBase {
 
         // Guard: a complete id class is still accepted.
         assertNotNull(JdbcUtil.createDao(CompositeRefreshDao.class, ds));
+    }
+
+    public abstract static class BaseWithId<K> {
+        @Id
+        private K id;
+
+        public K getId() {
+            return id;
+        }
+
+        public void setId(final K id) {
+            this.id = id;
+        }
+    }
+
+    @Table("generic_id_account")
+    public static class GenericIdAccount extends BaseWithId<Long> {
+        public String name;
+    }
+
+    public interface GenericIdAccountDao extends CrudDao<GenericIdAccount, Long, GenericIdAccountDao> {
+    }
+
+    public interface WrongInheritedIdDao extends CrudDao<GenericIdAccount, String, WrongInheritedIdDao> {
+    }
+
+    @Test
+    public void inheritedIdValidationUsesTheConcretePropertyType() throws SQLException {
+        try (Connection conn = ds.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE generic_id_account (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, name VARCHAR(64))");
+            try {
+                final GenericIdAccountDao dao = JdbcUtil.createDao(GenericIdAccountDao.class, ds);
+                final GenericIdAccount account = new GenericIdAccount();
+                account.name = "inherited";
+                final Long id = dao.insert(account);
+                assertNotNull(id);
+                assertEquals(id, account.getId());
+                assertEquals(id, dao.getOrNull(id).getId());
+
+                final IllegalArgumentException mismatch = assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(WrongInheritedIdDao.class, ds));
+                assertTrue(mismatch.getMessage().contains("id property type: class java.lang.Long"), mismatch.getMessage());
+            } finally {
+                st.execute("DROP TABLE generic_id_account");
+            }
+        }
     }
 
     @Table("field_only_account")
@@ -1782,6 +1928,48 @@ public class DaoImplIntegrationTest extends TestBase {
         assertEquals("Three", dao.getOrNull(third.getId()).getLastName());
         assertEquals("Four", dao.getOrNull(fourth.getId()).getLastName());
         assertEquals(4, dao.count(Filters.eq("firstName", "CustomBatchKeep")));
+    }
+
+    @Table("user_account")
+    @Id("id")
+    public static class RejectingAccount {
+        private String firstName = "RejectKey";
+
+        public Long getId() {
+            return null;
+        }
+
+        public void setId(final Long id) {
+            throw new IllegalArgumentException("key assignment failed");
+        }
+
+        public String getFirstName() {
+            return firstName;
+        }
+
+        public void setFirstName(final String firstName) {
+            this.firstName = firstName;
+        }
+    }
+
+    public interface RejectingAccountDao extends CrudDao<RejectingAccount, Long, RejectingAccountDao> {
+        @Query(value = "INSERT INTO user_account (first_name) VALUES (:firstName)", batch = true)
+        void insertAccounts(List<RejectingAccount> accounts) throws SQLException;
+    }
+
+    @Test
+    void postCommitCleanupFailureRemainsPrimaryWhenAssigningKeysAlsoFails() throws SQLException {
+        final RejectingAccountDao failing = JdbcUtil.createDao(RejectingAccountDao.class, newCleanupFailingAfterCommitDataSource());
+        final IllegalStateException failure = assertThrows(IllegalStateException.class,
+                () -> failing.insertAccounts(List.of(new RejectingAccount(), new RejectingAccount())));
+        assertEquals("connection cleanup failed after commit", failure.getMessage());
+        assertEquals(1, failure.getSuppressed().length);
+        Throwable cause = failure.getSuppressed()[0];
+        while (cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        assertEquals("key assignment failed", cause.getMessage());
+        assertEquals(2, dao.count(Filters.eq("firstName", "RejectKey")));
     }
 
     public interface UncheckedCrossTableInsertDao extends UncheckedCrudDao<UserAccount, Long, UncheckedCrossTableInsertDao> {

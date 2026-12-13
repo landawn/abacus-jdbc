@@ -158,8 +158,10 @@ public class DaoImplReadOperationsIntegrationTest extends TestBase {
         };
         final List<Long> visited = new ArrayList<>();
         try (var pages = paginate(dao(style), form, setter, extractor)) {
-            pages.limit(10).forEach(page -> {
+            // A broken empty-page check would otherwise request that page forever.
+            pages.limit(3).forEach(page -> {
                 final List<Long> ids = pageIds(page);
+                assertFalse(ids.isEmpty(), "A terminal empty page must stop traversal without being emitted");
                 visited.addAll(ids);
                 if (page instanceof Dataset) {
                     cursor[0] = ids.get(ids.size() - 1);
@@ -170,6 +172,21 @@ public class DaoImplReadOperationsIntegrationTest extends TestBase {
 
         assertEquals(shape == PageShape.SCALAR ? List.of(2L, 3L) : List.of(1L, 2L, 3L), visited);
         assertEquals(3, requests[0], "Two nonempty pages and one terminal empty page");
+    }
+
+    @ParameterizedTest(name = "{0}, {1}")
+    @MethodSource("paginationForms")
+    void paginate_closesEachQueryEvenIfTheSetterDisablesAutomaticClosing(final DaoStyle style, final PaginationForm form) {
+        final int[] closed = { 0 };
+
+        try (var pages = paginate(dao(style), form, (query, previous) -> {
+            query.closeAfterExecution(false).onClose(() -> closed[0]++);
+            query.setLong(1, previous == null ? 0L : 3L);
+        }, DaoImplReadOperationsIntegrationTest::readIds)) {
+            assertEquals(1, pages.limit(3).toList().size());
+        }
+
+        assertEquals(2, closed[0], "Both the first and the terminal empty page own their statements");
     }
 
     @ParameterizedTest(name = "{0}, {1}")
@@ -323,6 +340,12 @@ public class DaoImplReadOperationsIntegrationTest extends TestBase {
         if (page instanceof Long id) {
             return List.of(id);
         }
+        if (page instanceof long[] ids) {
+            return java.util.Arrays.stream(ids).boxed().toList();
+        }
+        if (page instanceof Long[] ids) {
+            return List.of(ids);
+        }
         final Iterator<Long> iterator = page instanceof Iterable<?> iterable ? ((Iterable<Long>) iterable).iterator() : (Iterator<Long>) page;
         final List<Long> ids = new ArrayList<>();
         iterator.forEachRemaining(ids::add);
@@ -361,7 +384,7 @@ public class DaoImplReadOperationsIntegrationTest extends TestBase {
     }
 
     private enum PageShape {
-        LIST, MAP, ITERABLE, ITERATOR, DATASET, SCALAR;
+        LIST, MAP, ITERABLE, ITERATOR, DATASET, SCALAR, PRIMITIVE_ARRAY, REFERENCE_ARRAY;
 
         Object wrap(final List<Long> ids) {
             return switch (this) {
@@ -375,6 +398,8 @@ public class DaoImplReadOperationsIntegrationTest extends TestBase {
                 case ITERATOR -> ids.iterator();
                 case DATASET -> new RowDataset(List.of("id"), List.of(new ArrayList<Object>(ids)));
                 case SCALAR -> ids.isEmpty() ? null : ids.get(ids.size() - 1);
+                case PRIMITIVE_ARRAY -> ids.stream().mapToLong(Long::longValue).toArray();
+                case REFERENCE_ARRAY -> ids.toArray(Long[]::new);
             };
         }
     }

@@ -9,6 +9,7 @@ import static org.mockito.Mockito.when;
 
 import java.io.PrintWriter;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
@@ -127,7 +128,7 @@ class DaoCacheRoutingTest extends TestBase {
 
     @Test
     void routedCacheIds_liveSources_keepStableDistinctNamespaces() throws SQLException {
-        final DaoImpl.RoutedCacheIds ids = new DaoImpl.RoutedCacheIds("RoutedDao@1");
+        final DaoImpl.CacheIdentityTokens<DataSource> ids = new DaoImpl.CacheIdentityTokens<>("RoutedDao@1");
         final DataSource first = dataSource();
         final DataSource second = dataSource();
 
@@ -139,10 +140,51 @@ class DaoCacheRoutingTest extends TestBase {
     }
 
     @Test
-    void routedCacheIds_collectedSource_isReleasedAndExpunged() throws Exception {
-        final DaoImpl.RoutedCacheIds ids = new DaoImpl.RoutedCacheIds("RoutedDao@1");
+    void joinMissKeysCompareLiveTargetsByIdentityInBothDirections() throws SQLException {
+        final DataSource first = dataSource();
+        final DataSource second = dataSource();
+        final var lookup = new DaoImpl.JoinEntityDaoCacheKey(Value.class, first, false);
+        final var miss = lookup.weakCopy();
+        assertEquals(lookup, miss);
+        assertEquals(miss, lookup);
+        assertEquals(miss.hashCode(), lookup.hashCode());
+        assertEquals(miss, lookup.weakCopy());
+        assertNotEquals(miss, new DaoImpl.JoinEntityDaoCacheKey(Value.class, second, false));
+        assertNotEquals(miss, new DaoImpl.JoinEntityDaoCacheKey(Value.class, first, true));
+        assertNotEquals(miss, new DaoImpl.JoinEntityDaoCacheKey(Value.class, null, false));
+        java.lang.ref.Reference.reachabilityFence(lookup);
+    }
+
+    @Test
+    void joinMissCanReleaseTheEntityLoaderWhileTheDataSourceStaysLive() throws Exception {
         final DataSource live = dataSource();
-        ids.get(live);
+        final List<DaoImpl.JoinEntityDaoCacheKey> misses = new ArrayList<>();
+        final WeakReference<ClassLoader> retired = recordJoinMiss(live, misses);
+
+        for (int attempt = 0; attempt < 50 && !retired.refersTo(null); attempt++) {
+            System.gc();
+            Thread.sleep(20);
+        }
+
+        assertTrue(retired.refersTo(null), "A cached miss must not keep a discarded entity class loader reachable");
+        java.lang.ref.Reference.reachabilityFence(misses);
+        java.lang.ref.Reference.reachabilityFence(live);
+    }
+
+    // Keep the temporary class and the strong lookup key out of the frame that checks collection.
+    private static WeakReference<ClassLoader> recordJoinMiss(final DataSource source, final List<DaoImpl.JoinEntityDaoCacheKey> misses) {
+        final ClassLoader loader = new ClassLoader(DaoCacheRoutingTest.class.getClassLoader()) {
+        };
+        final Class<?> target = Proxy.newProxyInstance(loader, new Class<?>[] { Runnable.class }, (proxy, method, args) -> null).getClass();
+        misses.add(new DaoImpl.JoinEntityDaoCacheKey(target, source, false).weakCopy());
+        return new WeakReference<>(loader);
+    }
+
+    @Test
+    void routedCacheIds_collectedSource_isReleasedAndExpunged() throws Exception {
+        final DaoImpl.CacheIdentityTokens<DataSource> ids = new DaoImpl.CacheIdentityTokens<>("RoutedDao@1");
+        final DataSource live = dataSource();
+        final String token = ids.get(live);
         final WeakReference<DataSource> retired = registerTransientSource(ids);
 
         for (int attempt = 0; attempt < 50 && retired.get() != null; attempt++) {
@@ -153,13 +195,22 @@ class DaoCacheRoutingTest extends TestBase {
         assertNull(retired.get(), "A namespace must not keep a retired data source reachable");
         assertEquals(2, ids.size());
 
-        // Registering another source expunges the collected one.
+        // A stable pool can keep serving requests long after routing stopped changing. Reads
+        // should reclaim stale tokens even when no new pool ever registers.
+        for (int attempt = 0; attempt < 50 && ids.size() > 1; attempt++) {
+            assertEquals(token, ids.get(live));
+            if (ids.size() > 1) {
+                Thread.sleep(20);
+            }
+        }
+        assertEquals(1, ids.size());
+
         ids.get(dataSource());
         assertEquals(2, ids.size());
         assertEquals(ids.get(live), ids.get(live));
     }
 
-    private static WeakReference<DataSource> registerTransientSource(final DaoImpl.RoutedCacheIds ids) throws SQLException {
+    private static WeakReference<DataSource> registerTransientSource(final DaoImpl.CacheIdentityTokens<DataSource> ids) throws SQLException {
         final DataSource transientSource = dataSource();
         ids.get(transientSource);
         return new WeakReference<>(transientSource);

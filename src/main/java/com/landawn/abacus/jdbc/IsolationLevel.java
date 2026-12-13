@@ -17,54 +17,24 @@ package com.landawn.abacus.jdbc;
 import java.sql.Connection;
 
 /**
- * Enumeration representing the standard transaction isolation levels defined by JDBC.
- * These levels dictate how concurrent transactions interact with each other, specifically
- * concerning visibility of data modifications and potential data anomalies.
+ * JDBC transaction isolation levels and the library's {@link #DEFAULT} setting.
+ * The database determines which levels it supports and may provide stronger guarantees than requested.
+ * Set isolation on the outermost {@link SqlTransaction}. Changing it inside a nested scope can fail
+ * or implicitly commit work on some databases.
  *
- * <p>Choosing an appropriate isolation level is a critical decision that balances
- * data consistency requirements with application performance. Higher isolation levels
- * generally provide stronger data integrity guarantees but can lead to increased
- * resource locking and reduced concurrency.</p>
- *
- * <p>The isolation levels, ordered from least to most restrictive in terms of phenomena prevented, are:</p>
- * <ul>
- *   <li>{@link #READ_UNCOMMITTED}: The lowest level. Allows "dirty reads" (reading uncommitted changes),
- *       "non-repeatable reads" (reading the same data twice yields different results), and
- *       "phantom reads" (new rows appear in a range query).</li>
- *   <li>{@link #READ_COMMITTED}: Prevents dirty reads. A transaction can only read data that has
- *       been committed by other transactions. Still susceptible to non-repeatable reads and phantom reads.
- *       This is often the default for many database systems.</li>
- *   <li>{@link #REPEATABLE_READ}: Prevents dirty reads and non-repeatable reads. Ensures that if a
- *       transaction reads a row multiple times, it will always see the same data. Still susceptible to phantom reads.</li>
- *   <li>{@link #SERIALIZABLE}: The highest level. Prevents dirty reads, non-repeatable reads, and phantom reads.
- *       Transactions execute as if they were run serially, one after another, providing the strongest
- *       consistency but potentially the lowest concurrency.</li>
- * </ul>
- *
- * <p><b>Usage Examples:</b></p>
+ * <p>Use {@code DEFAULT} to preserve the current connection setting. To select a level explicitly,
+ * pass it when beginning a transaction.</p>
  * <pre>{@code
- * // Setting the isolation level for a Connection
- * try (Connection conn = dataSource.getConnection()) {
- *     conn.setTransactionIsolation(IsolationLevel.READ_COMMITTED.intValue());
- *     // ... perform transactional operations ...
- * } catch (SQLException e) {
- *     System.err.println("Database error: " + e.getMessage());
- * }
- *
- * // Retrieving the current isolation level
- * try (Connection conn = dataSource.getConnection()) {
- *     int currentJdbcLevel = conn.getTransactionIsolation();
- *     IsolationLevel currentLevel = IsolationLevel.valueOf(currentJdbcLevel);
- *     System.out.println("Current transaction isolation level: " + currentLevel);
- * } catch (SQLException e) {
- *     System.err.println("Database error: " + e.getMessage());
+ * try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+ *     dao.update(order);
+ *     transaction.commit();
  * }
  * }</pre>
  *
  * @see Connection#setTransactionIsolation(int)
  * @see Connection#getTransactionIsolation()
  * @see <a href="https://docs.oracle.com/javase/tutorial/jdbc/basics/transactions.html">JDBC Transactions Tutorial</a>
- * @see <a href="https://en.wikipedia.org/wiki/Isolation_(database_systems)">Database Isolation Levels (Wikipedia)</a>
+ * @see java.sql.DatabaseMetaData#supportsTransactionIsolationLevel(int)
  */
 public enum IsolationLevel {
     /**
@@ -95,69 +65,34 @@ public enum IsolationLevel {
     NONE(Connection.TRANSACTION_NONE),
 
     /**
-     * The lowest transaction isolation level.
-     * At this level, a transaction may read data that has been modified by other
-     * transactions but not yet committed ("dirty reads"). It is also susceptible
-     * to "non-repeatable reads" and "phantom reads."
-     *
-     * <p>While offering the highest concurrency and potentially the best performance,
-     * {@code READ_UNCOMMITTED} provides the weakest data consistency guarantees.
-     * Use this level only when temporary inconsistencies are acceptable and performance
-     * is paramount.</p>
+     * Permits dirty reads of another transaction's uncommitted changes. Non-repeatable
+     * reads and phantom rows are also possible.
      *
      * <p>Corresponds to {@link Connection#TRANSACTION_READ_UNCOMMITTED}.</p>
      */
     READ_UNCOMMITTED(Connection.TRANSACTION_READ_UNCOMMITTED),
 
     /**
-     * Prevents "dirty reads."
-     * At this isolation level, a transaction can only read data that has been committed
-     * by other transactions. This prevents a transaction from seeing intermediate,
-     * uncommitted changes made by another transaction.
-     *
-     * <p>However, "non-repeatable reads" and "phantom reads" can still occur.
-     * If a transaction reads the same row twice, and another transaction modifies
-     * and commits that row between the two reads, the second read may yield different results.
-     * Similarly, new rows matching a query's criteria might appear during a transaction.</p>
-     *
-     * <p>This is a common default isolation level for many database systems, offering a good
-     * balance between data consistency and concurrency for most typical applications.</p>
+     * Prevents dirty reads. Other transactions' committed changes can affect subsequent reads
+     * of a row (a non-repeatable read) or the set of rows matching a predicate (a phantom read).
+     * The transaction still sees its own changes.
      *
      * <p>Corresponds to {@link Connection#TRANSACTION_READ_COMMITTED}.</p>
      */
     READ_COMMITTED(Connection.TRANSACTION_READ_COMMITTED),
 
     /**
-     * Prevents "dirty reads" and "non-repeatable reads."
-     * At this isolation level, a transaction does not observe another transaction's
-     * committed modification when it re-reads the same row. A database may provide this
-     * guarantee through locking, multiversion concurrency control, or another strategy;
-     * it does not necessarily prevent another transaction from modifying the physical row.
-     *
-     * <p>However, "phantom reads" can still occur. If a transaction executes a query
-     * that returns a set of rows, and another transaction inserts new rows that
-     * satisfy the query's {@code WHERE} clause, a subsequent execution of the same
-     * query within the first transaction might return a different set of rows (including the new "phantom" rows).</p>
-     *
-     * <p>This level is suitable for applications requiring strong consistency for
-     * individual rows read multiple times within a transaction, such as reporting
-     * or analytical tasks where data integrity is crucial.</p>
+     * Prevents dirty and non-repeatable reads. A database may use locks or multiple versions
+     * of a row to achieve this. The JDBC level still permits phantom rows, such as a new row
+     * matching a predicate that the transaction previously queried.
      *
      * <p>Corresponds to {@link Connection#TRANSACTION_REPEATABLE_READ}.</p>
      */
     REPEATABLE_READ(Connection.TRANSACTION_REPEATABLE_READ),
 
     /**
-     * The highest transaction isolation level.
-     * This level prevents "dirty reads," "non-repeatable reads," and "phantom reads."
-     * It ensures that transactions execute in a manner that produces the same result
-     * as if they were executed one after another, serially.
-     *
-     * <p>{@code SERIALIZABLE} provides the strongest data consistency guarantees,
-     * effectively eliminating all concurrency anomalies. However, this comes at the
-     * cost of potentially significant performance degradation or increased transaction
-     * conflicts, depending on the database implementation. It should be used only when strong consistency
-     * is paramount and the performance impact is acceptable.</p>
+     * The strongest JDBC isolation level. It prevents dirty reads, non-repeatable reads and
+     * phantom reads. Conflicting transactions may block or fail with a serialization error.
      *
      * <p>Corresponds to {@link Connection#TRANSACTION_SERIALIZABLE}.</p>
      */
@@ -234,27 +169,14 @@ public enum IsolationLevel {
      *         {@link Connection#TRANSACTION_SERIALIZABLE}).
      */
     public static IsolationLevel valueOf(final int intValue) throws IllegalArgumentException {
-        switch (intValue) {
-            case -1:
-                return DEFAULT;
-
-            case Connection.TRANSACTION_NONE:
-                return NONE;
-
-            case Connection.TRANSACTION_READ_UNCOMMITTED:
-                return READ_UNCOMMITTED;
-
-            case Connection.TRANSACTION_READ_COMMITTED:
-                return READ_COMMITTED;
-
-            case Connection.TRANSACTION_REPEATABLE_READ:
-                return REPEATABLE_READ;
-
-            case Connection.TRANSACTION_SERIALIZABLE:
-                return SERIALIZABLE;
-
-            default:
-                throw new IllegalArgumentException("Invalid isolation level value: " + intValue);
-        }
+        return switch (intValue) {
+            case -1 -> DEFAULT;
+            case Connection.TRANSACTION_NONE -> NONE;
+            case Connection.TRANSACTION_READ_UNCOMMITTED -> READ_UNCOMMITTED;
+            case Connection.TRANSACTION_READ_COMMITTED -> READ_COMMITTED;
+            case Connection.TRANSACTION_REPEATABLE_READ -> REPEATABLE_READ;
+            case Connection.TRANSACTION_SERIALIZABLE -> SERIALIZABLE;
+            default -> throw new IllegalArgumentException("Invalid isolation level value: " + intValue);
+        };
     }
 }

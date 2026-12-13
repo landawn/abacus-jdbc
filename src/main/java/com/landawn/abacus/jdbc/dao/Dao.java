@@ -27,53 +27,36 @@ import javax.sql.DataSource;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.exception.UncheckedSQLException;
-import com.landawn.abacus.jdbc.annotation.NonDBOperation;
 import com.landawn.abacus.jdbc.CallableQuery;
-import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.jdbc.IsolationLevel;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.NamedQuery;
 import com.landawn.abacus.jdbc.PreparedQuery;
 import com.landawn.abacus.jdbc.SqlTransaction;
-import com.landawn.abacus.query.condition.Condition;
+import com.landawn.abacus.jdbc.annotation.NonDBOperation;
+import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.ParsedSql;
 import com.landawn.abacus.query.QueryUtil;
+import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Throwables;
 
 /**
- * The {@code Dao} interface provides a comprehensive data access abstraction layer for database operations.
- * It serves as a base interface for creating type-safe, SQL-based data access objects with support for
- * both traditional JDBC operations and modern functional programming patterns.
+ * A data access object for reading, inserting, updating and deleting rows mapped to {@code T}.
+ * Use {@link CrudDao} to look up rows by primary key or retrieve generated keys from inserts.
+ * {@link ReadOnlyDao} exposes built-in reads. {@link NonUpdateDao} also supports inserts.
  *
- * <p>Synchronous statement execution propagates checked {@link SQLException}s to the caller.
- * Connection acquisition and transaction management can instead fail with
- * {@link UncheckedSQLException}; connection acquisition through Spring instead propagates
- * {@code CannotGetJdbcConnectionException}. For a variant whose database methods translate
- * checked SQL failures to the unchecked
- * {@link UncheckedSQLException}, see {@link UncheckedDao}. For variants
- * that forbid mutating operations, see {@link ReadOnlyDao} and {@link NonUpdateDao}.</p>
+ * <p>Synchronous statement execution propagates {@link SQLException}. Connection acquisition and transaction
+ * management may throw {@link UncheckedSQLException}. Spring reports connection acquisition failures through
+ * {@code CannotGetJdbcConnectionException}. See {@link UncheckedDao} for the unchecked API.</p>
  *
- * <h2>Key Features:</h2>
- * <ul>
- *   <li>Type-safe database operations with compile-time checking</li>
- *   <li>Support for both parameterized and named parameterized SQL queries</li>
- *   <li>Lazy evaluation with Stream API integration</li>
- *   <li>Asynchronous operation support</li>
- *   <li>Transaction management integration</li>
- *   <li>Flexible query building with Condition API</li>
- * </ul>
+ * <p>Project only the columns you need. Close queries and streams when their results are no longer needed,
+ * including when iteration ends early. An executor can run tasks on another thread, where the caller's
+ * thread-bound transaction is unavailable.</p>
  *
- * <h2>Performance Tips:</h2>
- * <ul>
- *   <li>Avoid unnecessary/repeated database calls</li>
- *   <li>Only fetch the columns you need or update the columns you want</li>
- *   <li>Proper indexing is a key factor in many database performance issues</li>
- * </ul>
- *
- * <p><b>Usage Examples:</b></p>
+ * <p><b>Usage examples</b></p>
  * <pre>{@code
  * public interface UserDao extends CrudDao<User, Long, UserDao> {
  *     @Query("INSERT INTO users (id, first_name, last_name, email) VALUES (:id, :firstName, :lastName, :email)")
@@ -98,14 +81,11 @@ import com.landawn.abacus.util.Throwables;
  *
  * <p><b>Transaction Example:</b></p>
  * <pre>{@code
- * final com.landawn.abacus.jdbc.SqlTransaction tran =
- *         JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
- * try {
- *     User user = userDao.getOrNull(id);
- *     userDao.update(user);
+ * try (SqlTransaction tran = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+ *     User existing = userDao.get(id).orElseThrow();
+ *     existing.setFirstName("Ana");
+ *     userDao.update(existing);
  *     tran.commit();
- * } finally {
- *     tran.rollbackIfNotCommitted();
  * }
  * }</pre>
  *
@@ -136,7 +116,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      *
      * @param sql the SQL query string
      * @param generateKeys {@code true} to return generated keys, {@code false} otherwise
-     * @return a PreparedQuery instance
+     * @return the prepared query, owned by the caller
      * @throws IllegalArgumentException if {@code sql} is {@code null} or empty
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
@@ -150,11 +130,10 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
 
     /**
      * Creates a PreparedQuery that will return specific columns as generated keys.
-     * This is useful when you need to retrieve specific auto-generated column values.
      *
      * @param sql the SQL query string
-     * @param generatedKeyColumnIndexes array of column indexes to return as generated keys
-     * @return a PreparedQuery instance
+     * @param generatedKeyColumnIndexes one-based column indexes to return as generated keys
+     * @return the prepared query, owned by the caller
      * @throws IllegalArgumentException if {@code sql} is {@code null} or empty, or if {@code generatedKeyColumnIndexes} is {@code null} or empty
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
@@ -169,7 +148,6 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
 
     /**
      * Creates a PreparedQuery that will return specific named columns as generated keys.
-     * This allows retrieval of auto-generated values from specific columns by name.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -182,7 +160,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      *
      * @param sql the SQL query string
      * @param generatedKeyColumnNames array of column names to return as generated keys
-     * @return a PreparedQuery instance
+     * @return the prepared query, owned by the caller
      * @throws IllegalArgumentException if {@code sql} is {@code null} or empty, or if {@code generatedKeyColumnNames} is {@code null} or empty
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
@@ -197,11 +175,10 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
 
     /**
      * Creates a PreparedQuery using a custom statement creator function.
-     * This provides maximum flexibility for creating prepared statements with custom options.
      *
      * @param sql the SQL query string
      * @param stmtCreator function to create the PreparedStatement with custom options
-     * @return a PreparedQuery instance
+     * @return the prepared query, owned by the caller
      * @throws IllegalArgumentException if {@code sql} is {@code null} or empty, or if {@code stmtCreator} is {@code null} or returns {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
@@ -223,7 +200,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      *
      * @param namedSql the named SQL query string
      * @param generateKeys {@code true} to return generated keys, {@code false} otherwise
-     * @return a NamedQuery instance
+     * @return the named query, owned by the caller
      * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank,
      *                                  mixes parameter styles, contains a malformed parameter placeholder,
      *                                  or contains positional (unnamed) parameters
@@ -243,8 +220,8 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      * Useful for INSERT statements with named parameters that need to retrieve auto-generated values.
      *
      * @param namedSql the named SQL query string
-     * @param generatedKeyColumnIndexes array of column indexes to return
-     * @return a NamedQuery instance
+     * @param generatedKeyColumnIndexes one-based column indexes to return
+     * @return the named query, owned by the caller
      * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank, or if {@code generatedKeyColumnIndexes} is {@code null} or empty,
      *                                  or if {@code namedSql} mixes parameter styles, contains a malformed parameter placeholder,
      *                                  or contains positional (unnamed) parameters
@@ -261,11 +238,10 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
 
     /**
      * Creates a NamedQuery that will return specific named columns as generated keys.
-     * Provides the most readable way to retrieve auto-generated values with named queries.
      *
      * @param namedSql the named SQL query string
      * @param generatedKeyColumnNames array of column names to return
-     * @return a NamedQuery instance
+     * @return the named query, owned by the caller
      * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank, or if {@code generatedKeyColumnNames} is {@code null} or empty,
      *                                  or if {@code namedSql} mixes parameter styles, contains a malformed parameter placeholder,
      *                                  or contains positional (unnamed) parameters
@@ -285,7 +261,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      *
      * @param namedSql the pre-parsed named query
      * @param generateKeys {@code true} to return generated keys, {@code false} otherwise
-     * @return a NamedQuery instance
+     * @return the named query, owned by the caller
      * @throws IllegalArgumentException if {@code namedSql} is {@code null},
      *                                  or if {@code namedSql} contains positional (unnamed) parameters
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
@@ -303,8 +279,8 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      * Creates a NamedQuery from a pre-parsed SQL with specific return columns by index.
      *
      * @param namedSql the pre-parsed named query
-     * @param generatedKeyColumnIndexes array of column indexes to return
-     * @return a NamedQuery instance
+     * @param generatedKeyColumnIndexes one-based column indexes to return
+     * @return the named query, owned by the caller
      * @throws IllegalArgumentException if {@code namedSql} is {@code null}, or if {@code generatedKeyColumnIndexes} is {@code null} or empty,
      *                                  or if {@code namedSql} contains positional (unnamed) parameters
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
@@ -323,7 +299,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      *
      * @param namedSql the pre-parsed named query
      * @param generatedKeyColumnNames array of column names to return
-     * @return a NamedQuery instance
+     * @return the named query, owned by the caller
      * @throws IllegalArgumentException if {@code namedSql} is {@code null}, or if {@code generatedKeyColumnNames} is {@code null} or empty,
      *                                  or if {@code namedSql} contains positional (unnamed) parameters
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
@@ -339,11 +315,10 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
 
     /**
      * Creates a NamedQuery using a custom statement creator function.
-     * Provides maximum control over statement creation with named parameters.
      *
      * @param namedSql the named SQL query string
      * @param stmtCreator function to create the PreparedStatement
-     * @return a NamedQuery instance
+     * @return the named query, owned by the caller
      * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank, or if {@code stmtCreator} is {@code null} or returns {@code null},
      *                                  or if {@code namedSql} mixes parameter styles, contains a malformed parameter placeholder,
      *                                  or contains positional (unnamed) parameters
@@ -366,7 +341,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      *
      * @param namedSql the pre-parsed named query
      * @param stmtCreator function to create the PreparedStatement
-     * @return a NamedQuery instance
+     * @return the named query, owned by the caller
      * @throws IllegalArgumentException if {@code namedSql} is {@code null}, or if {@code stmtCreator} is {@code null} or returns {@code null},
      *                                  or if {@code namedSql} contains positional (unnamed) parameters
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
@@ -398,7 +373,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      * }</pre>
      *
      * @param sql the stored procedure call string
-     * @return a CallableQuery instance
+     * @return the callable query, owned by the caller
      * @throws IllegalArgumentException if {@code sql} is {@code null} or empty
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
@@ -412,11 +387,10 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
 
     /**
      * Creates a CallableQuery using a custom statement creator.
-     * Provides maximum control over callable statement creation.
      *
      * @param sql the stored procedure call string
      * @param stmtCreator function to create the CallableStatement
-     * @return a CallableQuery instance
+     * @return the callable query, owned by the caller
      * @throws IllegalArgumentException if {@code sql} is {@code null} or empty, or if {@code stmtCreator} is {@code null} or returns {@code null}
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
@@ -433,8 +407,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     }
 
     /**
-     * Executes an upsert operation: inserts the entity if no record matches the unique properties,
-     * otherwise updates the existing record.
+     * Inserts the entity if no row matches the given properties. Otherwise, updates the matching row.
      *
      * <p>A {@code null} match value is matched with {@code IS NULL}, so an existing row holding {@code NULL} in that
      * column is found and updated; the by-id lookups never match a {@code null} id component (see
@@ -451,24 +424,22 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      * }</pre>
      *
      * @param entity the entity to insert or update
-     * @param matchPropNames property names that uniquely identify the record
-     *            (a spelling the entity's property lookup accepts, such as the column name, is resolved to the property name)
+     * @param matchPropNames mapped property or column names that uniquely identify the record
      * @return the saved entity (the input entity if it was newly inserted; otherwise the merged existing entity that was updated)
      * @throws IllegalArgumentException if {@code entity} is {@code null} or {@code matchPropNames} is {@code null} or empty,
-     *                                  or if any name in {@code matchPropNames} is not a readable property of the DAO's entity class
-     *                                  ({@code targetEntityClass()}; a property declared only by a subclass, or a nested property path
-     *                                  such as {@code "address.street"}, is rejected),
+     *                                  or if a match name fails to resolve to a mapped column of the DAO's entity class
+     *                                  (including excluded fields, joins, nested paths and properties declared only in a subclass),
      *                                  or an existing row is updated, the target entity class has ID properties and {@code entity}
      *                                  has a non-ID property the loaded entity does not
-     * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails, or starting or completing the transaction scope
-     *         (inside a transaction), or telling whether a transaction is active (from the auto-commit mode of a
-     *         Spring-bound connection), fails.
-     *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
+     * @throws UncheckedSQLException if direct connection acquisition or transaction management fails with a SQL error.
+     *         Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if looking up an existing row or executing the required INSERT or UPDATE statement fails
      * @throws DuplicateResultException if more than one record matches the specified {@code matchPropNames}
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in (see
      *         {@link #upsert(Object, Condition)})
-     * @throws UnsupportedOperationException if an existing row is updated and the loaded class is an immutable bean
+     * @throws UnsupportedOperationException if the matching entity is immutable, or if this DAO implements
+     *         {@link CrudDao} and insertion of an entity with an unset ID requires {@code generateId()} but
+     *         the DAO does not override it. See {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()}.
      * @see #upsert(Object, Condition)
      */
     default T upsert(final T entity, final Collection<String> matchPropNames) throws IllegalArgumentException, IllegalStateException, UncheckedSQLException,
@@ -488,11 +459,9 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     }
 
     /**
-     * Executes an upsert operation: inserts the entity if no record matches the condition,
-     * otherwise updates the existing record.
-     * More flexible than property-based upsert for complex conditions.
+     * Inserts the entity if no row matches the condition. Otherwise, updates the matching row.
      *
-     * <p>When a record is found, the non-{@code null} non-id properties of {@code entity} are copied into
+     * <p>When a record is found, the non-{@code null} non-ID properties of {@code entity} are copied into
      * the loaded record before it is updated; a {@code null} property keeps the existing value, so an
      * upsert cannot clear a column to {@code NULL}. When the target entity class has no ID properties, properties absent from the
      * loaded entity are ignored, and the update addresses the row by {@code cond}. With ID properties, an unmatched non-ID
@@ -501,16 +470,10 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      * the update can assign (every non-ID property is read-only, non-updatable or transient), no UPDATE statement runs: the
      * row is left unchanged, and the loaded record is returned holding the values copied from {@code entity}.</p>
      *
-     * <p>Inside a transaction on the DAO's data source, the lookup and the write run in one transaction scope: a nested scope of
-     * the transaction active on the thread (a failure, also one of the lookup, then marks that transaction rollback-only, so its
-     * outermost {@code commit()} throws {@link com.landawn.abacus.jdbc.RollbackOnlyException}), or one participating in a
-     * Spring-managed transaction that owns the data source's connection (see
-     * {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)}; a failure then marks the Spring
-     * transaction rollback-only, so committing it throws {@code UnexpectedRollbackException}). Outside a transaction, the
-     * lookup and the write run as separate statements, the write committed on its own, as any single write is: a transaction
-     * of their own would fail on a connection that a JTA transaction manages, which this library does not detect. This does
-     * not keep a concurrent upsert of the same key out: under the usual isolation levels both may find no row and insert, and
-     * a unique constraint on the matched columns makes one of them fail.</p>
+     * <p>Within a transaction on this data source, a nested or participating scope covers both the lookup
+     * and the write. A failure in either step marks the transaction rollback-only. Outside a transaction
+     * the statements run independently, including on externally managed connections. Two concurrent calls
+     * can both see no match. A unique constraint on the match columns prevents duplicate rows.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -531,89 +494,82 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      * @return the saved entity (the input entity if it was newly inserted; otherwise the merged existing entity that was updated)
      * @throws IllegalArgumentException if {@code entity} or {@code cond} is {@code null}, or an existing row is updated
      *                                  and the target entity class has ID properties and {@code entity} has a non-ID property the loaded entity does not
-     * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails, or starting or completing the transaction scope
-     *         (inside a transaction), or telling whether a transaction is active (from the auto-commit mode of a
-     *         Spring-bound connection), fails.
-     *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
+     * @throws UncheckedSQLException if direct connection acquisition or transaction management fails with a SQL error.
+     *         Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if looking up an existing row or executing the required INSERT or UPDATE statement fails
      * @throws DuplicateResultException if more than one record matches the specified condition
-     * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in: no
-     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
-     *         (required for the transaction scope the lookup and the write run in there), the ownership of the Spring connection holder bound to the
-     *         data source cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction
-     *         owning it can be identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
-     * @throws UnsupportedOperationException if an existing row is updated and the loaded class is an immutable bean
+     * @throws IllegalStateException if the DAO cannot participate in a Spring transaction, for example due to
+     *         a missing {@link com.landawn.abacus.jdbc.SpringTransactionTracker}. See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     * @throws UnsupportedOperationException if the matching entity is immutable, or if this DAO implements
+     *         {@link CrudDao} and insertion of an entity with an unset ID requires {@code generateId()} but
+     *         the DAO does not override it. See {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()}.
      */
     default T upsert(final T entity, final Condition cond) throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, SQLException,
             DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotNull(cond, cs.cond);
 
-        // Inside a transaction on the data source, the lookup and the write run in a nested scope of it (or one participating in
-        // the Spring-managed transaction that owns its connection), so that a failure of either marks that transaction
-        // rollback-only: a caller that catches it can't commit the lookup's locks without the write (nor can Spring, whose own
-        // rules don't roll back for a checked SQLException). Outside one, they run as the statements of any single write do. WHY not a transaction of its own there: on a connection a JTA transaction manages,
-        // which this library can't tell (see SqlTransaction), its commit failed and aborted the connection, where an upsert
-        // used to work.
-        final javax.sql.DataSource ds = dataSource();
-        final SqlTransaction tran = JdbcUtil.isInTransaction(ds) ? JdbcUtil.beginTransaction(ds) : null;
+        // A failure during the lookup must also mark an enclosing transaction rollback-only. Keep a
+        // single upsert outside a transaction usable on externally managed connections, including JTA.
+        final DataSource ds = dataSource();
+        final SqlTransaction transaction = JdbcUtil.isInTransaction(ds) ? JdbcUtil.beginTransaction(ds) : null;
         Throwable failure = null;
-        T result = null;
 
         try {
-            final T dbEntity = findOnlyOne(cond).orElseNull();
-
-            if (dbEntity == null) {
-                save(entity);
-                result = entity;
-            } else {
-                // The DAO's entity class, not dbEntity.getClass(): the id and update properties are those of the DAO's table
-                // (the class of the loaded entity only for a DAO that reports none, a DAO double).
-                @SuppressWarnings("deprecation")
-                final Class<T> targetEntityClass = targetEntityClass();
-                final Class<?> cls = targetEntityClass != null ? targetEntityClass : dbEntity.getClass();
-                final List<String> idPropNameList = QueryUtil.idPropNames(cls);
-
-                if (N.isEmpty(idPropNameList)) {
-                    // A no-ID subtype may carry properties not persisted by this DAO; preserve its lenient merge.
-                    Beans.mergeInto(entity, dbEntity);
-
-                    // WHY: a class with no updatable property (every one read-only/non-updatable/transient) has nothing to write:
-                    // update(entity, cond) would reject the empty property set with IllegalArgumentException, although the existing
-                    // row already is the result.
-                    if (N.notEmpty(JdbcUtil.getUpdatePropNames(cls))) {
-                        update(dbEntity, cond);
-                    }
+            final T row = findOnlyOne(cond).orElseNull();
+            final CrudDao<T, ?, ?> crud = this instanceof final CrudDao<T, ?, ?> typed ? typed : null;
+            if (row == null) {
+                if (crud == null) {
+                    save(entity);
                 } else {
-                    final java.util.Set<String> ignoredPropNames = DaoUtil.mergeIgnoredPropNames(dbEntity.getClass(), idPropNameList, null);
-                    Beans.mergeInto(entity, dbEntity, false, ignoredPropNames);
-
-                    // As in CrudDao.upsert: ID columns are never assigned (a generated identity cannot be assigned even its
-                    // current value), and a null ID component is neither addressable with `= NULL` nor necessarily unique with
-                    // IS NULL (which updated every row sharing it), so then the lookup condition, which matched this row alone,
-                    // addresses it.
-                    final Collection<String> propNamesToUpdate = JdbcUtil.getUpdatePropNames(cls, N.newHashSet(idPropNameList));
-
-                    if (N.notEmpty(propNamesToUpdate)) {
-                        final boolean hasNullId = N.anyMatch(idPropNameList, idName -> Beans.getPropValue(dbEntity, idName) == null);
-                        update(dbEntity, propNamesToUpdate, hasNullId ? cond : DaoUtil.typedAllEqual(dbEntity, idPropNameList, cls));
-                    }
+                    crud.insert(entity);
                 }
-
-                result = dbEntity;
+            } else {
+                mergeAndUpdate(entity, row, cond, crud);
             }
 
-            if (tran != null) {
-                tran.commit();
+            if (transaction != null) {
+                transaction.commit();
             }
-        } catch (final Throwable e) { //NOSONAR
-            failure = e;
-            throw e;
+            return row == null ? entity : row;
+        } catch (final Throwable ex) {
+            failure = ex;
+            throw ex;
         } finally {
-            DaoUtil.rollbackIfNotCommitted(tran, failure);
+            DaoUtil.rollbackIfNotCommitted(transaction, failure);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void mergeAndUpdate(final T entity, final T row, final Condition cond, final CrudDao<T, ?, ?> crud) throws SQLException {
+        // Match persisted columns against the DAO's declared type. A subclass can add unrelated properties.
+        final Class<T> target = targetEntityClass();
+        final Class<?> type = target != null ? target : row.getClass();
+        final List<String> ids = QueryUtil.idPropNames(type);
+        if (ids.isEmpty()) {
+            Beans.mergeInto(entity, row);
+            if (crud != null) {
+                crud.update(row);
+            } else if (N.notEmpty(JdbcUtil.getUpdatePropNames(type))) {
+                update(row, cond);
+            }
+            return;
         }
 
-        return result;
+        Beans.mergeInto(entity, row, false, DaoUtil.mergeIgnoredPropNames(row.getClass(), ids, null));
+        final boolean hasNullId = N.anyMatch(ids, id -> Beans.getPropValue(row, id) == null);
+        if (crud != null && !hasNullId) {
+            // Use the by-ID binder, including the property's declared JDBC conversion.
+            crud.update(row);
+            return;
+        }
+
+        // A nullable ID need not be unique. Reuse the condition that selected this row and never
+        // assign ID columns, since a generated identity can reject even a write of its current value.
+        final Collection<String> columns = JdbcUtil.getUpdatePropNames(type, N.newHashSet(ids));
+        if (N.notEmpty(columns)) {
+            update(row, columns, hasNullId ? cond : DaoUtil.typedAllEqual(row, ids, type));
+        }
     }
 
 }

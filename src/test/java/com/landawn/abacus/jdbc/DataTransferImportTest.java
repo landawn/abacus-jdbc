@@ -398,6 +398,20 @@ class DataTransferImportTest extends DataTransferUtilTestSupport {
     }
 
     @Test
+    public void invalidColumnOverridesReportOnlyUnknownNamesInRequestOrder() throws SQLException {
+        final Map<String, Type> overrides = new java.util.LinkedHashMap<>();
+        overrides.put("missingB", N.typeOf(String.class));
+        overrides.put("known", N.typeOf(String.class));
+        overrides.put("missingA", N.typeOf(String.class));
+        when(mockDataset.columnNames()).thenReturn(ImmutableList.of("known", "other"));
+
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.importData(mockDataset, mockPreparedStatement, overrides));
+        assertTrue(failure.getMessage().startsWith("[missingB, missingA] are not columns"), failure.getMessage());
+        verify(mockPreparedStatement, never()).addBatch();
+    }
+
+    @Test
     public void testImportDataNullColumnTypeIsRejectedEvenForEmptyDataset() throws SQLException {
         when(mockDataset.columnNames()).thenReturn(ImmutableList.of("col1"));
         when(mockDataset.size()).thenReturn(0);

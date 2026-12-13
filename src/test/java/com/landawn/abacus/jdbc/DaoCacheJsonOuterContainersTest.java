@@ -3,6 +3,7 @@ package com.landawn.abacus.jdbc;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.DynamicTest.dynamicTest;
@@ -36,6 +37,7 @@ import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.ImmutableSet;
 import com.landawn.abacus.util.ImmutableSortedMap;
 import com.landawn.abacus.util.ImmutableSortedSet;
+import com.landawn.abacus.util.u;
 
 @Tag("integration")
 @Tag("2025")
@@ -292,6 +294,36 @@ class DaoCacheJsonOuterContainersTest {
         @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
         default com.landawn.abacus.util.u.Nullable<Object> getHeldNullable(final String key) {
             return com.landawn.abacus.util.u.Nullable.of(results.get(key));
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default List<u.Nullable<String>> getNullableRows(final String key) {
+            return (List<u.Nullable<String>>) results.get(key);
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default List<java.util.Optional<java.util.Optional<String>>> getNestedJdkOptionals(final String key) {
+            return (List<java.util.Optional<java.util.Optional<String>>>) results.get(key);
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default Map<String, u.Optional<u.Optional<Value>>> getNestedOptionals(final String key) {
+            return (Map<String, u.Optional<u.Optional<Value>>>) results.get(key);
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default List<java.util.Optional<Object>> getObjectHolders(final String key) {
+            return (List<java.util.Optional<Object>>) results.get(key);
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default u.Nullable<?>[] getWildcardHolders(final String key) {
+            return (u.Nullable<?>[]) results.get(key);
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default Map<String, u.Nullable<Value>> getNullableValues(final String key) {
+            return (Map<String, u.Nullable<Value>>) results.get(key);
         }
 
         @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
@@ -771,6 +803,111 @@ class DaoCacheJsonOuterContainersTest {
         final Set<Long> copy = dao.getLongSet("keySetView");
         assertSame(LinkedHashSet.class, copy.getClass());
         assertEquals(Set.of(7L), copy);
+    }
+
+    @Test
+    void nullableRowsDistinguishNoRowFromSqlNullOnCacheHits() {
+        final List<u.Nullable<String>> rows = List.of(u.Nullable.empty(), u.Nullable.of(null), u.Nullable.of("value"));
+        results.put("rows", rows);
+        assertSame(rows, dao.getNullableRows("rows"));
+        results.remove("rows");
+        final List<u.Nullable<String>> cached = dao.getNullableRows("rows");
+        assertNotSame(rows, cached);
+        assertEquals(rows, cached);
+        assertFalse(cached.get(0).isPresent());
+        assertNull(cached.get(1).get());
+    }
+
+    @Test
+    void nestedJdkOptionalsPreserveWhichLayerWasEmpty() {
+        final List<java.util.Optional<java.util.Optional<String>>> source = List.of(java.util.Optional.empty(),
+                java.util.Optional.of(java.util.Optional.empty()), java.util.Optional.of(java.util.Optional.of("value")));
+        results.put("nestedJdk", source);
+        assertSame(source, dao.getNestedJdkOptionals("nestedJdk"));
+        results.remove("nestedJdk");
+        assertEquals(source, dao.getNestedJdkOptionals("nestedJdk"));
+    }
+
+    @Test
+    void nestedOptionalsKeepTheirPresenceAndCopyMutableContents() {
+        final Value value = new Value(1, "before");
+        final Map<String, u.Optional<u.Optional<Value>>> source = Map.of("absent", u.Optional.empty(), "empty", u.Optional.of(u.Optional.empty()), "present",
+                u.Optional.of(u.Optional.of(value)));
+        results.put("nestedOptionalValues", source);
+        assertSame(source, dao.getNestedOptionals("nestedOptionalValues"));
+        results.remove("nestedOptionalValues");
+        value.setName("changed");
+        final var cached = dao.getNestedOptionals("nestedOptionalValues");
+        assertEquals(u.Optional.empty(), cached.get("absent"));
+        assertEquals(u.Optional.empty(), cached.get("empty").get());
+        assertEquals("before", cached.get("present").get().get().getName());
+    }
+
+    @Test
+    void untypedResultsKeepEmptyPresentNullAndNestedWrappersDistinct() {
+        final List<?> source = List.of(u.Nullable.empty(), u.Nullable.of(null), u.Nullable.of(u.Nullable.empty()), u.Nullable.of("present"),
+                java.util.Optional.empty(), u.Optional.empty(), "plain");
+        results.put("mixedWrappers", source);
+        assertSame(source, dao.getAny("mixedWrappers"));
+        results.remove("mixedWrappers");
+        assertEquals(source, dao.getAny("mixedWrappers"));
+    }
+
+    @Test
+    void nestedObjectHoldersKeepSetSemanticsAndOrderedMapViews() {
+        final Map<String, Integer> row = new LinkedHashMap<>();
+        row.put("c", 3);
+        row.put("b", 2);
+        row.put("a", 1);
+        final List<java.util.Optional<Object>> source = List.of(java.util.Optional.of(Set.of(1, 2)),
+                java.util.Optional.of(java.util.Collections.unmodifiableMap(row)));
+        results.put("objectHolders", source);
+        assertSame(source, dao.getObjectHolders("objectHolders"));
+        results.remove("objectHolders");
+        row.clear();
+
+        for (int i = 0; i < 2; i++) {
+            final List<java.util.Optional<Object>> copy = dao.getObjectHolders("objectHolders");
+            final Object set = copy.get(0).orElseThrow();
+            assertSame(LinkedHashSet.class, set.getClass());
+            assertEquals(Set.of(1, 2), set);
+            ((Set<?>) set).clear();
+            final Map<?, ?> map = (Map<?, ?>) copy.get(1).orElseThrow();
+            assertSame(LinkedHashMap.class, map.getClass());
+            assertEquals(List.of("c", "b", "a"), List.copyOf(map.keySet()));
+            map.clear();
+        }
+    }
+
+    @Test
+    void wildcardHolderArraysKeepSetsEvenWhenTheirElementsNeedIndividualCopies() {
+        final Set<u.Nullable<String>> set = Set.of(u.Nullable.empty(), u.Nullable.of(null), u.Nullable.of("present"));
+        final u.Nullable<?>[] source = { u.Nullable.of(set), u.Nullable.of(u.Optional.of(Set.of("nested"))) };
+        results.put("wildcardHolders", source);
+        assertSame(source, dao.getWildcardHolders("wildcardHolders"));
+        results.remove("wildcardHolders");
+
+        final u.Nullable<?>[] copy = dao.getWildcardHolders("wildcardHolders");
+        assertNotSame(source, copy);
+        assertSame(LinkedHashSet.class, copy[0].get().getClass());
+        assertEquals(set, copy[0].get());
+        assertEquals(u.Optional.of(Set.of("nested")), copy[1].get());
+    }
+
+    @Test
+    void nullableMapValuesPreserveSqlNullAndIsolateTheOtherEntries() {
+        final Value value = new Value(1, "before");
+        results.put("nullableMap", Map.of("null", u.Nullable.of(null), "present", u.Nullable.of(value), "missing", u.Nullable.empty()));
+        dao.getNullableValues("nullableMap");
+        results.remove("nullableMap");
+        value.setName("after");
+
+        final Map<String, u.Nullable<Value>> cached = dao.getNullableValues("nullableMap");
+        assertFalse(cached.get("missing").isPresent());
+        assertNull(cached.get("null").get());
+        assertEquals("before", cached.get("present").get().getName());
+        cached.get("present").get().setName("changed again");
+        assertEquals("before", dao.getNullableValues("nullableMap").get("present").get().getName());
     }
 
     @Test

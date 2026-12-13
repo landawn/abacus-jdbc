@@ -30,14 +30,18 @@ import javax.sql.DataSource;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.Table;
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.annotation.CacheSerialization;
@@ -59,6 +63,7 @@ import com.landawn.abacus.util.Immutable;
  * Regression tests for the DAO argument validation, perf-log failure handling, single-parameter named-SQL binding and
  * generic-type resolution fixes of review 2026-11-18.
  */
+@Tag("integration")
 public class DaoImplValidationAndPerfLogTest extends TestBase {
 
     private static final String INSERT_SQL = "INSERT INTO a1_rec(name, score) VALUES(:name, :score)";
@@ -476,27 +481,73 @@ public class DaoImplValidationAndPerfLogTest extends TestBase {
     // A failing DAO method performance log
     // ---------------------------------------------------------------------------------------------------------------
 
-    // Review 2026-11-18: the DAO method performance log ran in a finally, so a failure of the logging replaced the method's
-    // own failure. Now it is attached to that failure as suppressed (and still propagates for a successful call), in every
-    // @Transactional propagation, and the thread's SQL-log/perf-log settings are restored in all cases.
-    @Test
-    void failingMethodPerfLog_isSuppressedOnTheMethodFailureAndSettingsAreRestoredInEveryPropagation() throws SQLException {
-        final AtomicBoolean armed = new AtomicBoolean();
+    @ParameterizedTest
+    @ValueSource(strings = { "DAO-QUERY-OPERATION-PERF", "Disabled SQL logging", "Disabled SQL performance logging", "Enabled SQL logging",
+            "Set SQL performance logging threshold" })
+    void aFailingAppenderCannotMakeACommittedWriteLookUnsuccessful(final String message) throws SQLException {
+        final PerfLogDao perfDao = JdbcUtil.createDao(PerfLogDao.class, dataSource);
+        final SqlLogConfig original = JdbcUtil.sqlLogConfig();
+        final SqlLogConfig originalPerf = JdbcUtil.sqlPerfLogConfig();
+        final AtomicInteger failures = new AtomicInteger();
+
+        try {
+            JdbcUtil.disableSqlLog();
+            JdbcUtil.setSqlPerfLogThresholdMillis(-1);
+            final Class<?> logger = message.startsWith("DAO-") ? PerfLogDao.class : JdbcUtil.class;
+            FailingLogAppender.withLoggerFailingOn(logger, message, failures, () -> assertEquals(1, perfDao.writeOne()));
+            assertEquals(1, failures.get());
+            assertEquals(1, rowCount());
+            assertFalse(JdbcUtil.isSqlLogEnabled());
+            assertEquals(-1, JdbcUtil.getSqlPerfLogThresholdMillis());
+        } finally {
+            JdbcUtil.setSqlLogEnabled(original.isEnabled, original.maxSqlLogLength);
+            JdbcUtil.setSqlPerfLogThresholdMillis(originalPerf.sqlPerfLogThresholdMillis, originalPerf.maxSqlLogLength);
+        }
+    }
+
+    private PerfLogDao perfDaoWithFailingLogger(final AtomicBoolean armed, final Exception failure) {
         final Logger failingLogger = Mockito.mock(Logger.class);
         Mockito.when(failingLogger.isInfoEnabled()).thenAnswer(inv -> {
             if (armed.get()) {
-                throw new IllegalStateException("logger failure");
+                throw failure;
             }
 
             return false;
         });
 
-        final PerfLogDao perfDao;
-
         try (MockedStatic<LoggerFactory> loggerFactory = Mockito.mockStatic(LoggerFactory.class, Mockito.CALLS_REAL_METHODS)) {
             loggerFactory.when(() -> LoggerFactory.getLogger(PerfLogDao.class)).thenReturn(failingLogger);
-            perfDao = JdbcUtil.createDao(PerfLogDao.class, dataSource);
+            return JdbcUtil.createDao(PerfLogDao.class, dataSource);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failingPerfLogPreservesInterruptWhetherDiscardedOrSuppressed(final boolean wrapped) {
+        final InterruptedException interrupted = new InterruptedException("logger interrupted");
+        final Exception diagnostic = wrapped ? new UncheckedInterruptedException(interrupted) : interrupted;
+        final AtomicBoolean armed = new AtomicBoolean();
+        final PerfLogDao perfDao = perfDaoWithFailingLogger(armed, diagnostic);
+        armed.set(true);
+
+        try {
+            assertEquals(0, perfDao.countSupports());
+            assertTrue(Thread.interrupted(), "the successful query discarded the logging interruption");
+
+            final UncheckedSQLException primary = assertThrows(UncheckedSQLException.class, perfDao::countMissingSupports);
+            assertTrue(Thread.interrupted(), "the failed query suppressed the logging interruption");
+            assertArrayEquals(new Throwable[] { diagnostic }, primary.getSuppressed());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    // A successful DAO operation must remain successful if a performance logger fails.
+    // For a failed operation preserve the diagnostic on the original failure in every propagation mode.
+    @Test
+    void failingMethodPerfLog_isSuppressedOnTheMethodFailureAndSettingsAreRestoredInEveryPropagation() throws SQLException {
+        final AtomicBoolean armed = new AtomicBoolean();
+        final PerfLogDao perfDao = perfDaoWithFailingLogger(armed, new IllegalStateException("logger failure"));
 
         final boolean priorSqlLogEnabled = JdbcUtil.isSqlLogEnabled();
         final int priorMaxSqlLogLength = JdbcUtil.sqlLogConfig().maxSqlLogLength;
@@ -528,14 +579,7 @@ public class DaoImplValidationAndPerfLogTest extends TestBase {
                 final SqlTransaction outer = propagation.equals("Mandatory") ? JdbcUtil.beginTransaction(dataSource) : null;
 
                 try {
-                    // Success: nothing to attach the logging failure to, so it propagates.
-                    if (isArmed) {
-                        final IllegalStateException e = assertThrows(IllegalStateException.class, () -> counts.get(propagation).getAsInt(), label);
-                        assertEquals("logger failure", e.getMessage(), label);
-                    } else {
-                        assertEquals(0, counts.get(propagation).getAsInt(), label);
-                    }
-
+                    assertEquals(0, counts.get(propagation).getAsInt(), label);
                     assertRestored.run();
 
                     // Failure: the method's own failure propagates, with the logging failure suppressed on it.
@@ -564,21 +608,7 @@ public class DaoImplValidationAndPerfLogTest extends TestBase {
     @Test
     void failingTransactionCleanup_perfLogFailureIsSuppressedOnTheCleanupFailureAndSettingsAreRestored() throws SQLException {
         final AtomicBoolean armed = new AtomicBoolean();
-        final Logger failingLogger = Mockito.mock(Logger.class);
-        Mockito.when(failingLogger.isInfoEnabled()).thenAnswer(inv -> {
-            if (armed.get()) {
-                throw new IllegalStateException("logger failure");
-            }
-
-            return false;
-        });
-
-        final PerfLogDao perfDao;
-
-        try (MockedStatic<LoggerFactory> loggerFactory = Mockito.mockStatic(LoggerFactory.class, Mockito.CALLS_REAL_METHODS)) {
-            loggerFactory.when(() -> LoggerFactory.getLogger(PerfLogDao.class)).thenReturn(failingLogger);
-            perfDao = JdbcUtil.createDao(PerfLogDao.class, dataSource);
-        }
+        final PerfLogDao perfDao = perfDaoWithFailingLogger(armed, new IllegalStateException("logger failure"));
 
         final boolean priorSqlLogEnabled = JdbcUtil.isSqlLogEnabled();
         final int priorMaxSqlLogLength = JdbcUtil.sqlLogConfig().maxSqlLogLength;
@@ -804,6 +834,10 @@ public class DaoImplValidationAndPerfLogTest extends TestBase {
     @PerfLog(sqlPerfLogThresholdMillis = 7, maxSqlLogLength = 123, daoMethodPerfLogThresholdMillis = 0)
     @SqlLogEnabled(value = true, maxSqlLogLength = 321)
     public interface PerfLogDao extends UncheckedCrudDao<Rec, Long, PerfLogDao> {
+        @Transactional(propagation = Propagation.REQUIRED)
+        @Query("INSERT INTO a1_rec(name, score) VALUES('committed', 7)")
+        int writeOne();
+
         @Query("SELECT count(*) FROM a1_rec")
         int countSupports();
 

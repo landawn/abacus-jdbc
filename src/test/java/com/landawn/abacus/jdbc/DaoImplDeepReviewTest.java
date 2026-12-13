@@ -17,6 +17,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -30,6 +31,7 @@ import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
@@ -62,6 +64,7 @@ import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.util.u;
 
 @TestInstance(Lifecycle.PER_CLASS)
+@Tag("integration")
 public class DaoImplDeepReviewTest extends TestBase {
 
     @Table("dr_user")
@@ -684,6 +687,32 @@ public class DaoImplDeepReviewTest extends TestBase {
     }
 
     @Test
+    public void testPaginateAppliesOnlyThePageSizeAndRestoresFetchHints() {
+        // A driver can accept a small page size and reject an intermediate large-result hint.
+        for (final int initial : new int[] { 0, 2, 17, Integer.MIN_VALUE }) {
+            final List<int[]> closed = new ArrayList<>();
+            final List<int[]> seen = new ArrayList<>();
+            final DrUserDao dao = JdbcUtil.createDao(DrUserDao.class, fetchTrackingDataSource(closed, seen, initial));
+            final int expected = initial < 0 ? initial : 2;
+
+            try (var pages = dao.paginate(Filters.orderBy("id"), 2, (query, previous) -> {
+                assertNull(previous);
+                query.configureStatement(stmt -> {
+                    assertEquals(expected, stmt.getFetchSize());
+                    assertEquals(ResultSet.FETCH_FORWARD, stmt.getFetchDirection());
+                });
+            })) {
+                assertTrue(seen.isEmpty(), "no statement before consumption");
+                assertEquals(0, pages.count());
+            }
+
+            assertTrue(seen.stream().allMatch(state -> state[0] == initial || state[0] == expected), "unexpected fetch size for " + initial);
+            assertEquals(1, closed.size());
+            assertArrayEquals(new int[] { initial, ResultSet.FETCH_REVERSE }, closed.get(0));
+        }
+    }
+
+    @Test
     public void testDaoLargeResultAndStreamQueriesRestoreStatementFetchPropertiesOnClose() {
         final DrUser u1 = new DrUser();
         u1.setId(41L);
@@ -1099,19 +1128,13 @@ public class DaoImplDeepReviewTest extends TestBase {
 
     // At most one trailing semicolon is stripped from @Query SQL ("SELECT 1;;" keeps one), as 4.10.0 did for inline SQL;
     // the original text of a SqlMapper-supplied ParsedSql is normalized the same way and then re-parsed.
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     @Test
     public void testQueryAnnotationStripsAtMostOneTrailingSemicolon() throws Exception {
-        final java.lang.reflect.Field field = DaoImpl.class.getDeclaredField("sqlAnnoMap");
-        field.setAccessible(true);
-        final java.util.function.BiFunction<java.lang.annotation.Annotation, com.landawn.abacus.query.SqlMapper, DaoImpl.QueryInfo> resolver = (java.util.function.BiFunction) ((Map) field
-                .get(null)).get(Query.class);
-
-        DaoImpl.QueryInfo info = resolver.apply(SemicolonQueries.class.getMethod("doubled").getAnnotation(Query.class), null);
+        DaoImpl.QueryInfo info = DaoImpl.resolveQuery(SemicolonQueries.class.getMethod("doubled").getAnnotation(Query.class), null);
         assertEquals("SELECT 1;", info.sql);
         assertEquals("SELECT 1;", info.parsedSql.originalSql());
 
-        info = resolver.apply(SemicolonQueries.class.getMethod("single").getAnnotation(Query.class), null);
+        info = DaoImpl.resolveQuery(SemicolonQueries.class.getMethod("single").getAnnotation(Query.class), null);
         assertEquals("SELECT id FROM dr_user WHERE id = ?", info.sql);
 
         // A SqlMapper-provided ParsedSql is normalized once as well, and re-parsed only when that changes it.
@@ -1121,12 +1144,12 @@ public class DaoImplDeepReviewTest extends TestBase {
         org.mockito.Mockito.when(sqlMapper.get("doubledById")).thenReturn(doubled);
         org.mockito.Mockito.when(sqlMapper.get("cleanById")).thenReturn(clean);
 
-        info = resolver.apply(SemicolonQueries.class.getMethod("doubledById").getAnnotation(Query.class), sqlMapper);
+        info = DaoImpl.resolveQuery(SemicolonQueries.class.getMethod("doubledById").getAnnotation(Query.class), sqlMapper);
         assertEquals(stripOneTrailingSemicolon(doubled.parameterizedSql()), info.sql);
         assertEquals("SELECT name FROM dr_user WHERE id = :id ;", info.parsedSql.originalSql());
         assertEquals(List.of("id"), info.parsedSql.namedParameters());
 
-        info = resolver.apply(SemicolonQueries.class.getMethod("cleanById").getAnnotation(Query.class), sqlMapper);
+        info = DaoImpl.resolveQuery(SemicolonQueries.class.getMethod("cleanById").getAnnotation(Query.class), sqlMapper);
         assertTrue(info.parsedSql == clean);
         assertEquals(clean.parameterizedSql(), info.sql);
     }
@@ -1461,13 +1484,13 @@ public class DaoImplDeepReviewTest extends TestBase {
     }
 
     // The thread's SQL-log and SQL-perf-log settings that @SqlLogEnabled/@PerfLog apply for a DAO method are restored also when
-    // logging the method's own performance throws (here the DAO logger fails in isInfoEnabled()); the failure propagates.
+    // logging the method's own performance throws (here the DAO logger fails in isInfoEnabled()); the invocation still succeeds.
     @Test
     public void testPerfLogAndSqlLogSettingsAreRestoredWhenMethodPerfLoggingThrows() throws Exception {
         final java.util.concurrent.atomic.AtomicBoolean armed = new java.util.concurrent.atomic.AtomicBoolean();
         final com.landawn.abacus.logging.Logger failingLogger = org.mockito.Mockito.mock(com.landawn.abacus.logging.Logger.class);
         org.mockito.Mockito.when(failingLogger.isInfoEnabled()).thenAnswer(inv -> {
-            if (armed.get()) {
+            if (armed.getAndSet(false)) {
                 throw new IllegalStateException("logger failure");
             }
 
@@ -1490,8 +1513,8 @@ public class DaoImplDeepReviewTest extends TestBase {
         assertEquals(0, dao.countAll()); // not armed: the method works and logs nothing
 
         armed.set(true);
-        final IllegalStateException e = assertThrows(IllegalStateException.class, dao::countAll);
-        assertEquals("logger failure", e.getMessage());
+        assertEquals(0, dao.countAll());
+        assertEquals(false, armed.get(), "The failing logger must have been invoked");
 
         assertEquals(priorSqlLogEnabled, JdbcUtil.isSqlLogEnabled());
         assertEquals(priorMaxSqlLogLength, JdbcUtil.sqlLogConfig().maxSqlLogLength);

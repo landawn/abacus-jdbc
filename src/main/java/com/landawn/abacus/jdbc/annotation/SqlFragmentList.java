@@ -33,7 +33,8 @@ import java.lang.annotation.Target;
  *
  * <p>Each element is rendered verbatim with {@code N.stringOf} (no quoting or escaping) and the elements are joined
  * with {@code ", "}; a {@code null} element renders as {@code null}, and a {@code null} or empty collection/array
- * renders as an empty string.</p>
+ * renders as an empty string. Only tokens in the original SQL template are replaced.
+ * Token-like text within an element remains unchanged.</p>
  *
  * <p>Unlike {@link BindList} — which expands a collection into a comma-separated list of JDBC
  * placeholders (with parentheses supplied by the SQL template) — {@code @SqlFragmentList} rewrites the SQL text itself
@@ -45,10 +46,10 @@ import java.lang.annotation.Target;
  * A {@code null} or empty collection/array produces an empty string in place of the token (which is usually a SQL syntax
  * error — callers should guard against that case).</p>
  *
- * <p><b>Restriction:</b> the annotated parameter must be of a {@code Collection} or array type;
- * otherwise DAO initialization fails with {@code UnsupportedOperationException}. Each fragment
- * parameter on a method must also target a distinct {@code {name}} token, or DAO initialization fails
- * with {@code IllegalArgumentException}.</p>
+ * <p>Use this annotation on a collection or array. Applying it to another type or combining it with
+ * {@link Bind}, {@link SqlFragment} or {@link BindList} on the same parameter fails DAO creation with
+ * {@code UnsupportedOperationException}. Each fragment parameter must target a distinct {@code {name}}
+ * token. Duplicate tokens fail DAO creation with {@code IllegalArgumentException}.</p>
  *
  * <p>If the joined fragment itself introduces named parameter placeholders (for example, joining
  * elements such as {@code "discount >= :minDiscount"}) that are not declared in the static SQL, set

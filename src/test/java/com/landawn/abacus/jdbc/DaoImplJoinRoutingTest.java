@@ -30,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatchers;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.JoinedBy;
@@ -53,6 +54,7 @@ class DaoImplJoinRoutingTest extends TestBase {
         final PreparedQuery actualQuery = mock(PreparedQuery.class, RETURNS_SELF);
         when(constructionQuery.list(Child.class)).thenReturn(List.of());
         when(actualQuery.list(Child.class)).thenReturn(List.of());
+        when(actualQuery.query(ArgumentMatchers.<Jdbc.BiResultExtractor<Map<Object, List<Object>>>> any())).thenReturn(Map.of());
         when(constructionQuery.update()).thenReturn(71);
         when(actualQuery.update()).thenReturn(2);
         QUERIES.get().put(constructionSource, constructionQuery);
@@ -80,8 +82,15 @@ class DaoImplJoinRoutingTest extends TestBase {
                     parentDao.loadJoinEntities(parents, "children", null);
                 }
                 assertEquals(List.of(), first.getChildren());
-                verify(actualQuery).list(Child.class);
-                verify(constructionQuery, never()).list(Child.class);
+                if (sourceCount > 1) {
+                    // Batch joins group rows in the extractor, before the query is closed.
+                    assertEquals(List.of(), second.getChildren());
+                    verify(actualQuery).query(ArgumentMatchers.<Jdbc.BiResultExtractor<?>> any());
+                    verify(constructionQuery, never()).query(ArgumentMatchers.<Jdbc.BiResultExtractor<?>> any());
+                } else {
+                    verify(actualQuery).list(Child.class);
+                    verify(constructionQuery, never()).list(Child.class);
+                }
             }
         } finally {
             ROUTED_SOURCE.remove();

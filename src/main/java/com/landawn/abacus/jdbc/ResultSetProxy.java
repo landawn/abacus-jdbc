@@ -81,11 +81,6 @@ import com.landawn.abacus.util.Throwables;
  * the delegate, and {@link #isClosed()} likewise reports {@code true} after that first call even if the handler leaves the
  * delegate open.</p>
  *
- * <p>This delegation pattern allows the proxy to be used as a drop-in replacement for any
- * {@link ResultSet} without requiring changes to existing JDBC code. Methods such as {@code next()},
- * {@code getString()}, {@code getInt()}, {@code close()}, and all other standard ResultSet operations
- * are transparently forwarded to the wrapped ResultSet.</p>
- *
  * <p>This class is marked as {@link Internal} and is intended for framework use only;
  * it is package-private and not part of the public API. Application code should not
  * reference this class directly. Like the wrapped {@code ResultSet}, an instance is
@@ -147,10 +142,17 @@ final class ResultSetProxy implements ResultSet {
      */
     private boolean readToEndOnClose;
 
+    // Only tracked for forward-only streaming results. JDBC allows next() to fail after the first false.
+    private boolean reachedEnd;
+
     /**
      * Optional custom close action invoked at most once by {@link #close()} when statement-level draining is required.
      */
     private Throwables.Runnable<SQLException> closeHandler;
+
+    // Keep the wrapper identifiable after close without retaining the query captured by its handler.
+    private static final Throwables.Runnable<SQLException> COMPLETED_HANDLER = () -> {
+    };
 
     /**
      * Whether {@link #close()} has been called on a wrapper that leaves its delegate open or runs {@link #closeHandler}.
@@ -250,6 +252,20 @@ final class ResultSetProxy implements ResultSet {
     }
 
     /**
+     * Lets the statement drain the current streaming cursor before advancing to later results.
+     *
+     * @param rs the current driver cursor
+     * @param closeHandler the statement's cleanup operation, called once with the wrapper even if cleanup fails
+     * @return a wrapper that delegates closing to the handler
+     */
+    static ResultSetProxy wrapStreaming(final ResultSet rs, final Throwables.Consumer<ResultSetProxy, SQLException> closeHandler) {
+        final ResultSetProxy result = new ResultSetProxy(rs);
+        result.readToEndOnClose = true;
+        result.closeHandler = () -> closeHandler.accept(result);
+        return result;
+    }
+
+    /**
      * Unwraps this proxy to return an object that implements the given interface.
      * Interfaces implemented by this proxy are satisfied by the proxy itself; other
      * interfaces are delegated to the wrapped {@code ResultSet}.
@@ -290,7 +306,11 @@ final class ResultSetProxy implements ResultSet {
      */
     @Override
     public boolean next() throws SQLException {
-        return delegate.next();
+        final boolean hasRow = delegate.next();
+        if (!hasRow && readToEndOnClose) {
+            reachedEnd = true;
+        }
+        return hasRow;
     }
 
     /**
@@ -304,10 +324,15 @@ final class ResultSetProxy implements ResultSet {
      */
     @Override
     public void close() throws SQLException {
+        columnGetters = null;
+        columnGettersByLabel = null;
+
         if (closeHandler != null) {
             if (!closed) {
                 closed = true;
-                closeHandler.run();
+                final Throwables.Runnable<SQLException> handler = closeHandler;
+                closeHandler = COMPLETED_HANDLER;
+                handler.run();
             }
         } else if (!readToEndOnClose) {
             delegate.close();
@@ -316,11 +341,18 @@ final class ResultSetProxy implements ResultSet {
 
             // Closing the delegate would fail and discard the rows of the next streamed result. Once this one is read to
             // its end, the statement can advance past it and release it.
-            if (!delegate.isClosed()) {
-                while (delegate.next()) {
-                    // Discard unread rows without materializing their column values.
-                }
+            drainStreamingRows();
+        }
+    }
+
+    /** Reads only rows that neither the caller nor a previous close has already consumed. */
+    void drainStreamingRows() throws SQLException {
+        // Older drivers can stream results without implementing isClosed(). They still need to be drained.
+        if (!reachedEnd && !JdbcUtil.isResultSetClosed(delegate)) {
+            while (delegate.next()) {
+                // Discard unread rows without materializing their column values.
             }
+            reachedEnd = true;
         }
     }
 
@@ -907,7 +939,8 @@ final class ResultSetProxy implements ResultSet {
      * is returned. In both cases no getter strategy is cached. If the driver returns {@code null} metadata, every call
      * is delegated to the underlying {@link ResultSet} as well and no getter strategy is cached: a {@link Blob} or
      * {@link Clob} is still materialized (and freed), while any other value is returned as the driver returns it, without
-     * the date/timestamp conversions above.</p>
+     * the date/timestamp conversions above. A missing or generic column class such as {@code java.util.Date}
+     * allows different types on later rows, so the proxy continues to read each value with {@code getObject}.</p>
      *
      * <p>The getter strategy cached for a column is shared with {@link #getObject(String)}: a label of that column adopts
      * it, and once this method has read the column count (on its first call), a label read that caches a strategy for a
@@ -936,88 +969,15 @@ final class ResultSetProxy implements ResultSet {
                 return JdbcUtil.getColumnValue(delegate, columnIndex, false);
             }
 
-            columnGetters = new ColumnGetter[metadata.getColumnCount() + 1];
+            columnGetters = new ColumnGetter<?>[metadata.getColumnCount() + 1];
         }
 
         if (columnIndex <= 0 || columnIndex >= columnGetters.length) {
             return delegate.getObject(columnIndex);
         }
 
-        if (columnGetters[columnIndex] == null) {
-            Object ret = delegate.getObject(columnIndex);
-
-            if (ret == null) {
-                // Don't cache getter when value is null -- defer type detection to first non-null value
-                return ret;
-            }
-
-            if (ret instanceof String || ret instanceof Number || ret instanceof java.sql.Timestamp || ret instanceof Boolean) {
-                columnGetters[columnIndex] = ColumnGetter.GET_OBJECT;
-            } else {
-                if (metadata == null) {
-                    metadata = delegate.getMetaData();
-                }
-
-                final String className = ret.getClass().getName();
-
-                if ("oracle.sql.TIMESTAMP".equals(className)) {
-                    ret = ((oracle.sql.Datum) ret).timestampValue();
-                    columnGetters[columnIndex] = isPolymorphicColumn(metadata, columnIndex) ? ColumnGetter.GET_OBJECT : ColumnGetter.GET_TIMESTAMP;
-                } else if ("oracle.sql.TIMESTAMPTZ".equals(className) || "oracle.sql.TIMESTAMPLTZ".equals(className)) {
-                    // Datum.timestampValue() (no-arg) throws SQLException on TIMESTAMPLTZ because
-                    // LTZ requires the originating Connection's session timezone to materialize.
-                    // delegate.getTimestamp lets the driver perform the timezone-aware conversion
-                    // correctly for both TZ and LTZ.
-                    ret = delegate.getTimestamp(columnIndex);
-                    columnGetters[columnIndex] = isPolymorphicColumn(metadata, columnIndex) ? ColumnGetter.GET_OBJECT : ColumnGetter.GET_TIMESTAMP;
-                } else if (className.startsWith("oracle.sql.DATE")) {
-                    final String metaDataClassName = metadata == null ? null : metadata.getColumnClassName(columnIndex);
-
-                    if ("java.sql.Timestamp".equals(metaDataClassName) || "oracle.sql.TIMESTAMP".equals(metaDataClassName)) {
-                        ret = delegate.getTimestamp(columnIndex);
-                        columnGetters[columnIndex] = ColumnGetter.GET_TIMESTAMP;
-                    } else if ("java.lang.Object".equals(metaDataClassName)) {
-                        ret = delegate.getDate(columnIndex);
-                        columnGetters[columnIndex] = ColumnGetter.GET_OBJECT;
-                    } else {
-                        ret = delegate.getDate(columnIndex);
-                        columnGetters[columnIndex] = ColumnGetter.GET_DATE;
-                    }
-
-                } else if (ret instanceof java.sql.Date) {
-                    final String metaDataClassName = metadata == null ? null : metadata.getColumnClassName(columnIndex);
-
-                    // Mirror the oracle.sql.DATE branch above: oracle.sql.TIMESTAMP as the declared
-                    // metadata type also indicates the column carries time-of-day info; reading via
-                    // getDate would silently truncate. Pre-fix, only "java.sql.Timestamp" was checked.
-                    if ("java.sql.Timestamp".equals(metaDataClassName) || "oracle.sql.TIMESTAMP".equals(metaDataClassName)) {
-                        ret = delegate.getTimestamp(columnIndex);
-                        columnGetters[columnIndex] = ColumnGetter.GET_TIMESTAMP;
-                    } else if ("java.lang.Object".equals(metaDataClassName)) {
-                        // JAVA_OBJECT columns can change runtime type between rows. A Date in the first
-                        // row must not force later timestamps, strings or other objects through getDate.
-                        columnGetters[columnIndex] = ColumnGetter.GET_OBJECT;
-                    } else {
-                        columnGetters[columnIndex] = ColumnGetter.GET_DATE;
-                    }
-                } else {
-                    // Materialize Blob/Clob inline so the row-1 return matches what subsequent rows
-                    // produce via the cached GET_OBJECT (which delegates to JdbcUtil.getColumnValue
-                    // and unconditionally materializes LOBs). Pre-fix, row 1 returned the raw Blob
-                    // while rows 2+ returned byte[] — inconsistent for the same column.
-                    if (ret instanceof Blob blob) {
-                        ret = JdbcUtil.materializeBlob(blob);
-                    } else if (ret instanceof Clob clob) {
-                        ret = JdbcUtil.materializeClob(clob);
-                    }
-                    columnGetters[columnIndex] = ColumnGetter.GET_OBJECT;
-                }
-            }
-
-            return ret;
-        } else {
-            return columnGetters[columnIndex].get(delegate, columnIndex);
-        }
+        final ColumnGetter<?> getter = columnGetters[columnIndex];
+        return getter != null ? getter.get(delegate, columnIndex) : readUncached(columnIndex, metadata, null);
     }
 
     /**
@@ -1039,7 +999,9 @@ final class ResultSetProxy implements ResultSet {
      * The getter strategy is shared with {@link #getObject(int)}: a label adopts the strategy that method already cached
      * for its column; otherwise, as in the index form, it is cached on the first non-null read for that label, and then
      * also for the column's index, provided {@link #getObject(int)} has been called on this result set and has not cached
-     * one for that column yet.</p>
+     * one for that column yet. If the driver returns null metadata for a date or timestamp, the raw
+     * value is returned without caching a getter, just as for an index read. Missing or generic column class
+     * names also leave the proxy free to handle different types on later rows.</p>
      *
      * <p>A {@code null} {@code columnLabel} is not rejected here: the label cache tolerates a
      * {@code null} key and the label is handed to {@link ResultSet#findColumn(String)}, so the
@@ -1056,120 +1018,86 @@ final class ResultSetProxy implements ResultSet {
      */
     @Override
     public Object getObject(String columnLabel) throws SQLException {
-        ResultSetMetaData metadata = null;
-
         if (columnGettersByLabel == null) {
             columnGettersByLabel = columnGetters != null ? N.newHashMap(columnGetters.length - 1) : new HashMap<>();
         }
 
-        LabelGetter labelGetter = columnGettersByLabel.get(columnLabel);
+        LabelGetter label = columnGettersByLabel.get(columnLabel);
 
-        if (labelGetter == null) {
-            final int resolvedIndex = delegate.findColumn(columnLabel);
-            labelGetter = new LabelGetter(resolvedIndex);
-
-            if (columnGetters != null && resolvedIndex > 0 && resolvedIndex < columnGetters.length) {
-                labelGetter.getter = columnGetters[resolvedIndex];
-            }
-
-            columnGettersByLabel.put(columnLabel, labelGetter);
+        if (label == null) {
+            label = new LabelGetter(delegate.findColumn(columnLabel));
+            columnGettersByLabel.put(columnLabel, label);
         }
 
-        ColumnGetter<?> getter = labelGetter.getter;
+        final int columnIndex = label.columnIndex;
 
-        if (getter == null) {
-            final int columnIndex = labelGetter.columnIndex;
-
-            if (columnGetters != null && columnIndex > 0 && columnIndex < columnGetters.length && columnGetters[columnIndex] != null) {
-                getter = columnGetters[columnIndex];
-                labelGetter.getter = getter;
-                return getter.get(delegate, columnIndex);
-            }
-
-            Object ret = delegate.getObject(columnIndex);
-
-            if (ret == null) {
-                // Don't cache getter when value is null -- defer type detection to first non-null value
-                return ret;
-            }
-
-            if (ret instanceof String || ret instanceof Number || ret instanceof java.sql.Timestamp || ret instanceof Boolean) {
-                // Matches the index path's cached GET_OBJECT getter, so a type-shifting column (e.g.
-                // SQLite dynamic typing) reads identically whether accessed by index or by label.
-                getter = ColumnGetter.GET_OBJECT;
-            } else {
-                final String className = ret.getClass().getName();
-
-                if ("oracle.sql.TIMESTAMP".equals(className)) {
-                    metadata = delegate.getMetaData();
-                    ret = ((oracle.sql.Datum) ret).timestampValue();
-                    getter = isPolymorphicColumn(metadata, columnIndex) ? ColumnGetter.GET_OBJECT : ColumnGetter.GET_TIMESTAMP;
-                } else if ("oracle.sql.TIMESTAMPTZ".equals(className) || "oracle.sql.TIMESTAMPLTZ".equals(className)) {
-                    // Datum.timestampValue() (no-arg) throws SQLException on TIMESTAMPLTZ because
-                    // LTZ requires the originating Connection's session timezone to materialize.
-                    // Delegate to driver getTimestamp for both TZ and LTZ; see index-path variant.
-                    metadata = delegate.getMetaData();
-                    ret = delegate.getTimestamp(columnIndex);
-                    getter = isPolymorphicColumn(metadata, columnIndex) ? ColumnGetter.GET_OBJECT : ColumnGetter.GET_TIMESTAMP;
-                } else if (className.startsWith("oracle.sql.DATE")) {
-                    metadata = delegate.getMetaData();
-                    final String metaDataClassName = metadata == null ? null : metadata.getColumnClassName(columnIndex);
-
-                    if ("java.sql.Timestamp".equals(metaDataClassName) || "oracle.sql.TIMESTAMP".equals(metaDataClassName)) {
-                        ret = delegate.getTimestamp(columnIndex);
-                        getter = ColumnGetter.GET_TIMESTAMP;
-                    } else if ("java.lang.Object".equals(metaDataClassName)) {
-                        ret = delegate.getDate(columnIndex);
-                        getter = ColumnGetter.GET_OBJECT;
-                    } else {
-                        ret = delegate.getDate(columnIndex);
-                        getter = ColumnGetter.GET_DATE;
-                    }
-                } else if (ret instanceof java.sql.Date) {
-                    metadata = delegate.getMetaData();
-                    final String metaDataClassName = metadata == null ? null : metadata.getColumnClassName(columnIndex);
-
-                    // Mirror the oracle.sql.DATE branch and the index-path java.sql.Date branch:
-                    // an oracle.sql.TIMESTAMP declared metadata type means the column carries
-                    // time-of-day info; reading via getDate would silently truncate. Pre-fix,
-                    // only "java.sql.Timestamp" was checked here.
-                    if ("java.sql.Timestamp".equals(metaDataClassName) || "oracle.sql.TIMESTAMP".equals(metaDataClassName)) {
-                        ret = delegate.getTimestamp(columnIndex);
-                        getter = ColumnGetter.GET_TIMESTAMP;
-                    } else if ("java.lang.Object".equals(metaDataClassName)) {
-                        // Match the index path: a polymorphic column cannot cache a date-only getter.
-                        getter = ColumnGetter.GET_OBJECT;
-                    } else {
-                        getter = ColumnGetter.GET_DATE;
-                    }
-                } else {
-                    // Mirror the index-path fall-through: materialize Blob/Clob inline so this
-                    // first-row return matches what subsequent rows produce via the cached getter.
-                    // The cached getter goes through JdbcUtil.getColumnValue (matching the index
-                    // path) so the same column read via int or label yields the same type.
-                    if (ret instanceof Blob blob) {
-                        ret = JdbcUtil.materializeBlob(blob);
-                    } else if (ret instanceof Clob clob) {
-                        ret = JdbcUtil.materializeClob(clob);
-                    }
-                    getter = ColumnGetter.GET_OBJECT;
-                }
-            }
-
-            labelGetter.getter = getter;
-
-            if (columnGetters != null && columnIndex > 0 && columnIndex < columnGetters.length && columnGetters[columnIndex] == null) {
-                columnGetters[columnIndex] = getter;
-            }
-
-            return ret;
-        } else {
-            return getter.get(delegate, labelGetter.columnIndex);
+        if (label.getter == null && columnGetters != null && columnIndex > 0 && columnIndex < columnGetters.length) {
+            label.getter = columnGetters[columnIndex];
         }
+
+        return label.getter != null ? label.getter.get(delegate, columnIndex) : readUncached(columnIndex, null, label);
     }
 
-    private static boolean isPolymorphicColumn(final ResultSetMetaData metadata, final int columnIndex) throws SQLException {
-        return metadata != null && "java.lang.Object".equals(metadata.getColumnClassName(columnIndex));
+    private Object readUncached(final int columnIndex, final ResultSetMetaData knownMetadata, final LabelGetter label) throws SQLException {
+        // Materialize and release a LOB before any further metadata access. A failed metadata lookup
+        // after getObject() used to leave the driver handle unfreed, even though LOBs need no metadata.
+        Object value = JdbcUtil.getColumnValue(delegate, columnIndex, false);
+
+        if (value == null) {
+            return null; // Wait for a non-null value before selecting a getter.
+        }
+
+        ColumnGetter<?> getter = ColumnGetter.GET_OBJECT;
+
+        if (!(value instanceof String || value instanceof Number || value instanceof Timestamp || value instanceof Boolean)) {
+            final String className = value.getClass().getName();
+            final boolean oracleTimestamp = "oracle.sql.TIMESTAMP".equals(className);
+            final boolean zonedTimestamp = "oracle.sql.TIMESTAMPTZ".equals(className) || "oracle.sql.TIMESTAMPLTZ".equals(className);
+            final boolean oracleDate = className.startsWith("oracle.sql.DATE");
+
+            if (oracleTimestamp || zonedTimestamp || oracleDate || value instanceof Date) {
+                final ResultSetMetaData metadata = knownMetadata != null ? knownMetadata : delegate.getMetaData();
+
+                if (metadata == null) {
+                    // Match the index fallback. A date in one row cannot establish the type of all later rows.
+                    return value;
+                }
+
+                final String declaredType = JdbcUtil.declaredColumnClassName(metadata, columnIndex);
+                // Only specialize a known temporal column. Both java.sql.Date and Timestamp are java.util.Date,
+                // so caching getDate() for that superclass can discard the time and nanos of a later Timestamp.
+                final boolean timestampColumn = "java.sql.Timestamp".equals(declaredType) || "oracle.sql.TIMESTAMP".equals(declaredType);
+
+                if (oracleTimestamp || zonedTimestamp) {
+                    // TIMESTAMPLTZ needs the connection's session time zone. Let the driver do that conversion.
+                    value = zonedTimestamp ? delegate.getTimestamp(columnIndex) : ((oracle.sql.Datum) value).timestampValue();
+                    if (timestampColumn || "oracle.sql.TIMESTAMPTZ".equals(declaredType) || "oracle.sql.TIMESTAMPLTZ".equals(declaredType)) {
+                        getter = ColumnGetter.GET_TIMESTAMP;
+                    }
+                } else if (timestampColumn) {
+                    value = delegate.getTimestamp(columnIndex);
+                    getter = ColumnGetter.GET_TIMESTAMP;
+                } else {
+                    if (oracleDate) {
+                        value = delegate.getDate(columnIndex);
+                    }
+
+                    if ("java.sql.Date".equals(declaredType) || "oracle.sql.DATE".equals(declaredType)) {
+                        getter = ColumnGetter.GET_DATE;
+                    }
+                }
+            }
+        }
+
+        if (label != null) {
+            label.getter = getter;
+        }
+
+        if (columnGetters != null && columnIndex > 0 && columnIndex < columnGetters.length) {
+            columnGetters[columnIndex] = getter;
+        }
+
+        return value;
     }
 
     /**

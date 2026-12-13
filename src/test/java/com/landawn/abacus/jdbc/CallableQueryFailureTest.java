@@ -15,6 +15,7 @@ import java.math.BigInteger;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLType;
 import java.sql.Types;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.util.Throwables;
@@ -111,6 +113,30 @@ class CallableQueryFailureTest extends CallableQueryTestSupport {
 
         assertSame(bindingFailure, assertThrows(Throwable.class, () -> operation.accept(callableQuery)));
         assertEquals(true, callableQuery.isClosed);
+        verify(callableStatement).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failingVendorTypeLookupClosesBeforeRegistration(final boolean byName) throws SQLException {
+        final SQLType type = Mockito.mock(SQLType.class);
+        final UnsupportedOperationException failure = new UnsupportedOperationException("no type number");
+        final IllegalStateException cleanup = new IllegalStateException("close failed");
+        when(type.getVendorTypeNumber()).thenThrow(failure);
+        callableQuery.closeAfterExecution(false).onClose(() -> {
+            throw cleanup;
+        });
+
+        assertSame(failure, assertThrows(UnsupportedOperationException.class, () -> {
+            if (byName) {
+                callableQuery.registerOutParameter("value", type);
+            } else {
+                callableQuery.registerOutParameter(1, type);
+            }
+        }));
+        assertArrayEquals(new Throwable[] { cleanup }, failure.getSuppressed());
+        verify(callableStatement, never()).registerOutParameter(1, type);
+        verify(callableStatement, never()).registerOutParameter("value", type);
         verify(callableStatement).close();
     }
 

@@ -17,12 +17,32 @@ import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.exception.UncheckedSQLException;
 
 class JdbcCodeGenerationSqlTest extends JdbcCodeGenerationUtilTestSupport {
+
+    @ParameterizedTest
+    @ValueSource(strings = { "--", "#", "//" })
+    public void additionalConditionEndingInLineCommentKeepsClosingParenthesis(final String marker) {
+        final String condition = "status = 'OPEN' " + marker + " only open records";
+        assertEquals("UPDATE order_history SET status = ? WHERE id = ? AND (" + condition + "\n)",
+                JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", List.of("created_at"), List.of("id"), condition));
+        assertEquals("UPDATE order_history SET status = :status WHERE id = :id AND (" + condition + "\n)",
+                JdbcCodeGenerationUtil.generateNamedUpdateSql(connection, "order_history", List.of("created_at"), List.of("id"), condition));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "\r\n", "\r", "\n" })
+    public void additionalConditionWithAnEarlierCommentKeepsItsFormatting(final String lineBreak) {
+        final String condition = "status = 'OPEN' -- open" + lineBreak + "OR status = 'READY'";
+        assertEquals("UPDATE order_history SET status = ? WHERE id = ? AND (" + condition + ")",
+                JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", List.of("created_at"), List.of("id"), condition));
+    }
 
     @Test
     public void testGenerateSelectSql_WithExcludedColumns() {

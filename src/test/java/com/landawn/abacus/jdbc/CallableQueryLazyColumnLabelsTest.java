@@ -10,6 +10,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
@@ -17,6 +18,7 @@ import java.sql.Types;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
@@ -56,6 +58,58 @@ class CallableQueryLazyColumnLabelsTest extends CallableQueryTestSupport {
             labelsSeen.add(labels);
             return true;
         }, mapper) : callableQuery.listAndGetOutParameters(mapper);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 1, 2, 3, 4, 5 })
+    void allResultsSkipMetadataOnlyForEmptyCursors(final int mode) throws SQLException {
+        final ResultSet empty = firstResultSet(false);
+        when(empty.getMetaData()).thenThrow(new SQLException("No metadata for an empty cursor"));
+        final ResultSet populated = Mockito.mock(ResultSet.class);
+        final ResultSetMetaData metadata = Mockito.mock(ResultSetMetaData.class);
+        when(populated.next()).thenReturn(true, true, false);
+        when(populated.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("name");
+        when(populated.getString(1)).thenReturn("a", "b");
+        when(callableStatement.getResultSet()).thenReturn(empty, populated);
+        // Without driver metadata, iteration may use getMoreResults(KEEP_CURRENT_RESULT).
+        final DatabaseMetaData driver = Mockito.mock(DatabaseMetaData.class);
+        when(driver.supportsMultipleOpenResults()).thenReturn(false);
+        when(callableStatement.getConnection().getMetaData()).thenReturn(driver);
+        when(callableStatement.getMoreResults()).thenReturn(true, false);
+        final Jdbc.BiRowMapper<String> mapper = (rs, labels) -> rs.getString(1);
+        final Jdbc.BiRowFilter filter = (rs, labels) -> labels.equals(List.of("name"));
+
+        final List<List<String>> rows = switch (mode) {
+            case 0 -> callableQuery.listAllResultSets(String.class);
+            case 1 -> callableQuery.listAllResultSets(mapper);
+            case 2 -> callableQuery.listAllResultSets(filter, mapper);
+            case 3 -> callableQuery.listAllResultSetsAndGetOutParameters(String.class)._1;
+            case 4 -> callableQuery.listAllResultSetsAndGetOutParameters(mapper)._1;
+            default -> callableQuery.listAllResultSetsAndGetOutParameters(filter, mapper)._1;
+        };
+
+        assertEquals(List.of(List.of(), List.of("a", "b")), rows);
+        verify(empty, never()).getMetaData();
+        verify(populated).getMetaData();
+        if (mode >= 3) {
+            verify(callableStatement).getInt(1);
+        }
+    }
+
+    @Test
+    void listLimitCountsAcceptedRowsAndStopsAtTheLimit() throws SQLException {
+        final ResultSet rs = firstResultSet(true, true, true, false);
+        final ResultSetMetaData metadata = Mockito.mock(ResultSetMetaData.class);
+        when(rs.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("name");
+        when(rs.getString(1)).thenReturn("a", "b");
+
+        assertEquals(List.of("b"), callableQuery.list((row, labels) -> "b".equals(row.getString(1)), (row, labels) -> row.getString(1), 1));
+        verify(rs, times(2)).next();
+        verify(rs).getMetaData();
     }
 
     // An empty first result set needs no labels: its metadata is not read, so a failing getMetaData() no longer fails a

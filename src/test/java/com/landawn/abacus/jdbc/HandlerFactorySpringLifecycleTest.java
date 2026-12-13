@@ -1,15 +1,22 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.concurrent.atomic.AtomicReference;
+
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.config.ConfigurableBeanFactory;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+
+import com.landawn.abacus.jdbc.annotation.Handler;
+import com.landawn.abacus.jdbc.dao.ReadOnlyDao;
 
 @Tag("2025")
 class HandlerFactorySpringLifecycleTest {
@@ -62,6 +69,37 @@ class HandlerFactorySpringLifecycleTest {
             assertNotSame(Jdbc.HandlerFactory.get(qualifier), Jdbc.HandlerFactory.get(qualifier));
             assertNotSame(Jdbc.HandlerFactory.get(PrototypeHandler.class), Jdbc.HandlerFactory.get(PrototypeHandler.class));
             assertNotSame(Jdbc.HandlerFactory.getOrCreate(PrototypeHandler.class), Jdbc.HandlerFactory.getOrCreate(PrototypeHandler.class));
+        }
+    }
+
+    public record Item(long id) {
+    }
+
+    interface ScopedDao extends ReadOnlyDao<Item, ScopedDao> {
+        @Handler(qualifier = "callerScopedHandler")
+        default String probe() {
+            return "ok";
+        }
+    }
+
+    @Test
+    void daoResolvesSpringHandlersOnTheCreatingThread() {
+        // Spring request and thread scopes are available only on the thread that creates the DAO.
+        final AtomicReference<Thread> lookupThread = new AtomicReference<>();
+        final JdbcDataSource dataSource = new JdbcDataSource();
+        dataSource.setURL("jdbc:h2:mem:scopedHandler");
+
+        try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
+            context.registerBean(SpringApplicationContext.class);
+            context.registerBean("callerScopedHandler", PrototypeHandler.class, () -> {
+                lookupThread.set(Thread.currentThread());
+                return new PrototypeHandler();
+            }, definition -> definition.setScope(ConfigurableBeanFactory.SCOPE_PROTOTYPE));
+            context.refresh();
+
+            final ScopedDao dao = JdbcUtil.createDao(ScopedDao.class, dataSource);
+            assertSame(Thread.currentThread(), lookupThread.get());
+            assertEquals("ok", dao.probe());
         }
     }
 

@@ -39,7 +39,10 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * </ul>
  * <p>The corresponding global performance-logging switch on {@link JdbcUtil} and the logger's
  * INFO level must also be enabled. A stream-returning method is timed only until it returns the
- * stream; this does not include later traversal by its caller.</p>
+ * stream. Later traversal by its caller is outside that interval.</p>
+ * <p>The proxy restores the caller's settings when the invocation ends. An exception from the
+ * performance logger cannot turn a completed write into a failed call. If the invocation fails,
+ * a failure while logging its duration is attached to the original exception as suppressed.</p>
  * <p>A result-cache hit bypasses the method execution and its performance-logging scope; no
  * whole-method timing is added for that cached return.</p>
  *

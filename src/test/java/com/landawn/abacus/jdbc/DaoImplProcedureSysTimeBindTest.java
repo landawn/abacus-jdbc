@@ -96,6 +96,24 @@ class DaoImplProcedureSysTimeBindTest extends JdbcUtilTestSupport {
         verify(mockCallableStatement).execute();
     }
 
+    @Test
+    void twoProcedureArgumentsCannotSetTheSameDriverParameter() {
+        for (final Class<? extends Dao<?, ?>> type : java.util.List.of(DuplicateNamedProcedureDao.class, DuplicatePositionalProcedureDao.class)) {
+            final UnsupportedOperationException failure = assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(type, mockDataSource));
+            assertTrue(failure.getMessage().contains("same named parameter"), failure.getMessage());
+        }
+    }
+
+    interface DuplicateNamedProcedureDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, DuplicateNamedProcedureDao> {
+        @Query(value = "{call p(:a, :b)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        Jdbc.OutParamResult run(@Bind("a") String first, @Bind("a") String second) throws SQLException;
+    }
+
+    interface DuplicatePositionalProcedureDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, DuplicatePositionalProcedureDao> {
+        @Query(value = "{call p(?, ?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        Jdbc.OutParamResult run(@Bind("a") String first, @Bind("a") String second) throws SQLException;
+    }
+
     interface SingleReservedBindProcedureDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, SingleReservedBindProcedureDao> {
         @Query(value = "{call p(:now)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
         Jdbc.OutParamResult run(@Bind("now") Timestamp now) throws SQLException;

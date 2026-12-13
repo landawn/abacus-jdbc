@@ -1,5 +1,6 @@
 package com.landawn.abacus.jdbc;
 
+import static com.landawn.abacus.jdbc.FailingLogAppender.withLoggerFailingOn;
 import static com.landawn.abacus.query.Dsl.PSC;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -10,14 +11,14 @@ import static org.mockito.Mockito.mock;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.sql.Connection;
-import java.sql.DatabaseMetaData;
-import java.sql.SQLException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.sql.DataSource;
@@ -28,12 +29,15 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.jdbc.annotation.Cache;
+import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.jdbc.dao.DaoBase;
 import com.landawn.abacus.jdbc.dao.JoinEntityHelperIntegrationTest;
 import com.landawn.abacus.jdbc.dao.ReadOnlyCrudDao;
 import com.landawn.abacus.jdbc.dao.UncheckedCrudDao;
 import com.landawn.abacus.jdbc.dao.UncheckedCrudJoinEntityHelper;
+import com.landawn.abacus.query.Dsl;
+import com.landawn.abacus.query.SqlDialect;
 import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.Tuple;
@@ -66,7 +70,7 @@ class DaoPoolBoundTest extends TestBase {
     }
 
     /** A cache that records how often it is closed. */
-    public static final class RecordingCache implements Jdbc.DaoCache, AutoCloseable {
+    public static class RecordingCache implements Jdbc.DaoCache, AutoCloseable {
         static final AtomicInteger created = new AtomicInteger();
         static final AtomicInteger closed = new AtomicInteger();
 
@@ -107,9 +111,75 @@ class DaoPoolBoundTest extends TestBase {
     interface CachedPooledEntityDao extends ReadOnlyCrudDao<PooledEntity, Long, CachedPooledEntityDao> {
     }
 
+    public static final class RacingCache extends RecordingCache {
+        private static final CyclicBarrier BOTH_CONSTRUCTED = new CyclicBarrier(2);
+        private volatile boolean released;
+
+        public RacingCache(final int capacity, final long evictDelay) throws Exception {
+            super(capacity, evictDelay);
+            // Each caller must get past the lookup and allocate its own cache before either can publish.
+            BOTH_CONSTRUCTED.await(15, TimeUnit.SECONDS);
+        }
+
+        @Override
+        public Object get(final String defaultCacheKey, final Object daoProxy, final Object[] args,
+                final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> methodSignature) {
+            return released ? "closed" : "active";
+        }
+
+        @Override
+        public void close() {
+            released = true;
+            super.close();
+        }
+    }
+
+    @Cache(impl = RacingCache.class)
+    interface ConcurrentDao extends ReadOnlyCrudDao<PooledEntity, Long, ConcurrentDao> {
+        @CacheResult(enabled = true)
+        default String findStatus() {
+            return "cache miss";
+        }
+    }
+
     // Used only by this class, so no other test shares its retained join metadata.
     public interface PooledJoinUserDao extends UncheckedCrudDao<JoinEntityHelperIntegrationTest.JoinUser, Long, PooledJoinUserDao>,
             UncheckedCrudJoinEntityHelper<JoinEntityHelperIntegrationTest.JoinUser, Long, PooledJoinUserDao> {
+    }
+
+    @Test
+    void concurrentCreationPublishesOneProxyAndClosesOnlyTheDiscardedCache() throws Exception {
+        withIsolatedDaoPool(2, () -> {
+            final DataSource source = mockDataSource();
+            final int createdBefore = RecordingCache.created.get();
+            final int closedBefore = RecordingCache.closed.get();
+            try (var executor = Executors.newFixedThreadPool(2)) {
+                final var first = executor.submit(() -> createDao(ConcurrentDao.class, source));
+                final var second = executor.submit(() -> createDao(ConcurrentDao.class, source));
+                final ConcurrentDao dao = first.get(30, TimeUnit.SECONDS);
+
+                assertSame(dao, second.get(30, TimeUnit.SECONDS));
+                assertSame(dao, createDao(ConcurrentDao.class, source));
+                assertEquals(List.of(dao), pooledDaos());
+                assertEquals(createdBefore + 2, RecordingCache.created.get());
+                assertEquals(closedBefore + 1, RecordingCache.closed.get());
+                assertEquals("active", dao.findStatus());
+            }
+        });
+    }
+
+    @Test
+    void diagnosticFailureCannotPreventProxyCreation() throws Exception {
+        withIsolatedDaoPool(2, () -> {
+            final DataSource source = mockDataSource();
+            final AtomicInteger failures = new AtomicInteger();
+
+            withLoggerFailingOn(PooledEntityDao.class, "Creating Dao proxy", failures,
+                    () -> assertSame(source, createDao(PooledEntityDao.class, source).dataSource()));
+
+            assertEquals(1, failures.get());
+            assertSame(pooledDaos().getFirst(), createDao(PooledEntityDao.class, source));
+        });
     }
 
     @Test
@@ -140,6 +210,79 @@ class DaoPoolBoundTest extends TestBase {
             assertSame(PooledEntity.class, dao2.targetEntityClass());
             assertEquals("pooled_entity", dao2.targetTableName());
             assertTrue(created.stream().allMatch(dao -> dao.targetEntityClass() == PooledEntity.class));
+        });
+    }
+
+    @Test
+    void dialectFactoryReusesEqualConfigurationsAndPreservesExplicitDslIdentity() throws Exception {
+        withIsolatedDaoPool(10, () -> {
+            final DataSource ds = mockDataSource();
+            final SqlDialect dialect = PSC.sqlDialect().toBuilder().productInfo(SqlDialect.ProductInfo.of("H2", "2.5")).build();
+            final PooledEntityDao custom = JdbcUtil.createDao(PooledEntityDao.class, ds, dialect);
+            assertSame(custom, JdbcUtil.createDao(PooledEntityDao.class, ds, dialect.toBuilder().build()));
+            assertNotSame(custom, JdbcUtil.createDao(PooledEntityDao.class, ds, dialect.toBuilder().productInfo(SqlDialect.ProductInfo.of("H2", "2")).build()));
+
+            for (final Dsl dsl : List.of(PSC, Dsl.PAC, Dsl.PLC, Dsl.PSB)) {
+                final PooledEntityDao fromOptions = JdbcUtil.createDao(PooledEntityDao.class, ds, JdbcUtil.DaoCreationOptions.builder().dsl(dsl).build());
+                assertSame(fromOptions, JdbcUtil.createDao(PooledEntityDao.class, ds, dsl.sqlDialect()));
+            }
+            assertSame(JdbcUtil.createDao(PooledEntityDao.class, ds), JdbcUtil.createDao(PooledEntityDao.class, ds, PSC.sqlDialect()));
+
+            final Dsl explicit = Dsl.forDialect(dialect);
+            final JdbcUtil.DaoCreationOptions options = JdbcUtil.DaoCreationOptions.builder().dsl(explicit).build();
+            final PooledEntityDao fromOptions = JdbcUtil.createDao(PooledEntityDao.class, ds, options);
+            assertSame(fromOptions, JdbcUtil.createDao(PooledEntityDao.class, ds, options));
+            assertNotSame(custom, fromOptions);
+            assertNotSame(fromOptions,
+                    JdbcUtil.createDao(PooledEntityDao.class, ds, JdbcUtil.DaoCreationOptions.builder().dsl(Dsl.forDialect(dialect)).build()));
+            assertEquals(8, pooledDaos().size());
+        });
+    }
+
+    @Test
+    void parameterHandlerIdentityDoesNotRunApplicationEqualityUnderThePoolLock() throws Exception {
+        withIsolatedDaoPool(4, () -> {
+            final DataSource ds = mockDataSource();
+            final Object queue = staticField(DaoImpl.class, "daoPoolQueue");
+            final AtomicInteger namedParameters = new AtomicInteger();
+            class Renderer implements java.util.function.BiConsumer<StringBuilder, String> {
+                private final int group;
+
+                Renderer(final int group) {
+                    this.group = group;
+                }
+
+                @Override
+                public void accept(final StringBuilder sql, final String name) {
+                    namedParameters.incrementAndGet();
+                    sql.append(':').append(name);
+                }
+
+                @Override
+                public boolean equals(final Object other) {
+                    assertFalse(Thread.holdsLock(queue), "Publisher called application code after allocating a cache");
+                    return other instanceof final Renderer renderer && group == renderer.group;
+                }
+
+                @Override
+                public int hashCode() {
+                    assertFalse(Thread.holdsLock(queue));
+                    return 937;
+                }
+            }
+
+            final SqlDialect first = PSC.sqlDialect().toBuilder().namedParameterHandler(new Renderer(1)).build();
+            final SqlDialect second = first.toBuilder().namedParameterHandler(new Renderer(2)).build();
+            final SqlDialect equal = first.toBuilder().namedParameterHandler(new Renderer(1)).build();
+            final CachedPooledEntityDao dao = JdbcUtil.createDao(CachedPooledEntityDao.class, ds, first);
+            assertTrue(namedParameters.get() > 0, "The DAO's named SQL still uses the supplied renderer");
+            assertSame(dao, JdbcUtil.createDao(CachedPooledEntityDao.class, ds, first.toBuilder().build()));
+            // Distinct renderers with colliding hashes used to call equals during publication. A throwing
+            // callback there left the unpublished DAO's cache open.
+            assertNotSame(dao, JdbcUtil.createDao(CachedPooledEntityDao.class, ds, second));
+            assertEquals(first, equal);
+            assertNotSame(dao, JdbcUtil.createDao(CachedPooledEntityDao.class, ds, equal));
+            assertEquals(3, pooledDaos().size());
         });
     }
 
@@ -235,6 +378,24 @@ class DaoPoolBoundTest extends TestBase {
         });
     }
 
+    @Test
+    void failingCapacityWarningCannotStrandAProxyOrSkipJoinMetadataRelease() throws Exception {
+        withIsolatedDaoPool(1, () -> {
+            final PooledJoinUserDao first = JdbcUtil.createDao(PooledJoinUserDao.class, h2DataSource());
+            final Object key = Tuple.of(PooledJoinUserDao.class, first.targetEntityClass(), first.targetTableName());
+            final DataSource second = mockDataSource();
+            final AtomicInteger failures = new AtomicInteger();
+
+            withLoggerFailingOn("DAO proxy pool reached", failures, () -> createDao(PooledEntityDao.class, second));
+
+            assertEquals(1, failures.get());
+            assertFalse(daoJoinMetadataPool().containsKey(key));
+            assertSame(second, ((PooledEntityDao) pooledDaos().getFirst()).dataSource());
+            final PooledEntityDao third = createDao(PooledEntityDao.class, mockDataSource());
+            assertEquals(List.of(third), pooledDaos());
+        });
+    }
+
     private static <T extends DaoBase> T createDao(final Class<T> daoInterface, final DataSource ds) {
         return DaoImpl.createDao(daoInterface, null, ds, PSC, null, null, null);
     }
@@ -250,8 +411,13 @@ class DaoPoolBoundTest extends TestBase {
         final Map saved;
         final List savedQueue;
         final int previousCapacity;
+        final Field warned = DaoImpl.class.getDeclaredField("daoPoolCapacityWarned");
+        warned.setAccessible(true);
+        final boolean previousWarned;
 
         synchronized (queue) {
+            previousWarned = warned.getBoolean(null);
+            warned.setBoolean(null, false);
             saved = new LinkedHashMap(pool);
             savedQueue = new ArrayList(queue);
             pool.clear();
@@ -268,6 +434,7 @@ class DaoPoolBoundTest extends TestBase {
                 pool.putAll(saved);
                 queue.addAll(savedQueue);
                 DaoImpl.setDaoPoolCapacity(previousCapacity);
+                warned.setBoolean(null, previousWarned);
             }
         }
     }
@@ -298,17 +465,8 @@ class DaoPoolBoundTest extends TestBase {
         return field.get(null);
     }
 
-    private static DataSource mockDataSource() throws SQLException {
-        final DataSource ds = mock(DataSource.class);
-        final Connection conn = mock(Connection.class);
-        final DatabaseMetaData meta = mock(DatabaseMetaData.class);
-
-        org.mockito.Mockito.when(ds.getConnection()).thenReturn(conn);
-        org.mockito.Mockito.when(conn.getMetaData()).thenReturn(meta);
-        org.mockito.Mockito.when(meta.getDatabaseProductName()).thenReturn("MySQL");
-        org.mockito.Mockito.when(meta.getDatabaseProductVersion()).thenReturn("8.0");
-
-        return ds;
+    private static DataSource mockDataSource() {
+        return mock(DataSource.class);
     }
 
     private static DataSource h2DataSource() {

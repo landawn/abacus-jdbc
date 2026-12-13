@@ -3,9 +3,14 @@ package com.landawn.abacus.jdbc;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
@@ -13,11 +18,39 @@ import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.util.Dataset;
 
 @Tag("integration")
 class JdbcUtilResultMappingIntegrationTest extends JdbcUtilTestSupport {
+
+    // A wrapper can move the real cursor before reporting an absolute() failure. The fallback must
+    // count from the original row and leave next() at the same place as ordinary forward iteration.
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 1, 2, 3, 4, 5, 6, 20 })
+    void skipRecoversFromFailedAbsoluteThatAlreadyMovedTheCursor(final int movedTo) throws Exception {
+        try (Connection conn = JdbcUtil.createConnection("jdbc:h2:mem:skipAfterMove", "sa", "");
+             Statement stmt = conn.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_READ_ONLY);
+             ResultSet rs = stmt.executeQuery("select x from system_range(1, 5) order by x")) {
+            assertTrue(rs.absolute(2));
+            final ResultSet wrapper = mock(ResultSet.class, delegatesTo(rs));
+            doAnswer(call -> {
+                rs.absolute(movedTo);
+                throw new SQLException("positioning failed after moving");
+            }).when(wrapper).absolute(anyInt());
+
+            if (movedTo == 20) {
+                assertEquals(3, JdbcUtil.skip(wrapper, 20));
+                assertTrue(rs.isAfterLast());
+            } else {
+                assertEquals(2, JdbcUtil.skip(wrapper, 2));
+                assertTrue(rs.next());
+                assertEquals(5, rs.getInt(1));
+            }
+        }
+    }
 
     @Test
     @DisplayName("skip(): H2 forward-only cursor past the end reports the rows actually consumed and keeps absolute() enabled")

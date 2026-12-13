@@ -20,10 +20,10 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.springframework.beans.BeansException;
-import org.springframework.beans.factory.DisposableBean;
-import org.springframework.beans.factory.NoUniqueBeanDefinitionException;
-import org.springframework.beans.factory.NoSuchBeanDefinitionException;
 import org.springframework.beans.factory.BeanNotOfRequiredTypeException;
+import org.springframework.beans.factory.DisposableBean;
+import org.springframework.beans.factory.NoSuchBeanDefinitionException;
+import org.springframework.beans.factory.NoUniqueBeanDefinitionException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.ApplicationContextAware;
@@ -33,30 +33,15 @@ import org.springframework.context.event.ContextClosedEvent;
 import com.landawn.abacus.annotation.Internal;
 
 /**
- * A bridge class that provides access to Spring's ApplicationContext for bean retrieval within the JDBC framework.
+ * Lets {@link Jdbc.HandlerFactory} resolve {@link Jdbc.Handler} beans by name or type when creating a DAO proxy.
+ * Register this bridge as a Spring bean in each application context that should provide handlers.
  *
- * <p>This class is used internally by {@link Jdbc.HandlerFactory} to integrate handler lookup with
- * Spring's dependency injection container. It lets handler implementations registered as Spring beans
- * be resolved by qualifier or type when a DAO proxy is created.</p>
+ * <p>All bridge instances, including the one created by the framework, consult the most recently registered
+ * context that is still active. Registering the same context again keeps its original position. A close event
+ * removes that context immediately. For example, closing a child context restores lookups in its parent if
+ * both registered a bridge. If no close event arrives, destroying the last bridge also removes the context.</p>
  *
- * <p>The ApplicationContext is automatically injected by Spring when this class is registered as a Spring bean,
- * and is registered in a process-wide holder shared by all instances — so the instance the framework constructs
- * internally (e.g. in {@code Jdbc.HandlerFactory}) can resolve beans once any instance has been registered.
- * Once injected, it provides the framework's handler registry with methods to retrieve beans by name or
- * type from the Spring container.</p>
- *
- * <p>The holder tracks every registered context in registration order and answers lookups with the most
- * recently registered context that is still registered; registering a context again is a no-op that keeps
- * its position. Closing a context removes only that context, so with a parent and a child context that
- * both register a bridge, closing the child makes lookups fall back to the still-running parent. This keeps
- * the framework from retaining a stopped application and its beans. Destroying a bridge bean also removes
- * its context, covering an initialization failure before the context can publish a close event.</p>
- *
- * <p><b>Framework Integration:</b></p>
- * <p>This class must be registered as a Spring bean for the JDBC framework to access Spring-managed handlers.
- * The framework uses this bridge to look up Spring-managed {@link Jdbc.Handler} instances.</p>
- *
- * <p><b>Spring Configuration Example:</b></p>
+ * <p>A typical Spring configuration is</p>
  * <pre>{@code
  * @Configuration
  * public class JdbcConfig {
@@ -64,57 +49,35 @@ import com.landawn.abacus.annotation.Internal;
  *     public SpringApplicationContext springApplicationContext() {
  *         return new SpringApplicationContext();
  *     }
- *
- *     @Bean
- *     public DataSource dataSource() {
- *         // Configure and return DataSource
- *         return new HikariDataSource(config);
- *     }
  * }
  * }</pre>
- *
- * <p><b>Requirements:</b></p>
- * <ul>
- *   <li>Spring Framework must be present in the classpath</li>
- *   <li>This class must be registered as a Spring bean</li>
- *   <li>The ApplicationContext will be automatically injected by Spring</li>
- * </ul>
- *
- * <p>Note: This class is intended for internal framework use only and should not be used directly
- * by application code.</p>
  *
  * @see org.springframework.context.ApplicationContext
  */
 @Internal
 public final class SpringApplicationContext implements ApplicationContextAware, ApplicationListener<ContextClosedEvent>, DisposableBean {
 
-    /**
-     * Contexts supplied to bridge beans and not yet released, oldest first, each at most once (by identity).
-     * Guarded by the class monitor.
-     */
-    // Held statically so that registering ANY SpringApplicationContext bean makes the context visible
-    // to the framework's internally constructed instance too: Jdbc.HandlerFactory builds its own
-    // instance in a static initializer, which Spring never injects. Spring injects no static fields, so
-    // the context is routed through the instance setter below (ApplicationContextAware and @Autowired) into this registry.
-    // A list rather than a single slot: with a parent and a child context that both register a bridge,
-    // closing the child must fall back to the still-running parent instead of clearing the holder.
-    private static final List<ApplicationContext> registeredContexts = new ArrayList<>(); // NOSONAR
-
-    /**
-     * The context lookups use: the last element of {@link #registeredContexts}, or {@code null} when none
-     * is registered. Updated under the class monitor whenever the registry changes and marked
-     * {@code volatile} so lookups read it without locking.
-     */
+    // Jdbc.HandlerFactory constructs its own bridge outside Spring. Publish the newest context to every
+    // instance without making lookups take the class monitor used by the lifecycle callbacks.
+    private static final List<Registration> registeredContexts = new ArrayList<>(); // NOSONAR
     private static volatile ApplicationContext appContext; // NOSONAR
 
-    /** The context injected into this bean, guarded by the class monitor along with the shared registry. */
-    private ApplicationContext injectedContext;
+    // One shared registration per live context, with one reference per distinct bridge. Closing or clearing
+    // invalidates the registration itself, so a late destroy() cannot release a newer use of the same context.
+    private static final class Registration {
+        private ApplicationContext context;
+        private int bridges;
+
+        Registration(final ApplicationContext context) {
+            this.context = context;
+        }
+    }
+
+    private Registration registration;
 
     /**
-     * Invoked by Spring to supply the {@link ApplicationContext} when an instance of this class is
-     * registered as a Spring bean. The context is registered in a process-wide holder shared by all
-     * instances (including the one the framework constructs internally) and becomes the context used for
-     * lookups, unless it is already registered, in which case this call leaves the holder unchanged.
+     * Registers the supplied context. Repeating the injection on the same bridge has no effect.
+     * Moving a bridge to a different context releases its previous registration.
      *
      * <p>Spring calls this setter both as an {@link ApplicationContextAware} callback, when it initializes the bean, and
      * as an optional {@link Autowired} injection point, where annotation-driven injection is enabled; a bean that goes through
@@ -127,28 +90,30 @@ public final class SpringApplicationContext implements ApplicationContextAware, 
      *
      * @param applicationContext the Spring application context, or {@code null} to clear the holder.
      */
-    // WHY ApplicationContextAware in addition to @Autowired (the only one in 4.10.0 and earlier): an @Autowired setter is
-    // called only where annotation processing is enabled; in a plain GenericApplicationContext, or an XML context without
-    // <context:annotation-config/>, the context was never supplied and every lookup returned null. ApplicationContextAware
-    // supplies it in every application context.
-    // WHY still @Autowired: Spring runs the Aware callbacks only when it initializes a bean. An instance that is merely
-    // populated (AutowireCapableBeanFactory.autowireBean, @Configurable, SpringBeanAutowiringSupport) gets the context
-    // through the annotated setter only; without the annotation it registered none. A bean created by an annotation-driven
-    // context is called twice with the same context, and the second call changes nothing (registered by identity, once).
-    // WHY required = false: inside an ApplicationContext the context is always a resolvable dependency, so the setter is still
-    // called there; but in a bean factory that is no ApplicationContext (a DefaultListableBeanFactory with an
-    // AutowiredAnnotationBeanPostProcessor), a required injection point failed the creation of the bridge bean ("No qualifying
-    // bean of type ApplicationContext"), where it can do nothing but answer lookups with null.
+    // ApplicationContextAware also works without annotation processing. Optional @Autowired covers
+    // populate-only injection (autowireBean) and permits a plain bean factory with no ApplicationContext.
     @Autowired(required = false) // NOSONAR
     @Override
     public void setApplicationContext(final ApplicationContext applicationContext) {
         synchronized (SpringApplicationContext.class) {
-            injectedContext = applicationContext;
-
             if (applicationContext == null) {
+                for (final Registration current : registeredContexts) {
+                    current.context = null;
+                }
                 registeredContexts.clear();
-            } else if (indexOf(applicationContext) < 0) {
-                registeredContexts.add(applicationContext);
+                registration = null;
+            } else {
+                if (registration != null && registration.context == applicationContext) {
+                    return;
+                }
+
+                releaseRegistration();
+                registration = findRegistration(applicationContext);
+                if (registration == null) {
+                    registration = new Registration(applicationContext);
+                    registeredContexts.add(registration);
+                }
+                registration.bridges++;
             }
 
             updateCurrentContext();
@@ -156,27 +121,27 @@ public final class SpringApplicationContext implements ApplicationContextAware, 
     }
 
     /**
-     * Removes this bean's context from the holder when Spring destroys it, including after a failed context
-     * refresh. Other registered contexts remain available. Calling this more than once is harmless.
+     * Releases this bridge's registration, including after a failed refresh without a close event.
+     * Other bridges remain registered. Repeated destruction has no effect.
      *
-     * <p>Two boundaries are accepted: if this bean's own creation fails after the setter has run (for example
-     * a {@code BeanPostProcessor} throws), Spring never registers it as disposable, so the holder keeps that
-     * context registered until the holder is cleared (a context registered later takes precedence while it
-     * remains registered); and destroying this bean individually while its
-     * context is still running removes that running context from the holder, because Spring does not tell a
-     * destruction callback why it is invoked.</p>
+     * <p>If this bean's own creation fails after injection but before Spring registers its destruction
+     * callback, a close event or explicit reset is still needed to remove the context.</p>
      */
     @Override
     public void destroy() {
         synchronized (SpringApplicationContext.class) {
-            // A failed refresh destroys initialized singletons without publishing ContextClosedEvent.
-            // Only this bean's injected context belongs to its destruction callback.
-            if (injectedContext != null) {
-                unregister(injectedContext);
-            }
-
-            injectedContext = null;
+            releaseRegistration();
+            updateCurrentContext();
         }
+    }
+
+    /** Releases this bridge under the class monitor. The caller publishes the resulting context once. */
+    private void releaseRegistration() {
+        if (registration != null && registration.context != null && --registration.bridges == 0) {
+            registeredContexts.remove(registration);
+            registration.context = null;
+        }
+        registration = null;
     }
 
     /**
@@ -190,53 +155,28 @@ public final class SpringApplicationContext implements ApplicationContextAware, 
         synchronized (SpringApplicationContext.class) {
             // Spring also publishes a child context's close event to its parent's listeners; removing
             // exactly the closed context keeps every other registered context, whoever receives it.
-            final ApplicationContext closedContext = event.getApplicationContext();
-            unregister(closedContext);
-
-            // WHY: the close removed this bean's registration, so it no longer owns one. Keeping the reference let a later
-            // destroy() (Spring destroys singletons after publishing the close event) remove the same context instance again
-            // after another bridge registered it anew (a refreshable context refreshed again, or a manual registration),
-            // and kept the closed context and its beans reachable from a bridge that outlives it.
-            if (injectedContext == closedContext) {
-                injectedContext = null;
+            final Registration closed = findRegistration(event.getApplicationContext());
+            if (closed != null) {
+                registeredContexts.remove(closed);
+                closed.context = null;
+                updateCurrentContext();
             }
         }
     }
 
-    /**
-     * Finds {@code context} in {@link #registeredContexts} by identity. Must be called while holding the class monitor.
-     *
-     * @param context the context to find.
-     * @return its position, or {@code -1} if it is not registered.
-     */
-    private static int indexOf(final ApplicationContext context) {
-        for (int i = 0, size = registeredContexts.size(); i < size; i++) {
-            if (registeredContexts.get(i) == context) {
-                return i;
+    /** Finds a context by identity under the class monitor. */
+    private static Registration findRegistration(final ApplicationContext context) {
+        for (final Registration current : registeredContexts) {
+            if (current.context == context) {
+                return current;
             }
         }
-
-        return -1;
-    }
-
-    /**
-     * Removes {@code context} from {@link #registeredContexts}, if registered, and updates the context used
-     * for lookups. Must be called while holding the class monitor.
-     *
-     * @param context the context to remove.
-     */
-    private static void unregister(final ApplicationContext context) {
-        final int index = indexOf(context);
-
-        if (index >= 0) {
-            registeredContexts.remove(index);
-            updateCurrentContext();
-        }
+        return null;
     }
 
     /** Publishes the most recently registered context to lookups. Must be called while holding the class monitor. */
     private static void updateCurrentContext() {
-        appContext = registeredContexts.isEmpty() ? null : registeredContexts.get(registeredContexts.size() - 1); // NOSONAR
+        appContext = registeredContexts.isEmpty() ? null : registeredContexts.getLast().context; // NOSONAR
     }
 
     /**

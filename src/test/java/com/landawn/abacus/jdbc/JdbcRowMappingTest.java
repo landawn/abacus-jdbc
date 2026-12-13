@@ -2,6 +2,7 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -29,9 +30,15 @@ import java.util.Set;
 import java.util.TreeMap;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.Fn;
+import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.ImmutableMap;
+import com.landawn.abacus.util.ImmutableNavigableMap;
+import com.landawn.abacus.util.ImmutableSortedMap;
 import com.landawn.abacus.util.IntFunctions;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 import com.landawn.abacus.util.Throwables;
@@ -39,6 +46,35 @@ import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.Tuple.Tuple3;
 
 class JdbcRowMappingTest extends JdbcTestSupport {
+
+    @Test
+    void primitiveScalarTargetsAcceptBoxedGetterValues() throws SQLException {
+        when(mockResultSet.getInt(1)).thenReturn(17);
+        final Jdbc.BiRowMapper<Integer> mapper = Jdbc.BiRowMapper.builder().getInt("id").to(int.class);
+        assertEquals(17, mapper.apply(mockResultSet, List.of("id")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(classes = { ImmutableList.class, ImmutableMap.class, ImmutableSortedMap.class, ImmutableNavigableMap.class })
+    void immutableRowTargetsWrapTheirCompletedBuffers(final Class<?> target) throws SQLException {
+        when(mockResultSet.getObject(1)).thenReturn(10);
+        when(mockResultSet.getObject(2)).thenReturn("Ada");
+        when(mockResultSet.getInt(1)).thenReturn(12);
+        final List<String> labels = List.of("id", "name");
+        final boolean list = target == ImmutableList.class;
+
+        final Object direct = Jdbc.BiRowMapper.to(target).apply(mockResultSet, labels);
+        assertInstanceOf(target, direct);
+        assertEquals(list ? List.of(10, "Ada") : Map.of("id", 10, "name", "Ada"), direct);
+
+        final Object filtered = Jdbc.BiRowMapper.to(target, "name"::equals, name -> "person").apply(mockResultSet, labels);
+        assertInstanceOf(target, filtered);
+        assertEquals(list ? List.of("Ada") : Map.of("person", "Ada"), filtered);
+
+        final Object configured = Jdbc.BiRowMapper.builder().getInt("id").to(target).apply(mockResultSet, labels);
+        assertInstanceOf(target, configured);
+        assertEquals(list ? List.of(12, "Ada") : Map.of("id", 12, "name", "Ada"), configured);
+    }
 
     // BiRowMapper Tests
     @Test
@@ -767,6 +803,22 @@ class JdbcRowMappingTest extends JdbcTestSupport {
         final NestedEntity result = mapper.apply(mockResultSet, Arrays.asList("u.id"));
 
         assertEquals(9L, result.getUser().getId());
+    }
+
+    @Test
+    public void prefixSnapshotsRetainCaseInsensitiveLookupForDriverNormalizedLabels() throws SQLException {
+        when(mockResultSet.getObject(1)).thenReturn("9");
+        final Map<String, String> prefixes = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        prefixes.put("u", "user");
+        final List<String> labels = List.of("U.id");
+        final Jdbc.BiRowMapper<NestedEntity> mapper = Jdbc.BiRowMapper.to(NestedEntity.class, prefixes);
+        final Jdbc.RowExtractor extractor = Jdbc.RowExtractor.forType(NestedEntity.class, labels, prefixes);
+        prefixes.clear();
+
+        final Object[] row = new Object[1];
+        extractor.accept(mockResultSet, row);
+        assertEquals(9L, row[0]);
+        assertEquals(9L, mapper.apply(mockResultSet, labels).getUser().getId());
     }
 
     @Test

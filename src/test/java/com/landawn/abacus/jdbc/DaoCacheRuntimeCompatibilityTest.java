@@ -2,7 +2,10 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -18,7 +21,9 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -27,10 +32,16 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.Type;
 import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.annotation.CacheSerialization;
+import com.landawn.abacus.jdbc.dao.DaoUtil;
 import com.landawn.abacus.jdbc.dao.NonUpdateCrudDao;
+import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.util.EnumType;
 import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.u;
 
 @Tag("2025")
 class DaoCacheRuntimeCompatibilityTest {
@@ -158,6 +169,13 @@ class DaoCacheRuntimeCompatibilityTest {
     }
 
     public static final class Probe {
+        public enum Code {
+            FIRST, SECOND
+        }
+
+        public record Bindings(Code byName, @Type(enumerated = EnumType.ORDINAL) Code byOrdinal) {
+        }
+
         public static final class Value {
             @Id
             private long id;
@@ -202,6 +220,16 @@ class DaoCacheRuntimeCompatibilityTest {
             @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
             default ImmutableList<Value> getJson() {
                 return ImmutableList.of(value());
+            }
+
+            @CacheResult(enabled = true, serialization = CacheSerialization.NONE)
+            default String getArgumentType(final Object argument) {
+                return argument.getClass().getName();
+            }
+
+            @CacheResult(enabled = true, serialization = CacheSerialization.NONE)
+            default boolean getArgumentPresence(final u.Nullable<?> argument) {
+                return argument.isPresent();
             }
 
             @CacheResult(enabled = true, serialization = CacheSerialization.NONE)
@@ -289,10 +317,86 @@ class DaoCacheRuntimeCompatibilityTest {
                 assertEquals("original", dao.getJson().get(0).name);
                 assertSame(dao.getNone(), dao.getNone());
                 if (noKryo) {
+                    verifyJsonCacheKeyFallback();
+                    verifyArgumentTypes(dao);
+                    DaoCacheBindingPrecisionTest.verifyBindingKeys(false);
                     DaoCacheJsonComparatorTest.verifyNoKryoThreadScope();
                 }
                 System.out.println("CACHE COMPATIBILITY PASSED: " + args[0]);
             }
+        }
+
+        private static final class UnprintableArgument {
+            @Override
+            public String toString() {
+                throw new IllegalStateException("argument unavailable");
+            }
+        }
+
+        private static void verifyArgumentTypes(final ProbeDao dao) {
+            // JSON writes both numbers as 2. Distinguish them even when nested or used as map keys.
+            assertEquals(Integer.class.getName(), dao.getArgumentType(2));
+            assertEquals(Long.class.getName(), dao.getArgumentType(2L));
+            assertEquals(Integer.class.getName(), dao.getArgumentType(2));
+            assertFalse(dao.getArgumentPresence(u.Nullable.empty()));
+            assertTrue(dao.getArgumentPresence(u.Nullable.of(null)));
+            assertFalse(dao.getArgumentPresence(u.Nullable.empty()));
+
+            // Each of these wrappers renders as JSON null. The position and presence of each
+            // nested value matter even when every enclosing wrapper has the same Java type.
+            assertNotEquals(jsonKey(u.Nullable.empty()), jsonKey(u.Nullable.of(null)));
+            assertNotEquals(jsonKey(u.Optional.empty()), jsonKey(u.Optional.of(u.Optional.empty())));
+            assertNotEquals(jsonKey(java.util.Optional.empty()), jsonKey(java.util.Optional.of(java.util.Optional.empty())));
+            assertNotEquals(jsonKey(List.of(u.Nullable.empty(), u.Nullable.of(u.Nullable.empty()))),
+                    jsonKey(List.of(u.Nullable.of(u.Nullable.empty()), u.Nullable.empty())));
+            assertNotEquals(jsonKey(Map.of(1, "v")), jsonKey(Map.of("1", "v")));
+            assertNotEquals(jsonKey(java.util.Collections.singletonMap(null, "v")), jsonKey(java.util.Collections.singletonMap("null", "v")));
+            assertNotEquals(jsonKey(List.of(1, 2L, 3L)), jsonKey(List.of(1, 2, 3L)));
+            assertNotEquals(jsonKey(List.of(1, 2)), jsonKey(new Integer[] { 1, 2 }));
+            assertNotEquals(jsonKey(new Integer[0]), jsonKey(new Long[0]));
+            assertNotEquals(jsonKey('x'), jsonKey("x"));
+            assertNotEquals(jsonKey(Filters.eq("id", 1)), jsonKey(Filters.eq("id", 1L)));
+            assertEquals(jsonKey(Map.of("id", List.of(1L, 2L))), jsonKey(Map.of("id", List.of(1L, 2L))));
+        }
+
+        private static String jsonKey(final Object argument) {
+            final String key = JdbcUtil.createCacheKey("events", "EventDao.get", "1", new Object[] { argument }, JdbcUtil.logger);
+            assertNotNull(key);
+            return key;
+        }
+
+        private static void verifyJsonCacheKeyFallback() {
+            // Both IN predicates render identically, yet one binds names and the other binds ordinals.
+            final var properties = ParserUtil.getBeanInfo(Bindings.class);
+            final var byName = properties.getPropInfo("byName");
+            final var byOrdinal = properties.getPropInfo("byOrdinal");
+            final Object[] names = {
+                    Filters.in("code", List.of(DaoUtil.TypedParameter.of(Code.FIRST, byName), DaoUtil.TypedParameter.of(Code.SECOND, byName))) };
+            final Object[] ordinals = {
+                    Filters.in("code", List.of(DaoUtil.TypedParameter.of(Code.FIRST, byOrdinal), DaoUtil.TypedParameter.of(Code.SECOND, byOrdinal))) };
+            assertEquals(names[0].toString(), ordinals[0].toString());
+            final String nameKey = JdbcUtil.createCacheKey("events", "EventDao.list", "1", names, JdbcUtil.logger);
+            final String ordinalKey = JdbcUtil.createCacheKey("events", "EventDao.list", "1", ordinals, JdbcUtil.logger);
+            assertNotNull(nameKey);
+            assertNotNull(ordinalKey);
+            assertNotEquals(nameKey, ordinalKey);
+            assertEquals(nameKey, JdbcUtil.createCacheKey("events", "EventDao.list", "1", names, JdbcUtil.logger));
+
+            // Discovering an anonymous argument's enclosing method can load Probe's optional Kryo signatures.
+            // A named class also exercises the separate toString() fallback on the no-Kryo path.
+            final Object anonymous = new Object() {
+                @Override
+                public String toString() {
+                    throw new IllegalStateException("argument unavailable");
+                }
+            };
+            final AtomicInteger warnings = new AtomicInteger();
+            FailingLogAppender.withLoggerFailingOn("Failed to generate cache key", warnings, () -> {
+                for (final Object argument : List.of(anonymous, new UnprintableArgument())) {
+                    assertNull(JdbcUtil.createCacheKey("events", "EventDao.get", "1", new Object[] { argument }, JdbcUtil.logger));
+                }
+            });
+            assertEquals(2, warnings.get());
         }
 
         private static void verifyAdapterWithoutUnsafe() throws Exception {

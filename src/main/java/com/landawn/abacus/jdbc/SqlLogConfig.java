@@ -26,9 +26,9 @@ package com.landawn.abacus.jdbc;
  *       useful for identifying slow queries in production environments</li>
  * </ul>
  *
- * <p>Instances are immutable. {@link JdbcUtil} keeps a separate per-thread instance for each mode, replaced
- * by a new one whenever the thread's settings change, and reads only that mode's fields from it. A thread at
- * the default settings holds no instance and reads a default instance shared by every thread.</p>
+ * <p>Instances are immutable. {@link JdbcUtil} keeps a setting per mode on each thread. DAO proxies
+ * can therefore share the annotation settings across calls and restore the exact previous objects.
+ * At the defaults, a thread holds no configuration object and reads the shared defaults.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -57,6 +57,9 @@ final class SqlLogConfig {
      * statement is being prepared or executed.
      */
     static final int MIN_MAX_SQL_LOG_LENGTH = 4;
+
+    /** Distinguishes a disabled SQL log from a performance threshold of {@link Long#MAX_VALUE}. */
+    final boolean performance;
 
     /** {@code true} if general SQL logging (logging every executed statement) is enabled. */
     final boolean isEnabled;
@@ -94,6 +97,7 @@ final class SqlLogConfig {
      *                        to 4, the smallest length the truncation marker supports.
      */
     SqlLogConfig(final boolean isEnabled, final int maxSqlLogLength) {
+        performance = false;
         this.isEnabled = isEnabled;
         this.maxSqlLogLength = normalizeMaxSqlLogLength(maxSqlLogLength);
         sqlPerfLogThresholdMillis = Long.MAX_VALUE;
@@ -129,9 +133,23 @@ final class SqlLogConfig {
      *                        to 4, the smallest length the truncation marker supports.
      */
     SqlLogConfig(final long sqlPerfLogThresholdMillis, final int maxSqlLogLength) {
+        performance = true;
         this.sqlPerfLogThresholdMillis = sqlPerfLogThresholdMillis;
         this.maxSqlLogLength = normalizeMaxSqlLogLength(maxSqlLogLength);
         isEnabled = false;
+    }
+
+    @Override
+    public boolean equals(final Object obj) {
+        return this == obj || (obj instanceof final SqlLogConfig other && performance == other.performance && isEnabled == other.isEnabled
+                && maxSqlLogLength == other.maxSqlLogLength && sqlPerfLogThresholdMillis == other.sqlPerfLogThresholdMillis);
+    }
+
+    @Override
+    public int hashCode() {
+        int hash = 31 * Boolean.hashCode(performance) + Boolean.hashCode(isEnabled);
+        hash = 31 * hash + maxSqlLogLength;
+        return 31 * hash + Long.hashCode(sqlPerfLogThresholdMillis);
     }
 
     /**

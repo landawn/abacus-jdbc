@@ -1,5 +1,6 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -86,6 +87,9 @@ class DaoImplQueryDispatchCoverageTest extends TestBase {
                 if (com.landawn.abacus.util.stream.Stream.class.isAssignableFrom(returnType)) {
                     return com.landawn.abacus.util.stream.Stream.empty();
                 }
+                if (returnType == Optional.class) {
+                    return Optional.empty();
+                }
                 if (returnType == boolean.class) {
                     return false;
                 }
@@ -98,12 +102,11 @@ class DaoImplQueryDispatchCoverageTest extends TestBase {
                 return null;
             }));
 
-            try {
-                queryFunction.apply(query, arguments(method));
-            } catch (final SQLException | RuntimeException executionFailure) {
-                if (dispatch.expectedCall() != null && !calls.contains(dispatch.expectedCall())) {
-                    throw executionFailure;
-                }
+            // The dispatch can still fail after calling the right method (for example while
+            // unwrapping an empty result). Exercise the conversion and retain any such failure.
+            final Object result = queryFunction.apply(query, arguments(method));
+            if (method.getReturnType() == String.class && dispatch.hasMapper()) {
+                assertNull(result);
             }
 
             if (dispatch.expectedCall() != null) {

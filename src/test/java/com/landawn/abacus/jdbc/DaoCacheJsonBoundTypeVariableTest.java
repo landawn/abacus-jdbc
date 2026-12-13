@@ -1024,14 +1024,17 @@ public class DaoCacheJsonBoundTypeVariableTest extends TestBase {
 
         final Map<String, Object> view = Collections.unmodifiableMap(row("c", "1", "b", "2", "a", "3"));
         SOURCE.put("unmodifiableRow", view);
+        SOURCE.put("nestedUnmodifiableRow", List.of(u.Optional.of(view)));
 
         assertSame(view, dao.getCachedUOptional("unmodifiableRow").orElseThrow());
         assertSame(view, dao.getCachedOptional("unmodifiableRow").orElseThrow());
         assertSame(view, dao.getCachedNullable("unmodifiableRow").orElseThrow());
+        assertSame(view, dao.getCachedListOfOptionals("nestedUnmodifiableRow").getFirst().orElseThrow());
 
         for (int call = 0; call < 2; call++) {
             for (final Map<String, Object> held : List.of(dao.getCachedUOptional("unmodifiableRow").orElseThrow(),
-                    dao.getCachedOptional("unmodifiableRow").orElseThrow(), dao.getCachedNullable("unmodifiableRow").orElseThrow())) {
+                    dao.getCachedOptional("unmodifiableRow").orElseThrow(), dao.getCachedNullable("unmodifiableRow").orElseThrow(),
+                    dao.getCachedListOfOptionals("nestedUnmodifiableRow").getFirst().orElseThrow())) {
                 assertNotSame(view, held);
                 assertEquals(LinkedHashMap.class, held.getClass());
                 assertEquals(List.of("c", "b", "a"), List.copyOf(held.keySet()));

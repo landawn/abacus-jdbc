@@ -48,6 +48,7 @@ import com.landawn.abacus.util.u;
  * abacus-common) cannot see.</p>
  */
 @Tag("integration")
+@Tag("base-test")
 @TestInstance(Lifecycle.PER_CLASS)
 class DaoCacheJsonChildLoaderEnumTest {
     private static final String PACKAGE = "com.landawn.abacus.jdbc.childenum";
@@ -147,6 +148,16 @@ class DaoCacheJsonChildLoaderEnumTest {
         }
 
         results.clear();
+    }
+
+    @Test
+    void enumInNestedValueHoldersUsesItsDeclaringLoader() {
+        results.put("nested", u.Optional.of(plus));
+        results.put("list", java.util.List.of(u.Optional.of(plus)));
+        for (int i = 0; i < 2; i++) {
+            assertSame(plus, ((u.Optional<?>) dao.getHeldOptional("nested").get()).get());
+            assertSame(plus, ((u.Optional<?>) ((java.util.List<?>) dao.getAny("list")).getFirst()).get());
+        }
     }
 
     @Test

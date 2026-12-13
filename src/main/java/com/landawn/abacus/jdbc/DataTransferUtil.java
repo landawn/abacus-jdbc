@@ -16,13 +16,13 @@
 
 package com.landawn.abacus.jdbc;
 
-import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.Reader;
 import java.io.UncheckedIOException;
 import java.io.Writer;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -32,6 +32,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -56,6 +57,7 @@ import com.landawn.abacus.query.SqlDialect.ProductInfo;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.BufferedCsvWriter;
 import com.landawn.abacus.util.CsvUtil;
+import com.landawn.abacus.util.CsvUtil.CsvRecordReader;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.LineIterator;
@@ -72,7 +74,13 @@ import com.landawn.abacus.util.Throwables;
  * including Dataset objects, CSV files, Readers/Writers, Iterators, and database tables.
  * Many import methods offer configurable batch sizes and batch intervals.</p>
  *
- * <p>Fetch sizes are driver hints, not a guarantee of bounded result buffering. PostgreSQL cursor fetching also
+ * <p>Exports and copies that open their own source statement request forward fetching. Automatic fetch sizes
+ * respect a positive statement row limit and retain larger sizes. Drivers can decline these optional hints,
+ * including by reporting SQLState class {@code 0A}, {@code HYC00} or {@code S1C00}.
+ * An explicit copy fetch size, including zero, is passed unchanged and the driver's errors propagate.
+ * MySQL/MariaDB streaming takes precedence on exports and on copies with separate connections (see below).</p>
+ *
+ * <p>Drivers can still buffer the entire result set. PostgreSQL cursor fetching also
  * requires a source connection with auto-commit disabled and a non-holdable, forward-only result set. Configure
  * the source transaction for the driver before a large export or copy; these methods do not change transaction
  * ownership or commit caller work. A DataSource's default connection settings also apply to connections obtained here.</p>
@@ -165,7 +173,14 @@ import com.landawn.abacus.util.Throwables;
  * Methods that accept a {@link javax.sql.DataSource} obtain a connection and release it
  * back to the data source before returning. A statement or result set opened internally is closed as by
  * try-with-resources: if closing it fails, that failure is thrown when the operation otherwise succeeded, and is
- * attached as a suppressed exception to the operation's own failure otherwise.</p>
+ * attached as a suppressed exception to the operation's own failure otherwise. If the driver reports the
+ * same failure again on close, the original exception propagates unchanged. An interruption suppressed
+ * during cleanup restores the current thread's interrupt flag.</p>
+ *
+ * <p>Import and copy operations reuse a single {@link PreparedQuery} for parameter binding. Use it only
+ * inside the setter callback. The transfer closes this wrapper on success or failure, restoring temporary
+ * statement settings and running any registered close handlers. The wrapper borrows the target statement,
+ * so even a binding failure that closes the wrapper leaves a caller-supplied statement open.</p>
  *
  * <p>Data-source connections are acquired through {@link JdbcUtil#getConnection(javax.sql.DataSource)}, which does not
  * look up this library's current {@link SqlTransaction}. Pass {@link SqlTransaction#connection()} explicitly to enlist a
@@ -210,8 +225,11 @@ import com.landawn.abacus.util.Throwables;
  *
  * <p><b>CSV records:</b> With the default {@link CsvUtil} parsers, CSV import reads logical records: a line
  * break inside a quoted field (as {@code exportCsv} writes a value containing CR or LF) is kept as part of
- * that field, so exported CSV can be imported again. A custom parser installed through {@link CsvUtil}
- * receives one physical line at a time. A byte-order mark ({@code U+FEFF}) at the start of the header is ignored.</p>
+ * that field, so exported CSV can be imported again. SQL {@code NULL} is written as the unquoted text
+ * {@code null}, which the default parser reads back as the string {@code "null"}. A custom parser installed through {@link CsvUtil}
+ * receives one physical line at a time. A byte-order mark ({@code U+FEFF}) at the start of the header is ignored.
+ * Import consumes the reader through end of input. The {@link CsvRecordReader} reads ahead in blocks, so after
+ * a failure the reader may be positioned beyond the record that failed.</p>
  *
  * <p><b>CSV files:</b> A {@link File} source is read, and a {@code File} target written, as UTF-8; use a
  * {@link Reader} or {@link Writer} for another charset. A {@code File} target is written in place: it is opened (and
@@ -311,6 +329,7 @@ public final class DataTransferUtil {
      * @param targetConn the connection the target statement is prepared on
      * @return {@code true} if both statements run on one underlying connection
      * @throws LinkageError if a Spring proxy fails with one to obtain its target connection (from its data source's driver)
+     * @throws IllegalStateException if nested Spring proxies form a cycle
      */
     static boolean isSameConnection(final Connection sourceConn, final Connection targetConn) {
         if (sourceConn == targetConn) {
@@ -338,6 +357,7 @@ public final class DataTransferUtil {
      */
     private static Connection unwrapSpringConnectionProxy(final Connection conn) {
         Connection result = conn;
+        IdentityHashMap<Connection, Boolean> visited = null;
 
         // Binding the Spring interface here and calling it is verifier-safe: assignability to the same named type loads nothing,
         // so this class links without Spring. Only a member signature (field, parameter, return or throws type) may not name a
@@ -350,12 +370,24 @@ public final class DataTransferUtil {
                 target = proxy.getTargetConnection();
             } catch (final RuntimeException e) {
                 // e.g. a closed transaction-aware handle: the statement prepared on it reports the failure as an SQLException.
-                logger.debug("Cannot unwrap a Spring connection proxy: {}", e.toString());
+                JdbcFailures.restoreInterruptIfInterrupted(e);
+                JdbcUtil.logSafely(() -> logger.debug("Cannot unwrap a Spring connection proxy: {}", e.toString()));
                 break;
             }
 
             if (target == null || target == result) {
                 break;
+            }
+
+            // A malformed chain can loop through several proxies. Keep the usual single-layer path allocation-free.
+            if (target instanceof org.springframework.jdbc.datasource.ConnectionProxy) {
+                if (visited == null) {
+                    visited = new IdentityHashMap<>(4);
+                    visited.put(conn, Boolean.TRUE);
+                }
+                if (visited.put(target, Boolean.TRUE) != null) {
+                    throw new IllegalStateException("Cycle in Spring connection proxies");
+                }
             }
 
             result = target;
@@ -406,7 +438,7 @@ public final class DataTransferUtil {
             primaryFailure = e;
             throw e;
         } finally {
-            releaseConnectionAfter(conn, targetDataSource, primaryFailure);
+            JdbcUtil.releaseConnectionAfter(conn, targetDataSource, primaryFailure);
         }
     }
 
@@ -561,9 +593,8 @@ public final class DataTransferUtil {
         N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0, "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative",
                 batchSize, batchIntervalInMillis);
 
-        try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
-            return importSelectedColumns(dataset, selectedColumnIndices, filter, stmt, batchSize, batchIntervalInMillis);
-        }
+        return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql),
+                stmt -> importSelectedColumns(dataset, selectedColumnIndices, filter, stmt, batchSize, batchIntervalInMillis));
     }
 
     /**
@@ -698,9 +729,8 @@ public final class DataTransferUtil {
 
         checkImportColumnTypes(dataset, columnTypeMap);
 
-        try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
-            return importDataWithValidatedColumnTypes(dataset, filter, stmt, batchSize, batchIntervalInMillis, columnTypeMap);
-        }
+        return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql),
+                stmt -> importDataWithValidatedColumnTypes(dataset, filter, stmt, batchSize, batchIntervalInMillis, columnTypeMap));
     }
 
     /**
@@ -814,9 +844,8 @@ public final class DataTransferUtil {
                 batchSize, batchIntervalInMillis);
         N.checkArgNotNull(parameterSetter, cs.parameterSetter);
 
-        try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
-            return importData(dataset, filter, stmt, batchSize, batchIntervalInMillis, parameterSetter);
-        }
+        return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql),
+                stmt -> importData(dataset, filter, stmt, batchSize, batchIntervalInMillis, parameterSetter));
     }
 
     /**
@@ -1006,9 +1035,12 @@ public final class DataTransferUtil {
         if (N.notEmpty(columnTypeMap)) {
             final List<String> columnNameList = dataset.columnNames();
 
-            if (!columnNameList.containsAll(columnTypeMap.keySet())) {
+            // Avoid a full scan of a wide dataset for each mapped column.
+            final Collection<String> knownColumns = columnTypeMap.size() > 1 ? N.newHashSet(columnNameList) : columnNameList;
+
+            if (!knownColumns.containsAll(columnTypeMap.keySet())) {
                 final List<String> keys = new ArrayList<>(columnTypeMap.keySet());
-                keys.removeAll(columnNameList);
+                keys.removeAll(knownColumns);
                 throw new IllegalArgumentException(keys + " are not columns of the dataset: " + N.toString(columnNameList));
             }
 
@@ -1200,7 +1232,7 @@ public final class DataTransferUtil {
         final boolean hasColumnTypeMap = N.notEmpty(columnTypeMap);
         final Throwables.BiConsumer<PreparedQuery, Object[], SQLException> parameterSetter = new Throwables.BiConsumer<>() {
             private int columnCount = 0;
-            private Type<Object>[] columnTypes = null;
+            private Type<?>[] columnTypes;
 
             @Override
             public void accept(final PreparedQuery t, final Object[] u) throws SQLException {
@@ -1208,7 +1240,7 @@ public final class DataTransferUtil {
                     final List<String> columnNameList = dataset.columnNames();
                     columnCount = columnNameList.size();
 
-                    columnTypes = new Type[columnCount];
+                    columnTypes = new Type<?>[columnCount];
 
                     for (int i = 0; i < columnCount; i++) {
                         final String columnName = columnNameList.get(i);
@@ -1228,7 +1260,11 @@ public final class DataTransferUtil {
                         // driver may reject or store differently (e.g. an enum serialized as a Java object).
                         t.setObject(i + 1, u[i]);
                     } else {
-                        t.setObject(i + 1, u[i], columnTypes[i]);
+                        // The caller supplies a handler compatible with this column's values. The
+                        // dataset exposes a heterogeneous row as Object[], erasing that pairing.
+                        @SuppressWarnings("unchecked")
+                        final Type<Object> type = (Type<Object>) columnTypes[i];
+                        t.setObject(i + 1, u[i], type);
                     }
                 }
             }
@@ -1351,7 +1387,7 @@ public final class DataTransferUtil {
      * and adds every accepted row to the statement's batch. Arguments have already been validated by the caller.
      *
      * @param dataset the source dataset
-     * @param filter the row filter, or {@code null} to accept every row
+     * @param filter the non-null row filter, or {@link #ACCEPT_ALL_DATASET_ROWS} to accept every row
      * @param stmt the insert statement (not closed by this method)
      * @param batchSize the number of rows per batch, greater than 0
      * @param batchIntervalInMillis the pause between batches in milliseconds, {@code >= 0}
@@ -1366,58 +1402,39 @@ public final class DataTransferUtil {
     private static int importDatasetRows(final Dataset dataset, final Predicate<? super Object[]> filter, final PreparedStatement stmt, final int batchSize,
             final long batchIntervalInMillis, final Throwables.BiConsumer<? super PreparedQuery, ? super Object[], SQLException> parameterSetter,
             final int[] selectedColumnIndices) throws SQLException {
-        final PreparedQuery stmtForSetter = new PreparedQuery(stmt);
-
         final int columnCount = selectedColumnIndices == null ? dataset.columnNames().size() : selectedColumnIndices.length;
+        final int rowCount = dataset.size();
         final Object[] row = new Object[columnCount];
-        int result = 0;
-        boolean hasExecutedBatch = false;
-        boolean hasPendingBatch = false;
+        final TransferBatch batch = new TransferBatch(stmt, batchSize, batchIntervalInMillis);
 
-        logger.debug("Importing Dataset(rows={}, columns={}, batchSize={}, batchIntervalInMillis={})", dataset.size(), columnCount, batchSize,
-                batchIntervalInMillis);
+        JdbcUtil.logSafely(() -> logger.debug("Importing Dataset(rows={}, columns={}, batchSize={}, batchIntervalInMillis={})", rowCount, columnCount,
+                batchSize, batchIntervalInMillis));
 
         try {
-            for (int i = 0, size = dataset.size(); i < size; i++) {
+            for (int i = 0; i < rowCount; i++) {
                 // Read by (row, column) instead of moveToRow + get(column): moving the cursor would change the caller's
                 // Dataset state and let concurrent imports of one shared (e.g. frozen) Dataset read each other's rows.
                 for (int j = 0; j < columnCount; j++) {
                     row[j] = dataset.get(i, selectedColumnIndices == null ? j : selectedColumnIndices[j]);
                 }
 
-                if (filter != null && !filter.test(row)) {
+                if (!filter.test(row)) {
                     continue;
                 }
 
-                parameterSetter.accept(stmtForSetter, row);
-
-                // Call stmt.addBatch() directly rather than stmtForSetter.addBatch(), because the
-                // latter (via AbstractQuery.addBatch) closes the underlying stmt on failure — which
-                // would break the documented contract that this method does not close the caller's stmt.
-                hasPendingBatch = true;
-                stmt.addBatch();
-
-                if ((++result % batchSize) == 0) {
-                    pauseBeforeSubsequentBatch(hasExecutedBatch, batchIntervalInMillis);
-                    JdbcUtil.executeBatch(stmt);
-                    hasPendingBatch = false;
-                    hasExecutedBatch = true;
-                }
+                parameterSetter.accept(batch.query, row);
+                batch.add();
             }
 
-            if ((result % batchSize) > 0) {
-                pauseBeforeSubsequentBatch(hasExecutedBatch, batchIntervalInMillis);
-                JdbcUtil.executeBatch(stmt);
-                hasPendingBatch = false;
-            }
+            batch.finish();
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw) of a caller's callback
-            clearFailedBatch(stmt, hasPendingBatch, e);
+            batch.closeAfterFailure(e);
             throw e;
         }
 
-        logger.info("Imported Dataset rows(imported={}, sourceRows={}, columns={})", result, dataset.size(), columnCount);
+        JdbcUtil.logSafely(() -> logger.info("Imported Dataset rows(imported={}, sourceRows={}, columns={})", batch.count, rowCount, columnCount));
 
-        return result;
+        return (int) batch.count; // Bounded by Dataset.size().
     }
 
     /**
@@ -1470,13 +1487,14 @@ public final class DataTransferUtil {
         final Connection conn = JdbcUtil.getConnection(targetDataSource);
         Throwable primaryFailure = null;
 
-        try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
-            return importData(iter, stmt, JdbcUtil.DEFAULT_BATCH_SIZE, 0, parameterSetter);
+        try {
+            return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql),
+                    stmt -> importData(iter, stmt, JdbcUtil.DEFAULT_BATCH_SIZE, 0, parameterSetter));
         } catch (final Throwable e) {
             primaryFailure = e;
             throw e;
         } finally {
-            releaseConnectionAfter(conn, targetDataSource, primaryFailure);
+            JdbcUtil.releaseConnectionAfter(conn, targetDataSource, primaryFailure);
         }
     }
 
@@ -1538,9 +1556,8 @@ public final class DataTransferUtil {
                 batchSize, batchIntervalInMillis);
         N.checkArgNotNull(parameterSetter, cs.parameterSetter);
 
-        try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
-            return importData(iter, stmt, batchSize, batchIntervalInMillis, parameterSetter);
-        }
+        return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql),
+                stmt -> importData(iter, stmt, batchSize, batchIntervalInMillis, parameterSetter));
     }
 
     /**
@@ -1644,12 +1661,9 @@ public final class DataTransferUtil {
                 batchSize, batchIntervalInMillis);
         N.checkArgNotNull(parameterSetter, cs.parameterSetter);
 
-        final PreparedQuery stmtForSetter = new PreparedQuery(stmt);
-        long result = 0;
-        boolean hasExecutedBatch = false;
-        boolean hasPendingBatch = false;
+        final TransferBatch batch = new TransferBatch(stmt, batchSize, batchIntervalInMillis);
 
-        logger.debug("Importing iterator data(batchSize={}, batchIntervalInMillis={})", batchSize, batchIntervalInMillis);
+        JdbcUtil.logSafely(() -> logger.debug("Importing iterator data(batchSize={}, batchIntervalInMillis={})", batchSize, batchIntervalInMillis));
 
         try {
             while (iter.hasNext()) {
@@ -1659,33 +1673,19 @@ public final class DataTransferUtil {
                     continue;
                 }
 
-                parameterSetter.accept(stmtForSetter, next);
-                // Call stmt.addBatch() directly to avoid AbstractQuery.addBatch closing the caller's
-                // stmt on failure (the doc guarantees this method does not close it).
-                hasPendingBatch = true;
-                stmt.addBatch();
-
-                if ((++result % batchSize) == 0) {
-                    pauseBeforeSubsequentBatch(hasExecutedBatch, batchIntervalInMillis);
-                    JdbcUtil.executeBatch(stmt);
-                    hasPendingBatch = false;
-                    hasExecutedBatch = true;
-                }
+                parameterSetter.accept(batch.query, next);
+                batch.add();
             }
 
-            if ((result % batchSize) > 0) {
-                pauseBeforeSubsequentBatch(hasExecutedBatch, batchIntervalInMillis);
-                JdbcUtil.executeBatch(stmt);
-                hasPendingBatch = false;
-            }
+            batch.finish();
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw) of a caller's callback
-            clearFailedBatch(stmt, hasPendingBatch, e);
+            batch.closeAfterFailure(e);
             throw e;
         }
 
-        logger.info("Imported iterator data rows(imported={})", result);
+        JdbcUtil.logSafely(() -> logger.info("Imported iterator data rows(imported={})", batch.count));
 
-        return result;
+        return batch.count;
     }
 
     /**
@@ -1804,11 +1804,8 @@ public final class DataTransferUtil {
                 batchSize, batchIntervalInMillis);
         N.checkArgNotNull(parameterSetter, cs.parameterSetter);
 
-        return importCsvFile(file, reader -> {
-            try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
-                return importCsv(reader, stmt, batchSize, batchIntervalInMillis, parameterSetter);
-            }
-        });
+        return importCsvFile(file, reader -> JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql),
+                stmt -> importCsv(reader, stmt, batchSize, batchIntervalInMillis, parameterSetter)));
     }
 
     /**
@@ -2023,13 +2020,13 @@ public final class DataTransferUtil {
         final Connection conn = JdbcUtil.getConnection(targetDataSource);
         Throwable primaryFailure = null;
 
-        try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
-            return importCsv(reader, stmt, parameterSetter);
+        try {
+            return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql), stmt -> importCsv(reader, stmt, parameterSetter));
         } catch (final Throwable e) {
             primaryFailure = e;
             throw e;
         } finally {
-            releaseConnectionAfter(conn, targetDataSource, primaryFailure);
+            JdbcUtil.releaseConnectionAfter(conn, targetDataSource, primaryFailure);
         }
     }
 
@@ -2196,80 +2193,46 @@ public final class DataTransferUtil {
                 batchSize, batchIntervalInMillis);
         N.checkArgNotNull(parameterSetter, cs.parameterSetter);
 
-        final PreparedQuery stmtForSetter = new PreparedQuery(stmt);
         final Function<String, String[]> headerParser = CsvUtil.getCurrentHeaderParser();
         final BiConsumer<String, String[]> lineParser = CsvUtil.getCurrentLineParser();
-        final boolean isBufferedReader = IOUtil.isBufferedReader(reader);
-        final BufferedReader br = isBufferedReader ? (BufferedReader) reader : Objectory.createBufferedReader(reader);
-        final CsvRecordReader records = new CsvRecordReader(br);
-        // Like CsvUtil's own loaders, the default parsers read logical CSV records, so a quoted field containing a
-        // line break (as exportCsv writes such a value) stays one field; other parsers get one physical line at a time.
-        final boolean logicalCsvRows = lineParser == CsvUtil.CSV_LINE_PARSER;
-        long result = 0;
-        boolean hasExecutedBatch = false;
-        boolean hasPendingBatch = false;
+        final CsvRecordReader records = new CsvRecordReader(reader);
+        final TransferBatch batch = new TransferBatch(stmt, batchSize, batchIntervalInMillis);
 
-        logger.debug("Importing CSV data(batchSize={}, batchIntervalInMillis={})", batchSize, batchIntervalInMillis);
+        JdbcUtil.logSafely(() -> logger.debug("Importing CSV data(batchSize={}, batchIntervalInMillis={})", batchSize, batchIntervalInMillis));
 
         try {
-            String line = records.readRecord(headerParser == CsvUtil.CSV_HEADER_PARSER, true);
-
-            if (line == null) {
-                logger.info("Imported CSV data rows(imported=0, columns=0)");
-                return 0;
-            }
-
-            final String[] titles = headerParser.apply(stripByteOrderMark(line));
+            final String[] titles = readCsvHeader(records, headerParser);
 
             if (titles == null) {
-                throw new ParsingException("CSV header parser returned null for header: " + line);
+                batch.finish();
+                JdbcUtil.logSafely(() -> logger.info("Imported CSV data rows(imported=0, columns=0)"));
+                return 0;
             }
 
             final int columnCount = titles.length;
             final String[] output = new String[columnCount];
+            String line;
 
-            while ((line = records.readRecord(logicalCsvRows, false)) != null) {
+            while ((line = nextCsvRecord(records, lineParser)) != null) {
                 parseCsvRow(lineParser, line, output);
 
-                if (filter != null && !filter.test(output)) {
-                    N.fill(output, null);
-                    continue;
-                }
-
-                parameterSetter.accept(stmtForSetter, output);
-                // Call stmt.addBatch() directly to avoid AbstractQuery.addBatch closing the caller's
-                // stmt on failure (the doc guarantees this method does not close it).
-                hasPendingBatch = true;
-                stmt.addBatch();
-
-                if ((++result % batchSize) == 0) {
-                    pauseBeforeSubsequentBatch(hasExecutedBatch, batchIntervalInMillis);
-                    JdbcUtil.executeBatch(stmt);
-                    hasPendingBatch = false;
-                    hasExecutedBatch = true;
+                if (filter.test(output)) {
+                    parameterSetter.accept(batch.query, output);
+                    batch.add();
                 }
 
                 N.fill(output, null);
             }
 
-            if ((result % batchSize) > 0) {
-                pauseBeforeSubsequentBatch(hasExecutedBatch, batchIntervalInMillis);
-                JdbcUtil.executeBatch(stmt);
-                hasPendingBatch = false;
-            }
-
-            logger.info("Imported CSV data rows(imported={}, columns={})", result, columnCount);
+            batch.finish();
+            JdbcUtil.logSafely(() -> logger.info("Imported CSV data rows(imported={}, columns={})", batch.count, columnCount));
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw) of a caller's callback
-            // A read failure arrives here already wrapped by CsvRecordReader; a callback's undeclared IOException stays as is.
-            clearFailedBatch(stmt, hasPendingBatch, e);
+            // Only read failures are wrapped. A callback's undeclared IOException stays as is.
+            batch.closeAfterFailure(e);
             throw e;
-        } finally {
-            if (!isBufferedReader) {
-                Objectory.recycle(br);
-            }
         }
 
-        return result;
+        return batch.count;
     }
 
     /**
@@ -2339,16 +2302,12 @@ public final class DataTransferUtil {
                     throw new UncheckedIOException(ioe);
                 }
 
-                throwUnchecked(e);
+                throw JdbcFailures.rethrow(e);
             } else {
                 // WHY Throwable: catching only IOException, RuntimeException and Error let an undeclared checked exception of
                 // close() replace the import's failure, which the try-with-resources statement this replaces did not; adding
                 // primaryFailure to itself (a reader rethrowing the failure it reported) threw IllegalArgumentException instead.
-                restoreInterruptIfInterrupted(e);
-
-                if (e != primaryFailure) {
-                    primaryFailure.addSuppressed(e);
-                }
+                JdbcFailures.addSuppressed(primaryFailure, e);
             }
         }
     }
@@ -2405,157 +2364,52 @@ public final class DataTransferUtil {
         try {
             lineParser.accept(line, output);
         } catch (final IndexOutOfBoundsException e) {
-            throw new IllegalArgumentException("CSV data row has more fields than the header's " + output.length + " column(s): " + line, e);
+            throw new IllegalArgumentException("CSV data row has more fields than the header's " + output.length + " column(s): " + csvRecordPreview(line), e);
         }
     }
 
-    /**
-     * Removes a leading UTF-8 byte-order mark from the CSV header record, as {@link CsvUtil}'s loaders do, so it
-     * cannot hide an opening quote from the header parser.
-     *
-     * @param headerLine the header record
-     * @return {@code headerLine} without a leading byte-order mark
-     */
-    private static String stripByteOrderMark(final String headerLine) {
-        return Strings.isNotEmpty(headerLine) && headerLine.charAt(0) == '\uFEFF' ? headerLine.substring(1) : headerLine;
+    // Keep malformed input from being duplicated in full in exception messages and logs.
+    private static String csvRecordPreview(final CharSequence record) {
+        final int limit = 256;
+        return record.length() > limit ? record.subSequence(0, limit) + "..." : record.toString();
     }
 
-    /**
-     * Reads the records of CSV input for {@code importCsv}, framing them the way {@link CsvUtil}'s own loaders do.
-     * In logical mode (used with the default {@link CsvUtil#CSV_HEADER_PARSER}/{@link CsvUtil#CSV_LINE_PARSER}) a line
-     * break inside a quoted field belongs to the field and is kept exactly (CR, LF or CRLF), so a value written by
-     * {@code exportCsv} with an embedded line break is read back as one field. Otherwise each physical line is one
-     * record. The quoted-region rules mirror the default parser's. The underlying reader is not closed.
-     */
-    private static final class CsvRecordReader {
-        /**
-         * The reader supplying the CSV characters; not closed by this class.
-         */
-        private final BufferedReader reader;
-        /**
-         * Whether the previous record ended with CR, so a directly following LF belongs to that line break.
-         */
-        private boolean skipLF;
-        /**
-         * The largest buffer capacity, in characters, kept for the next record. A buffer grown beyond it by an unusually long
-         * record is replaced, so that one large record does not pin its memory for the rest of the import.
-         */
-        private static final int MAX_RETAINED_RECORD_CAPACITY = 8192;
-        /**
-         * Buffer reused across records to avoid allocating a new {@code StringBuilder} per CSV row;
-         * the returned record is always a copy made by {@link StringBuilder#toString()}, so no aliasing occurs.
-         */
-        private StringBuilder recordBuilder = new StringBuilder();
+    private static String[] readCsvHeader(final CsvRecordReader records, final Function<String, String[]> headerParser) throws UncheckedIOException {
+        final String[] rawHeader;
 
-        /**
-         * Creates a record reader over the given reader.
-         *
-         * @param reader the reader supplying the CSV characters
-         */
-        CsvRecordReader(final BufferedReader reader) {
-            this.reader = reader;
+        try {
+            if (headerParser == CsvUtil.CSV_HEADER_PARSER) {
+                // The shared reader recognizes the default parser by identity and preserves quoted line breaks.
+                return records.readHeader(headerParser);
+            }
+
+            // A custom parser receives one physical line without the BOM. Invoke it outside the I/O catch so
+            // its failures propagate unchanged and a null result can be distinguished from an empty source.
+            rawHeader = records.readHeader(line -> new String[] { line });
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
         }
 
-        /**
-         * Reads the next character, skipping the LF of a CRLF line break that ended the previous record.
-         *
-         * @return the next character, or {@code -1} at end of input
-         * @throws UncheckedIOException if reading from the underlying reader fails
-         */
-        private int read() throws UncheckedIOException {
-            // Wrapped here, at the read itself, so that importCsv reports only read failures as UncheckedIOException:
-            // an IOException thrown without being declared by a caller's callback (a Kotlin or sneaky-throwing parameter
-            // setter) propagates as itself, as it does for importData and copy.
-            try {
-                int value = reader.read();
-
-                if (skipLF) {
-                    skipLF = false;
-
-                    if (value == '\n') {
-                        value = reader.read();
-                    }
-                }
-
-                return value;
-            } catch (final IOException e) {
-                throw new UncheckedIOException(e);
-            }
+        if (rawHeader == null) {
+            return null;
         }
 
-        /**
-         * Reads the next record.
-         *
-         * @param logicalCsv {@code true} to keep a line break inside a quoted field as part of the record
-         * @param header {@code true} if this is the header record, whose leading byte-order mark does not start a field
-         * @return the next record without its terminating line break, or {@code null} at end of input
-         * @throws UncheckedIOException if reading from the underlying reader fails
-         * @throws ParsingException if {@code logicalCsv} is {@code true} and the input ends inside a quoted field
-         */
-        String readRecord(final boolean logicalCsv, final boolean header) throws UncheckedIOException, ParsingException {
-            if (recordBuilder.capacity() > MAX_RETAINED_RECORD_CAPACITY) {
-                recordBuilder = new StringBuilder();
-            }
+        final String[] titles = headerParser.apply(rawHeader[0]);
 
-            final StringBuilder record = recordBuilder;
-            record.setLength(0);
-            boolean inQuotes = false;
-            boolean afterQuote = false;
-            boolean fieldHasContent = false;
-            boolean leadingWhitespace = true;
-            int value;
+        if (titles == null) {
+            throw new ParsingException("CSV header parser returned null for header: " + csvRecordPreview(rawHeader[0]));
+        }
 
-            while ((value = read()) != -1) {
-                final char ch = (char) value;
+        return titles;
+    }
 
-                if ((!logicalCsv || !inQuotes) && (ch == '\r' || ch == '\n')) {
-                    skipLF = ch == '\r';
-
-                    return record.toString();
-                }
-
-                record.append(ch);
-
-                if (!logicalCsv || (header && record.length() == 1 && ch == '\uFEFF')) {
-                    continue;
-                }
-
-                // A doubled quote is recognized on the character after it, so no mark/reset is needed.
-                if (ch == '"') {
-                    leadingWhitespace = false;
-
-                    if (afterQuote) {
-                        inQuotes = true;
-                        fieldHasContent = true;
-                        afterQuote = false;
-                    } else if (inQuotes) {
-                        inQuotes = false;
-                        afterQuote = true;
-                    } else if (!fieldHasContent) {
-                        inQuotes = true;
-                    }
-                } else if (!inQuotes && ch == ',') {
-                    fieldHasContent = false;
-                    leadingWhitespace = true;
-                } else if (inQuotes || !leadingWhitespace || !Character.isWhitespace(ch)) {
-                    fieldHasContent = true;
-                    leadingWhitespace = false;
-                }
-
-                if (ch != '"') {
-                    afterQuote = false;
-                }
-            }
-
-            if (inQuotes) {
-                // An unclosed quote absorbs the rest of the input; echo only a bounded prefix of it.
-                final int maxEchoedLength = 256;
-                final String echoed = record.length() > maxEchoedLength ? record.substring(0, maxEchoedLength) + "..." : record.toString();
-
-                throw new ParsingException("Un-terminated quoted field at end of CSV input: " + echoed);
-            }
-
-            return record.length() == 0 ? null : record.toString();
+    private static String nextCsvRecord(final CsvRecordReader records, final BiConsumer<String, String[]> lineParser) throws UncheckedIOException {
+        try {
+            // Keep parsing separate. parseRecordInto reports extra columns as ParsingException and embeds
+            // the entire record, whereas importCsv reports IllegalArgumentException with a bounded preview.
+            return records.nextRecordText(lineParser);
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 
@@ -2613,7 +2467,7 @@ public final class DataTransferUtil {
             primaryFailure = e;
             throw e;
         } finally {
-            releaseConnectionAfter(conn, sourceDataSource, primaryFailure);
+            JdbcUtil.releaseConnectionAfter(conn, sourceDataSource, primaryFailure);
         }
     }
 
@@ -2693,7 +2547,8 @@ public final class DataTransferUtil {
      *        Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal at its first apostrophe:
      *        a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular
      *        literal ({@code 'it''s ?'}) or a bind-free expression there
-     * @param columnNames collection of column names to include in export ({@code null} or empty for all columns)
+     * @param columnNames case-sensitive labels to export in result order, selecting the first occurrence of each requested label.
+     *        A {@code null} or empty selection exports all columns, including duplicate labels
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
      * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or empty, or is blank, contains bind
@@ -2716,15 +2571,10 @@ public final class DataTransferUtil {
 
         final ParsedSql sql = ParsedSql.parse(selectSql);
         N.checkArgument(sql.parameterCount() == 0, "'selectSql' must not contain parameter placeholders: %s", selectSql);
-        // WHY: a null column name was rejected only by resolveExportColumnNames, after the SELECT had been prepared and run.
+        // Reject a null label before preparing or executing the SELECT.
         checkNoNullColumnNames(columnNames);
 
-        try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, sql.parameterizedSql(), ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
-
-            setFetchForLargeResult(conn, stmt);
-
-            return exportCsv(stmt, columnNames, output);
-        }
+        return exportFromConnection(conn, sql, rs -> exportCsv(rs, columnNames, output));
     }
 
     /**
@@ -2790,7 +2640,8 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param stmt the PreparedStatement to execute (will not be closed by this method)
-     * @param columnNames collection of column names to include in export ({@code null} or empty for all columns)
+     * @param columnNames case-sensitive labels to export in result order, selecting the first occurrence of each requested label.
+     *        A {@code null} or empty selection exports all columns, including duplicate labels
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
      * @throws IllegalArgumentException if {@code stmt} is {@code null}, or {@code output} is {@code null}, or if any specified column name is
@@ -2810,9 +2661,7 @@ public final class DataTransferUtil {
         // WHY: reject a null column name before executing the caller's statement, not after.
         checkNoNullColumnNames(columnNames);
 
-        try (ResultSet rs = JdbcUtil.executeQuery(stmt)) {
-            return exportCsv(rs, columnNames, output);
-        }
+        return JdbcFailures.useAndClose(JdbcUtil.executeQuery(stmt), rs -> exportCsv(rs, columnNames, output));
     }
 
     /**
@@ -2877,7 +2726,8 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param rs the ResultSet containing the data to export (will not be closed by this method)
-     * @param columnNames collection of column names to include in export ({@code null} or empty for all columns)
+     * @param columnNames case-sensitive labels to export in result order, selecting the first occurrence of each requested label.
+     *        A {@code null} or empty selection exports all columns, including duplicate labels
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
      * @throws IllegalArgumentException if {@code rs} or {@code output} is {@code null}, or if any specified column name is {@code null} or not found
@@ -2895,13 +2745,13 @@ public final class DataTransferUtil {
         // before opening the writer, which truncates an existing file.
         N.checkArgNotNull(rs, cs.rs);
         N.checkArgNotNull(output, cs.output);
-        final String[] resultColumnNames = resolveExportColumnNames(rs, columnNames);
+        final ExportColumns columns = resolveExportColumns(rs, columnNames);
 
         // Opening the writer creates a missing file atomically. A separate exists/createNewFile
         // check introduces a TOCTOU race: another process can create the file between those calls,
         // causing createNewFile() to return false even though the output is perfectly writable.
         try (Writer writer = new FileWriter(output, StandardCharsets.UTF_8)) {
-            return exportCsvResolved(rs, resultColumnNames, columnNames, writer);
+            return exportCsvResolved(rs, columns, writer);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -2967,7 +2817,7 @@ public final class DataTransferUtil {
             primaryFailure = e;
             throw e;
         } finally {
-            releaseConnectionAfter(conn, sourceDataSource, primaryFailure);
+            JdbcUtil.releaseConnectionAfter(conn, sourceDataSource, primaryFailure);
         }
     }
 
@@ -3023,13 +2873,16 @@ public final class DataTransferUtil {
         final ParsedSql sql = ParsedSql.parse(selectSql);
         N.checkArgument(sql.parameterCount() == 0, "'selectSql' must not contain parameter placeholders: %s", selectSql);
 
-        try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, sql.parameterizedSql(), ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
-            setFetchForLargeResult(conn, stmt);
+        return exportFromConnection(conn, sql, rs -> exportCsv(rs, output));
+    }
 
-            try (ResultSet rs = JdbcUtil.executeQuery(stmt)) {
-                return exportCsv(rs, output);
-            }
-        }
+    /** Executes a validated export and closes only the statement and cursor opened here. */
+    private static long exportFromConnection(final Connection conn, final ParsedSql sql, final Jdbc.ResultExtractor<Long> exporter) throws SQLException {
+        final PreparedStatement source = JdbcUtil.prepareStatement(conn, sql.parameterizedSql(), ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+        return JdbcFailures.useAndClose(source, stmt -> {
+            setFetchForLargeResult(conn, stmt);
+            return JdbcFailures.useAndClose(JdbcUtil.executeQuery(stmt), exporter);
+        });
     }
 
     /**
@@ -3091,7 +2944,8 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param rs the ResultSet containing the data to be exported (will not be closed by this method)
-     * @param columnNames the collection of column names to be selected for export; if {@code null} or empty, all columns are exported
+     * @param columnNames case-sensitive labels to export in result order, selecting the first occurrence of each requested label.
+     *        A {@code null} or empty selection exports all columns, including duplicate labels
      * @param output the Writer to write the CSV data to (will be flushed but not closed by this method)
      * @return the number of rows exported
      * @throws IllegalArgumentException if {@code rs} or {@code output} is {@code null}, or if any specified column name is {@code null} or not found
@@ -3107,83 +2961,60 @@ public final class DataTransferUtil {
             throws IllegalArgumentException, SQLException, UncheckedIOException {
         N.checkArgNotNull(rs, cs.rs);
         N.checkArgNotNull(output, cs.output);
-        final String[] resultColumnNames = resolveExportColumnNames(rs, columnNames);
-
-        return exportCsvResolved(rs, resultColumnNames, columnNames, output);
+        return exportCsvResolved(rs, resolveExportColumns(rs, columnNames), output);
     }
 
-    @SuppressWarnings("unchecked")
-    private static long exportCsvResolved(final ResultSet rs, final String[] resultColumnNames, final Collection<String> columnNames, final Writer output)
-            throws SQLException, UncheckedIOException {
-        final int columnCount = resultColumnNames.length;
-        final Type<Object> strType = Type.of(String.class);
+    private static long exportCsvResolved(final ResultSet rs, final ExportColumns columns, final Writer output) throws SQLException, UncheckedIOException {
+        final int columnCount = columns.labels().length;
+        final Type<String> strType = Type.of(String.class);
         final boolean isBufferedWriter = output instanceof BufferedCsvWriter;
         final BufferedCsvWriter bw = isBufferedWriter ? (BufferedCsvWriter) output : Objectory.createBufferedCsvWriter(output);
         long result = 0;
         Throwable primaryFailure = null;
 
-        logger.debug("Exporting ResultSet to CSV(columnNames={})", columnNames == null ? null : columnNames.size());
+        JdbcUtil.logSafely(() -> logger.debug("Exporting ResultSet to CSV(columns={})", columnCount));
 
         try {
             final boolean checkDateType = JdbcUtil.checkDateType(rs);
 
-            // Duplicate names in columnNames match a single result column, so count the
-            // matched columns rather than trusting columnNames.size().
-            int exportedColumnCount = 0;
-
-            for (final String columnName : resultColumnNames) {
-                if (columnName != null) {
-                    exportedColumnCount++;
-                }
-            }
-
             final char separator = SK._COMMA;
 
-            for (int i = 0, j = 0, len = resultColumnNames.length; i < len; i++) {
-                if (resultColumnNames[i] == null) {
-                    continue;
-                }
-
-                if (j++ > 0) {
+            for (int i = 0; i < columnCount; i++) {
+                if (i > 0) {
                     bw.write(separator);
                 }
 
-                CsvUtil.writeField(bw, strType, resultColumnNames[i]);
+                CsvUtil.writeField(bw, strType, columns.labels()[i]);
             }
 
             bw.write(IOUtil.LINE_SEPARATOR_UNIX);
 
             final Class<?>[] lastValueClasses = new Class<?>[columnCount];
-            final Type<Object>[] lastValueTypes = new Type[columnCount];
-            Object value = null;
+            final Type<?>[] lastValueTypes = new Type<?>[columnCount];
 
             while (rs.next()) {
                 if (result++ > 0) {
                     bw.write(IOUtil.LINE_SEPARATOR_UNIX);
                 }
 
-                for (int i = 0, j = 0; i < columnCount; i++) {
-                    if (resultColumnNames[i] == null) {
-                        continue;
-                    }
-
-                    if (j++ > 0) {
+                for (int i = 0; i < columnCount; i++) {
+                    if (i > 0) {
                         bw.write(separator);
                     }
 
                     // Extract via getColumnValue on every row so heterogeneous runtime types in dynamic/union
                     // expressions are never coerced through a prior row's typed ResultSet getter; only cache the
                     // formatter Type keyed by the extracted value's exact runtime Class.
-                    value = JdbcUtil.getColumnValue(rs, i + 1, checkDateType);
+                    final Object value = JdbcUtil.getColumnValue(rs, columns.jdbcIndex(i), checkDateType);
 
                     if (value == null) {
                         bw.write(NULL_CHAR_ARRAY);
                     } else {
                         final Class<?> valueClass = value.getClass();
-                        Type<Object> valueType = lastValueClasses[i] == valueClass ? lastValueTypes[i] : null;
+                        Type<?> valueType = lastValueClasses[i] == valueClass ? lastValueTypes[i] : null;
 
                         if (valueType == null) {
-                            valueType = Type.of((Class<Object>) valueClass);
+                            valueType = Type.of(valueClass);
                             lastValueClasses[i] = valueClass;
                             lastValueTypes[i] = valueType;
                         }
@@ -3195,7 +3026,8 @@ public final class DataTransferUtil {
 
             bw.flush();
 
-            logger.info("Exported CSV rows(exported={}, columns={})", result, exportedColumnCount);
+            final long exported = result;
+            JdbcUtil.logSafely(() -> logger.info("Exported CSV rows(exported={}, columns={})", exported, columnCount));
         } catch (final IOException e) {
             primaryFailure = new UncheckedIOException(e);
             throw (UncheckedIOException) primaryFailure;
@@ -3226,13 +3058,12 @@ public final class DataTransferUtil {
 
                         // Any other failure propagates as itself, as in the connection-release helpers: also an undeclared
                         // checked exception (e.g. from a custom Writer), which is not wrapped.
-                        throwUnchecked(normalized);
+                        throw JdbcFailures.rethrow(normalized);
                     }
 
                     // Attached as suppressed: an undeclared InterruptedException must not take the interrupt request with it.
-                    restoreInterruptIfInterrupted(recycleFailure);
-
                     if (normalized != primaryFailure && recycleFailure != primaryFailure) {
+                        JdbcFailures.restoreInterruptIfInterrupted(recycleFailure);
                         primaryFailure.addSuppressed(normalized);
                     }
                 }
@@ -3257,38 +3088,58 @@ public final class DataTransferUtil {
         }
     }
 
+    /** Compact projection in result-set order. All-column exports use the identity mapping without a separate index array. */
+    private record ExportColumns(String[] labels, int[] indices) {
+        int jdbcIndex(final int index) {
+            return indices == null ? index + 1 : indices[index];
+        }
+    }
+
     /**
      * Resolves requested export columns before opening or writing the CSV destination.
      *
      * @param rs the source result set, already checked for null
      * @param columnNames optional column names; {@code null} or empty selects all columns
-     * @return labels at their result-set indexes, with {@code null} for unselected columns
+     * @return the exported labels and their one-based result-set indexes
      * @throws SQLException if reading column metadata fails
      * @throws IllegalArgumentException if {@code columnNames} contains {@code null} or a requested column is absent from the result set
      */
-    private static String[] resolveExportColumnNames(final ResultSet rs, final Collection<String> columnNames) throws SQLException, IllegalArgumentException {
+    private static ExportColumns resolveExportColumns(final ResultSet rs, final Collection<String> columnNames) throws SQLException, IllegalArgumentException {
         // Kept for the PreparedStatement/ResultSet overloads; the SQL-running overloads and the builder check it before any database work.
         checkNoNullColumnNames(columnNames);
 
         final ResultSetMetaData rsmd = rs.getMetaData();
         final int columnCount = rsmd.getColumnCount();
-        final String[] resultColumnNames = new String[columnCount];
-        final Set<String> columnNameSet = N.isEmpty(columnNames) ? null : N.newHashSet(columnNames);
+        if (N.isEmpty(columnNames)) {
+            final String[] labels = new String[columnCount];
 
-        for (int i = 0; i < columnCount; i++) {
-            // Normalize null metadata labels to "" so null in resultColumnNames exclusively marks unselected columns.
-            final String label = Strings.nullToEmpty(JdbcUtil.getColumnLabel(rsmd, i + 1));
+            for (int i = 0; i < columnCount; i++) {
+                labels[i] = Strings.nullToEmpty(JdbcUtil.getColumnLabel(rsmd, i + 1));
+            }
 
-            if (columnNameSet == null || columnNameSet.remove(label)) {
-                resultColumnNames[i] = label;
+            return new ExportColumns(labels, null);
+        }
+
+        // Resolve once so wide result sets only cost work and formatter cache space for the selected columns on each row.
+        final Set<String> remaining = N.newHashSet(columnNames);
+        final String[] labels = new String[Math.min(columnCount, remaining.size())];
+        final int[] indices = new int[labels.length];
+        int selected = 0;
+
+        for (int i = 1; i <= columnCount && !remaining.isEmpty(); i++) {
+            final String label = Strings.nullToEmpty(JdbcUtil.getColumnLabel(rsmd, i));
+
+            if (remaining.remove(label)) {
+                labels[selected] = label;
+                indices[selected++] = i;
             }
         }
 
-        if (columnNameSet != null && columnNameSet.size() > 0) {
-            throw new IllegalArgumentException(columnNameSet + " are not included in the query result");
+        if (!remaining.isEmpty()) {
+            throw new IllegalArgumentException(remaining + " are not included in the query result");
         }
 
-        return resultColumnNames;
+        return new ExportColumns(labels, indices);
     }
 
     /**
@@ -3445,7 +3296,7 @@ public final class DataTransferUtil {
 
             final String[] copySql = generateTableCopySql(sourceConn, sourceTableName, targetConn, targetTableName);
 
-            return copy(sourceConn, copySql[0], N.max(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, batchSize), targetConn, copySql[1], batchSize);
+            return copyTableRows(sourceConn, copySql[0], targetConn, copySql[1], batchSize);
         } catch (final Throwable e) {
             primaryFailure = e;
             throw e;
@@ -3556,7 +3407,7 @@ public final class DataTransferUtil {
             final String selectSql = generateSelectSql(sourceConn, sourceTableName, copiedColumnNames);
             final String insertSql = generateInsertSql(targetConn, targetTableName, copiedColumnNames);
 
-            return copy(sourceConn, selectSql, N.max(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, batchSize), targetConn, insertSql, batchSize);
+            return copyTableRows(sourceConn, selectSql, targetConn, insertSql, batchSize);
         } catch (final Throwable e) {
             primaryFailure = e;
             throw e;
@@ -3601,16 +3452,15 @@ public final class DataTransferUtil {
      */
     public static long copy(final javax.sql.DataSource sourceDataSource, final String selectSql, final javax.sql.DataSource targetDataSource,
             final String insertSql) throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        return copy(sourceDataSource, selectSql, JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, targetDataSource, insertSql, JdbcUtil.DEFAULT_BATCH_SIZE);
+        return copy(sourceDataSource, selectSql, targetDataSource, insertSql, supplierOfStmtSetterByRS.get());
     }
 
     /**
      * Copies data from a source data source to a target data source using custom SQL queries
      * with specified fetch and batch sizes for performance optimization.
      *
-     * <p>The fetch size controls how many rows are retrieved from the source at once,
-     * while the batch size controls how many rows are submitted for insertion at once. These settings
-     * are independent; the driver may ignore the fetch-size hint.</p>
+     * <p>The fetch size hints how many rows the driver should retrieve from the source at once.
+     * The batch size independently controls how many rows are submitted for insertion at once.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3625,8 +3475,8 @@ public final class DataTransferUtil {
      * @param sourceDataSource the data source from which to copy data
      * @param selectSql the SQL query to select data from the source data source; it must not contain parameter placeholders, because no
      *        parameters are bound
-     * @param fetchSize the JDBC fetch-size hint; must be {@code >= 0}; independent of {@code batchSize}; not used on MySQL/MariaDB, where the
-     *        source statement streams row by row unless both data sources yield the same connection (see the class documentation)
+     * @param fetchSize the nonnegative JDBC fetch-size hint, passed unchanged even for zero. When MySQL or MariaDB
+     *        uses separate connections, the source uses {@link Integer#MIN_VALUE} for streaming instead
      * @param targetDataSource the data source to which to copy data
      * @param insertSql the SQL query to insert data into the target data source
      * @param batchSize the number of rows to copy in each batch (must be greater than 0)
@@ -3684,8 +3534,7 @@ public final class DataTransferUtil {
     public static long copy(final javax.sql.DataSource sourceDataSource, final String selectSql, final javax.sql.DataSource targetDataSource,
             final String insertSql, final Throwables.BiConsumer<? super PreparedQuery, ? super ResultSet, SQLException> parameterSetter)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        return copy(sourceDataSource, selectSql, JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, targetDataSource, insertSql, JdbcUtil.DEFAULT_BATCH_SIZE, 0,
-                parameterSetter);
+        return copy(sourceDataSource, selectSql, SourceFetch.DEFAULT, targetDataSource, insertSql, JdbcUtil.DEFAULT_BATCH_SIZE, 0, parameterSetter);
     }
 
     /**
@@ -3721,8 +3570,8 @@ public final class DataTransferUtil {
      * @param sourceDataSource the data source from which to copy data
      * @param selectSql the SQL query to select data from the source data source; it must not contain parameter placeholders, because no
      *        parameters are bound
-     * @param fetchSize the JDBC fetch-size hint; must be {@code >= 0}; independent of {@code batchSize}; not used on MySQL/MariaDB, where the
-     *        source statement streams row by row unless both data sources yield the same connection (see the class documentation)
+     * @param fetchSize the nonnegative JDBC fetch-size hint, passed unchanged even for zero. When MySQL or MariaDB
+     *        uses separate connections, the source uses {@link Integer#MIN_VALUE} for streaming instead
      * @param targetDataSource the data source to which to copy data
      * @param insertSql the SQL query to insert data into the target data source
      * @param batchSize the number of rows to copy in each batch (must be greater than 0)
@@ -3743,9 +3592,16 @@ public final class DataTransferUtil {
             final javax.sql.DataSource targetDataSource, final String insertSql, final int batchSize, final long batchIntervalInMillis,
             final Throwables.BiConsumer<? super PreparedQuery, ? super ResultSet, SQLException> parameterSetter)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
+        return copy(sourceDataSource, selectSql, new SourceFetch(fetchSize, true), targetDataSource, insertSql, batchSize, batchIntervalInMillis,
+                parameterSetter);
+    }
+
+    private static long copy(final javax.sql.DataSource sourceDataSource, final String selectSql, final SourceFetch fetchSize,
+            final javax.sql.DataSource targetDataSource, final String insertSql, final int batchSize, final long batchIntervalInMillis,
+            final Throwables.BiConsumer<? super PreparedQuery, ? super ResultSet, SQLException> parameterSetter) throws SQLException {
         N.checkArgNotNull(sourceDataSource, cs.sourceDataSource);
         N.checkArgNotBlank(selectSql, cs.selectSql);
-        N.checkArgNotNegative(fetchSize, cs.fetchSize);
+        N.checkArgNotNegative(fetchSize.size(), cs.fetchSize);
         N.checkArgNotNull(targetDataSource, cs.targetDataSource);
         N.checkArgNotBlank(insertSql, cs.insertSql);
         N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0, "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative",
@@ -3896,7 +3752,7 @@ public final class DataTransferUtil {
 
         final String[] copySql = generateTableCopySql(sourceConn, sourceTableName, targetConn, targetTableName);
 
-        return copy(sourceConn, copySql[0], N.max(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, batchSize), targetConn, copySql[1], batchSize);
+        return copyTableRows(sourceConn, copySql[0], targetConn, copySql[1], batchSize);
     }
 
     /**
@@ -3911,9 +3767,9 @@ public final class DataTransferUtil {
         final String renderedSourceTable = SqlIdentifierUtil.renderTableNameWithQuote(sourceTableName, sourceQuote);
         final String probeSql = "SELECT * FROM " + renderedSourceTable + " WHERE 1 > 2";
 
-        try (PreparedStatement stmt = JdbcUtil.prepareStatement(sourceConn, probeSql);
-             ResultSet rs = stmt.executeQuery()) {
-            final List<String> columnLabels = JdbcUtil.getColumnLabels(rs);
+        try {
+            final List<String> columnLabels = JdbcFailures.useAndClose(JdbcUtil.prepareStatement(sourceConn, probeSql),
+                    stmt -> JdbcFailures.useAndClose(stmt.executeQuery(), JdbcUtil::getColumnLabels));
 
             if (columnLabels.isEmpty()) {
                 throw new IllegalArgumentException("No column found in table: " + sourceTableName);
@@ -4051,7 +3907,13 @@ public final class DataTransferUtil {
         final String selectSql = generateSelectSql(sourceConn, sourceTableName, copiedColumnNames);
         final String insertSql = generateInsertSql(targetConn, targetTableName, copiedColumnNames);
 
-        return copy(sourceConn, selectSql, N.max(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, batchSize), targetConn, insertSql, batchSize);
+        return copyTableRows(sourceConn, selectSql, targetConn, insertSql, batchSize);
+    }
+
+    private static long copyTableRows(final Connection sourceConn, final String selectSql, final Connection targetConn, final String insertSql,
+            final int batchSize) throws SQLException {
+        final SourceFetch fetch = new SourceFetch(Math.max(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, batchSize), false);
+        return copy(sourceConn, selectSql, fetch, targetConn, insertSql, batchSize, 0, supplierOfStmtSetterByRS.get());
     }
 
     /**
@@ -4225,16 +4087,15 @@ public final class DataTransferUtil {
      */
     public static long copy(final Connection sourceConn, final String selectSql, final Connection targetConn, final String insertSql)
             throws IllegalArgumentException, SQLException, UncheckedSQLException {
-        return copy(sourceConn, selectSql, JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, targetConn, insertSql, JdbcUtil.DEFAULT_BATCH_SIZE);
+        return copy(sourceConn, selectSql, targetConn, insertSql, supplierOfStmtSetterByRS.get());
     }
 
     /**
      * Copies data between databases using custom SQL queries with specified fetch and batch sizes.
      * This method provides control over memory usage and performance characteristics.
      *
-     * <p>The fetch size controls how many rows are retrieved from the source at once,
-     * while the batch size controls how many rows are submitted for insertion at once. These settings
-     * are independent; the driver may ignore the fetch-size hint.</p>
+     * <p>The fetch size hints how many rows the driver should retrieve from the source at once.
+     * The batch size independently controls how many rows are submitted for insertion at once.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4254,9 +4115,8 @@ public final class DataTransferUtil {
      * @param sourceConn the connection to the source database
      * @param selectSql the SQL query to select data from the source database; it must not contain parameter placeholders, because no
      *        parameters are bound
-     * @param fetchSize the JDBC fetch-size hint for the source statement; must be {@code >= 0}; not used on MySQL/MariaDB, where the source
-     *        statement streams row by row unless {@code sourceConn} and {@code targetConn} are the same connection (see the class
-     *        documentation)
+     * @param fetchSize the nonnegative JDBC fetch-size hint, passed unchanged even for zero. When MySQL or MariaDB
+     *        uses separate connections, the source uses {@link Integer#MIN_VALUE} for streaming instead
      * @param targetConn the connection to the target database
      * @param insertSql the SQL query to insert data into the target database
      * @param batchSize the number of rows to be copied in each batch (must be greater than 0)
@@ -4312,8 +4172,7 @@ public final class DataTransferUtil {
     public static long copy(final Connection sourceConn, final String selectSql, final Connection targetConn, final String insertSql,
             final Throwables.BiConsumer<? super PreparedQuery, ? super ResultSet, SQLException> parameterSetter)
             throws IllegalArgumentException, SQLException, UncheckedSQLException {
-        return copy(sourceConn, selectSql, JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, targetConn, insertSql, JdbcUtil.DEFAULT_BATCH_SIZE, 0,
-                parameterSetter);
+        return copy(sourceConn, selectSql, SourceFetch.DEFAULT, targetConn, insertSql, JdbcUtil.DEFAULT_BATCH_SIZE, 0, parameterSetter);
     }
 
     /**
@@ -4353,9 +4212,8 @@ public final class DataTransferUtil {
      * @param sourceConn the connection to the source database
      * @param selectSql the SQL query to select data from the source database; it must not contain parameter placeholders, because no
      *        parameters are bound
-     * @param fetchSize the JDBC fetch-size hint for the source statement; must be {@code >= 0}; not used on MySQL/MariaDB, where the source
-     *        statement streams row by row unless {@code sourceConn} and {@code targetConn} are the same connection (see the class
-     *        documentation)
+     * @param fetchSize the nonnegative JDBC fetch-size hint, passed unchanged even for zero. When MySQL or MariaDB
+     *        uses separate connections, the source uses {@link Integer#MIN_VALUE} for streaming instead
      * @param targetConn the connection to the target database
      * @param insertSql the SQL query to insert data into the target database
      * @param batchSize the number of rows to be copied in each batch (must be greater than 0)
@@ -4375,16 +4233,23 @@ public final class DataTransferUtil {
             final int batchSize, final long batchIntervalInMillis,
             final Throwables.BiConsumer<? super PreparedQuery, ? super ResultSet, SQLException> parameterSetter)
             throws IllegalArgumentException, SQLException, UncheckedSQLException {
+        return copy(sourceConn, selectSql, new SourceFetch(fetchSize, true), targetConn, insertSql, batchSize, batchIntervalInMillis, parameterSetter);
+    }
+
+    private static long copy(final Connection sourceConn, final String selectSql, final SourceFetch fetchSize, final Connection targetConn,
+            final String insertSql, final int batchSize, final long batchIntervalInMillis,
+            final Throwables.BiConsumer<? super PreparedQuery, ? super ResultSet, SQLException> parameterSetter) throws SQLException {
         N.checkArgNotNull(sourceConn, cs.sourceConn);
         N.checkArgNotBlank(selectSql, cs.selectSql);
-        N.checkArgNotNegative(fetchSize, cs.fetchSize);
+        N.checkArgNotNegative(fetchSize.size(), cs.fetchSize);
         N.checkArgNotNull(targetConn, cs.targetConn);
         N.checkArgNotBlank(insertSql, cs.insertSql);
         N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0, "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative",
                 batchSize, batchIntervalInMillis);
         N.checkArgNotNull(parameterSetter, cs.parameterSetter);
 
-        try (PreparedStatement selectStmt = JdbcUtil.prepareStatement(sourceConn, selectSql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
+        final PreparedStatement source = JdbcUtil.prepareStatement(sourceConn, selectSql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+        return JdbcFailures.useAndClose(source, selectStmt -> {
             // MySQL/MariaDB cannot run the batch inserts on a connection that still holds an open streaming result set
             // ("Streaming result set ... is still active"). One connection arrives twice when a caller passes it as both
             // arguments or uses one DataSource for both sides inside a Spring transaction, where a
@@ -4392,10 +4257,9 @@ public final class DataTransferUtil {
             // acquisition, so the comparison unwraps Spring's proxies instead of relying on identity alone.
             setFetchForLargeResult(sourceConn, selectStmt, fetchSize, !isSameConnection(sourceConn, targetConn));
 
-            try (PreparedStatement insertStmt = JdbcUtil.prepareStatement(targetConn, insertSql)) {
-                return copy(selectStmt, insertStmt, batchSize, batchIntervalInMillis, parameterSetter);
-            }
-        }
+            return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(targetConn, insertSql),
+                    insertStmt -> copy(selectStmt, insertStmt, batchSize, batchIntervalInMillis, parameterSetter));
+        });
     }
 
     /**
@@ -4435,7 +4299,7 @@ public final class DataTransferUtil {
      * @param batchIntervalInMillis the interval in milliseconds between each batch (0 for no delay; must be {@code >= 0})
      * @param parameterSetter a BiConsumer that sets the parameters for the {@link PreparedQuery} from the ResultSet; must not be {@code null}
      * @return the number of rows copied
-     * @throws IllegalArgumentException if any of {@code selectStmt}, {@code insertStmt}, or {@code parameterSetter} is {@code null}, or
+     * @throws IllegalArgumentException if either statement or the setter is {@code null}, the same statement is supplied twice,
      *         {@code batchSize <= 0}, or {@code batchIntervalInMillis < 0}
      * @throws SQLException if executing {@code selectStmt}, advancing its result set, invoking {@code parameterSetter}, adding or executing an
      *         insert batch, or closing the result set it opens fails
@@ -4446,75 +4310,88 @@ public final class DataTransferUtil {
             final Throwables.BiConsumer<? super PreparedQuery, ? super ResultSet, SQLException> parameterSetter) throws IllegalArgumentException, SQLException {
         N.checkArgNotNull(selectStmt, cs.selectStmt);
         N.checkArgNotNull(insertStmt, cs.insertStmt);
+        N.checkArgument(selectStmt != insertStmt, "'selectStmt' and 'insertStmt' must be different statements");
         N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0, "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative",
                 batchSize, batchIntervalInMillis);
         N.checkArgNotNull(parameterSetter, cs.parameterSetter);
 
-        final PreparedQuery preparedQueryForInsert = new PreparedQuery(insertStmt);
+        final TransferBatch batch = new TransferBatch(insertStmt, batchSize, batchIntervalInMillis);
 
-        boolean hasPendingBatch = false;
+        JdbcUtil.logSafely(() -> logger.debug("Copying data(batchSize={}, batchIntervalInMillis={})", batchSize, batchIntervalInMillis));
 
-        logger.debug("Copying data(batchSize={}, batchIntervalInMillis={})", batchSize, batchIntervalInMillis);
-
-        try (ResultSet rs = JdbcUtil.executeQuery(selectStmt)) {
-            long cnt = 0;
-            boolean hasExecutedBatch = false;
-
-            while (rs.next()) {
-                cnt++;
-
-                parameterSetter.accept(preparedQueryForInsert, rs);
-                hasPendingBatch = true;
-                insertStmt.addBatch();
-
-                if (cnt % batchSize == 0) {
-                    pauseBeforeSubsequentBatch(hasExecutedBatch, batchIntervalInMillis);
-                    JdbcUtil.executeBatch(insertStmt);
-                    hasPendingBatch = false;
-                    hasExecutedBatch = true;
+        try {
+            return JdbcFailures.useAndClose(JdbcUtil.executeQuery(selectStmt), rs -> {
+                while (rs.next()) {
+                    parameterSetter.accept(batch.query, rs);
+                    batch.add();
                 }
-            }
 
-            if (cnt % batchSize > 0) {
-                pauseBeforeSubsequentBatch(hasExecutedBatch, batchIntervalInMillis);
-                JdbcUtil.executeBatch(insertStmt);
-                hasPendingBatch = false;
-            }
+                batch.finish();
+                JdbcUtil.logSafely(() -> logger.info("Copied rows(copied={})", batch.count));
 
-            logger.info("Copied rows(copied={})", cnt);
-
-            return cnt;
+                return batch.count;
+            });
         } catch (final Throwable e) {
             // Throwable: a Kotlin or sneaky-throwing parameter setter can throw a checked exception it does not declare.
-            clearFailedBatch(insertStmt, hasPendingBatch, e);
+            batch.closeAfterFailure(e);
             throw e;
         }
     }
 
-    private static void clearFailedBatch(final PreparedStatement stmt, final boolean hasPendingBatch, final Throwable failure) {
-        // A binding, filter or input failure can leave rows queued on the caller's reusable statement. Mark the batch
-        // pending before addBatch as a driver may enqueue a row before throwing; leave unrelated batches alone when
-        // no rows were added by this transfer. Cleanup must preserve the original failure and must not close the stmt.
-        // An execution failure intentionally leaves the flag set: JdbcUtil's cleanup may have failed or been
-        // interrupted by a logging failure, so retry even though executeBatch normally already attempts clearing.
-        if (hasPendingBatch) {
-            try {
-                stmt.clearBatch();
-            } catch (final Throwable cleanupFailure) {
-                if (cleanupFailure instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
-                }
+    /** Shared by all transfer sources. The caller retains ownership of the statement. */
+    private static final class TransferBatch {
+        private final PreparedQuery query;
+        private final int batchSize;
+        private final long intervalMillis;
+        private int pending;
+        private long count;
 
-                if (cleanupFailure != failure) {
-                    failure.addSuppressed(cleanupFailure);
-                }
+        TransferBatch(final PreparedStatement stmt, final int batchSize, final long intervalMillis) {
+            query = PreparedQuery.borrow(stmt);
+            this.batchSize = batchSize;
+            this.intervalMillis = intervalMillis;
+        }
+
+        void add() throws SQLException {
+            // Some drivers enqueue before throwing. Mark the row pending before calling the driver.
+            pending++;
+            query.stmt.addBatch();
+            count++;
+            if (pending == batchSize) {
+                flush();
             }
         }
-    }
 
-    private static void releaseConnectionAfter(final Connection conn, final javax.sql.DataSource ds, final Throwable primaryFailure) {
-        // One shared implementation of the release-after-operation failure ordering (see JdbcUtil.releaseConnectionAfter).
-        JdbcUtil.releaseConnectionAfter(conn, ds, primaryFailure);
+        private void flush() throws SQLException {
+            if (pending == 0) {
+                return;
+            }
+
+            if (intervalMillis > 0 && count > pending) {
+                N.sleepUninterruptibly(intervalMillis);
+            }
+
+            JdbcUtil.executeBatch(query.stmt);
+            pending = 0;
+        }
+
+        void finish() throws SQLException {
+            flush();
+            query.close();
+        }
+
+        void closeAfterFailure(final Throwable failure) {
+            // Retry even after executeBatch fails since its own cleanup may also have failed.
+            if (pending > 0) {
+                try {
+                    query.stmt.clearBatch();
+                } catch (final Throwable cleanupFailure) {
+                    JdbcFailures.addSuppressed(failure, cleanupFailure);
+                }
+            }
+
+            query.closeSuppressingFailure(failure);
+        }
     }
 
     /**
@@ -4526,90 +4403,14 @@ public final class DataTransferUtil {
      */
     private static void releaseConnectionsAfter(final Connection sourceConn, final javax.sql.DataSource sourceDs, final Connection targetConn,
             final javax.sql.DataSource targetDs, final Throwable primaryFailure) {
-        Throwable firstReleaseFailure = null;
-
-        if (sourceConn != null) {
-            try {
-                JdbcUtil.releaseConnection(sourceConn, sourceDs);
-            } catch (final Throwable e) { //NOSONAR - the target connection must still be released
-                if (primaryFailure != null) {
-                    restoreInterruptIfInterrupted(e);
-
-                    if (e != primaryFailure) {
-                        primaryFailure.addSuppressed(e);
-                    }
-                } else {
-                    firstReleaseFailure = e;
-                }
-            }
-        }
-
-        if (targetConn != null) {
-            try {
-                JdbcUtil.releaseConnection(targetConn, targetDs);
-            } catch (final Throwable e) { //NOSONAR
-                if (primaryFailure != null) {
-                    restoreInterruptIfInterrupted(e);
-
-                    if (e != primaryFailure) {
-                        primaryFailure.addSuppressed(e);
-                    }
-                } else if (firstReleaseFailure == null) {
-                    firstReleaseFailure = e;
-                } else {
-                    restoreInterruptIfInterrupted(e);
-
-                    if (e != firstReleaseFailure) {
-                        firstReleaseFailure.addSuppressed(e);
-                    }
-                }
-            }
-        }
-
-        if (firstReleaseFailure != null) {
-            // Rethrown as itself (an undeclared checked exception is not wrapped), as JdbcUtil.releaseConnectionAfter does for a
-            // single connection.
-            throwUnchecked(firstReleaseFailure);
-        }
-    }
-
-    /**
-     * Restores the current thread's interrupt flag if {@code failure} is an {@link InterruptedException} that is attached as
-     * suppressed (or wrapped) rather than propagated.
-     *
-     * @param failure the failure being attached or wrapped; may be {@code null}
-     */
-    private static void restoreInterruptIfInterrupted(final Throwable failure) {
-        if (failure instanceof InterruptedException) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    /**
-     * Throws {@code failure} as it is: a runtime exception or an error, or a checked exception that a driver or callback threw
-     * without declaring it (Kotlin, a sneaky throw), rethrown undeclared rather than wrapped.
-     *
-     * @param failure the failure to throw, never {@code null}
-     */
-    private static void throwUnchecked(final Throwable failure) {
-        DataTransferUtil.<RuntimeException> throwUndeclared(failure);
-    }
-
-    @SuppressWarnings("unchecked")
-    private static <E extends Throwable> void throwUndeclared(final Throwable failure) throws E {
-        throw (E) failure;
-    }
-
-    /**
-     * Sleeps for {@code batchIntervalInMillis} before the next batch execution, but only when at least one batch
-     * has already been executed and the interval is positive; otherwise does nothing.
-     *
-     * @param hasExecutedBatch whether a batch has already been executed
-     * @param batchIntervalInMillis the pause in milliseconds; no pause when {@code <= 0}
-     */
-    private static void pauseBeforeSubsequentBatch(final boolean hasExecutedBatch, final long batchIntervalInMillis) {
-        if (hasExecutedBatch && batchIntervalInMillis > 0) {
-            N.sleepUninterruptibly(batchIntervalInMillis);
+        Throwable failure = primaryFailure;
+        try {
+            JdbcUtil.releaseConnectionAfter(sourceConn, sourceDs, primaryFailure);
+        } catch (final Throwable sourceFailure) {
+            failure = sourceFailure;
+            throw sourceFailure;
+        } finally {
+            JdbcUtil.releaseConnectionAfter(targetConn, targetDs, failure);
         }
     }
 
@@ -4631,6 +4432,11 @@ public final class DataTransferUtil {
         }
     }
 
+    // An explicit request can equal the numeric default. Only an automatic size may be capped or skipped.
+    private record SourceFetch(int size, boolean explicit) {
+        private static final SourceFetch DEFAULT = new SourceFetch(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, false);
+    }
+
     /**
      * Configures {@code stmt} for reading a large result set using the default fetch size
      * ({@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET}).
@@ -4640,37 +4446,15 @@ public final class DataTransferUtil {
      * @throws IllegalArgumentException if {@code conn} is {@code null}, or the database reports a blank product name.
      * @throws SQLException if the JDBC driver rejects the requested statement operation
      * @throws UncheckedSQLException if the database product metadata lookup fails.
-     * @see #setFetchForLargeResult(Connection, PreparedStatement, int)
      */
     private static void setFetchForLargeResult(final Connection conn, final PreparedStatement stmt)
             throws IllegalArgumentException, SQLException, UncheckedSQLException {
-        setFetchForLargeResult(conn, stmt, JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+        setFetchForLargeResult(conn, stmt, SourceFetch.DEFAULT, true);
     }
 
     /**
-     * Configures {@code stmt} for reading a large result set: sets a forward-only fetch direction and applies
-     * {@code fetchSize}, except on MySQL/MariaDB where {@link Integer#MIN_VALUE} is set instead to enable
-     * row-by-row streaming as required by those drivers.
-     * PostgreSQL additionally requires auto-commit to be disabled and a non-holdable result set; this helper
-     * preserves the supplied connection's transaction and holdability settings.
-     *
-     * @param conn the connection used to determine the database product
-     * @param stmt the statement to configure
-     * @param fetchSize the fetch size hint; must not be negative
-     * @throws IllegalArgumentException if {@code conn} is {@code null}, or the database reports a blank product name, or {@code fetchSize} is
-     *         negative.
-     * @throws SQLException if the JDBC driver rejects the requested statement operation
-     * @throws UncheckedSQLException if the database product metadata lookup fails.
-     */
-    private static void setFetchForLargeResult(final Connection conn, final PreparedStatement stmt, final int fetchSize)
-            throws IllegalArgumentException, SQLException, UncheckedSQLException {
-        setFetchForLargeResult(conn, stmt, fetchSize, true);
-    }
-
-    /**
-     * Configures {@code stmt} for reading a large result set like {@link #setFetchForLargeResult(Connection, PreparedStatement, int)},
-     * but applies the MySQL/MariaDB streaming fetch size only when {@code allowStreaming} is {@code true}. Otherwise
-     * {@code fetchSize} is applied as an ordinary hint and the database product is not looked up.
+     * Requests forward fetching and applies the source size, or enables streaming on MySQL/MariaDB when allowed.
+     * A shared connection must be able to execute inserts while the source cursor is open.
      *
      * @param conn the connection used to determine the database product
      * @param stmt the statement to configure
@@ -4682,10 +4466,17 @@ public final class DataTransferUtil {
      * @throws SQLException if the JDBC driver rejects the requested statement operation
      * @throws UncheckedSQLException if the database product metadata lookup fails.
      */
-    private static void setFetchForLargeResult(final Connection conn, final PreparedStatement stmt, final int fetchSize, final boolean allowStreaming)
+    private static void setFetchForLargeResult(final Connection conn, final PreparedStatement stmt, final SourceFetch fetchSize, final boolean allowStreaming)
             throws IllegalArgumentException, SQLException, UncheckedSQLException {
-        N.checkArgNotNegative(fetchSize, cs.fetchSize);
-        stmt.setFetchDirection(ResultSet.FETCH_FORWARD);
+        N.checkArgNotNegative(fetchSize.size(), cs.fetchSize);
+        try {
+            stmt.setFetchDirection(ResultSet.FETCH_FORWARD);
+        } catch (final SQLException | UnsupportedOperationException | AbstractMethodError e) {
+            // Direction and size are independent hints. The JDBC default direction is already forward.
+            if (!JdbcFailures.isFeatureNotSupported(e)) {
+                throw e;
+            }
+        }
 
         if (allowStreaming) {
             // MySQL and MariaDB share a protocol-level requirement for Integer.MIN_VALUE to enable
@@ -4700,20 +4491,24 @@ public final class DataTransferUtil {
             }
         }
 
-        stmt.setFetchSize(fetchSize);
+        if (fetchSize.explicit()) {
+            stmt.setFetchSize(fetchSize.size());
+        } else {
+            AbstractQuery.applyAutomaticFetchSize(stmt, fetchSize.size(), true, allowStreaming);
+        }
     }
 
     /**
      * Creates a parameter setter for a {@link PreparedQuery} using the provided {@link ColumnGetter}.
      *
-     * <p>The returned {@link Throwables.BiConsumer} is stateful and caches
-     * the ResultSet column count on first invocation by calling {@link JdbcUtil#getColumnCount(ResultSet)}.
+     * <p>The returned {@link Throwables.BiConsumer} calls {@link JdbcUtil#getColumnCount(ResultSet)}
+     * when the result set changes and caches that count for subsequent rows of the same result set.
      * For each column index {@code 1..columnCount}, it calls
      * {@link PreparedQuery#setObject(int, Object)} with the value from
      * {@code columnGetter.get(resultSet, index)}.</p>
      *
-     * <p>Because the column count is cached, the setter must only be reused for ResultSet instances
-     * with the same number of columns, and should not be shared across threads.</p>
+     * <p>The setter may be reused sequentially with result sets of different widths. It is stateful
+     * and should not be shared across threads.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4744,7 +4539,9 @@ public final class DataTransferUtil {
         N.checkArgNotNull(columnGetter, cs.columnGetter);
 
         return new Throwables.BiConsumer<>() {
-            private int columnCount = -1;
+            // A retained setter must not keep the last result set, its statement or its connection alive.
+            private WeakReference<ResultSet> lastResultSet;
+            private int columnCount;
 
             /**
              * Binds the current result-set row to the supplied query.
@@ -4759,11 +4556,12 @@ public final class DataTransferUtil {
                 N.checkArgNotNull(stmt, cs.stmt);
                 N.checkArgNotNull(rs, cs.rs);
 
-                if (columnCount < 0) {
+                if (lastResultSet == null || !lastResultSet.refersTo(rs)) {
                     columnCount = JdbcUtil.getColumnCount(rs);
+                    lastResultSet = new WeakReference<>(rs);
                 }
 
-                for (int i = 1; i <= columnCount; i++) {
+                for (int i = 1, count = columnCount; i <= count; i++) {
                     stmt.setObject(i, columnGetter.get(rs, i));
                 }
             }
@@ -4981,7 +4779,7 @@ public final class DataTransferUtil {
                 primaryFailure = e;
                 throw e;
             } finally {
-                releaseConnectionAfter(conn, targetDataSource, primaryFailure);
+                JdbcUtil.releaseConnectionAfter(conn, targetDataSource, primaryFailure);
             }
         }
 
@@ -5014,9 +4812,7 @@ public final class DataTransferUtil {
          * @throws SQLException if preparing or closing the statement, or the import itself, fails
          */
         private int importToConnection(final Connection conn, final String insertSql, final int[] selectedColumnIndices) throws SQLException {
-            try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
-                return importToStatement(stmt, selectedColumnIndices);
-            }
+            return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql), stmt -> importToStatement(stmt, selectedColumnIndices));
         }
 
         /**
@@ -5323,13 +5119,13 @@ public final class DataTransferUtil {
                     final Connection conn = JdbcUtil.getConnection(targetDataSource);
                     Throwable primaryFailure = null;
 
-                    try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
-                        return importFromCsv(r, stmt, setter);
+                    try {
+                        return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql), stmt -> importFromCsv(r, stmt, setter));
                     } catch (final Throwable e) {
                         primaryFailure = e;
                         throw e;
                     } finally {
-                        releaseConnectionAfter(conn, targetDataSource, primaryFailure);
+                        JdbcUtil.releaseConnectionAfter(conn, targetDataSource, primaryFailure);
                     }
                 });
             }
@@ -5343,7 +5139,7 @@ public final class DataTransferUtil {
                 primaryFailure = e;
                 throw e;
             } finally {
-                releaseConnectionAfter(conn, targetDataSource, primaryFailure);
+                JdbcUtil.releaseConnectionAfter(conn, targetDataSource, primaryFailure);
             }
         }
 
@@ -5372,16 +5168,10 @@ public final class DataTransferUtil {
             if (file != null) {
                 final Throwables.BiConsumer<? super PreparedQuery, ? super T, SQLException> setter = resolveSetter();
 
-                return importCsvFile(file, r -> {
-                    try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
-                        return importFromCsv(r, stmt, setter);
-                    }
-                });
+                return importCsvFile(file, r -> JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql), stmt -> importFromCsv(r, stmt, setter)));
             }
 
-            try (PreparedStatement stmt = JdbcUtil.prepareStatement(conn, insertSql)) {
-                return to(stmt);
-            }
+            return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql), this::to);
         }
 
         /**
@@ -5637,7 +5427,8 @@ public final class DataTransferUtil {
 
         /**
          * Restricts the export to the named columns (matched against the query's result-set column labels), in the
-         * order they appear in the result. {@code null} or empty exports all columns.
+         * order they appear in the result. Matching is case-sensitive. Each requested label selects its first
+         * occurrence once, even when requested repeatedly. {@code null} or empty exports all columns, including duplicates.
          *
          * @param columns the column names to export; {@code null} for all columns. The supplied collection is copied.
          * @return this builder
@@ -5715,7 +5506,7 @@ public final class DataTransferUtil {
          * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
          * @throws UncheckedIOException if the exporter cannot write the CSV output.
          */
-        private long export(final ResultSetExporter exporter)
+        private long export(final Jdbc.ResultExtractor<Long> exporter)
                 throws IllegalStateException, IllegalArgumentException, UncheckedSQLException, SQLException, UncheckedIOException {
             assertSingleSource();
 
@@ -5729,11 +5520,9 @@ public final class DataTransferUtil {
             }
 
             if (rs != null) {
-                return exporter.export(rs);
+                return exporter.apply(rs);
             } else if (stmt != null) {
-                try (ResultSet r = JdbcUtil.executeQuery(stmt)) {
-                    return exporter.export(r);
-                }
+                return JdbcFailures.useAndClose(JdbcUtil.executeQuery(stmt), exporter);
             } else if (conn != null) {
                 return exportFromConnection(conn, sql, exporter);
             } else {
@@ -5746,7 +5535,7 @@ public final class DataTransferUtil {
                     primaryFailure = e;
                     throw e;
                 } finally {
-                    releaseConnectionAfter(c, dataSource, primaryFailure);
+                    JdbcUtil.releaseConnectionAfter(c, dataSource, primaryFailure);
                 }
             }
         }
@@ -5780,44 +5569,6 @@ public final class DataTransferUtil {
             }
         }
 
-        /**
-         * Executes the already-parsed {@link #selectSql} on the given connection with settings tuned for large
-         * result sets and exports the rows. The connection is not closed by this method.
-         *
-         * @param c the connection to run the query on; not closed by this method
-         * @param sql the parsed {@link #selectSql}
-         * @param exporter writes the result set rows to the CSV target
-         * @return the number of rows exported
-         * @throws IllegalArgumentException if the exporter requests a missing column, or if database metadata reports a {@code null} or blank product name
-         * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
-         * @throws UncheckedSQLException if the database product metadata lookup fails.
-         * @throws UncheckedIOException if the exporter cannot write the CSV output.
-         */
-        private long exportFromConnection(final Connection c, final ParsedSql sql, final ResultSetExporter exporter)
-                throws IllegalArgumentException, SQLException, UncheckedSQLException, UncheckedIOException {
-            try (PreparedStatement st = JdbcUtil.prepareStatement(c, sql.parameterizedSql(), ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
-                setFetchForLargeResult(c, st);
-
-                try (ResultSet r = JdbcUtil.executeQuery(st)) {
-                    return exporter.export(r);
-                }
-            }
-        }
-
-        /**
-         * Strategy that writes the rows of a {@link ResultSet} to a CSV target.
-         */
-        @FunctionalInterface
-        private interface ResultSetExporter {
-            /**
-             * Writes the rows of {@code rs} to the CSV target; the result set is not closed by this method.
-             *
-             * @param rs the result set to export
-             * @return the number of rows exported
-             * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
-             */
-            long export(ResultSet rs) throws SQLException;
-        }
     }
 
     /**
@@ -6004,7 +5755,7 @@ public final class DataTransferUtil {
         /**
          * The JDBC fetch-size hint for reading the source; must be {@code >= 0} when the copy runs.
          */
-        private int fetchSize = JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET;
+        private SourceFetch fetchSize = SourceFetch.DEFAULT;
         /**
          * The number of rows inserted into the target per batch; must be greater than 0 when the copy runs.
          */
@@ -6031,15 +5782,15 @@ public final class DataTransferUtil {
         }
 
         /**
-         * Sets the JDBC fetch-size hint for the source query. The driver may ignore this hint. It is not used on MySQL/MariaDB, where the
-         * source statement is configured for row-by-row streaming ({@link Integer#MIN_VALUE}) unless the source and target are the same connection
-         * (see the {@link DataTransferUtil} class documentation).
+         * Sets the JDBC fetch-size hint for the source query. The driver may ignore this hint or reject it.
+         * An explicit size, including zero, bypasses automatic adjustment for a row limit. On MySQL or MariaDB,
+         * separate connections use {@link Integer#MIN_VALUE} for streaming instead.
          *
          * @param fetchSize the JDBC fetch-size hint; must be {@code >= 0} when {@code to(...)} is called
          * @return this builder
          */
         public CopyFromDataSource fetchSize(final int fetchSize) {
-            this.fetchSize = fetchSize;
+            this.fetchSize = new SourceFetch(fetchSize, true);
 
             return this;
         }
@@ -6128,7 +5879,7 @@ public final class DataTransferUtil {
         /**
          * The JDBC fetch-size hint for reading the source; must be {@code >= 0} when the copy runs.
          */
-        private int fetchSize = JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET;
+        private SourceFetch fetchSize = SourceFetch.DEFAULT;
         /**
          * The number of rows inserted into the target per batch; must be greater than 0 when the copy runs.
          */
@@ -6155,15 +5906,15 @@ public final class DataTransferUtil {
         }
 
         /**
-         * Sets the JDBC fetch-size hint for the source query. The driver may ignore this hint. It is not used on MySQL/MariaDB, where the
-         * source statement is configured for row-by-row streaming ({@link Integer#MIN_VALUE}) unless the source and target are the same connection
-         * (see the {@link DataTransferUtil} class documentation).
+         * Sets the JDBC fetch-size hint for the source query. The driver may ignore this hint or reject it.
+         * An explicit size, including zero, bypasses automatic adjustment for a row limit. On MySQL or MariaDB,
+         * separate connections use {@link Integer#MIN_VALUE} for streaming instead.
          *
          * @param fetchSize the JDBC fetch-size hint; must be {@code >= 0} when {@code to(...)} is called
          * @return this builder
          */
         public CopyFromConnection fetchSize(final int fetchSize) {
-            this.fetchSize = fetchSize;
+            this.fetchSize = new SourceFetch(fetchSize, true);
 
             return this;
         }
@@ -6320,7 +6071,8 @@ public final class DataTransferUtil {
          *
          * @param insertStmt the statement to insert into (not closed by this method)
          * @return the number of rows copied
-         * @throws IllegalArgumentException if {@code insertStmt} is {@code null} or {@code batchSize <= 0}
+         * @throws IllegalArgumentException if {@code insertStmt} is {@code null}, is also the source statement,
+         *         or {@code batchSize <= 0}
          * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
          */
         public long to(final PreparedStatement insertStmt) throws IllegalArgumentException, SQLException {

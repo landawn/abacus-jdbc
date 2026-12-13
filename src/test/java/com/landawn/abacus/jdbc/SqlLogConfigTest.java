@@ -2,6 +2,7 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Tag;
@@ -91,8 +92,19 @@ public class SqlLogConfigTest extends TestBase {
         assertEquals("S...", Strings.abbreviate("SELECT * FROM users", new SqlLogConfig(true, 3).maxSqlLogLength));
     }
 
-    // JdbcUtil hands the same default instances to every thread at the default settings (see JdbcUtil.sqlLogConfig()), so
-    // a config must not be mutable: changing a shared default would change the logging of all those threads.
+    @Test
+    void normalizedSettingsIncludeTheLogMode() {
+        final SqlLogConfig disabled = new SqlLogConfig(false, 1);
+        final SqlLogConfig same = new SqlLogConfig(false, 4);
+        assertEquals(disabled, same);
+        assertEquals(disabled.hashCode(), same.hashCode());
+        assertNotEquals(disabled, new SqlLogConfig(Long.MAX_VALUE, 4));
+        assertNotEquals(disabled, new SqlLogConfig(true, 4));
+        assertNotEquals(disabled, new SqlLogConfig(false, 5));
+        assertNotEquals(disabled, null);
+    }
+
+    // Every thread using the defaults shares the same two instances.
     @Test
     public void testInstancesAreImmutable() {
         for (final java.lang.reflect.Field field : SqlLogConfig.class.getDeclaredFields()) {

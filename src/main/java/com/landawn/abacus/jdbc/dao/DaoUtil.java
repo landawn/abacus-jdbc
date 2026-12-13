@@ -17,27 +17,47 @@ package com.landawn.abacus.jdbc.dao;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.UndeclaredThrowableException;
+import java.math.BigDecimal;
+import java.sql.Date;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Time;
+import java.text.Normalizer;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.exception.UncheckedSQLException;
-import com.landawn.abacus.jdbc.AbstractQuery;
 import com.landawn.abacus.jdbc.Jdbc;
+import com.landawn.abacus.jdbc.Jdbc.Columns.ColumnOne;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.JoinInfo;
+import com.landawn.abacus.jdbc.PreparedQuery;
 import com.landawn.abacus.jdbc.SqlTransaction;
 import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.parser.ParserUtil;
@@ -46,16 +66,18 @@ import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.type.ObjectType;
+import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.ExceptionUtil;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.Result;
 import com.landawn.abacus.util.Seid;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.Throwables;
+import com.landawn.abacus.util.Tuple;
+import com.landawn.abacus.util.Wrapper;
 import com.landawn.abacus.util.function.Function;
 
 /**
@@ -77,8 +99,7 @@ import com.landawn.abacus.util.function.Function;
  *   <li>DAO type casting and validation — narrowing join-entity helpers to their backing
  *       {@link ReadOps}/{@link CrudReadOps} (and unchecked) views</li>
  *   <li>Asynchronous operation completion and result aggregation — joining batches of futures,
- *       surfacing the first failure as a checked or unchecked SQL exception, and attaching later
- *       failures as suppressed exceptions</li>
+ *       restoring the interrupt status when needed, and combining failures without losing their causes</li>
  *   <li>Join metadata retrieval — looking up {@link JoinInfo} for an entity's join properties</li>
  * </ul>
  *
@@ -95,11 +116,41 @@ import com.landawn.abacus.util.function.Function;
  */
 @Internal
 public final class DaoUtil {
-    /**
-     * Private constructor to prevent instantiation of this utility class.
-     */
+    // The metadata API returns an ordered list. Index it once for refresh and upsert validation
+    // so checking every column stays linear without retaining an application class loader.
+    private static final ClassValue<Set<String>> MAPPED_COLUMNS = new ClassValue<>() {
+        @Override
+        protected Set<String> computeValue(final Class<?> type) {
+            return Set.copyOf(JdbcUtil.getSelectPropNames(type));
+        }
+    };
+
+    // An excluded field can still have a getter and even a physical column. A default SELECT
+    // omits it, so it cannot supply the stored value for a refresh or an upsert match.
+    static PropInfo mappedProperty(final BeanInfo bean, final String name) {
+        final PropInfo property = selectedProperty(bean, name);
+        if (property != null && (property.isTransient || !MAPPED_COLUMNS.get(bean.clazz).contains(property.name))) {
+            throw new IllegalArgumentException("Property '" + name + "' is not a mapped column of " + bean.clazz.getName());
+        }
+        return property;
+    }
+
     private DaoUtil() {
-        // utility class - prevent instantiation.
+    }
+
+    // A handler or an override of update(Map, ...) may add an audit column. The map must also accept SQL nulls.
+    static Map<String, Object> singleUpdate(final String property, final Object value) {
+        final Map<String, Object> update = N.newHashMap(1);
+        update.put(property, value);
+        return update;
+    }
+
+    // Column expressions have no property metadata. Use the normalizing reader for those and the
+    // property's own JDBC conversion for mapped names. The caller chooses R through type inference.
+    @SuppressWarnings({ "deprecation", "unchecked" })
+    static <R> Jdbc.RowMapper<R> columnMapper(final DaoBase<?, ?> dao, final String name) {
+        final PropInfo property = selectedProperty(ParserUtil.getBeanInfo(dao.targetEntityClass()), name);
+        return property == null ? ColumnOne.getObject() : ColumnOne.get((Type<R>) property.dbType);
     }
 
     /**
@@ -113,17 +164,27 @@ public final class DaoUtil {
         // The built-in stream types, shared by every stream value. WHY not Type.of(value.getClass()): that registers one Type per
         // runtime stream class in TypeFactory's static cache, which keeps that class (and its class loader) reachable.
         @SuppressWarnings({ "rawtypes", "unchecked" })
-        private static final com.landawn.abacus.type.Type<Object> INPUT_STREAM_TYPE = (com.landawn.abacus.type.Type) N.typeOf(java.io.InputStream.class);
+        private static final Type<Object> INPUT_STREAM_TYPE = (Type) N.typeOf(java.io.InputStream.class);
         @SuppressWarnings({ "rawtypes", "unchecked" })
-        private static final com.landawn.abacus.type.Type<Object> READER_TYPE = (com.landawn.abacus.type.Type) N.typeOf(java.io.Reader.class);
+        private static final Type<Object> READER_TYPE = (Type) N.typeOf(java.io.Reader.class);
 
         private final Object value;
-        // transient: a DAO cache key serialized with Kryo holds a condition's values, not the types they are bound with.
-        private final transient com.landawn.abacus.type.Type<Object> type;
+        // A type can retain class metadata. The DAO records its binding separately from the serialized values.
+        private final transient Type<Object> type;
 
-        private TypedParameter(final Object value, final com.landawn.abacus.type.Type<Object> type) {
+        private TypedParameter(final Object value, final Type<Object> type) {
             this.value = value;
             this.type = type;
+        }
+
+        /**
+         * Identifies the JDBC conversion used for this parameter. A cache key must distinguish
+         * equal values with different bindings, for example an enum bound by name or by ordinal.
+         *
+         * @return the type used by {@link #setTo(PreparedStatement, int)}
+         */
+        public Type<?> bindingType() {
+            return type;
         }
 
         /**
@@ -161,11 +222,12 @@ public final class DaoUtil {
         }
 
         /**
-         * Returns the wrapped value (not named as a getter: this must not read as a bean property).
+         * Returns the wrapped value for binding and cache-key construction. Keep this method free of a
+         * getter prefix so the SQL builder does not treat the parameter as a bean.
          *
          * @return the value
          */
-        Object value() {
+        public Object value() {
             return value;
         }
 
@@ -177,20 +239,19 @@ public final class DaoUtil {
          * @throws SQLException if the driver fails to bind the value
          */
         public void setTo(final PreparedStatement stmt, final int parameterIndex) throws SQLException {
-            type.set(stmt, parameterIndex, value);
+            Jdbc.setTypedParameter(stmt, parameterIndex, type, value);
         }
 
-        // WHY by content (deepEquals/deepHashCode/deepToString): a DAO cache key built without Kryo renders a Condition argument
-        // with toString, which renders the values it holds, so a wrapped value, an array (a byte[] id) included, must render as
-        // its content: rendered by identity, an equal later call never found the cached result. equals and hashCode agree with it.
+        // Arrays compare and render by content. Distinct conversion instances can bind the same value
+        // differently even if the types implement value equality.
         @Override
         public boolean equals(final Object obj) {
-            return this == obj || (obj instanceof final TypedParameter other && N.deepEquals(value, other.value) && N.equals(type, other.type));
+            return this == obj || (obj instanceof final TypedParameter other && type == other.type && N.deepEquals(value, other.value));
         }
 
         @Override
         public int hashCode() {
-            return 31 * N.deepHashCode(value) + N.hashCode(type);
+            return 31 * N.deepHashCode(value) + System.identityHashCode(type);
         }
 
         @Override
@@ -222,8 +283,8 @@ public final class DaoUtil {
      * @param entity the entity holding the values to match
      * @param matchPropNames the properties to match (each resolved to its canonical property name)
      * @return the condition
-     * @throws IllegalArgumentException if {@code entity} is {@code null}, {@code matchPropNames} is {@code null} or empty, or a
-     *                                  name is not a property of the entity's class (including a nested property path)
+     * @throws IllegalArgumentException if {@code entity} is {@code null}, {@code matchPropNames} is {@code null} or empty, or
+     *                                  a name does not resolve to a mapped column of the entity's class
      */
     static Condition typedAllEqual(final Object entity, final Collection<String> matchPropNames) throws IllegalArgumentException {
         return typedAllEqual(entity, matchPropNames, null);
@@ -239,9 +300,9 @@ public final class DaoUtil {
      * @param matchPropNames the properties to match (each resolved to its canonical property name of {@code targetEntityClass})
      * @param targetEntityClass the class the names are resolved against, or {@code null} for the entity's class
      * @return the condition
-     * @throws IllegalArgumentException if {@code entity} is {@code null}, {@code matchPropNames} is {@code null} or empty, or a
-     *                                  name is not a property of {@code targetEntityClass} (or, if it is {@code null}, of the
-     *                                  entity's class), including a nested property path and a property declared only by a subclass
+     * @throws IllegalArgumentException if {@code entity} is {@code null}, {@code matchPropNames} is {@code null} or empty, or
+     *                                  a name does not resolve to a mapped column of {@code targetEntityClass}
+     *                                  (or, if it is {@code null}, of the entity's class)
      */
     static Condition typedAllEqual(final Object entity, final Collection<String> matchPropNames, final Class<?> targetEntityClass)
             throws IllegalArgumentException {
@@ -253,7 +314,7 @@ public final class DaoUtil {
         final List<Condition> conditions = new ArrayList<>(matchPropNames.size());
 
         for (final String propName : matchPropNames) {
-            final PropInfo propInfo = propName == null ? null : entityInfo.getPropInfo(propName);
+            final PropInfo propInfo = mappedProperty(entityInfo, propName);
 
             // WHY no nested paths: Filters.allEqual read "address.street" through the nested bean but rendered it as a
             // qualified column, so the lookup failed in the database ("Column ADDRESS.STREET not found").
@@ -265,44 +326,397 @@ public final class DaoUtil {
         return Filters.and(conditions);
     }
 
-    /**
-     * Builds the condition {@code batchUpsert} looks up the rows of a chunk of composite match keys with: an {@code OR} over the
-     * keys of {@code AND}ed equalities, typed and {@code null}-rendered as by {@link #typedAllEqual(Object, Collection)}. Every
-     * key carries every match property, so unlike {@link #entityIdToCondition(EntityId, List, BeanInfo)} a key is never
-     * incomplete.
-     *
-     * @param ids the match keys, each holding every match property (by canonical name) and its value
-     * @param entityInfo the bean info of the entity, whose property types the values are bound with
-     * @return the condition
-     * @throws IllegalArgumentException if {@code ids} is {@code null} or empty, or holds a {@code null} or empty key
-     */
-    static Condition typedAnyOfAllEqual(final Collection<? extends EntityId> ids, final BeanInfo entityInfo) throws IllegalArgumentException {
-        N.checkArgNotEmpty(ids, cs.ids);
+    // Most text keys are used only for hash lookups. Compute the normalized String hash
+    // directly for Latin-1. Materialize the folded text only for other scripts or when two
+    // different spellings have the same hash.
+    private static final class TextCandidate implements Comparable<TextCandidate> {
+        private static final int[] FOLDED_HASH = new int[256];
+        private static final int[] MULTIPLIER = new int[256];
 
-        final List<Condition> keyConditions = new ArrayList<>(ids.size());
-
-        for (final EntityId id : ids) {
-            N.checkArgument(id != null && !id.isEmpty(), "An element of 'ids' is null or has no keys");
-
-            final List<Condition> conditions = new ArrayList<>(id.size());
-
-            for (final Map.Entry<String, Object> entry : id.entrySet()) {
-                final PropInfo propInfo = entityInfo == null ? null : entityInfo.getPropInfo(entry.getKey());
-                conditions.add(typedEqual(propInfo == null ? entry.getKey() : propInfo.name, entry.getValue(), propInfo));
+        static {
+            // Latin-1 case folding is independent of the surrounding characters. Appending
+            // a folded string of length n multiplies the old hash by 31^n, even when a
+            // character disappears (n = 0) or expands into several letters.
+            for (int i = 0; i < FOLDED_HASH.length; i++) {
+                final String folded = unicodeCandidate(String.valueOf((char) i));
+                FOLDED_HASH[i] = folded.hashCode();
+                int multiplier = 1;
+                for (int j = 0; j < folded.length(); j++) {
+                    multiplier *= 31;
+                }
+                MULTIPLIER[i] = multiplier;
             }
-
-            keyConditions.add(Filters.and(conditions));
         }
 
-        return Filters.or(keyConditions);
+        private final String text;
+        private final int hash;
+        private volatile String normalized;
+
+        TextCandidate(final String text) {
+            this.text = text;
+            int result = 0;
+            for (int i = 0; i < text.length(); i++) {
+                final int ch = text.charAt(i);
+                if (ch >= FOLDED_HASH.length) {
+                    normalized = unicodeCandidate(text);
+                    hash = normalized.hashCode();
+                    return;
+                }
+                result = result * MULTIPLIER[ch] + FOLDED_HASH[ch];
+            }
+            hash = result;
+        }
+
+        private String folded() {
+            String folded = normalized;
+            if (folded == null) {
+                folded = unicodeCandidate(text);
+                normalized = folded;
+            }
+            return folded;
+        }
+
+        // HashMap can order a tree of distinct keys with equal hashes. Reuse the same
+        // folded spelling for ordering and equality, including when a Latin-1 key expands.
+        @Override
+        public int compareTo(final TextCandidate other) {
+            return folded().compareTo(other.folded());
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return this == obj
+                    || obj instanceof final TextCandidate other && hash == other.hash && (text.equals(other.text) || folded().equals(other.folded()));
+        }
+    }
+
+    private static String unicodeCandidate(final String value) {
+        // Compatibility decomposition also covers full-width, circled and ligature forms. Fold
+        // both cases for pairs like dotless i and final sigma and expansions like sharp s to SS.
+        final String decomposed = Normalizer.normalize(value.toLowerCase(Locale.ROOT), Normalizer.Form.NFKD).toUpperCase(Locale.ROOT);
+        final StringBuilder folded = new StringBuilder(decomposed.length());
+        for (int i = 0; i < decomposed.length();) {
+            final int cp = decomposed.codePointAt(i);
+            final int kind = Character.getType(cp);
+            if (kind == Character.DECIMAL_DIGIT_NUMBER) {
+                folded.append((char) ('0' + Character.digit(cp, 10)));
+            } else if (kind != Character.NON_SPACING_MARK && kind != Character.COMBINING_SPACING_MARK && kind != Character.ENCLOSING_MARK
+                    && kind != Character.DASH_PUNCTUATION && cp != '\u2212' && kind != Character.CONTROL && kind != Character.FORMAT
+                    && !Character.isSpaceChar(cp)) {
+                // NFKD leaves some letters intact that primary-strength collations such as MySQL's
+                // utf8mb4_0900_ai_ci equate with plain letters. Without a shared hint, an exact
+                // hit in the batch can hide a second spelling. SQL verifies the original bindings.
+                final int lower = Character.toLowerCase(cp);
+                switch (lower) {
+                    case '\u00e6' -> folded.append("ae");
+                    case '\u0153' -> folded.append("oe");
+                    case '\u00fe' -> folded.append("th");
+                    case '\u00f0', '\u0111' -> folded.append('d');
+                    case '\u0127' -> folded.append('h');
+                    case '\u0142' -> folded.append('l');
+                    case '\u00f8' -> folded.append('o');
+                    case '\u00b7' -> {
+                        // NFKD represents L with middle dot (U+013F) as two characters.
+                    }
+                    case '\u03b9' -> {
+                        // Combining iota (U+0345) disappears in primary comparisons but uppercases
+                        // to Greek iota in case-insensitive comparisons. Ask SQL about both spellings.
+                    }
+                    default -> folded.appendCodePoint(lower >= 'ぁ' && lower <= 'ヶ' ? kanaCandidate(lower) : lower);
+                }
+            }
+            i += Character.charCount(cp);
+        }
+        // TextCandidate retains the original key. Avoid retaining a second copy of unchanged text.
+        return value.contentEquals(folded) ? value : folded.toString();
+    }
+
+    private static int kanaCandidate(final int cp) {
+        // The basic katakana and hiragana blocks are aligned. Some collations also ignore kana
+        // size. Width and voiced marks have already been handled by compatibility decomposition.
+        final int hiragana = cp >= 'ァ' ? cp - ('ァ' - 'ぁ') : cp;
+        return switch (hiragana) {
+            case 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'っ', 'ゃ', 'ゅ', 'ょ', 'ゎ' -> hiragana + 1;
+            case 'ゕ' -> 'か';
+            case 'ゖ' -> 'け';
+            default -> hiragana;
+        };
     }
 
     /**
-     * Returns {@code name = ?} with the value bound with the property's type, or {@code name IS NULL} for a {@code null} value:
-     * a {@code null} is left unwrapped, since a wrapped one would render {@code = ?} and bind SQL {@code NULL}, which matches no
-     * row.
+     * Returns whether a key component can hold a string or character subject to SQL collation.
+     *
+     * @param type the declared component type
+     * @return {@code true} for text, including mappings declared with a compatible supertype
      */
-    private static Condition typedEqual(final String propName, final Object value, final PropInfo propInfo) {
+    @Internal
+    public static boolean isTextKeyType(final Class<?> type) {
+        return type == char.class || type.isAssignableFrom(Character.class) || type.isAssignableFrom(String.class) || type == StringBuilder.class
+                || type == StringBuffer.class;
+    }
+
+    /**
+     * Indicates whether a declared key can contain a JDBC scalar whose Java equality is by identity.
+     *
+     * @param type the declared component type
+     * @return whether the key may need a value snapshot for comparison
+     */
+    @Internal
+    public static boolean hasIdentityKeyType(final Class<?> type) {
+        return type.isAssignableFrom(StringBuilder.class) || type.isAssignableFrom(StringBuffer.class) || type.isAssignableFrom(AtomicInteger.class)
+                || type.isAssignableFrom(AtomicLong.class) || type.isAssignableFrom(AtomicBoolean.class) || AtomicInteger.class.isAssignableFrom(type)
+                || AtomicLong.class.isAssignableFrom(type) || AtomicBoolean.class.isAssignableFrom(type);
+    }
+
+    /**
+     * Recognizes scalar JDBC types that also expose bean properties. Both DAO creation and ID batch
+     * validation must allow these when the entity actually declares the corresponding scalar.
+     *
+     * @param type the declared ID type
+     * @return whether this type has a scalar binding despite its bean accessors
+     */
+    @Internal
+    public static boolean isScalarIdWithAccessors(final Class<?> type) {
+        return Calendar.class.isAssignableFrom(type) || type == AtomicBoolean.class;
+    }
+
+    /**
+     * Returns the value used to compare a scalar key component. The original object is still required for JDBC binding.
+     *
+     * @param value the component, possibly {@code null}
+     * @return an immutable snapshot for text builders and atomic scalars, otherwise the original component
+     */
+    @Internal
+    public static Object keyComponent(final Object value) {
+        // A fresh object returned by a JDBC reader never equals the caller's builder or atomic wrapper.
+        // Comparing those objects directly lost batch matches even for the same exact database value.
+        if (value instanceof StringBuilder || value instanceof StringBuffer) {
+            return value.toString();
+        } else if (value instanceof final AtomicInteger number) {
+            return number.get();
+        } else if (value instanceof final AtomicLong number) {
+            return number.get();
+        } else if (value instanceof final AtomicBoolean flag) {
+            return flag.get();
+        }
+        return value;
+    }
+
+    /**
+     * Checks unresolved keys from one batch in encounter order. A database collation or a
+     * driver's timestamp precision can make another key match a row that already has an exact match.
+     * An empty result rules out a whole range. Split only ranges with a hit, so a batch of
+     * new keys takes one query, and a single hidden match takes logarithmically many queries.
+     *
+     * @param <K> the key or input type
+     * @param keys the distinct inputs to check, within the original query size limit
+     * @param hasMatch tests whether a group of two or more inputs selects any row
+     * @param verifyOne runs the individual lookup for a possible match, which can still be absent
+     * @throws SQLException if either lookup fails
+     */
+    @Internal
+    public static <K> void verifyMissingKeys(final List<K> keys, final Throwables.Predicate<List<K>, SQLException> hasMatch,
+            final Throwables.Consumer<K, SQLException> verifyOne) throws SQLException {
+        if (keys.size() == 1) {
+            verifyOne.accept(keys.getFirst());
+        } else if (!keys.isEmpty() && hasMatch.test(keys)) {
+            // A row can satisfy a predicate in both halves. A hit on the left does not rule out the right.
+            final int middle = keys.size() / 2;
+            verifyMissingKeys(keys.subList(0, middle), hasMatch, verifyOne);
+            verifyMissingKeys(keys.subList(middle, keys.size()), hasMatch, verifyOne);
+        }
+    }
+
+    /**
+     * Determines whether a key can match a row even when its comparison hint differs.
+     * Collations can ignore characters, and a driver can round or truncate fractional seconds.
+     * Retain the full precision in the hint and check unresolved predicates in SQL. Rounding
+     * locally would merge distinct keys on drivers that preserve nanoseconds.
+     *
+     * @param type the declared key component type
+     * @return whether an unmatched key can need a further SQL lookup
+     */
+    @Internal
+    public static boolean mayMatchOutsideHint(final Class<?> type) {
+        return isTextKeyType(type) || type.isAssignableFrom(LocalDateTime.class) || type.isAssignableFrom(LocalTime.class)
+                || type.isAssignableFrom(OffsetDateTime.class) || type.isAssignableFrom(ZonedDateTime.class) || type.isAssignableFrom(Instant.class)
+                || type.isAssignableFrom(OffsetTime.class) || java.util.Date.class.isAssignableFrom(type) || Calendar.class.isAssignableFrom(type);
+    }
+
+    /**
+     * Whether two distinct Java keys of this declared type can have the same SQL representation.
+     * Used to limit extra comparisons to the affected mappings.
+     *
+     * @param type the declared key component type
+     * @return whether this component can need verification against the database
+     */
+    @Internal
+    public static boolean mayHaveKeyAliases(final Class<?> type) {
+        return mayMatchOutsideHint(type) || type.isAssignableFrom(BigDecimal.class) || type == double.class || type == float.class
+                || type.isAssignableFrom(Double.class) || type.isAssignableFrom(Float.class);
+    }
+
+    static boolean mayHaveKeyAliases(final BeanInfo bean, final List<String> properties) {
+        for (final String name : properties) {
+            if (mayHaveKeyAliases(bean.getPropInfo(name).clazz)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Selects the same comparison hint for every component of the stored and requested keys in one lookup.
+     * Nordic primary collations can equate Y with U-diaeresis, which our accent folding reduces to U.
+     * Without a common hint, two exact spellings hide each other's rows. Folding ordinary U and Y in
+     * every batch would force single-key queries even for unrelated ASCII codes.
+     *
+     * @param keys the keys in the lookup index
+     * @param composite whether each key contains several components
+     * @return a function for grouping candidate matches. The original SQL predicate still decides equality
+     */
+    @Internal
+    public static Function<Object, Object> matchHintForBatch(final Collection<?> keys, final boolean composite) {
+        if (keys.size() > 1) {
+            for (final Object key : keys) {
+                if (hasDiaeresis(key, composite)) {
+                    return value -> {
+                        final Object hint = normalizedMatchCandidate(value);
+                        return hint instanceof final TextCandidate text ? text.folded().replace('y', 'u') : hint;
+                    };
+                }
+            }
+        }
+        return DaoUtil::normalizedMatchCandidate;
+    }
+
+    private static boolean hasDiaeresis(final Object key, final boolean composite) {
+        if (key instanceof final IdValuesKey id) {
+            return N.anyMatch(id.comparison, DaoUtil::hasDiaeresis);
+        } else if (!composite) {
+            return hasDiaeresis(key);
+        } else if (key instanceof final EntityId id) {
+            return N.anyMatch(id.keySet(), name -> hasDiaeresis(id.get(name)));
+        } else if (key instanceof final Wrapper<?> wrapper && wrapper.value() instanceof final Object[] values) {
+            return N.anyMatch(values, DaoUtil::hasDiaeresis);
+        } else if (key instanceof final Tuple<?> tuple) {
+            return N.anyMatch(tuple.toArray(), DaoUtil::hasDiaeresis);
+        } else if (key instanceof final List<?> values) {
+            return N.anyMatch(values, DaoUtil::hasDiaeresis);
+        }
+        return false;
+    }
+
+    private static boolean hasDiaeresis(final Object key) {
+        if (key instanceof final String text) {
+            return text.indexOf('\u00dc') >= 0 || text.indexOf('\u00fc') >= 0 || text.indexOf('\u0308') >= 0;
+        }
+        return key instanceof final Character ch && (ch == '\u00dc' || ch == '\u00fc');
+    }
+
+    // Refresh extracts a composite EntityId. Upsert captures the same components in a compact
+    // array. Compare the values in declared order, retaining content equality for binary keys.
+    static Object normalizedMatchKey(final Object key, final List<String> properties, final Function<Object, Object> hint) {
+        if (properties.size() == 1) {
+            return hint.apply(matchValue(key, 0));
+        }
+
+        final Object[] values = new Object[properties.size()];
+        for (int i = 0; i < values.length; i++) {
+            final Object value = key instanceof final EntityId id ? id.get(properties.get(i)) : matchValue(key, i);
+            values[i] = hint.apply(value);
+        }
+        return Arrays.asList(values);
+    }
+
+    /**
+     * Groups possible aliases for SQL verification. Text hints include compatibility forms, common
+     * Latin variants, decimal digits from different scripts and equivalent kana spellings. These
+     * values must never replace the actual bind parameters or decide a match by themselves. For
+     * example, a binary collation distinguishes {@code O} from {@code Ø}, and a custom type may
+     * persist the offset as well as the instant.
+     *
+     * @param value one key component, possibly {@code null}
+     * @return a comparison hint for common SQL conversions and collations
+     */
+    @Internal
+    public static Object normalizedMatchCandidate(final Object value) {
+        final Object component = keyComponent(value);
+        if (component != value) {
+            return normalizedMatchCandidate(component);
+        }
+        if (value instanceof final String text) {
+            return new TextCandidate(text);
+        } else if (value instanceof final Character ch) {
+            return new TextCandidate(ch.toString());
+        } else if (value instanceof final BigDecimal decimal) {
+            return decimal.stripTrailingZeros();
+        } else if (value instanceof final Instant instant) {
+            return timestampCandidate(instant);
+        } else if (value instanceof final OffsetDateTime time) {
+            return timestampCandidate(time.toInstant());
+        } else if (value instanceof final OffsetTime time) {
+            // TIME WITH TIME ZONE can compare by UTC clock time. The database still decides
+            // whether a change of day across the offset boundary matters.
+            return time.withOffsetSameInstant(ZoneOffset.UTC).toLocalTime();
+        } else if (value instanceof final ZonedDateTime time) {
+            return timestampCandidate(time.toInstant());
+        } else if (value instanceof final Calendar calendar) {
+            return timestampCandidate(calendar.toInstant());
+        } else if (value instanceof final Date date) {
+            return date.toLocalDate();
+        } else if (value instanceof final Time time) {
+            return time.toLocalTime();
+        } else if (value instanceof final java.util.Date date) {
+            // Timestamp.toInstant preserves the nanoseconds that Date.getTime would discard.
+            return timestampCandidate(date.toInstant());
+        } else if (value instanceof final Double number && number == 0d) {
+            return 0d;
+        } else if (value instanceof final Float number && number == 0f) {
+            return 0f;
+        }
+        return valueKey(value);
+    }
+
+    private static Object timestampCandidate(final Instant instant) {
+        // setTimestamp can send the same local TIMESTAMP for both occurrences of a repeated hour.
+        // Only the SQL predicate can say whether the column distinguishes the two instants.
+        // Custom bindings can also accept instants outside the range of LocalDateTime.
+        final long seconds = instant.getEpochSecond();
+        return seconds < Long.MIN_VALUE / 1_000 || seconds > Long.MAX_VALUE / 1_000 ? instant : LocalDateTime.ofInstant(instant, ZoneId.systemDefault());
+    }
+
+    /**
+     * Captures the values used to pair batch upserts. An array of components is much smaller than an
+     * EntityId and its map per row. A non-array scalar can serve as its own comparison key.
+     */
+    static Object matchKey(final Object entity, final PropInfo[] properties) {
+        if (properties.length == 1) {
+            return valueKey(properties[0].getPropValue(entity));
+        }
+
+        final Object[] values = new Object[properties.length];
+        for (int i = 0; i < properties.length; i++) {
+            values[i] = properties[i].getPropValue(entity);
+        }
+        return new IdValuesKey(values, properties);
+    }
+
+    /** Returns the original JDBC value, including a scalar array wrapped by {@link #valueKey(Object)}. */
+    static Object matchValue(final Object key, final int index) {
+        return key instanceof final IdValuesKey captured ? captured.values[index] : key;
+    }
+
+    /**
+     * Leaves a null value unwrapped so the builder renders IS NULL. Binding a typed null to
+     * an equality predicate would never match an existing row.
+     */
+    static Condition typedEqual(final String propName, final Object value, final PropInfo propInfo) {
         return Filters.eq(propName, value == null || propInfo == null ? value : TypedParameter.of(value, propInfo));
     }
 
@@ -341,9 +755,8 @@ public final class DaoUtil {
      * @param dao the DAO instance to inspect.
      * @return the DAO's declared id extractor, or {@code null} if the DAO has none.
      */
-    @SuppressWarnings("rawtypes")
-    public static Jdbc.BiRowMapper getDeclaredIdExtractor(final DaoBase dao) {
-        return dao instanceof CrudInsertOps ? ((CrudInsertOps) dao).idExtractor() : null;
+    public static Jdbc.BiRowMapper<?> getDeclaredIdExtractor(final DaoBase<?, ?> dao) {
+        return dao instanceof final CrudInsertOps<?, ?, ?> inserts ? inserts.idExtractor() : null;
     }
 
     /**
@@ -502,30 +915,18 @@ public final class DaoUtil {
      * @param idPropNameList the list of ID property names. Must not be {@code null} or empty.
      * @param entityInfo the bean information for the entity class
      * @return the extracted ID value (simple value for single ID, {@link Seid} for composite ID)
-     * @throws IllegalArgumentException if {@code entity}, {@code idPropNameList}, or
-     *                                  {@code entityInfo} is {@code null}, if
-     *                                  {@code idPropNameList} is empty, or if it contains a {@code null} name
-     * @throws NullPointerException if a name in {@code idPropNameList} is not a property described by {@code entityInfo}
+     * @throws IllegalArgumentException if an argument is null or the ID property list is empty or contains an unknown name
      */
-    @SuppressWarnings({ "deprecation", "unchecked" })
-    static <T, ID> ID extractId(final T entity, final List<String> idPropNameList, final BeanInfo entityInfo)
-            throws IllegalArgumentException, NullPointerException {
+    static <T, ID> ID extractId(final T entity, final List<String> idPropNameList, final BeanInfo entityInfo) throws IllegalArgumentException {
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotEmpty(idPropNameList, cs.idPropNameList);
         N.checkArgNotNull(entityInfo, cs.entityInfo);
 
         if (idPropNameList.size() == 1) {
-            return entityInfo.getPropInfo(idPropNameList.get(0)).getPropValue(entity);
-        } else {
-            final Seid entityId = Seid.of(entityInfo.simpleClassName);
-
-            for (final String idPropName : idPropNameList) {
-                final PropInfo propInfo = entityInfo.getPropInfo(idPropName);
-                entityId.set(propInfo.name, propInfo.getPropValue(entity));
-            }
-
-            return (ID) entityId;
+            return idProperty(idPropNameList.get(0), entityInfo).getPropValue(entity);
         }
+
+        return compositeId(entity, entityInfo, idProperties(idPropNameList, entityInfo));
     }
 
     /**
@@ -557,52 +958,114 @@ public final class DaoUtil {
      * @param idPropNameList the list of ID property names. Must not be {@code null} or empty.
      * @param entityInfo the bean information for the entity class
      * @return a function that extracts ID values from entities
-     * @throws IllegalArgumentException if {@code idPropNameList} or {@code entityInfo} is
-     *                                  {@code null}, if {@code idPropNameList} is empty, or if it contains a {@code null} name
-     * @throws NullPointerException if {@code idPropNameList} holds a single name that is not a property described by {@code entityInfo}
-     *                              (for a composite id, an unknown name fails only when the returned function is applied)
+     * @throws IllegalArgumentException if an argument is null or the ID property list is empty or contains an unknown name
      */
-    @SuppressWarnings({ "deprecation", "unchecked" })
-    static <T, ID> Function<T, ID> createIdExtractor(final List<String> idPropNameList, final BeanInfo entityInfo)
-            throws IllegalArgumentException, NullPointerException {
+    static <T, ID> Function<T, ID> createIdExtractor(final List<String> idPropNameList, final BeanInfo entityInfo) throws IllegalArgumentException {
         N.checkArgNotEmpty(idPropNameList, cs.idPropNameList);
         N.checkArgNotNull(entityInfo, cs.entityInfo);
 
         if (idPropNameList.size() == 1) {
-            final PropInfo idPropInfo = entityInfo.getPropInfo(idPropNameList.get(0));
-
-            return idPropInfo::getPropValue;
-        } else {
-            final List<PropInfo> idPropInfos = N.map(idPropNameList, entityInfo::getPropInfo);
-
-            return it -> {
-                final Seid entityId = Seid.of(entityInfo.simpleClassName);
-
-                for (final PropInfo propInfo : idPropInfos) {
-                    entityId.set(propInfo.name, propInfo.getPropValue(it));
-                }
-
-                return (ID) entityId;
-            };
+            return idProperty(idPropNameList.get(0), entityInfo)::getPropValue;
         }
+
+        final PropInfo[] properties = idProperties(idPropNameList, entityInfo);
+        return entity -> compositeId(entity, entityInfo, properties);
+    }
+
+    private static PropInfo idProperty(final String name, final BeanInfo info) {
+        final PropInfo property = Strings.isBlank(name) ? null : info.getPropInfo(name);
+
+        if (property == null) {
+            throw new IllegalArgumentException("Id property '" + name + "' is not readable from " + info.clazz.getName());
+        }
+
+        return property;
+    }
+
+    private static PropInfo[] idProperties(final List<String> names, final BeanInfo info) {
+        final PropInfo[] properties = new PropInfo[names.size()];
+        int index = 0;
+        for (final String name : names) {
+            properties[index++] = idProperty(name, info);
+        }
+
+        return properties;
+    }
+
+    @SuppressWarnings({ "deprecation", "unchecked" })
+    private static <ID> ID compositeId(final Object entity, final BeanInfo info, final PropInfo[] properties) {
+        final Seid id = Seid.of(info.simpleClassName);
+
+        for (final PropInfo property : properties) {
+            id.set(property.name, property.getPropValue(entity));
+        }
+
+        return (ID) id;
     }
 
     /**
-     * Equality key over the property values of a composite id, used to de-duplicate ids by value. Array values (e.g. a
-     * {@code byte[]} binary UUID component) are compared by content, as an id class's own {@code equals} would compare them;
-     * a {@code List} key would compare them by reference and keep equal ids apart.
+     * Compares declared ID values by content, including binary keys. Different bean and record classes
+     * can describe the same key when they share the same conversions for every declared component.
      *
-     * @param values the id property values, in id property order
+     * @param values ID property values in declaration order
+     * @param bindings properties used to bind the values, or {@code null} for untyped values and equality-only keys
+     * @param comparison snapshots for comparison, sharing the values array when all components already compare by value
      */
-    record IdValuesKey(Object[] values) {
+    private record IdValuesKey(Object[] values, PropInfo[] bindings, Object[] comparison) {
+        private IdValuesKey(final Object[] values, final PropInfo[] bindings) {
+            this(values, bindings, comparisonValues(values));
+        }
+
+        private static Object[] comparisonValues(final Object[] values) {
+            Object[] comparison = values;
+            for (int i = 0; i < values.length; i++) {
+                final Object component = keyComponent(values[i]);
+                if (component != values[i]) {
+                    if (comparison == values) {
+                        comparison = values.clone();
+                    }
+                    comparison[i] = component;
+                }
+            }
+            return comparison;
+        }
+
+        boolean isComplete() {
+            for (final Object value : values) {
+                if (value == null) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         @Override
         public boolean equals(final Object obj) {
-            return obj instanceof final IdValuesKey other && Arrays.deepEquals(values, other.values);
+            if (!(obj instanceof final IdValuesKey other) || !Arrays.deepEquals(comparison, other.comparison)) {
+                return false;
+            }
+
+            if (bindings == other.bindings) {
+                return true;
+            }
+            if (bindings == null || other.bindings == null) {
+                return false;
+            }
+
+            // Equal enum constants, for example, can represent a name in one key and an ordinal in another.
+            for (int i = 0; i < bindings.length; i++) {
+                if (bindings[i].dbType != other.bindings[i].dbType) {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         @Override
         public int hashCode() {
-            return Arrays.deepHashCode(values);
+            return Arrays.deepHashCode(comparison);
         }
 
         @Override
@@ -612,132 +1075,214 @@ public final class DaoUtil {
     }
 
     /**
-     * Returns a hash key that compares a single key value by content. An array value (e.g. a {@code byte[]} binary UUID
-     * id or unique key) has identity {@code equals}/{@code hashCode}, so equal values read from different rows never match
-     * in a {@code HashMap}; it is wrapped in an {@link IdValuesKey}. Any other value, including a composite id's
-     * {@code EntityId} (which already compares its values by content), is returned unchanged.
+     * Returns a hash key that compares arrays, text builders and atomic scalar values by content.
+     * An extracted composite ID already compares arrays by content. Copy it only if a scalar needs a snapshot.
      *
      * @param value the key value; may be {@code null}
      * @return a key with content-based {@code equals}/{@code hashCode} for {@code value}
      */
+    @SuppressWarnings("deprecation")
     static Object valueKey(final Object value) {
-        return value != null && value.getClass().isArray() ? new IdValuesKey(new Object[] { value }) : value;
+        if (value instanceof final Seid id) {
+            Seid result = id;
+            for (final String name : id.keySet()) {
+                final Object original = id.get(name);
+                final Object component = keyComponent(original);
+                if (original != component) {
+                    if (result == id) {
+                        result = id.copy();
+                    }
+                    result.set(name, component);
+                }
+            }
+            return result;
+        }
+        if (value != null && value.getClass().isArray()) {
+            return new IdValuesKey(new Object[] { value }, null);
+        }
+        final Object component = keyComponent(value);
+        return component == value ? value : new IdValuesKey(new Object[] { value }, null, new Object[] { component });
     }
 
     /**
-     * Builds the {@code WHERE} condition selecting the rows whose IDs are contained in the given (sub-)collection,
-     * dispatching on the shape of the IDs: a single-column id (rendered as an {@code IN} clause with an {@code IS NULL}
-     * branch when needed), or composite ids given as {@link EntityId}s, {@link Map}s or id beans/records (each matched
-     * on every declared id property, see {@link #entityIdToCondition(EntityId, List, PropInfo[])},
-     * {@link #compositeMapIdToCondition(Map, List, PropInfo[])} and
-     * {@link #compositeBeanIdToCondition(Object, List, PropInfo[], PropInfo[])}, which take the id property infos resolved once
-     * per call). Shared by
-     * {@link CrudReadOps#batchGet(Collection, Collection, int)} and
-     * {@link CrudReadOps#count(Collection)}.
-     *
-     * @param ids the (batch of) IDs to match
-     * @param idPropNameList the id property names of the entity
-     * @param isEntityId whether the IDs are {@link EntityId} instances
-     * @param isMap whether the IDs are {@link Map} instances
-     * @param entityInfo the bean info of the entity, whose id property types the id values are bound with (WHY: bound by
-     *        their runtime class, an id with a custom {@code @Type}, e.g. an enum stored as its ordinal, matched no row or
-     *        failed to convert); {@code null} to bind them by their runtime class
-     * @return a condition matching any row whose id is in {@code ids}, or {@code null} if no row can match because, for
-     *         composite ids, no element holds a non-null value for every name of {@code idPropNameList} (the callers skip
-     *         such a batch without querying)
-     * @throws IllegalArgumentException if {@code ids} or {@code idPropNameList} is {@code null} or empty; if {@code isEntityId} and an element
-     *                                  is {@code null}, is not an {@link EntityId} or is an {@link EntityId} with no keys; if
-     *                                  {@code isMap} and a non-null element is not a {@link Map}; if {@code idPropNameList}
-     *                                  holds more than one name and a non-null element is a {@link Map} while {@code isMap} is
-     *                                  {@code false}, is not a bean or record, or lacks a declared id property; or if
-     *                                  {@code isEntityId} is {@code false}, {@code isMap} is {@code true} or
-     *                                  {@code idPropNameList} holds more than one name, and every element of {@code ids} is
-     *                                  {@code null} (a single non-{@code Map} id property matches {@code null} with {@code IS NULL})
+     * IDs validated and de-duplicated before splitting a lookup into queries. Each condition is built on demand,
+     * so the number of live SQL parameters and predicates is bounded by the requested batch size.
      */
-    static Condition idsToCondition(final Collection<?> ids, final List<String> idPropNameList, final boolean isEntityId, final boolean isMap,
-            final BeanInfo entityInfo) throws IllegalArgumentException {
-        N.checkArgNotEmpty(ids, cs.ids);
-        N.checkArgNotEmpty(idPropNameList, cs.idPropNameList);
+    sealed interface LookupIds {
+        int size();
 
-        if (!isEntityId && !isMap && idPropNameList.size() == 1) {
-            return singlePropValuesToCondition(idPropNameList.get(0), ids, entityInfo);
+        Condition condition(int fromIndex, int toIndex);
+    }
+
+    private record ScalarIds(List<Object> ids, String name, BeanInfo entityInfo) implements LookupIds {
+        @Override
+        public int size() {
+            return ids.size();
         }
 
-        // WHY: Filters.idToCond(Collection) matched each EntityId on the keys it CONTAINS, so an id lacking a declared id
-        // property matched every row agreeing on the present ones (batchGet returned, count counted, foreign rows), and
-        // Filters.anyOfAllEqual matched a Map on the keys it contains and rendered a null id property of a Map or bean id as
-        // IS NULL, which matches every row holding NULL in a nullable key column, while getOrNull/exists/deleteById bind
-        // NULL for it and match none. Each id is now matched on every declared id property; one that can match no row is
-        // left out, and a batch of only such ids yields null, which the callers skip without a query (Filters.alwaysFalse()
-        // is deprecated in abacus-query).
-        final int idPropCount = idPropNameList.size();
-        final PropInfo[] entityIdPropInfos = entityInfo == null ? null : new PropInfo[idPropCount];
+        @Override
+        public Condition condition(final int fromIndex, final int toIndex) {
+            return singlePropValuesToCondition(name, ids.subList(fromIndex, toIndex), entityInfo);
+        }
+    }
 
-        if (entityIdPropInfos != null) {
-            for (int i = 0; i < idPropCount; i++) {
-                entityIdPropInfos[i] = entityInfo.getPropInfo(idPropNameList.get(i));
-            }
+    private record CompositeIds(List<IdValuesKey> keys, List<String> names) implements LookupIds {
+        @Override
+        public int size() {
+            return keys.size();
         }
 
-        final List<Condition> conditions = new ArrayList<>(ids.size());
-        boolean hasNonNullId = isEntityId; // a null EntityId element is rejected by entityIdToCondition, not skipped.
-        Class<?> cachedBeanIdClass = null;
-        PropInfo[] cachedBeanIdPropInfos = null;
+        @Override
+        public Condition condition(final int fromIndex, final int toIndex) {
+            final Condition[] alternatives = new Condition[toIndex - fromIndex];
+            // Filters.and copies its operands. Reuse the scratch array for every composite key in this batch.
+            final Condition[] parts = new Condition[names.size()];
 
-        for (final Object id : ids) {
-            final Condition idCond;
+            for (int i = fromIndex; i < toIndex; i++) {
+                final IdValuesKey key = keys.get(i);
 
-            if (isEntityId) {
-                // WHY: a Map or bean among EntityIds was rejected with a ClassCastException by the cast below, while the reverse
-                // order (an EntityId among Maps/beans) is an IllegalArgumentException; every mixed batch is now an IAE.
-                N.checkArgNotNull(id, cs.id);
-                N.checkArgument(id instanceof EntityId, "All elements of 'ids' must be EntityIds when the first non-null one is, but found: %s", id.getClass());
-
-                idCond = entityIdToCondition((EntityId) id, idPropNameList, entityIdPropInfos);
-            } else if (id == null) {
-                // batchGet/count drop null Map/bean ids before chunking (Filters.anyOfAllEqual skipped them as well).
-                continue;
-            } else {
-                N.checkArgument(id instanceof Map == isMap,
-                        isMap ? "All non-null elements of 'ids' must be Maps when the first non-null one is a Map, but found: %s"
-                                : "All non-null elements of 'ids' must be beans or records when the first non-null one is, but found: %s",
-                        id.getClass());
-
-                if (isMap) {
-                    idCond = compositeMapIdToCondition((Map<?, ?>) id, idPropNameList, entityIdPropInfos);
-                } else {
-                    final Class<?> idClass = id.getClass();
-
-                    if (idClass != cachedBeanIdClass) {
-                        N.checkArgument(Beans.isBeanClass(idClass) || Beans.isRecordClass(idClass), "Composite id %s is not a Map, bean or record", idClass);
-                        final BeanInfo idBeanInfo = ParserUtil.getBeanInfo(idClass);
-                        final PropInfo[] idPropInfos = new PropInfo[idPropCount];
-
-                        for (int i = 0; i < idPropCount; i++) {
-                            final String idPropName = idPropNameList.get(i);
-                            final PropInfo idPropInfo = idBeanInfo.getPropInfo(idPropName);
-                            N.checkArgument(idPropInfo != null, "Id property '%s' is not readable from composite id class %s", idPropName, idClass);
-                            idPropInfos[i] = idPropInfo;
-                        }
-
-                        cachedBeanIdClass = idClass;
-                        cachedBeanIdPropInfos = idPropInfos;
-                    }
-
-                    idCond = compositeBeanIdToCondition(id, idPropNameList, cachedBeanIdPropInfos, entityIdPropInfos);
+                for (int j = 0; j < parts.length; j++) {
+                    final Object value = key.values[j];
+                    final PropInfo binding = key.bindings == null ? null : key.bindings[j];
+                    parts[j] = Filters.eq(names.get(j), binding == null ? value : TypedParameter.of(value, binding));
                 }
 
-                hasNonNullId = true;
+                alternatives[i - fromIndex] = Filters.and(parts);
             }
 
-            if (idCond != null) {
-                conditions.add(idCond);
+            return Filters.or(alternatives);
+        }
+    }
+
+    /**
+     * Validates every ID, including duplicates, before the first query. A scalar null matches via IS NULL.
+     * A missing or null composite component cannot match the equality predicate used by single-row lookups.
+     * Only complete keys count toward a batch's size and duplicate-row limit.
+     *
+     * @param ids the nonempty input in encounter order
+     * @param names the entity's declared ID properties in binding order
+     * @param entityInfo the entity mapping, or {@code null} to use unwrapped values
+     * @return the distinct, matchable keys for {@code batchGet} and {@code count}
+     * @throws IllegalArgumentException if the IDs have incompatible shapes or lack required bean properties
+     */
+    static LookupIds distinctIds(final Collection<?> ids, final List<String> names, final BeanInfo entityInfo) {
+        N.checkArgNotEmpty(ids, cs.ids);
+        N.checkArgNotEmpty(names, cs.idPropNameList);
+
+        if (names.size() == 1) {
+            return distinctScalarIds(ids, names.get(0), entityInfo);
+        }
+
+        return distinctCompositeIds(ids, names, entityInfo);
+    }
+
+    private static ScalarIds distinctScalarIds(final Collection<?> ids, final String name, final BeanInfo entityInfo) {
+        final List<Object> distinct = new ArrayList<>(ids.size());
+        final Set<Object> seen = N.newHashSet(ids.size());
+        Class<?> checkedClass = null;
+
+        for (final Object id : ids) {
+            if (id != null && id.getClass() != checkedClass) {
+                // Concrete calendars and atomic booleans have bean accessors. A scalar mapping
+                // still needs values of the declared type, never arbitrary beans in the same batch.
+                final PropInfo mapped = isScalarIdWithAccessors(id.getClass()) && entityInfo != null ? entityInfo.getPropInfo(name) : null;
+                if (id instanceof EntityId || id instanceof Map
+                        || (Beans.isBeanClass(id.getClass()) && (mapped == null || !isScalarIdWithAccessors(mapped.clazz) || !mapped.clazz.isInstance(id)))) {
+                    throw new IllegalArgumentException("Input 'ids' cannot contain EntityIds, Maps or beans for a single id");
+                }
+
+                checkedClass = id.getClass();
+            }
+
+            if (seen.add(valueKey(id))) {
+                distinct.add(id);
             }
         }
 
-        N.checkArgument(hasNonNullId, "All specified ids are null");
+        return new ScalarIds(distinct, name, entityInfo);
+    }
 
-        return conditions.isEmpty() ? null : Filters.or(conditions);
+    private enum CompositeIdKind {
+        ENTITY_ID, MAP, BEAN
+    }
+
+    private static CompositeIds distinctCompositeIds(final Collection<?> ids, final List<String> names, final BeanInfo entityInfo) {
+        final List<IdValuesKey> distinct = new ArrayList<>(ids.size());
+        final Set<IdValuesKey> seen = N.newHashSet(ids.size());
+        Class<?> lastBeanClass = null;
+        PropInfo[] properties = null;
+        Map<Class<?>, PropInfo[]> byClass = null;
+        CompositeIdKind kind = null;
+        boolean hasNull = false;
+
+        for (final Object id : ids) {
+            if (id == null) {
+                hasNull = true;
+                continue;
+            }
+
+            if (kind == null) {
+                kind = id instanceof EntityId ? CompositeIdKind.ENTITY_ID : id instanceof Map ? CompositeIdKind.MAP : CompositeIdKind.BEAN;
+                if (kind != CompositeIdKind.BEAN && entityInfo != null) {
+                    properties = idProperties(names, entityInfo);
+                }
+            }
+
+            // Retain the exact values used for equality. A getter may compute its result or make a defensive copy,
+            // and the caller's map can change while earlier batches are being queried.
+            final Object[] values = new Object[names.size()];
+
+            if (kind == CompositeIdKind.ENTITY_ID) {
+                N.checkArgument(id instanceof EntityId, "All elements of 'ids' must be EntityIds, but found: %s", id.getClass());
+                final EntityId entityId = (EntityId) id;
+                N.checkArgument(!entityId.isEmpty(), "An element of 'ids' is an EntityId with no keys");
+
+                for (int i = 0; i < values.length; i++) {
+                    values[i] = entityId.get(names.get(i));
+                }
+            } else if (kind == CompositeIdKind.MAP) {
+                N.checkArgument(id instanceof Map && !(id instanceof EntityId), "All non-null elements of 'ids' must be Maps, but found: %s", id.getClass());
+                final Map<?, ?> map = (Map<?, ?>) id;
+
+                for (int i = 0; i < values.length; i++) {
+                    values[i] = map.get(names.get(i));
+                }
+            } else {
+                final Class<?> cls = id.getClass();
+                if (cls != lastBeanClass) {
+                    N.checkArgument(!(id instanceof Map) && !(id instanceof EntityId) && (Beans.isBeanClass(cls) || Beans.isRecordClass(cls)),
+                            "All non-null elements of 'ids' must be beans or records, but found: %s", cls);
+                    // As in getOrNull, an ID bean supplies its own binding types. The entity may expose the stored
+                    // representation (e.g. int) while the ID declares an enum with an ordinal mapping.
+                    if (lastBeanClass == null) {
+                        properties = idProperties(names, ParserUtil.getBeanInfo(cls));
+                    } else {
+                        // Pay for a per-batch cache only if the collection mixes different ID classes.
+                        if (byClass == null) {
+                            byClass = new IdentityHashMap<>(2);
+                            byClass.put(lastBeanClass, properties);
+                        }
+
+                        properties = byClass.computeIfAbsent(cls, type -> idProperties(names, ParserUtil.getBeanInfo(type)));
+                    }
+                    lastBeanClass = cls;
+                }
+
+                for (int i = 0; i < values.length; i++) {
+                    values[i] = properties[i].getPropValue(id);
+                }
+            }
+
+            final IdValuesKey key = new IdValuesKey(values, entityInfo == null ? null : properties);
+
+            if (key.isComplete() && seen.add(key)) {
+                distinct.add(key);
+            }
+        }
+
+        N.checkArgument(kind != null, "All specified ids are null");
+        N.checkArgument(kind != CompositeIdKind.ENTITY_ID || !hasNull, "An 'id' in a collection of EntityIds cannot be null");
+        return new CompositeIds(distinct, names);
     }
 
     /**
@@ -778,14 +1323,14 @@ public final class DaoUtil {
     }
 
     /**
-     * Checks, before a join delete of several properties opens its transaction scope, that {@code entity} holds an allowed
-     * value for every source join key of the named join properties (see {@link JoinInfo#checkJoinKeys(Object)}).
+     * Checks all source keys before a load changes the first association or a delete opens a transaction scope.
+     * See {@link JoinInfo#checkJoinKeys(Object)} for the permitted values.
      *
      * <p>WHY: a disallowed {@code null}/default key was rejected only while the first DELETE was bound, inside the scope, so
      * this documented {@code IllegalArgumentException} marked the caller's transaction rollback-only, while the delete of a
      * single property of a single entity (which opens no scope) left it active.</p>
      *
-     * @param dao the DAO the joins are deleted through
+     * @param dao the DAO that defines the joins
      * @param joinEntityPropNames the join property names, already checked to name join properties
      * @param entity the source entity; must not be {@code null}
      * @throws IllegalArgumentException if a source join key of {@code entity} is {@code null} or its type default and the DAO
@@ -799,7 +1344,7 @@ public final class DaoUtil {
         for (final String joinEntityPropName : joinEntityPropNames) {
             final JoinInfo joinInfo = entityJoinInfo.get(joinEntityPropName);
 
-            // Never null for a checked name; the delete itself rejects an unknown one.
+            // The load or delete operation rejects unknown names.
             if (joinInfo != null) {
                 joinInfo.checkJoinKeys(entity);
             }
@@ -808,10 +1353,9 @@ public final class DaoUtil {
 
     /**
      * Checks the source join keys of every element of {@code entities}, as
-     * {@link #checkJoinKeys(JoinEntityBase, Collection, Object)} does for one entity, property by property, in the order the
-     * deletes would bind them.
+     * {@link #checkJoinKeys(JoinEntityBase, Collection, Object)} does for one entity, in property order.
      *
-     * @param dao the DAO the joins are deleted through
+     * @param dao the DAO that defines the joins
      * @param joinEntityPropNames the join property names, already checked to name join properties
      * @param entities the source entities, already checked to hold no {@code null} element
      * @throws IllegalArgumentException if a source join key of an element is {@code null} or its type default and the DAO does
@@ -832,132 +1376,40 @@ public final class DaoUtil {
     }
 
     /**
-     * Validates composite ids before {@link CrudReadOps#batchGet(Collection, Collection, int)} and
-     * {@link CrudReadOps#count(Collection)} de-duplicate them, with the rules {@link #idsToCondition(Collection, List, boolean, boolean, BeanInfo)}
-     * applies per chunk. WHY: an invalid id (an empty {@link EntityId}, a bean whose class lacks a declared id property) can
-     * share its de-duplication key with a valid one and was then dropped silently, so whether it was rejected depended on
-     * the order of {@code ids}.
+     * Checks all keys needed by a multi-property conditional load before any query or task starts.
+     * The same property can be missing on one entity and already loaded on another. The latter
+     * does not need a valid key for that property, even if other properties still need loading.
      *
-     * @param ids the ids to validate
-     * @param idPropNameList the declared id property names of the entity (more than one)
-     * @param isEntityId whether the IDs are {@link EntityId} instances
-     * @param isMap whether the IDs are {@link Map} instances
-     * @throws IllegalArgumentException if {@code ids} or {@code idPropNameList} is empty; if {@code isEntityId} and an element
-     *                                  is {@code null}, is not an {@link EntityId} or is an {@link EntityId} with no keys; if
-     *                                  {@code isMap} and a non-null element is not a {@link Map}; if neither and a non-null
-     *                                  element is a {@link Map}, is not a bean or record, or its class lacks a declared id
-     *                                  property; or if not {@code isEntityId} and every element is {@code null}
+     * @param dao the DAO defining the joins
+     * @param joinEntityPropNames the requested join properties
+     * @param entities the entities to populate, already checked for null elements
+     * @throws IllegalArgumentException if a missing property requires a key that the join disallows
      */
-    static void checkCompositeIds(final Collection<?> ids, final List<String> idPropNameList, final boolean isEntityId, final boolean isMap)
-            throws IllegalArgumentException {
-        N.checkArgNotEmpty(ids, cs.ids);
-        N.checkArgNotEmpty(idPropNameList, cs.idPropNameList);
+    @SuppressWarnings("deprecation")
+    static void checkMissingJoinKeys(final JoinEntityBase<?, ?> dao, final Collection<String> joinEntityPropNames, final Collection<?> entities) {
+        final Class<?> entityClass = dao.targetEntityClass();
+        final Map<String, JoinInfo> joins = getEntityJoinInfo(dao.targetDaoInterface(), entityClass, dao.targetTableName());
 
-        boolean hasNonNullId = false;
-        Class<?> checkedIdClass = null;
+        // A DAO that delegates individual loads can have neither join metadata nor a declared entity class.
+        if (joins.isEmpty()) {
+            return;
+        }
 
-        for (final Object id : ids) {
-            if (isEntityId) {
-                // The element of 'ids' is named 'id' (cs.id), like the element checks of the Map/bean branches below.
-                N.checkArgNotNull(id, cs.id);
-                // WHY: a Map or bean among EntityIds was rejected with a ClassCastException by the cast below, while the reverse
-                // order (an EntityId among Maps/beans) is an IllegalArgumentException; every mixed batch is now an IAE.
-                N.checkArgument(id instanceof EntityId, "All elements of 'ids' must be EntityIds when the first non-null one is, but found: %s", id.getClass());
-                N.checkArgument(!((EntityId) id).isEmpty(), "An element of 'ids' is an EntityId with no keys");
-            } else if (id == null) {
-                continue;
-            } else if (isMap) {
-                N.checkArgument(id instanceof Map, "All non-null elements of 'ids' must be Maps when the first non-null one is a Map, but found: %s",
-                        id.getClass());
-            } else {
-                final Class<?> idClass = id.getClass();
+        final BeanInfo entityInfo = ParserUtil.getBeanInfo(entityClass);
 
-                if (idClass != checkedIdClass) {
-                    N.checkArgument(!(id instanceof Map),
-                            "All non-null elements of 'ids' must be beans or records when the first non-null one is, but found: %s", idClass);
-                    N.checkArgument(Beans.isBeanClass(idClass) || Beans.isRecordClass(idClass), "Composite id %s is not a Map, bean or record", idClass);
+        for (final String name : joinEntityPropNames) {
+            final JoinInfo join = joins.get(name);
 
-                    final BeanInfo idBeanInfo = ParserUtil.getBeanInfo(idClass);
+            if (join != null) {
+                final PropInfo property = entityInfo.getPropInfo(name);
 
-                    for (final String idPropName : idPropNameList) {
-                        N.checkArgument(idBeanInfo.getPropInfo(idPropName) != null, "Id property '%s' is not readable from composite id class %s", idPropName,
-                                idClass);
+                for (final Object entity : entities) {
+                    if (property.getPropValue(entity) == null) {
+                        join.checkJoinKeys(entity);
                     }
-
-                    checkedIdClass = idClass;
                 }
             }
-
-            hasNonNullId = true;
         }
-
-        N.checkArgument(isEntityId || hasNonNullId, "All specified ids are null");
-    }
-
-    /**
-     * Builds the condition matching the row a composite id given as a {@link Map} (keyed by id property name) identifies,
-     * under the rule of {@link #entityIdToCondition(EntityId, List, BeanInfo)}: every DECLARED id property is compared
-     * ({@code name = ?}), a {@code Map} that lacks one or holds {@code null} for one matches no row ({@code null} is
-     * returned), and {@code Map} keys beyond the declared id properties are ignored, as the single-id lookups ignore them.
-     * An id bean/record is handled by {@link #compositeBeanIdToCondition(Object, List, PropInfo[], PropInfo[])}.
-     *
-     * <p>WHY: {@code Filters.anyOfAllEqual} rendered a {@code null} id property as {@code IS NULL}, which matches every
-     * row holding {@code NULL} in a nullable key column, and matched a {@code Map} on the keys it contains, so
-     * {@code batchGet}/{@code count(ids)} returned or counted rows that {@code getOrNull}/{@code exists} (binding
-     * {@code NULL}, which {@code =} never matches) do not find.</p>
-     *
-     * @param map the composite id
-     * @param idPropNameList the declared id property names of the entity
-     * @param entityIdPropInfos the entity's property infos for {@code idPropNameList} (same order), whose types the id
-     *        values are bound with; {@code null} to bind them by their runtime class
-     * @return the condition, or {@code null} if {@code map} matches no row
-     */
-    private static Condition compositeMapIdToCondition(final Map<?, ?> map, final List<String> idPropNameList, final PropInfo[] entityIdPropInfos) {
-        final int size = idPropNameList.size();
-        final List<Condition> conditions = new ArrayList<>(size);
-
-        for (int i = 0; i < size; i++) {
-            final String idPropName = idPropNameList.get(i);
-            final Object idPropValue = map.get(idPropName);
-
-            if (idPropValue == null) {
-                return null;
-            }
-
-            final PropInfo entityPropInfo = entityIdPropInfos == null ? null : entityIdPropInfos[i];
-            conditions.add(Filters.eq(idPropName, entityPropInfo == null ? idPropValue : TypedParameter.of(idPropValue, entityPropInfo)));
-        }
-
-        return Filters.and(conditions);
-    }
-
-    /**
-     * As {@link #compositeMapIdToCondition(Map, List, PropInfo[])}, for a composite id bean/record whose declared id properties
-     * {@code idBeanPropInfos} (same order as {@code idPropNameList}) the caller has already resolved and validated per class.
-     *
-     * @param id the composite id bean/record
-     * @param idPropNameList the declared id property names of the entity
-     * @param idBeanPropInfos the property infos of the id's class for {@code idPropNameList}
-     * @param entityIdPropInfos the entity's property infos for {@code idPropNameList}; {@code null} to bind by runtime class
-     * @return the condition, or {@code null} if {@code id} matches no row
-     */
-    private static Condition compositeBeanIdToCondition(final Object id, final List<String> idPropNameList, final PropInfo[] idBeanPropInfos,
-            final PropInfo[] entityIdPropInfos) {
-        final int size = idPropNameList.size();
-        final List<Condition> conditions = new ArrayList<>(size);
-
-        for (int i = 0; i < size; i++) {
-            final Object idPropValue = idBeanPropInfos[i].getPropValue(id);
-
-            if (idPropValue == null) {
-                return null;
-            }
-
-            final PropInfo entityPropInfo = entityIdPropInfos == null ? null : entityIdPropInfos[i];
-            conditions.add(Filters.eq(idPropNameList.get(i), entityPropInfo == null ? idPropValue : TypedParameter.of(idPropValue, entityPropInfo)));
-        }
-
-        return Filters.and(conditions);
     }
 
     /**
@@ -1002,27 +1454,6 @@ public final class DaoUtil {
         return Filters.and(conditions);
     }
 
-    private static Condition entityIdToCondition(final EntityId entityId, final List<String> idPropNameList, final PropInfo[] entityIdPropInfos) {
-        N.checkArgument(!entityId.isEmpty(), "The specified 'entityId' has no keys");
-
-        final int size = idPropNameList.size();
-        final List<Condition> conditions = new ArrayList<>(size);
-
-        for (int i = 0; i < size; i++) {
-            final String idPropName = idPropNameList.get(i);
-            final Object idPropValue = entityId.get(idPropName);
-
-            if (idPropValue == null) {
-                return null;
-            }
-
-            final PropInfo entityPropInfo = entityIdPropInfos == null ? null : entityIdPropInfos[i];
-            conditions.add(Filters.eq(idPropName, entityPropInfo == null ? idPropValue : TypedParameter.of(idPropValue, entityPropInfo)));
-        }
-
-        return Filters.and(conditions);
-    }
-
     /**
      * Builds a condition matching any supplied value for one property while preserving SQL
      * {@code NULL} equality semantics. A plain {@code IN (..., NULL)} predicate never matches a
@@ -1043,7 +1474,8 @@ public final class DaoUtil {
         final List<Object> nonNullValues = new ArrayList<>(values.size());
         boolean containsNull = false;
 
-        for (final Object value : values) {
+        for (final Object key : values) {
+            final Object value = matchValue(key, 0);
             if (value == null) {
                 containsNull = true;
             } else {
@@ -1061,82 +1493,24 @@ public final class DaoUtil {
     }
 
     /**
-     * Configures {@code query} for handling large query results: sets the fetch direction to {@link ResultSet#FETCH_FORWARD}
-     * and raises a non-negative fetch size below {@link JdbcUtil#DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET} to that default
-     * (preserving larger or negative driver-specific streaming fetch sizes such as MySQL's {@link Integer#MIN_VALUE}),
-     * as {@code JdbcUtil.prepareQueryForLargeResult(...)} does.
+     * Appends any missing ID properties in declaration order. Keeping the projection in encounter order also
+     * keeps the generated SELECT stable for callers that reuse prepared statements.
      *
-     * <p>WHY through the query's own setters: a property changed directly on the statement is not restored when the query
-     * closes, so a driver or pool that caches statements would hand the large-result fetch settings to later users of the
-     * same statement. The query's setters capture the original values and restore them on close.</p>
-     *
-     * <p>WHY not delegating to {@code AbstractQuery.configureForLargeResult()}, which applies the same rules: it is
-     * package-private in {@code com.landawn.abacus.jdbc} and not reachable from this package. Keep both in sync.</p>
-     *
-     * @param <Q> the query type
-     * @param query the query to configure
-     * @return {@code query}
-     * @throws SQLException if reading or setting the fetch direction or fetch size fails; the query is closed before the
-     *         exception (or an undeclared checked exception) is rethrown, which stays primary over a close failure
+     * @param propNamesToRefresh the requested properties, or {@code null} for just the IDs
+     * @param idPropNameList the required IDs, or {@code null} for none
+     * @return the original projection when complete, otherwise an ordered union
      */
-    static <Q extends AbstractQuery<?, Q>> Q configureForLargeResult(final Q query) throws SQLException {
-        return query.configureStatement((q, stmt) -> {
-            q.setFetchDirectionToForward();
-
-            final int fetchSize = stmt.getFetchSize();
-
-            // Negative fetch sizes (e.g., MySQL Connector/J Integer.MIN_VALUE row-by-row streaming) are intentional driver modes.
-            if (fetchSize >= 0 && fetchSize < JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET) {
-                q.setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
-            }
-        });
-    }
-
-    /**
-     * Ensures that ID properties are included in the set of properties to be selected for refresh operations.
-     * <p>
-     * When refreshing an entity, the ID properties must always be included in the SELECT statement
-     * to properly identify the entity. This method checks if all ID properties are present in the
-     * requested properties to refresh, and if not, creates a new collection that includes them.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * // ID properties already included - returns the same collection
-     * Collection<String> propsToRefresh = Arrays.asList("id", "name", "email");
-     * List<String> idProps = Arrays.asList("id");
-     * Collection<String> result = DaoUtil.getRefreshSelectPropNames(propsToRefresh, idProps);
-     * // result == propsToRefresh (same reference)
-     *
-     * // ID properties not included - creates a new HashSet containing the union
-     * Collection<String> propsMissingId = Arrays.asList("name", "email");
-     * List<String> requiredIdProps = Arrays.asList("id");
-     * Collection<String> augmentedResult = DaoUtil.getRefreshSelectPropNames(propsMissingId, requiredIdProps);
-     * // augmentedResult contains: "name", "email", "id" (HashSet, iteration order not guaranteed)
-     * }</pre>
-     *
-     * @param propNamesToRefresh the collection of property names to refresh; may be {@code null}
-     * @param idPropNameList the list of ID property names that must be included
-     * @return a new {@link HashSet} of the ID properties (empty for a {@code null} {@code idPropNameList}) when
-     *         {@code propNamesToRefresh} is {@code null};
-     *         the original collection if it already contains all ID properties; otherwise a new
-     *         {@link HashSet} containing both the requested properties and all ID properties
-     * @throws NullPointerException if {@code idPropNameList} is {@code null} and {@code propNamesToRefresh} is not
-     */
-    static Collection<String> getRefreshSelectPropNames(final Collection<String> propNamesToRefresh, final List<String> idPropNameList)
-            throws NullPointerException {
-        if (propNamesToRefresh == null) {
-            return N.newHashSet(idPropNameList);
-        }
-
-        if (propNamesToRefresh.containsAll(idPropNameList)) {
+    static Collection<String> getRefreshSelectPropNames(final Collection<String> propNamesToRefresh, final List<String> idPropNameList) {
+        if (propNamesToRefresh != null && (N.isEmpty(idPropNameList) || propNamesToRefresh.containsAll(idPropNameList))) {
             return propNamesToRefresh;
-        } else {
-            final Collection<String> selectPropNames = N.newHashSet(propNamesToRefresh.size() + idPropNameList.size());
-            selectPropNames.addAll(propNamesToRefresh);
-            selectPropNames.addAll(idPropNameList);
-            return selectPropNames;
         }
+
+        final Set<String> projection = propNamesToRefresh == null ? new LinkedHashSet<>() : new LinkedHashSet<>(propNamesToRefresh);
+        if (idPropNameList != null) {
+            projection.addAll(idPropNameList);
+        }
+
+        return projection;
     }
 
     /**
@@ -1145,6 +1519,11 @@ public final class DaoUtil {
      * (such as computed getters without setters on {@code @Entity} classes) are excluded so {@code mergeInto} with
      * {@code ignoreUnmatchedProperty = false} does not reject them while still rejecting immutable target beans and
      * unmatched subclass properties.
+     *
+     * @param targetClass the class of the existing entity that receives the changes
+     * @param idPropNames ID properties to preserve, or {@code null}
+     * @param extraIgnoredPropNames additional properties to preserve, or {@code null}
+     * @return a new set containing the excluded property names
      */
     static Set<String> mergeIgnoredPropNames(final Class<?> targetClass, final Collection<String> idPropNames, final Collection<String> extraIgnoredPropNames) {
         final BeanInfo targetBeanInfo = ParserUtil.getBeanInfo(targetClass);
@@ -1172,150 +1551,27 @@ public final class DaoUtil {
         return JoinEntityReadOps.checkEntitiesNotNullAndGetFirst(entities);
     }
 
-    /**
-     * Casts a {@link CrudJoinEntityReadOps} to a {@link CrudReadOps} instance.
-     * <p>
-     * This method is used internally to ensure type safety when working with DAO instances
-     * that implement both CrudJoinEntityReadOps and CrudReadOps interfaces. It validates that
-     * the provided DAO actually extends CrudReadOps before performing the cast.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * // Typical usage in internal DAO operations
-     * interface UserDao extends CrudDao<User, Long, UserDao>,
-     *                           CrudJoinEntityHelper<User, Long, UserDao> {
-     * }
-     *
-     * UserDao dao = JdbcUtil.createDao(UserDao.class, dataSource);
-     * CrudReadOps<User, Long, UserDao> crudDao = DaoUtil.getCrudReadOps(dao);
-     * // Successfully casts to CrudReadOps
-     * }</pre>
-     *
-     * @param <T> the entity type managed by this DAO
-     * @param <ID> the ID type of the entity
-     * @param <TD> the DAO type
-     * @param dao the CrudJoinEntityReadOps instance to cast
-     * @return the DAO instance cast to CrudReadOps
-     * @throws NullPointerException if {@code dao} is {@code null}
-     * @throws UnsupportedOperationException if the DAO does not implement CrudReadOps interface.
-     */
-    static <T, ID, TD extends DaoBase<T, TD>> CrudReadOps<T, ID, TD> getCrudReadOps(final CrudJoinEntityReadOps<T, ID, TD> dao)
-            throws NullPointerException, UnsupportedOperationException {
-        if (dao instanceof CrudReadOps) {
-            return (CrudReadOps<T, ID, TD>) dao;
-        } else {
-            throw new UnsupportedOperationException(ClassUtil.getCanonicalClassName(dao.getClass()) + " does not implement CrudReadOps interface"); //NOSONAR
-        }
+    /** Returns the ID-based read operations of the DAO implementing this join helper. */
+    static <T, ID, TD extends DaoBase<T, TD>> CrudReadOps<T, ID, TD> getCrudReadOps(final CrudJoinEntityReadOps<T, ID, TD> dao) {
+        return requireReadOps(dao, CrudReadOps.class, UncheckedCrudReadOps.class);
     }
 
-    /**
-     * Casts a {@link JoinEntityBase} join-entity helper to its {@link ReadOps} view.
-     * <p>
-     * This method is used internally to ensure type safety when working with DAO instances
-     * that implement both a join-entity helper interface and ReadOps. It validates that the provided
-     * DAO actually extends ReadOps before performing the cast.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * // Typical usage in internal DAO operations
-     * interface ProductDao extends Dao<Product, ProductDao>,
-     *                              JoinEntityHelper<Product, ProductDao> {
-     * }
-     *
-     * ProductDao dao = JdbcUtil.createDao(ProductDao.class, dataSource);
-     * ReadOps<Product, ProductDao> daoInstance = DaoUtil.getReadOps(dao);
-     * // Successfully casts to ReadOps
-     * }</pre>
-     *
-     * @param <T> the entity type managed by this DAO
-     * @param <TD> the DAO type
-     * @param dao the join-entity helper instance to cast
-     * @return the DAO instance cast to ReadOps
-     * @throws NullPointerException if {@code dao} is {@code null}
-     * @throws UnsupportedOperationException if the DAO does not implement ReadOps interface.
-     */
-    static <T, TD extends DaoBase<T, TD>> ReadOps<T, TD> getReadOps(final JoinEntityBase<T, TD> dao)
-            throws NullPointerException, UnsupportedOperationException {
-        if (dao instanceof ReadOps) {
-            return (ReadOps<T, TD>) dao;
-        } else {
-            throw new UnsupportedOperationException(ClassUtil.getCanonicalClassName(dao.getClass()) + " does not implement ReadOps interface");
-        }
+    /** Returns the condition-based read operations of the DAO implementing this join helper. */
+    static <T, TD extends DaoBase<T, TD>> ReadOps<T, TD> getReadOps(final JoinEntityBase<T, TD> dao) {
+        return requireReadOps(dao, ReadOps.class, UncheckedReadOps.class);
     }
 
-    /**
-     * Casts an {@link UncheckedJoinEntityReadOps} to an {@link UncheckedReadOps} instance.
-     * <p>
-     * This method is used internally to ensure type safety when working with unchecked DAO instances
-     * that implement both UncheckedJoinEntityReadOps and UncheckedReadOps interfaces. It validates that
-     * the provided DAO actually extends UncheckedReadOps before performing the cast.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * // Typical usage in internal DAO operations
-     * interface ProductDao extends UncheckedDao<Product, ProductDao>,
-     *                              UncheckedJoinEntityHelper<Product, ProductDao> {
-     * }
-     *
-     * ProductDao dao = JdbcUtil.createDao(ProductDao.class, dataSource);
-     * UncheckedReadOps<Product, ProductDao> daoInstance = DaoUtil.getReadOps(dao);
-     * // Successfully casts to UncheckedReadOps
-     * }</pre>
-     *
-     * @param <T> the entity type managed by this DAO
-     * @param <TD> the DAO type
-     * @param dao the UncheckedJoinEntityReadOps instance to cast
-     * @return the DAO instance cast to UncheckedReadOps
-     * @throws NullPointerException if {@code dao} is {@code null}
-     * @throws UnsupportedOperationException if the DAO does not implement UncheckedReadOps interface.
-     */
-    static <T, TD extends UncheckedDaoBase<T, TD>> UncheckedReadOps<T, TD> getReadOps(final UncheckedJoinEntityReadOps<T, TD> dao)
-            throws NullPointerException, UnsupportedOperationException {
-        if (dao instanceof UncheckedReadOps) {
-            return (UncheckedReadOps<T, TD>) dao;
-        } else {
-            throw new UnsupportedOperationException(ClassUtil.getCanonicalClassName(dao.getClass()) + " does not implement UncheckedReadOps interface");
+    // The unchecked helpers share the checked defaults, so choose the required capability from the actual
+    // DAO. Overload resolution would use the static type of "this" inside a checked default method.
+    @SuppressWarnings("unchecked")
+    private static <V> V requireReadOps(final JoinEntityBase<?, ?> dao, final Class<? super V> checked, final Class<?> unchecked) {
+        final Class<?> operations = dao instanceof UncheckedJoinEntityReadOps<?, ?> ? unchecked : checked;
+        if (!operations.isInstance(dao)) {
+            throw new UnsupportedOperationException(
+                    ClassUtil.getCanonicalClassName(dao.getClass()) + " does not implement " + operations.getSimpleName() + " interface");
         }
-    }
 
-    /**
-     * Casts an {@link UncheckedCrudJoinEntityReadOps} to an {@link UncheckedCrudReadOps} instance.
-     * <p>
-     * This method is used internally to ensure type safety when working with unchecked CRUD DAO instances
-     * that implement both UncheckedCrudJoinEntityReadOps and UncheckedCrudReadOps interfaces. It validates that
-     * the provided DAO actually extends UncheckedCrudReadOps before performing the cast.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * // Typical usage in internal DAO operations
-     * interface UserDao extends UncheckedCrudDao<User, Long, UserDao>,
-     *                           UncheckedCrudJoinEntityHelper<User, Long, UserDao> {
-     * }
-     *
-     * UserDao dao = JdbcUtil.createDao(UserDao.class, dataSource);
-     * UncheckedCrudReadOps<User, Long, UserDao> crudDao = DaoUtil.getCrudReadOps(dao);
-     * // Successfully casts to UncheckedCrudReadOps
-     * }</pre>
-     *
-     * @param <T> the entity type managed by this DAO
-     * @param <ID> the ID type of the entity
-     * @param <TD> the DAO type
-     * @param dao the UncheckedCrudJoinEntityReadOps instance to cast
-     * @return the DAO instance cast to UncheckedCrudReadOps
-     * @throws NullPointerException if {@code dao} is {@code null}
-     * @throws UnsupportedOperationException if the DAO does not implement UncheckedCrudReadOps interface.
-     */
-    static <T, ID, TD extends UncheckedDaoBase<T, TD>> UncheckedCrudReadOps<T, ID, TD> getCrudReadOps(final UncheckedCrudJoinEntityReadOps<T, ID, TD> dao)
-            throws NullPointerException, UnsupportedOperationException {
-        if (dao instanceof UncheckedCrudReadOps) {
-            return (UncheckedCrudReadOps<T, ID, TD>) dao;
-        } else {
-            throw new UnsupportedOperationException(ClassUtil.getCanonicalClassName(dao.getClass()) + " does not implement UncheckedCrudReadOps interface");
-        }
+        return (V) dao;
     }
 
     /**
@@ -1491,58 +1747,40 @@ public final class DaoUtil {
         return result;
     }
 
-    // WHY not only selectPropNames.contains(...): a caller may select the join key under another spelling the row mapper also
-    // resolves to the same property (a differently cased/aliased property name, or its column name), and appending the key
-    // again then selected the column twice. The bean metadata is consulted only when the plain name is not selected.
-    private static boolean containsSourceProp(final BeanInfo sourceBeanInfo, final Collection<String> selectPropNames, final String sourcePropName) {
+    // Prefer a bean spelling over another property's column name. Only the column map recognizes some
+    // mixed-case spellings of long column names. Use the same lookup when checking keys and rendering SQL.
+    static boolean containsSourceProp(final BeanInfo sourceBeanInfo, final Collection<String> selectPropNames, final String sourcePropName) {
         if (selectPropNames.contains(sourcePropName)) {
             return true;
         }
 
-        if (sourceBeanInfo != null) {
-            final PropInfo targetProp = sourceBeanInfo.getPropInfo(sourcePropName);
+        final PropInfo target = sourceBeanInfo == null ? null : sourceBeanInfo.getPropInfo(sourcePropName);
+        return target != null && N.anyMatch(selectPropNames, name -> selectedProperty(sourceBeanInfo, name) == target);
+    }
 
-            if (targetProp != null) {
-                Map<String, String> columnToPropNameMap = null;
-
-                for (final String name : selectPropNames) {
-                    if (name == null) {
-                        continue;
-                    }
-
-                    final PropInfo namedProp = sourceBeanInfo.getPropInfo(name);
-
-                    if (namedProp == targetProp) {
-                        return true;
-                    }
-
-                    // WHY: a name that is (a spelling of) another property means that property, even when it equals the join
-                    // key's column name (`@Column("owner") Long userId` next to a property `owner`); only a name that is no
-                    // property spelling may be the key's column name.
-                    if (namedProp != null) {
-                        continue;
-                    }
-
-                    // Mostly defensive: getPropInfo already resolves every column name and its case variants. It misses
-                    // only spellings its fuzzy lookup skips, such as a case variant of a column name over 128 characters.
-                    if (columnToPropNameMap == null) {
-                        columnToPropNameMap = JdbcUtil.getColumnToPropNameMap(sourceBeanInfo.clazz);
-                    }
-
-                    String mappedPropName = columnToPropNameMap.get(name);
-
-                    if (mappedPropName == null) {
-                        mappedPropName = columnToPropNameMap.get(name.toLowerCase(java.util.Locale.ROOT));
-                    }
-
-                    if (targetProp.name.equals(mappedPropName)) {
-                        return true;
-                    }
-                }
-            }
+    /**
+     * Resolves a selected name to its mapped property, including column spellings recognized by the row mapper.
+     *
+     * @param bean the entity mapping
+     * @param name the selected name
+     * @return the property or {@code null} for an expression or an unmapped name
+     */
+    @Internal
+    public static PropInfo selectedProperty(final BeanInfo bean, final String name) {
+        if (name == null || name.isEmpty() || !Character.isJavaIdentifierStart(name.codePointAt(0))
+                || !name.codePoints().allMatch(Character::isJavaIdentifierPart)) {
+            return null;
         }
 
-        return false;
+        final PropInfo property = bean.getPropInfo(name);
+        if (property != null) {
+            return property;
+        }
+
+        final Map<String, String> columns = JdbcUtil.getColumnToPropNameMap(bean.clazz);
+        final String exact = columns.get(name);
+        final String canonical = exact != null ? exact : columns.get(name.toLowerCase(Locale.ROOT));
+        return canonical == null ? null : bean.getPropInfo(canonical);
     }
 
     /**
@@ -1593,8 +1831,8 @@ public final class DaoUtil {
      * Used by {@link #uncheckedComplete(List)} and {@link #uncheckedCompleteSum(List)} to surface
      * failures from completed futures. An existing {@link UncheckedSQLException} is rethrown as itself, not wrapped
      * again: unchanged when it is the exception passed in; when it is found under carrier wrappers
-     * ({@link ExecutionException}, {@link InvocationTargetException}, {@link UndeclaredThrowableException}), the failures
-     * suppressed on the dropped wrappers are added to it as suppressed exceptions. A {@link SQLException}, or an exception
+     * ({@link ExecutionException}, {@link CompletionException}, {@link InvocationTargetException}, {@link UndeclaredThrowableException}),
+     * failures suppressed on the dropped wrappers are added to it. A {@link SQLException}, or an exception
      * whose cause is one, is wrapped in an {@code UncheckedSQLException}; an {@link Error} a future's task threw is rethrown
      * as itself; otherwise the exception is converted to a runtime exception via {@link ExceptionUtil#toRuntimeException}.
      * Later collected failures remain suppressed, as do failures suppressed on any wrapper unwrapped to reach the thrown exception.
@@ -1603,20 +1841,46 @@ public final class DaoUtil {
      */
     static final Throwables.Consumer<? super Exception, UncheckedSQLException> throwUncheckedSQLException = e -> throwUnchecked(e, false);
 
-    /**
-     * Unwraps carrier exceptions ({@link ExecutionException}, {@link InvocationTargetException}, and
-     * {@link UndeclaredThrowableException}) up to a bounded depth so SQL causes inside reflective or async wrappers are
-     * detected consistently with {@link ExceptionUtil#toRuntimeException(Throwable, boolean, boolean)}.
-     */
-    private static Throwable unwrapCarrier(Throwable t) {
-        int depth = 0;
+    /** Unwraps reflective and asynchronous carriers to a bounded depth, including those used by CompletableFuture. */
+    static Throwable unwrapCarrier(final Throwable failure) {
+        return unwrapCarrier(failure, true);
+    }
 
-        while ((t instanceof ExecutionException || t instanceof InvocationTargetException || t instanceof UndeclaredThrowableException) && t.getCause() != null
-                && depth++ < 100) {
-            t = t.getCause();
+    // Reflection can wrap a failure thrown on this thread. A failure from another future belongs to its worker.
+    static boolean isLocalInterruption(final Throwable failure) {
+        final Throwable local = unwrapCarrier(failure, false);
+        return local instanceof InterruptedException || local instanceof UncheckedInterruptedException;
+    }
+
+    private static Throwable unwrapCarrier(Throwable failure, final boolean includeAsync) {
+        for (int depth = 0; depth < 100; depth++) {
+            if (!(failure instanceof InvocationTargetException || failure instanceof UndeclaredThrowableException
+                    || includeAsync && (failure instanceof ExecutionException || failure instanceof CompletionException))) {
+                break;
+            }
+
+            final Throwable cause = failure.getCause();
+
+            if (cause == null || cause == failure) {
+                break;
+            }
+
+            failure = cause;
         }
 
-        return t;
+        return failure;
+    }
+
+    // Use the same identity when collecting duplicates and when rethrowing. A checked DAO can
+    // expose a SQL cause through another exception, while a task Error keeps its own identity.
+    private static Throwable completionFailure(final Exception carrier, final boolean keepUncheckedSql) {
+        final Throwable failure = unwrapCarrier(carrier);
+
+        if (failure instanceof Error || failure instanceof SQLException || keepUncheckedSql && failure instanceof UncheckedSQLException) {
+            return failure;
+        }
+
+        return failure.getCause() instanceof final SQLException sql ? sql : failure;
     }
 
     /**
@@ -1625,22 +1889,18 @@ public final class DaoUtil {
      * @param e the failure to throw
      * @param callInterrupt whether an {@link InterruptedException} (unwrapped) interrupts the current thread: {@code true}
      *        for a failure thrown on the current thread, {@code false} for one collected from a future (see
-     *        {@link #toRuntimeException(Exception, boolean)})
+     *        {@link #toRuntimeException(Exception, Throwable, boolean)})
      * @throws UncheckedSQLException always, or another runtime exception or {@code Error}
      */
     private static void throwUnchecked(final Exception e, final boolean callInterrupt) throws UncheckedSQLException {
-        final Throwable unwrapped = unwrapCarrier(e);
+        final Throwable unwrapped = completionFailure(e, true);
 
         if (unwrapped instanceof final UncheckedSQLException uncheckedSqlEx) {
             throw unwrapped == e ? uncheckedSqlEx : transferSuppressed(e, uncheckedSqlEx);
         } else if (unwrapped instanceof final SQLException sqlEx) {
             throw new UncheckedSQLException(unwrapped == e ? sqlEx : transferSuppressed(e, sqlEx));
-        } else if (!(unwrapped instanceof Error) && unwrapped.getCause() instanceof final SQLException sqlCause) {
-            // WHY: not for an Error (a task's AssertionError("...", sqlEx)): it is rethrown as itself by toRuntimeException,
-            // as documented, instead of being replaced by the SQLException it carries.
-            throw new UncheckedSQLException(transferSuppressed(e, sqlCause));
         } else {
-            throw toRuntimeException(e, callInterrupt);
+            throw toRuntimeException(e, unwrapped, callInterrupt);
         }
     }
 
@@ -1656,47 +1916,32 @@ public final class DaoUtil {
      * </p>
      */
     static final Throwables.Consumer<? super Exception, SQLException> throwSQLExceptionAction = e -> {
-        final Throwable unwrapped = unwrapCarrier(e);
+        final Throwable unwrapped = completionFailure(e, false);
 
         if (unwrapped instanceof final SQLException sqlEx) {
             throw unwrapped == e ? sqlEx : transferSuppressed(e, sqlEx);
-        } else if (!(unwrapped instanceof Error) && unwrapped.getCause() instanceof final SQLException sqlCause) {
-            // WHY: not for an Error carrying an SQLException: it is rethrown as itself (see throwUnchecked).
-            throw transferSuppressed(e, sqlCause);
         } else {
-            throw toRuntimeException(e, false);
+            throw toRuntimeException(e, unwrapped, false);
         }
     };
 
     /**
-     * Converts a failure collected from a future (or, for {@link #uncheckedSql}, thrown on the calling thread) that is
-     * neither an SQL failure nor wraps one to the runtime exception to throw, or throws the {@link Error} it carries.
+     * Converts a non-SQL failure, preserving failures suppressed on discarded wrappers.
      *
-     * <p>WHY: {@link ContinuableFuture#getAsResult()} reports a task that threw an {@code Error} (a driver's
-     * {@code LinkageError}, an {@code AssertionError}) as the {@link ExecutionException} carrying it, which
-     * {@code ExceptionUtil.toRuntimeException(e, true)} turned into an {@code UncheckedException} wrapping the {@code Error}:
-     * the parallel join loads and deletes reported it as a plain runtime exception, while their sequential overloads
-     * propagate the {@code Error} itself. The later failures are collected on {@code e} as suppressed exceptions, and the
-     * conversion unwraps wrappers ({@code ExecutionException}, and the {@code InvocationTargetException} or
-     * {@code UndeclaredThrowableException} a task may throw around an {@code Error} or another exception), so they are moved
-     * to whatever is thrown instead of {@code e}: they were lost for a task that threw such a wrapper. Failures suppressed
-     * on the wrappers unwrapped below {@code e} are moved as well.</p>
-     *
-     * @param e the collected failure
-     * @param callInterrupt whether an {@link InterruptedException} (unwrapped) interrupts the current thread
-     * @return the runtime exception to throw
-     * @throws Error if {@code e} carries an {@code Error}
+     * @param e the original exception
+     * @param unwrapped the failure after removing reflective and asynchronous wrappers
+     * @param callInterrupt whether to restore interruption for a failure on this thread
+     * @return the converted failure
+     * @throws Error if the task threw an error
      */
-    private static RuntimeException toRuntimeException(final Exception e, final boolean callInterrupt) throws Error {
+    private static RuntimeException toRuntimeException(final Exception e, final Throwable unwrapped, final boolean callInterrupt) throws Error {
         final RuntimeException converted;
 
         try {
-            // callInterrupt is false for a failure collected from a future: getAsResult() reports an InterruptedException a
-            // task itself failed with unwrapped, so the conversion can't tell it from an interrupted wait and would interrupt
-            // the calling thread, which nothing interrupted (awaitAll() restores the interrupt status after a wait that was
-            // actually interrupted). It is true for a failure thrown on the calling thread (uncheckedSql), whose interrupt
-            // status must be restored, as before the futures path stopped passing true.
-            converted = ExceptionUtil.toRuntimeException(e, callInterrupt, true);
+            // A worker's InterruptedException never establishes that this thread was interrupted. Only unwrap
+            // reflection proxies when deciding whether the interruption came from the calling thread.
+            final boolean localInterrupt = callInterrupt && unwrapped instanceof InterruptedException && unwrapCarrier(e, false) == unwrapped;
+            converted = ExceptionUtil.toRuntimeException(unwrapped, localInterrupt, true);
         } catch (final Error error) {
             throw transferSuppressed(e, error);
         }
@@ -1708,7 +1953,7 @@ public final class DaoUtil {
 
     /**
      * The executor that runs a task on the calling thread, at once: the one the parallel join loads use inside a transaction
-     * (see {@code JoinEntityReadOps.joinTaskExecutor}). The futures of tasks it ran are completed with
+     * (see {@code JoinTasks.load}). The futures of tasks it ran are completed with
      * {@link #complete(List, boolean)} or {@link #uncheckedComplete(List, boolean)} and {@code true}.
      */
     static final java.util.concurrent.Executor CALLING_THREAD = Runnable::run;
@@ -1741,7 +1986,7 @@ public final class DaoUtil {
      * }</pre>
      *
      * @param futures the list of futures to complete. Must not be {@code null}.
-     * @throws NullPointerException if {@code futures} is {@code null} or contains a {@code null} future
+     * @throws NullPointerException if {@code futures} is {@code null} or a null element is the primary failure
      * @throws UncheckedSQLException if the first failed future has a SQL-related exception and no task threw an {@code Error}
      * @throws UncheckedInterruptedException if the first collected failure is an interruption while waiting for a future or executing its action,
      *         and no task threw an {@code Error}
@@ -1764,18 +2009,14 @@ public final class DaoUtil {
      *
      * @param futures the list of futures to complete. Must not be {@code null}.
      * @param ranOnCallingThread whether the tasks of {@code futures} ran on the calling thread
-     * @throws NullPointerException if {@code futures} is {@code null} or contains a {@code null} future
+     * @throws NullPointerException if {@code futures} is {@code null} or a null element is the primary failure
      * @throws UncheckedSQLException if the first failed future has a SQL-related exception and no task threw an {@code Error}
      * @throws UncheckedInterruptedException if the first collected failure is an interruption while waiting for a future or executing its action,
      *         and no task threw an {@code Error}
      */
     static void uncheckedComplete(final List<ContinuableFuture<Void>> futures, final boolean ranOnCallingThread)
             throws NullPointerException, UncheckedSQLException, UncheckedInterruptedException {
-        final Exception firstException = awaitAll(futures, null, ranOnCallingThread);
-
-        if (firstException != null) {
-            throwUncheckedSQLException.accept(firstException);
-        }
+        complete(futures, ranOnCallingThread, null, throwUncheckedSQLException);
     }
 
     /**
@@ -1809,8 +2050,8 @@ public final class DaoUtil {
      *
      * @param futures the list of futures returning integer values to complete and sum. Must not be {@code null}.
      * @return the sum of all integer results from the futures
-     * @throws NullPointerException if {@code futures} is {@code null} or contains a {@code null} future, or if no future failed and a successful
-     *                              future returns {@code null}
+     * @throws NullPointerException if {@code futures} is {@code null}, a null element is the primary failure,
+     *         or all tasks succeed and one returns {@code null}
      * @throws UncheckedSQLException if the first failed future has a SQL-related exception and no task threw an {@code Error}
      * @throws UncheckedInterruptedException if the first collected failure is an interruption while waiting for a future or executing its action,
      *         and no task threw an {@code Error}
@@ -1818,14 +2059,7 @@ public final class DaoUtil {
      */
     static int uncheckedCompleteSum(final List<ContinuableFuture<Integer>> futures)
             throws NullPointerException, UncheckedSQLException, UncheckedInterruptedException, ArithmeticException {
-        final List<Integer> results = new ArrayList<>(futures.size());
-        final Exception firstException = awaitAll(futures, results, false);
-
-        if (firstException != null) {
-            throwUncheckedSQLException.accept(firstException);
-        }
-
-        return sum(results);
+        return completeSum(futures, null, throwUncheckedSQLException);
     }
 
     /**
@@ -1856,7 +2090,7 @@ public final class DaoUtil {
      * }</pre>
      *
      * @param futures the list of futures to complete. Must not be {@code null}.
-     * @throws NullPointerException if {@code futures} is {@code null} or contains a {@code null} future
+     * @throws NullPointerException if {@code futures} is {@code null} or a null element is the primary failure
      * @throws SQLException if the first failed future has a SQL-related exception and no task threw an {@code Error}
      * @throws UncheckedInterruptedException if the first collected failure is an interruption while waiting for a future or executing its action,
      *         and no task threw an {@code Error}
@@ -1873,17 +2107,26 @@ public final class DaoUtil {
      *
      * @param futures the list of futures to complete. Must not be {@code null}.
      * @param ranOnCallingThread whether the tasks of {@code futures} ran on the calling thread
-     * @throws NullPointerException if {@code futures} is {@code null} or contains a {@code null} future
+     * @throws NullPointerException if {@code futures} is {@code null} or a null element is the primary failure
      * @throws SQLException if the first failed future has a SQL-related exception and no task threw an {@code Error}
      * @throws UncheckedInterruptedException if the first collected failure is an interruption while waiting for a future or executing its action,
      *         and no task threw an {@code Error}
      */
     static void complete(final List<ContinuableFuture<Void>> futures, final boolean ranOnCallingThread)
             throws NullPointerException, SQLException, UncheckedInterruptedException {
-        final Exception firstException = awaitAll(futures, null, ranOnCallingThread);
+        complete(futures, ranOnCallingThread, null, throwSQLExceptionAction);
+    }
+
+    /**
+     * Drains load tasks before applying the checked or unchecked DAO's failure policy. When supplied,
+     * {@code tasks} also tracks actions that are still running after their futures were cancelled.
+     */
+    static <E extends Exception> void complete(final List<ContinuableFuture<Void>> futures, final boolean ranOnCallingThread, final JoinTasks<Void> tasks,
+            final Throwables.Consumer<? super Exception, E> onFailure) throws E {
+        final Exception firstException = awaitAll(futures, null, ranOnCallingThread, tasks);
 
         if (firstException != null) {
-            throwSQLExceptionAction.accept(firstException);
+            onFailure.accept(firstException);
         }
     }
 
@@ -1918,8 +2161,8 @@ public final class DaoUtil {
      *
      * @param futures the list of futures returning integer values to complete and sum. Must not be {@code null}.
      * @return the sum of all integer results from the futures
-     * @throws NullPointerException if {@code futures} is {@code null} or contains a {@code null} future, or if no future failed and a successful
-     *                              future returns {@code null}
+     * @throws NullPointerException if {@code futures} is {@code null}, a null element is the primary failure,
+     *         or all tasks succeed and one returns {@code null}
      * @throws SQLException if the first failed future has a SQL-related exception and no task threw an {@code Error}
      * @throws UncheckedInterruptedException if the first collected failure is an interruption while waiting for a future or executing its action,
      *         and no task threw an {@code Error}
@@ -1927,74 +2170,92 @@ public final class DaoUtil {
      */
     static int completeSum(final List<ContinuableFuture<Integer>> futures)
             throws NullPointerException, SQLException, UncheckedInterruptedException, ArithmeticException {
-        final List<Integer> results = new ArrayList<>(futures.size());
-        final Exception firstException = awaitAll(futures, results, false);
+        return completeSum(futures, null, throwSQLExceptionAction);
+    }
+
+    /**
+     * Drains delete tasks, including cancelled actions tracked by {@code tasks}, and reports task failures
+     * through the DAO's failure policy before checking the final row count for overflow.
+     */
+    static <E extends Exception> int completeSum(final List<ContinuableFuture<Integer>> futures, final JoinTasks<Integer> tasks,
+            final Throwables.Consumer<? super Exception, E> onFailure) throws E {
+        final UpdateCounts results = new UpdateCounts();
+        final Exception firstException = awaitAll(futures, results, false, tasks);
 
         if (firstException != null) {
-            throwSQLExceptionAction.accept(firstException);
+            onFailure.accept(firstException);
         }
 
-        return sum(results);
+        return results.total();
     }
 
     /**
      * Waits for every future to complete and collects the failures: the first one is returned, and later, distinct
      * ones are attached to it as suppressed exceptions (the first one carrying an {@link Error} a task threw is
-     * returned instead, see {@link #collectFailure(Exception, Exception)}).
-     * <p>
-     * The wait is not cut short by an interrupt of the calling thread. {@link ContinuableFuture#getAsResult()} returns at
-     * once when the thread is interrupted (and restores its interrupt status, so every later wait would return at once as
-     * well); surfacing the failure then would let a join task that is still running keep writing the caller's entities
-     * (or deleting rows) after the caller has seen it, as {@code JoinEntityReadOps.submitJoinTasks} also guards against.
-     * The interruption is therefore collected as an {@link InterruptedException} failure of the future being awaited when
-     * it happened, the interrupt status is cleared to keep waiting, and it is restored once every future has completed.
-     * </p>
+     * returned instead, see {@link TaskFailures}).
      *
-     * <p>When the tasks ran on the calling thread ({@code ranOnCallingThread}), an {@code InterruptedException} a task failed
-     * with was thrown on this thread, which lost its interrupt request with it; since the failure collected is never rethrown
-     * as itself (it is wrapped, or suppressed on another one), the interrupt status is set once every future has completed.</p>
+     * <p>A caller interrupted while waiting retries that future so a join task cannot keep modifying
+     * entities or deleting rows after completion returns. The first wait interruption is collected in
+     * order and the thread's interrupt status is restored after every task finishes. A task's own
+     * {@link InterruptedException} or {@link UncheckedInterruptedException} affects the caller's interrupt
+     * status only if it ran inline.</p>
      *
      * @param <R> the result type of the futures
      * @param futures the futures to wait for
      * @param results receives the result of each successful future, in order; may be {@code null}
      * @param ranOnCallingThread whether the tasks of {@code futures} ran on the calling thread
+     * @param tasks the actions backing these futures, when available, to drain cancelled calls in submission order
      * @return the failure to propagate (the first collected one, or the first one carrying a task's {@code Error}), or
      *         {@code null} if no future failed and the thread was not interrupted
-     * @throws NullPointerException if {@code futures} is {@code null} or contains a {@code null} future
+     * @throws NullPointerException if {@code futures} is {@code null}
      */
-    private static <R> Exception awaitAll(final List<ContinuableFuture<R>> futures, final List<? super R> results, final boolean ranOnCallingThread)
-            throws NullPointerException {
-        Exception firstException = null;
+    private static <R> Exception awaitAll(final List<ContinuableFuture<R>> futures, final Consumer<? super R> results, final boolean ranOnCallingThread,
+            final JoinTasks<R> tasks) throws NullPointerException {
+        TaskFailures failures = null;
         boolean interrupted = false;
         boolean taskInterruptedCallingThread = false;
+        int index = 0;
 
         try {
-            for (final ContinuableFuture<R> f : futures) {
-                Result<R, Exception> ret = f.getAsResult();
+            for (final ContinuableFuture<R> future : futures) {
+                while (true) {
+                    // get() distinguishes a genuinely interrupted wait from a completed task whose
+                    // failure was InterruptedException, even if this thread is already interrupted.
+                    final R result;
+                    try {
+                        result = future.get();
+                    } catch (final InterruptedException e) {
+                        if (!interrupted) {
+                            interrupted = true;
+                            failures = TaskFailures.collect(failures, e);
+                        }
 
-                // Thread.interrupted() tells a wait interrupted on this thread (getAsResult() restored the flag) from an
-                // InterruptedException the task itself failed with, and clears the flag so that the future is awaited again.
-                while (ret.isFailure() && ret.getException() instanceof InterruptedException && Thread.interrupted()) {
-                    if (!interrupted) {
-                        interrupted = true;
-                        firstException = collectFailure(firstException, ret.getException());
+                        continue;
+                    } catch (final Exception e) {
+                        final Exception failure = taskFailure(e);
+                        if (ranOnCallingThread && isLocalInterruption(failure)) {
+                            taskInterruptedCallingThread = true;
+                        }
+
+                        failures = TaskFailures.collect(failures, failure);
+                        if (e instanceof CancellationException && tasks != null) {
+                            // Cancellation hides a running action's result. Collect it before any later task.
+                            // Promoting it after collection could suppress two recurring errors on each other.
+                            final Throwable cancelled = tasks.awaitAction(index);
+                            if (cancelled != null) {
+                                failures = TaskFailures.collect(failures, cancelled instanceof final Exception ex ? ex : new ExecutionException(cancelled));
+                            }
+                        }
+                        break;
                     }
 
-                    ret = f.getAsResult();
-                }
-
-                if (ret.isFailure()) {
-                    // WHY: inside a transaction the parallel join loads run their tasks on the calling thread; an
-                    // InterruptedException such a task failed with was converted as one from another thread, without
-                    // the interrupt status being set, although it was this thread's interrupt request.
-                    if (ranOnCallingThread && unwrapCarrier(ret.getException()) instanceof InterruptedException) {
-                        taskInterruptedCallingThread = true;
+                    if (results != null) {
+                        results.accept(result);
                     }
 
-                    firstException = collectFailure(firstException, ret.getException());
-                } else if (results != null) {
-                    results.add(ret.orElseIfFailure(null));
+                    break;
                 }
+                index++;
             }
         } finally {
             if (interrupted || taskInterruptedCallingThread) {
@@ -2002,68 +2263,139 @@ public final class DaoUtil {
             }
         }
 
-        return firstException;
+        return failures == null ? null : failures.primary;
+    }
+
+    // Keep the task's original exception and any cleanup failures on the future's carrier.
+    // An Error still needs its carrier until collection has compared all failures.
+    private static Exception taskFailure(final Exception reported) {
+        if (reported instanceof ExecutionException && reported.getCause() instanceof final Exception cause) {
+            return reported.getSuppressed().length == 0 ? cause : transferSuppressed(reported, cause);
+        }
+
+        return reported;
+    }
+
+    // Accumulate in constant space. Defer invalid results and overflow until every future has completed, so an
+    // earlier null or out-of-range subtotal cannot hide a later task failure or leave tasks running.
+    private static final class UpdateCounts implements Consumer<Integer> {
+        private long sum;
+        private boolean missing;
+
+        @Override
+        public void accept(final Integer count) {
+            if (count == null) {
+                missing = true;
+            } else {
+                sum += count;
+            }
+        }
+
+        int total() {
+            if (missing) {
+                throw new NullPointerException("A successful update task returned a null row count");
+            }
+
+            return Math.toIntExact(sum);
+        }
     }
 
     /**
-     * Sums the results of the completed futures.
-     *
-     * @param results the future results
-     * @return the sum of {@code results}
-     * @throws NullPointerException if a result is {@code null}
-     * @throws ArithmeticException if the sum overflows an {@code int}
+     * Accumulates distinct failures in encounter order. A task Error outranks an ordinary failure,
+     * and a VirtualMachineError outranks other errors. The first failure of equal priority wins.
      */
-    private static int sum(final List<Integer> results) throws NullPointerException, ArithmeticException {
-        long result = 0;
+    private static final class TaskFailures {
+        private Exception primary;
+        private Set<Throwable> reported;
 
-        for (final Integer value : results) {
-            result += value;
+        private TaskFailures(final Exception first) {
+            primary = first;
         }
 
-        return Math.toIntExact(result);
+        // Allocate neither the accumulator nor its identity index on a successful batch.
+        static TaskFailures collect(final TaskFailures previous, final Exception next) {
+            if (previous == null) {
+                return new TaskFailures(next);
+            }
+
+            if (next != previous.primary) {
+                previous.add(next);
+            }
+
+            return previous;
+        }
+
+        private void add(final Exception carrier) {
+            final Throwable next = completionFailure(carrier, false);
+            final Throwable first = completionFailure(primary, false);
+
+            if (outranks(next, first)) {
+                // Keep the earlier failures together under their original primary.
+                record(first);
+                suppressOnce(carrier, reportedFailure(primary, first));
+                for (final Throwable existing : carrier.getSuppressed()) {
+                    reported.add(taskFailureIdentity(existing));
+                }
+                for (final Throwable existing : next.getSuppressed()) {
+                    reported.add(taskFailureIdentity(existing));
+                }
+                primary = carrier;
+            } else if (first == next || !record(next)) {
+                // Suppressing a wrapper of the same failure would create a cycle after unwrapping.
+                if (carrier != next) {
+                    transferSuppressed(carrier, next);
+                }
+            } else {
+                primary.addSuppressed(reportedFailure(carrier, next));
+            }
+        }
+
+        // Future.get() creates a new ExecutionException on each call. Keep the stable Error identity
+        // when suppressing it, so repeating completion doesn't add a fresh carrier of the same error.
+        private static Throwable reportedFailure(final Exception carrier, final Throwable failure) {
+            return failure instanceof Error ? transferSuppressed(carrier, failure) : carrier;
+        }
+
+        private boolean record(final Throwable failure) {
+            if (reported == null) {
+                // Repeated completion of the same failed futures must not grow the original exception.
+                // Index once instead of copying its whole suppressed array for every later failure.
+                reported = Collections.newSetFromMap(new IdentityHashMap<>(4));
+                for (final Throwable existing : primary.getSuppressed()) {
+                    reported.add(taskFailureIdentity(existing));
+                }
+            }
+
+            return reported.add(failure);
+        }
     }
 
-    /**
-     * Collects a failure into the exception being accumulated, keeping the first failure as the one to
-     * propagate and attaching any later, distinct failure to it as a suppressed exception. A failure carrying an
-     * {@link Error} a task threw (under the carrier wrappers {@link #unwrapCarrier(Throwable)} unwraps) takes the place of
-     * a primary that carries none, and one carrying a {@link VirtualMachineError} the place of a primary carrying an
-     * ordinary {@code Error}: the failures collected so far stay reachable from it, the former primary as its first
-     * suppressed exception (keeping the ones suppressed on it), and the later ones are added after it.
-     *
-     * @param firstException the failure to propagate collected so far, or {@code null} if none yet.
-     * @param nextException the next failure to collect.
-     * @return {@code nextException} if {@code firstException} is {@code null}, or if it carries an {@code Error} and
-     *         {@code firstException} does not, or a {@code VirtualMachineError} and {@code firstException} carries an
-     *         {@code Error} that is not one (with {@code firstException} added to it as suppressed); otherwise
-     *         {@code firstException} with {@code nextException} added as suppressed.
-     */
-    private static Exception collectFailure(final Exception firstException, final Exception nextException) {
-        if (firstException == null) {
-            return nextException;
+    private static boolean outranks(final Throwable next, final Throwable first) {
+        return next instanceof Error && (!(first instanceof Error) || next instanceof VirtualMachineError && !(first instanceof VirtualMachineError));
+    }
+
+    // An unchecked DAO can report the very same SQLException through several different wrappers.
+    // Compare the underlying failures on rejection too, so a wrapper never gets suppressed on its own cause.
+    private static Throwable taskFailureIdentity(final Throwable failure) {
+        return failure instanceof final Exception ex ? completionFailure(ex, false) : failure;
+    }
+
+    // Promotions and rejected submissions have no accumulating index of their own.
+    private static void suppressOnce(final Throwable primary, final Throwable secondary) {
+        final Throwable failure = taskFailureIdentity(secondary);
+        for (final Throwable existing : primary.getSuppressed()) {
+            if (existing == secondary) {
+                return;
+            }
+            if (taskFailureIdentity(existing) == failure) {
+                if (secondary != failure) {
+                    transferSuppressed((Exception) secondary, failure);
+                }
+                return;
+            }
         }
 
-        if (firstException == nextException) {
-            return firstException;
-        }
-
-        final Throwable next = unwrapCarrier(nextException);
-        final Throwable first = unwrapCarrier(firstException);
-
-        // WHY: an Error a task threw (an OutOfMemoryError, a LinkageError) was rethrown as itself only when its future was the
-        // first one to fail. After an ordinary failure of an earlier future it ended up as a suppressed ExecutionException under
-        // that failure, e.g. an SQLException, which callers routinely catch and retry. The first Error a task threw stays
-        // primary, unless a later task threw a VirtualMachineError and that Error is not one: as everywhere else in the library
-        // (the JdbcUtil cleanup helpers, the DAO method wrap-up), a StackOverflowError or OutOfMemoryError is never left as a
-        // suppressed exception under an ordinary Error (an AssertionError) a caller may catch.
-        if (next instanceof Error && (!(first instanceof Error) || (next instanceof VirtualMachineError && !(first instanceof VirtualMachineError)))) {
-            nextException.addSuppressed(firstException);
-            return nextException;
-        }
-
-        firstException.addSuppressed(nextException);
-
-        return firstException;
+        primary.addSuppressed(secondary);
     }
 
     /**
@@ -2091,19 +2423,20 @@ public final class DaoUtil {
         }
 
         final boolean endFound = end != null && (end == target || end == targetCause);
-        final Set<Throwable> copied = Collections.newSetFromMap(new IdentityHashMap<>());
-        copied.add(target);
-        Collections.addAll(copied, target.getSuppressed());
+        Set<Throwable> copied = null;
+        Throwable wrapper = source;
 
-        for (Throwable wrapper = source; wrapper != null; wrapper = wrapper.getCause()) {
+        for (int remaining = endFound ? depth + 1 : 1; remaining > 0 && wrapper != null; remaining--, wrapper = wrapper.getCause()) {
             for (final Throwable suppressed : wrapper.getSuppressed()) {
+                if (copied == null) {
+                    copied = Collections.newSetFromMap(new IdentityHashMap<>());
+                    copied.add(target);
+                    Collections.addAll(copied, target.getSuppressed());
+                }
+
                 if (copied.add(suppressed)) {
                     target.addSuppressed(suppressed);
                 }
-            }
-
-            if (!endFound || wrapper.getCause() == end) {
-                break;
             }
         }
 
@@ -2111,34 +2444,46 @@ public final class DaoUtil {
     }
 
     /**
-     * Collects the failure of a parallel join task that {@code JoinEntityReadOps.submitJoinTasks} awaited after the
-     * submission of a later task failed, with the rule {@link #collectFailure(Exception, Exception)} applies to the failures
+     * Collects the failure of a parallel join task that {@code JoinTasks.submit} awaited after the
+     * submission of a later task failed, with the rule {@link TaskFailures} applies to the failures
      * of completed tasks: {@code primary} (the submission failure, or a task's {@code Error} collected before) stays primary,
      * unless the task threw an {@link Error} and {@code primary} is none, or a {@link VirtualMachineError} and {@code primary}
      * is not one. That {@code Error} is then propagated as itself (unwrapped from the carrier wrappers
      * {@link #unwrapCarrier(Throwable)} unwraps, whose suppressed failures it takes over), with {@code primary} suppressed on it.
      *
-     * @param primary the failure to propagate collected so far: a {@code RuntimeException} or an {@code Error}
-     * @param taskFailure the failure of an awaited task (the cause of its {@code ExecutionException}, or the exception its
-     *        future threw, such as a {@code CancellationException})
-     * @return the failure to propagate: a {@code RuntimeException} or an {@code Error}
+     * @param primary the submission failure or a higher-priority task error
+     * @param reported the failure reported by an awaited future or an interruption while waiting
+     * @return the failure to propagate, with secondary failures suppressed
      */
-    static Throwable collectSubmittedTaskFailure(final Throwable primary, final Throwable taskFailure) {
-        if (primary == taskFailure) {
-            return primary;
+    static Throwable collectSubmittedTaskFailure(final Throwable primary, final Throwable reported) {
+        // Preserve the failure of cleanup performed by a future even when discarding its carrier.
+        final Throwable taskFailure = reported instanceof final ExecutionException ex && ex.getCause() != null ? transferSuppressed(ex, ex.getCause())
+                : reported;
+        final Throwable carried = taskFailureIdentity(taskFailure);
+
+        final Throwable first = taskFailureIdentity(primary);
+        if (carried == first) {
+            // The task and its submitter can report one failure in different wrappers. When an
+            // Error wins, transfer the submitter's cleanup failures without suppressing its carrier.
+            if (carried instanceof Error && primary != carried) {
+                transferSuppressed((Exception) primary, carried);
+            }
+
+            if (taskFailure != carried && taskFailure != primary) {
+                transferSuppressed((Exception) taskFailure, carried);
+            }
+
+            return carried instanceof Error ? carried : primary;
         }
 
-        final Throwable carried = unwrapCarrier(taskFailure);
-
-        if (carried instanceof final Error error && error != primary
-                && (!(primary instanceof Error) || (error instanceof VirtualMachineError && !(primary instanceof VirtualMachineError)))) {
+        if (outranks(carried, first)) {
             // Only the carrier wrappers, all of them exceptions, are unwrapped.
-            final Error propagating = carried == taskFailure ? error : transferSuppressed((Exception) taskFailure, error);
-            propagating.addSuppressed(primary);
+            final Throwable propagating = carried == taskFailure ? carried : transferSuppressed((Exception) taskFailure, carried);
+            suppressOnce(propagating, primary);
             return propagating;
         }
 
-        primary.addSuppressed(taskFailure);
+        suppressOnce(primary, taskFailure);
 
         return primary;
     }
@@ -2147,6 +2492,7 @@ public final class DaoUtil {
      * Attaches {@code secondary} to {@code primary} unless both references identify the same
      * throwable. This identity check is required because {@link Throwable#addSuppressed(Throwable)}
      * rejects self-suppression and would otherwise replace the failure being preserved.
+     * A suppressed interruption from this thread restores its interrupt status.
      *
      * @param primary the failure that will be propagated
      * @param secondary the additional failure to retain
@@ -2155,6 +2501,10 @@ public final class DaoUtil {
     static void addSuppressedIfDifferent(final Throwable primary, final Throwable secondary) throws NullPointerException {
         if (primary != secondary) {
             primary.addSuppressed(secondary);
+            // A rollback or an application callback can wrap an interrupt before reporting it.
+            if (isLocalInterruption(secondary)) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -2168,9 +2518,8 @@ public final class DaoUtil {
      * @throws RuntimeException if the rollback fails and {@code failure} is {@code null}; an {@link Error}, or a checked
      *         exception thrown without being declared (Kotlin, a sneaky throw, e.g. by the driver's rollback), is rethrown
      *         likewise, as itself. A {@code VirtualMachineError} of the rollback is also rethrown when {@code failure} is not
-     *         one, with {@code failure} suppressed on it (re-setting the thread's interrupt flag if {@code failure} is an
-     *         {@link InterruptedException}). Otherwise the rollback failure is suppressed on {@code failure} (re-setting the
-     *         thread's interrupt flag if it is an {@code InterruptedException})
+     *         one, with {@code failure} suppressed on it. Otherwise the rollback failure is suppressed on {@code failure}.
+     *         A suppressed {@link InterruptedException} or {@link UncheckedInterruptedException} restores the thread's interrupt status.
      */
     static void rollbackIfNotCommitted(final SqlTransaction tran, final Throwable failure) throws RuntimeException {
         if (tran == null) {
@@ -2191,21 +2540,42 @@ public final class DaoUtil {
             // method wrap-up) let a VirtualMachineError win over a failure that is not one.
             if (rollbackFailure instanceof final VirtualMachineError vmError && !(failure instanceof VirtualMachineError)) {
                 addSuppressedIfDifferent(vmError, failure);
-
-                // Suppressed now, an undeclared InterruptedException of the operation would take the interrupt request with it.
-                if (failure instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
-                }
-
                 throw vmError;
             }
 
             addSuppressedIfDifferent(failure, rollbackFailure);
+        }
+    }
 
-            // WHY: suppressed, an undeclared InterruptedException would otherwise take the thread's interrupt request with it.
-            if (rollbackFailure instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
+    // Connection acquisition already reports runtime failures. Only a checked failure from
+    // prepareQuery(String) needs to be recovered when a checked join uses an unchecked child.
+    static final class StatementPreparationFailure extends UncheckedSQLException {
+        private static final long serialVersionUID = 1L;
+
+        StatementPreparationFailure(final SQLException cause) {
+            super(cause);
+        }
+    }
+
+    /**
+     * Prepares a join statement through the selected DAO and preserves the caller's SQL exception contract.
+     *
+     * @param dao the DAO used to prepare the join statement
+     * @param sql the join statement
+     * @param checked whether to recover a checked statement failure wrapped by an unchecked DAO
+     * @return the prepared query
+     * @throws SQLException if the DAO throws it directly or a checked join recovers it from the unchecked DAO
+     * @throws UncheckedSQLException if the DAO reports an unchecked SQL failure that should propagate unchanged
+     */
+    public static PreparedQuery prepareJoinQuery(final DaoBase<?, ?> dao, final String sql, final boolean checked) throws SQLException {
+        try {
+            return dao.prepareQuery(sql);
+        } catch (final StatementPreparationFailure e) {
+            if (checked) {
+                throw transferSuppressed(e, e.getCause());
             }
+
+            throw e;
         }
     }
 

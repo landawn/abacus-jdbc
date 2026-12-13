@@ -119,6 +119,139 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
     }
 
     @Test
+    void primaryKeyMetadataMatchesColumnNamesEvenWhenAnotherFieldHasTheKeyName() throws SQLException {
+        try (Connection conn = java.sql.DriverManager.getConnection("jdbc:h2:mem:codegen_pk_mapping;DATABASE_TO_LOWER=TRUE", "sa", "");
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE key_mapping (external_id INT, id INT PRIMARY KEY)");
+            final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                    .fieldNameConverter((table, column) -> "external_id".equals(column) ? "id" : "keyValue")
+                    .build();
+
+            final String source = JdbcCodeGenerationUtil.generateEntityClass(conn, "key_mapping", config);
+            assertTrue(source.contains("@Id\n    @Column(name = \"id\")\n    private int keyValue;"), source);
+            assertFalse(source.contains("@Id\n    @Column(name = \"external_id\")"), source);
+
+            config.setExcludedFields(List.of("keyValue"));
+            final String withoutKey = JdbcCodeGenerationUtil.generateEntityClass(conn, "key_mapping", config);
+            assertFalse(withoutKey.contains("@Id\n"), withoutKey);
+            assertFalse(withoutKey.contains("import com.landawn.abacus.annotation.Id;"), withoutKey);
+
+            // An explicit selector can still choose the Java field "id".
+            config.setIdFields(List.of("id"));
+            final String explicit = JdbcCodeGenerationUtil.generateEntityClass(conn, "key_mapping", config);
+            assertTrue(explicit.contains("@Id\n    @Column(name = \"external_id\")"), explicit);
+        }
+    }
+
+    @Test
+    void projectedPrimaryKeysFollowPhysicalNamesAndKeepTheirAliases() throws SQLException {
+        try (Connection conn = java.sql.DriverManager.getConnection("jdbc:h2:mem:codegen_key_aliases;DATABASE_TO_LOWER=TRUE", "sa", "");
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE key_projection (id INT PRIMARY KEY, name VARCHAR(20), \"ID\" INT)");
+            final String query = "SELECT name AS id, id AS person_key, \"ID\" AS other_case FROM key_projection";
+            final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                    .customFieldMappings(List.of(new JdbcCodeGenerationUtil.EntityCodeConfig.FieldMapping("person_key", "storageId", null)))
+                    .build();
+
+            final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, "key_projection", query, config);
+            assertTrue(source.contains("@Id\n    @Column(name = \"person_key\")\n    private int storageId;"), source);
+            assertTrue(source.contains("@Column(name = \"id\")\n    private String id;"), source);
+            assertEquals(source.indexOf("@Id\n"), source.lastIndexOf("@Id\n"), source);
+
+            // Neither the alias nor the physical column whose name differs only in case is the key.
+            config.setExcludedFields(List.of("storageId"));
+            final String excluded = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, "key_projection", query, config);
+            assertFalse(excluded.contains("@Id\n"), excluded);
+        }
+    }
+
+    @Test
+    void repeatedKeyProjectionsIdentifyEachPhysicalComponentOnce() throws SQLException {
+        try (Connection conn = java.sql.DriverManager.getConnection("jdbc:h2:mem:codegen_key_duplicates;DATABASE_TO_LOWER=TRUE", "sa", "");
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE simple_key (id INT PRIMARY KEY)");
+            stmt.execute("CREATE TABLE composite_key (tenant INT, id INT, PRIMARY KEY (tenant, id))");
+            final String simple = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, "simple_key", "SELECT id, id AS person_key FROM simple_key");
+            assertTrue(simple.contains("@Id\n    @Column(name = \"id\")"), simple);
+            assertFalse(simple.contains("@Id\n    @Column(name = \"person_key\")"), simple);
+
+            final String composite = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, "composite_key",
+                    "SELECT id, id AS person_key, tenant FROM composite_key");
+            assertTrue(composite.contains("@Id\n    @Column(name = \"id\")"), composite);
+            assertTrue(composite.contains("@Id\n    @Column(name = \"tenant\")"), composite);
+            assertFalse(composite.contains("@Id\n    @Column(name = \"person_key\")"), composite);
+
+            final String expression = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, "simple_key", "SELECT 0 AS id, id AS person_key FROM simple_key");
+            assertFalse(expression.contains("@Id\n    @Column(name = \"id\")"), expression);
+            assertTrue(expression.contains("@Id\n    @Column(name = \"person_key\")"), expression);
+        }
+    }
+
+    @Test
+    void joinedColumnsFromOtherTablesOrSchemasDoNotAcquireTheEntityKey() throws SQLException {
+        try (Connection conn = java.sql.DriverManager.getConnection("jdbc:h2:mem:codegen_join_keys;DATABASE_TO_LOWER=TRUE", "sa", "");
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE people (id INT PRIMARY KEY, name VARCHAR(20))");
+            stmt.execute("CREATE TABLE roles (id INT PRIMARY KEY, person_id INT)");
+            stmt.execute("CREATE SCHEMA archive");
+            stmt.execute("CREATE TABLE archive.people (id INT PRIMARY KEY)");
+
+            final String joined = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, "people",
+                    "SELECT p.name, r.id FROM people p JOIN roles r ON p.id = r.person_id");
+            assertFalse(joined.contains("@Id\n"), joined);
+
+            final String qualified = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, "public.people",
+                    "SELECT a.id, p.id AS person_key FROM archive.people a JOIN public.people p ON p.id = a.id");
+            assertTrue(qualified.contains("@Id\n    @Column(name = \"person_key\")"), qualified);
+            assertFalse(qualified.contains("@Id\n    @Column(name = \"id\")"), qualified);
+        }
+    }
+
+    @Test
+    void explicitIdSelectionDisambiguatesRepeatedResultLabels() throws SQLException {
+        try (Connection conn = java.sql.DriverManager.getConnection("jdbc:h2:mem:codegen_repeated_labels;DATABASE_TO_LOWER=TRUE", "sa", "");
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE people (id INT PRIMARY KEY, role_id INT)");
+            stmt.execute("CREATE TABLE roles (id INT PRIMARY KEY)");
+            final var ordinal = new java.util.concurrent.atomic.AtomicInteger();
+            final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                    .fieldNameConverter((table, label) -> ordinal.incrementAndGet() == 1 ? "personId" : "roleId")
+                    .idFields(List.of("roleId"))
+                    .build();
+            final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, "people",
+                    "SELECT p.id, r.id FROM people p JOIN roles r ON p.role_id = r.id", config);
+            assertTrue(source.contains("@Id\n    @Column(name = \"id\")\n    private int roleId;"), source);
+            assertFalse(source.contains("@Id\n    @Column(name = \"id\")\n    private int personId;"), source);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "jdbc:h2:mem:projected_key_sources", "jdbc:hsqldb:mem:projected_key_sources" })
+    void projectedKeysPreferCurrentSchemaAndIgnoreExpressionsWhenOriginsAreAvailable(final String url) throws SQLException {
+        try (Connection conn = java.sql.DriverManager.getConnection(url + System.nanoTime(), "sa", "");
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE people (id INT PRIMARY KEY, name VARCHAR(20))");
+            stmt.execute(url.startsWith("jdbc:h2:") ? "CREATE SCHEMA archive" : "CREATE SCHEMA archive AUTHORIZATION DBA");
+            stmt.execute("CREATE TABLE archive.people (id INT PRIMARY KEY)");
+
+            final String sql = "SELECT a.id, p.id AS person_key FROM archive.people a JOIN people p ON a.id = p.id";
+            final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, "people", sql);
+            assertTrue(source.contains("@Id\n    @Column(name = \"PERSON_KEY\")"), source);
+            assertFalse(source.contains("@Id\n    @Column(name = \"ID\")"), source);
+
+            // The current table is still the target even if the only projected key belongs to the other schema.
+            final String foreign = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, "people",
+                    "SELECT a.id, p.name FROM archive.people a JOIN people p ON a.id = p.id");
+            assertFalse(foreign.contains("@Id\n"), foreign);
+
+            for (final String table : List.of("people", "public.people")) {
+                final String expression = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, table, "SELECT 0 AS id, name FROM people");
+                assertFalse(expression.contains("@Id\n"), expression);
+            }
+        }
+    }
+
+    @Test
     public void testGenerateEntityClassPrimaryKeysFollowIdentifierCaseRules() throws SQLException {
         try (Connection conn = java.sql.DriverManager.getConnection("jdbc:h2:mem:codegen_primary_key_case", "sa", "");
              Statement stmt = conn.createStatement()) {
@@ -468,6 +601,13 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
                 .generateCopyMethod(true)
                 .additionalClassBodySource(String.join("\r\n", //
                         "    private char open = '{';", //
+                        "    @Deprecated List<", //
+                        "        String> tags;", //
+                        "    private int", //
+                        "        first, second;", //
+                        "    String extra;", //
+                        "    private static int shared;", //
+                        "    private final String fixed = \"same\";", //
                         "    private String close = \"}\\\" // {\";", //
                         "    @SuppressWarnings({ \"unused\", \"rawtypes\" })", //
                         "    private int[] codes = { 1, 2 };", //
@@ -483,10 +623,13 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
                 .build();
         final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
 
-        for (final String field : List.of("open", "close", "codes", "note")) {
+        for (final String field : List.of("open", "close", "codes", "note", "tags", "first", "second", "extra", "task", "sql")) {
             assertTrue(code.contains("copy." + field + " = this." + field + ";"), code);
         }
 
+        assertTrue(code.contains("import java.util.List;"), code);
+        assertFalse(code.contains("copy.shared"), code);
+        assertFalse(code.contains("copy.fixed"), code);
         assertFalse(code.contains("copy.runs"), code);
         assertFalse(code.contains("copy.fake"), code);
 
@@ -606,13 +749,15 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
     @Test
     public void testGeneratedClassCompilesWhenEveryColumnIsExcluded(@TempDir final Path directory) throws IOException {
         final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
-                .className("EmptyEntity")
                 .excludedFields(List.of("id", "created_at", "status"))
                 .generateBuilder(true)
                 .generateCopyMethod(true)
                 .build();
-        final Path source = directory.resolve("EmptyEntity.java");
         final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
+        // Compile the matrix together so javac and Lombok only need to start once.
+        final List<String> args = new java.util.ArrayList<>(List.of("-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString()));
+        int index = 0;
 
         for (final String additionalFields : List.of("", "private static final long version = 1L;", "private final String note = \"fixed\";",
                 "private String note;", "String note;", "@Deprecated private String note;", "@lombok.Builder.Default private final String note = \"fixed\";",
@@ -630,16 +775,91 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
                 // a body.
                 "public static final String ADMIN = \"admin@example.com\";", "public static final String TEMPLATE = \"{}\";",
                 "private static final String OPEN = \"{\", QUOTED = \"\\\"@{\"; private static final char AT = '@', CLOSE = '}';",
-                // An annotation or an array initializer outside a literal still keeps the constructor, which a field needs.
+                // None of these top-level members contributes an argument to the Lombok constructor.
+                "private static final String[] NAMES = { \"a\" };", "@Deprecated private static final int N = 1;",
+                "private static final Runnable R = () -> { };", "public static class Nested { int n; } public int helper() { return 1; }",
+                "public native int count();", "@interface Default {} @Default private final String name = \"x\";",
+                "static class Builder { @interface Default {} } @Builder.Default private final String name = \"x\";", "private String $state;",
+                "@Deprecated final String fixed = \"x\";", "private static final String S = \"\"\"\n    x\n    \"\"\"\n    .strip();",
+                // A mutable instance field still needs a constructor argument.
                 "private static final String ADMIN = \"admin@example.com\"; @Deprecated private String note;",
                 "private final String[] names = { \"a\" }; private String note;")) {
+            config.setClassName("EmptyEntity" + index++);
             config.setAdditionalClassBodySource(additionalFields);
+            final Path source = directory.resolve(config.getClassName() + ".java");
             Files.writeString(source, JdbcCodeGenerationUtil.generateEntityClass("empty_entity", resultSet, config), StandardCharsets.UTF_8);
-            diagnostics.reset();
-            final int exitCode = ToolProvider.getSystemJavaCompiler()
-                    .run(null, diagnostics, diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
-                            "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", directory.toString(), source.toString());
-            assertEquals(0, exitCode, diagnostics.toString(StandardCharsets.UTF_8));
+            args.add(source.toString());
+        }
+
+        final int exitCode = ToolProvider.getSystemJavaCompiler().run(null, diagnostics, diagnostics, args.toArray(String[]::new));
+        assertEquals(0, exitCode, diagnostics.toString(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void generatedCopyIncludesSupplementaryIdentifiersAndFieldsWithAnnotatedTypes(@TempDir final Path directory) throws Exception {
+        final String first = Character.toString(0x10400);
+        final String second = "tag" + first;
+        final String third = first + "count";
+        final String body = """
+                @java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE)
+                @interface Flag { boolean value(); }
+                @java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE)
+                @interface Text { String value(); }
+                private java.util.Map<@Flag(1 < 2) String, Integer> one = null, two = null;
+                java.util.Map<@Flag(2 > 1) String, Integer> three;
+                Map . @Text("Set<") Entry<String, Integer> pair;
+                String names @Text(")") [] = {};
+                private int %s, %s;
+                int %s;
+                """.formatted(first, second, third);
+        final var config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("AnnotatedFields")
+                .packageName("com.landawn.abacus.jdbc")
+                .excludedFields(List.of("id", "created_at", "status"))
+                .additionalClassBodySource(body)
+                .generateBuilder(true)
+                .generateCopyMethod(true)
+                .build();
+        final String source = JdbcCodeGenerationUtil.generateEntityClass("empty_entity", resultSet, config);
+        assertTrue(source.contains("import java.util.Map;"));
+        assertFalse(source.contains("import java.util.Set;"));
+        final Class<?> type = compileAndLoad(directory, config.getClassName(), source);
+        final Object original = type.getConstructor().newInstance();
+
+        for (final String name : List.of(first, second, third, "one", "two", "three", "names", "pair")) {
+            final var field = type.getDeclaredField(name);
+            field.setAccessible(true);
+            final Object value = switch (name) {
+                case "names" -> new String[] { "abc" };
+                case "pair" -> java.util.Map.entry("x", 1);
+                case "one", "two", "three" -> java.util.Map.of("x", 1);
+                default -> 42;
+            };
+            field.set(original, value);
+            assertEquals(value, field.get(type.getMethod("copy").invoke(original)), name);
+        }
+    }
+
+    @Test
+    void importedBuilderDefaultSuppliesAnArgumentWhenAllColumnsAreExcluded(@TempDir final Path directory) throws Exception {
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("DefaultName")
+                .packageName("com.landawn.abacus.jdbc")
+                .excludedFields(List.of("id", "created_at", "status"))
+                .classNamesToImport(List.of("lombok.Builder.Default"))
+                .additionalClassBodySource("@Default private final String name = \"original\";")
+                .generateBuilder(true)
+                .build();
+        final String source = JdbcCodeGenerationUtil.generateEntityClass("empty_entity", resultSet, config);
+        compileAndLoad(directory, "DefaultName", source);
+        try (java.net.URLClassLoader loader = new java.net.URLClassLoader(new java.net.URL[] { directory.toUri().toURL() }, getClass().getClassLoader())) {
+            final Class<?> entity = loader.loadClass("com.landawn.abacus.jdbc.DefaultName");
+            final Object builder = entity.getMethod("builder").invoke(null);
+            final var build = builder.getClass().getMethod("build");
+            final var getName = entity.getMethod("getName");
+            assertEquals("original", getName.invoke(build.invoke(builder)));
+            builder.getClass().getMethod("name", String.class).invoke(builder, "changed");
+            assertEquals("changed", getName.invoke(build.invoke(builder)));
         }
     }
 
@@ -698,7 +918,8 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         try (java.net.URLClassLoader loader = new java.net.URLClassLoader(new java.net.URL[] { directory.toUri().toURL() },
                 JdbcCodeGenerationEntityIntegrationTest.class.getClassLoader())) {
             final Class<?> cls = loader.loadClass("com.landawn.abacus.jdbc." + className);
-            // Initialize the field metadata while the loader is open.
+            // Resolve the builder return type as well, so copy() can be looked up after closing the loader.
+            cls.getDeclaredMethods();
             for (final java.lang.reflect.Field field : cls.getDeclaredFields()) {
                 field.getAnnotations();
             }

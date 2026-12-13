@@ -31,9 +31,8 @@ import com.landawn.abacus.TestBase;
 import com.landawn.abacus.query.ParsedSql;
 
 /**
- * The by-name setters of {@code NamedQuery} that convert their value and delegate to another by-name setter have no name
- * check of their own: the delegate rejects an unknown (or {@code null}) name with {@code IllegalArgumentException}, closes
- * the query and binds nothing, for a {@code null} and a non-null value, and with both name-lookup strategies (a linear
+ * The by-name setters of {@code NamedQuery} reject an unknown (or {@code null}) name with {@code IllegalArgumentException}, close
+ * the query and bind nothing, for a {@code null} and a non-null value, and with both name-lookup strategies (a linear
  * scan below {@code MIN_PARAMETER_COUNT_FOR_INDEX_BY_MAP} placeholders, a name-to-index map from there on).
  */
 class NamedQueryDelegatingSetterUnknownNameTest extends TestBase {
@@ -118,8 +117,26 @@ class NamedQueryDelegatingSetterUnknownNameTest extends TestBase {
                         .toList());
     }
 
-    // The three setString overloads without a name check of their own bind a known name as before, at every occurrence
-    // of the name and with both lookup strategies.
+    @ParameterizedTest
+    @ValueSource(strings = { LINEAR_SQL, INDEXED_SQL })
+    void unknownNameIsRejectedBeforeBigIntegerConversion(final String sql) throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final NamedQuery query = new NamedQuery(stmt, ParsedSql.parse(sql));
+        final BigInteger value = new BigInteger("42") {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public String toString(final int radix) {
+                throw new AssertionError("No conversion is needed for an unknown name");
+            }
+        };
+
+        assertThrows(IllegalArgumentException.class, () -> query.setString("missing", value));
+        assertTrue(query.isClosed);
+        verify(stmt).close();
+    }
+
+    // Bind every occurrence of a known name with both lookup strategies.
     @ParameterizedTest
     @ValueSource(strings = { "select :a, :b, :a", "select :a, :b, :c, :d, :e, :a" })
     void stringSettersForCharCharacterAndBigIntegerBindEveryOccurrenceOfAKnownName(final String sql) throws SQLException {

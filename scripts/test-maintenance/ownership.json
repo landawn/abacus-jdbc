@@ -14,11 +14,28 @@
     ]
   },
   "classes": {
+    "AllJoinEntitiesNullElementTest": [
+      "JoinEntityReadOps",
+      "JoinEntityDeleteOps",
+      "UncheckedJoinEntityReadOps",
+      "UncheckedJoinEntityDeleteOps"
+    ],
+    "BinaryKeyMatchingTest": [
+      "DaoUtil",
+      "BatchUpsert",
+      "CrudReadOps",
+      "JoinInfo"
+    ],
     "CapabilityGatingTest": [
       "DaoImpl",
       "CrudDao",
       "ReadOnlyDao",
       "NonUpdateDao"
+    ],
+    "CompositeIdBindingConsistencyTest": [
+      "DaoUtil",
+      "DaoImpl",
+      "CrudReadOps"
     ],
     "FunctionalInterfaceNullValidationTest": [
       "Jdbc",
@@ -30,9 +47,122 @@
       "JdbcUtil",
       "DataTransferUtil"
     ],
+    "JdbcKeyComparisonTest": [
+      "DaoUtil",
+      "CrudReadOps",
+      "BatchUpsert",
+      "JoinInfo"
+    ],
+    "JdbcMutableKeyTest": [
+      "DaoUtil",
+      "CrudReadOps",
+      "BatchUpsert",
+      "JoinInfo",
+      "RollbackActionLog"
+    ],
+    "JdbcMySQLTest": [
+      "Jdbc",
+      "JdbcUtil",
+      "CallableQuery",
+      "DaoImpl",
+      "CrudReadOps",
+      "BatchUpsert",
+      "JoinInfo"
+    ],
+    "JoinEntityNullTargetEntityClassTest": [
+      "JoinEntityReadOps",
+      "UncheckedJoinEntityReadOps"
+    ],
+    "JoinEntityParallelTaskErrorTest": [
+      "JoinTasks",
+      "DaoUtil",
+      "UncheckedJoinEntityReadOps",
+      "UncheckedJoinEntityDeleteOps"
+    ],
+    "JoinKeyConsistencyTest": [
+      "JoinInfo",
+      "DaoImpl",
+      "JoinLoader"
+    ],
+    "JoinKeyLongColumnSpellingTest": [
+      "DaoUtil",
+      "JoinInfo",
+      "MappedSelect"
+    ],
+    "JoinNullElementAndNullKeyIntegrationTest": [
+      "JoinLoader",
+      "JoinInfo",
+      "JoinEntityDeleteOps"
+    ],
+    "JoinReadValidationTest": [
+      "JoinLoader",
+      "JoinEntityReadOps"
+    ],
+    "JoinSelectPropNamesIntegrationTest": [
+      "JoinInfo",
+      "DaoUtil"
+    ],
+    "PositionalStreamBindingTest": [
+      "PositionalBindings",
+      "AbstractQuery",
+      "Jdbc",
+      "JdbcUtil",
+      "DaoImpl"
+    ],
     "ProcedureEntityParameterBindingTest": [
       "DaoImpl",
       "CallableQuery"
+    ],
+    "SpringAbsentRuntimeCompatibilityTest": [
+      "JdbcUtil",
+      "SpringTransactionTracker",
+      "SpringApplicationContext"
+    ],
+    "SpringBeforeCommitFailureTest": [
+      "SpringTransactionTracker",
+      "SpringTransactionOwners",
+      "TransactionContext"
+    ],
+    "SpringCompletionSafetyTest": [
+      "SpringTransactionOwners",
+      "TransactionContext",
+      "JdbcUtil",
+      "DaoImpl"
+    ],
+    "SpringJpaTransactionParticipationTest": [
+      "SpringTransactionOwners",
+      "SpringTransactionTracker",
+      "JdbcUtil",
+      "TransactionContext"
+    ],
+    "SpringParticipantLifetimeTest": [
+      "SpringTransactionOwners",
+      "TransactionContext",
+      "SqlTransaction"
+    ],
+    "SpringQueryAsyncOwnershipTest": [
+      "AbstractQuery",
+      "JdbcUtil"
+    ],
+    "SpringScopeLifecycleTest": [
+      "SpringTransactionOwners",
+      "TransactionContext",
+      "JdbcUtil"
+    ],
+    "SpringTransactionParticipationTest": [
+      "JdbcUtil",
+      "SpringTransactionOwners",
+      "SpringTransactionTracker",
+      "TransactionContext"
+    ],
+    "SuppressedCloseInterruptRestoreTest": [
+      "AbstractQuery",
+      "JdbcFailures"
+    ],
+    "TransactionLogFailureTest": [
+      "TransactionContext",
+      "SqlTransaction",
+      "JdbcUtil"
     ]
   }
 }

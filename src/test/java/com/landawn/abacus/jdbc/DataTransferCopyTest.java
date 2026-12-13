@@ -7,7 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -23,6 +22,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collection;
@@ -38,9 +38,19 @@ import org.springframework.jdbc.datasource.ConnectionProxy;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.util.Throwables;
 
 class DataTransferCopyTest extends DataTransferUtilTestSupport {
+
+    @Test
+    public void copyRejectsReusingTheSourceStatementBeforeExecutingIt() {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copyFrom(statement).to(statement));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copy(statement, statement, 10, 0, (query, row) -> query.setInt(1, row.getInt(1))));
+        verifyNoInteractions(statement);
+    }
 
     @Test
     public void testCopyColumnsAreValidatedBeforeBatchSizeAndDatabaseAccess() {
@@ -381,6 +391,110 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
         verify(targetStmt).executeBatch();
     }
 
+    @Test
+    void automaticFetchSizeRespectsRowLimitsAndUnsupportedHints() throws SQLException {
+        final String selectSql = "SELECT id FROM src";
+        final String insertSql = "INSERT INTO dst(id) VALUES (?)";
+        final SameConnectionFixture limited = new SameConnectionFixture("H2");
+        when(limited.selectStmt.getMaxRows()).thenReturn(1);
+        Mockito.doThrow(new SQLFeatureNotSupportedException()).when(limited.selectStmt).setFetchDirection(ResultSet.FETCH_FORWARD);
+        assertEquals(1, DataTransferUtil.copyFrom(limited.dataSource, selectSql).to(limited.dataSource, insertSql));
+        limited.verifyReadWithFetchSize(1);
+
+        final SameConnectionFixture unsupported = new SameConnectionFixture("H2");
+        Mockito.doThrow(new SQLFeatureNotSupportedException()).when(unsupported.selectStmt).setFetchSize(anyInt());
+        assertEquals(1, DataTransferUtil.copy(unsupported.conn, selectSql, unsupported.conn, insertSql));
+        unsupported.verifyReadWithFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+    }
+
+    @Test
+    void copyRecognizesOptionalDirectionBySqlStateAndStillRejectsConnectionFailures() throws SQLException {
+        final String selectSql = "SELECT id FROM src";
+        final String insertSql = "INSERT INTO dst(id) VALUES (?)";
+        final SameConnectionFixture optional = new SameConnectionFixture("H2");
+        Mockito.doThrow(new SQLException("unsupported direction", "0A000")).when(optional.selectStmt).setFetchDirection(ResultSet.FETCH_FORWARD);
+        assertEquals(1, DataTransferUtil.copy(optional.conn, selectSql, optional.conn, insertSql));
+        optional.verifyReadWithFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+
+        final SameConnectionFixture broken = new SameConnectionFixture("H2");
+        final SQLException failure = new SQLException("connection lost", "08006");
+        Mockito.doThrow(failure).when(broken.selectStmt).setFetchDirection(ResultSet.FETCH_FORWARD);
+        assertSame(failure, assertThrows(SQLException.class, () -> DataTransferUtil.copy(broken.conn, selectSql, broken.conn, insertSql)));
+        verify(broken.selectStmt, never()).executeQuery();
+    }
+
+    @Test
+    void explicitCopySizesReachTheDriverUnchangedEvenWhenEqualToTheDefault() throws SQLException {
+        final String selectSql = "SELECT id FROM src";
+        final String insertSql = "INSERT INTO dst(id) VALUES (?)";
+        final SameConnectionFixture requested = new SameConnectionFixture("PostgreSQL");
+        when(requested.selectStmt.getMaxRows()).thenReturn(1);
+        assertEquals(1, DataTransferUtil.copyFrom(requested.dataSource, selectSql).fetchSize(5000).to(requested.dataSource, insertSql));
+        requested.verifyReadWithFetchSize(5000);
+
+        final SameConnectionFixture zero = new SameConnectionFixture("PostgreSQL");
+        assertEquals(1, DataTransferUtil.copy(zero.conn, selectSql, 0, zero.conn, insertSql, 1));
+        zero.verifyReadWithFetchSize(0);
+
+        final SameConnectionFixture shared = new SameConnectionFixture("MySQL");
+        when(shared.selectStmt.getMaxRows()).thenReturn(2);
+        assertEquals(1, DataTransferUtil.copy(shared.dataSource, selectSql, JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, shared.dataSource, insertSql, 1,
+                0L, (query, row) -> query.setObject(1, row.getObject(1))));
+        shared.verifyReadWithFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+
+        final SameConnectionFixture rejected = new SameConnectionFixture("H2");
+        final SQLFeatureNotSupportedException failure = new SQLFeatureNotSupportedException();
+        Mockito.doThrow(failure).when(rejected.selectStmt).setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+        assertSame(failure,
+                assertThrows(SQLException.class,
+                        () -> DataTransferUtil.copyFrom(rejected.conn, selectSql)
+                                .fetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET)
+                                .to(rejected.conn, insertSql)));
+        verify(rejected.selectStmt).close();
+        verify(rejected.selectStmt, never()).executeQuery();
+    }
+
+    @Test
+    void automaticCopyKeepsALargerConfiguredFetchSize() throws SQLException {
+        final SameConnectionFixture shared = new SameConnectionFixture("H2");
+        when(shared.selectStmt.getFetchSize()).thenReturn(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET + 1);
+        assertEquals(1, DataTransferUtil.copyFrom(shared.conn, "SELECT id FROM src").to(shared.conn, "INSERT INTO dst(id) VALUES (?)"));
+        verify(shared.selectStmt, never()).setFetchSize(anyInt());
+    }
+
+    @Test
+    void tableCopyKeepsTheProbeFailureWhenBothResourcesRepeatItOnClose() throws SQLException {
+        final Connection source = mock(Connection.class);
+        final Connection target = mock(Connection.class);
+        final PreparedStatement probe = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        final SQLException failure = new SQLException("metadata failed");
+        when(source.prepareStatement(anyString())).thenReturn(probe);
+        when(probe.executeQuery()).thenReturn(rows);
+        when(rows.getMetaData()).thenThrow(failure);
+        Mockito.doThrow(failure).when(rows).close();
+        Mockito.doThrow(failure).when(probe).close();
+
+        assertSame(failure, assertThrows(UncheckedSQLException.class, () -> DataTransferUtil.copyTable(source, "src").to(target, "dst")).getCause());
+        verify(rows).close();
+        verify(probe).close();
+        verifyNoInteractions(target);
+    }
+
+    @Test
+    void sharedConnectionMustDisableAnInheritedStreamingCursorBeforeCopying() throws SQLException {
+        final SameConnectionFixture source = new SameConnectionFixture("MySQL");
+        when(source.selectStmt.getFetchSize()).thenReturn(Integer.MIN_VALUE);
+        final SQLFeatureNotSupportedException failure = new SQLFeatureNotSupportedException();
+        Mockito.doThrow(failure).when(source.selectStmt).setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+
+        assertSame(failure, assertThrows(SQLException.class,
+                () -> DataTransferUtil.copyFrom(source.conn, "SELECT id FROM src").to(source.conn, "INSERT INTO dst(id) VALUES (?)")));
+        verify(source.selectStmt).close();
+        verify(source.selectStmt, never()).executeQuery();
+        verifyNoInteractions(source.insertStmt);
+    }
+
     // MySQL/MariaDB cannot run the batch inserts on a connection whose streaming result set is still open. When the
     // source and target resolve to the same connection (one connection passed twice, or one DataSource inside a Spring
     // transaction), the source must be read with the plain fetch-size hint instead of Integer.MIN_VALUE streaming.
@@ -390,6 +504,7 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
         final String insertSql = "INSERT INTO dst(id) VALUES (?)";
 
         final SameConnectionFixture viaConnection = new SameConnectionFixture("MySQL");
+        when(viaConnection.selectStmt.getFetchSize()).thenReturn(Integer.MIN_VALUE);
         assertEquals(1, DataTransferUtil.copy(viaConnection.conn, selectSql, viaConnection.conn, insertSql));
         viaConnection.verifyReadWithFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
 
@@ -409,6 +524,9 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
     // Table copies reach the same code path: one DataSource on both sides (as inside a Spring transaction) yields one connection.
     @Test
     public void testCopyTable_SameMySqlDataSourceDoesNotStreamSource() throws SQLException {
+        final PreparedStatement selectStmt = mock(PreparedStatement.class);
+        when(mockConnection.prepareStatement(anyString(), anyInt(), anyInt())).thenReturn(selectStmt);
+        when(selectStmt.executeQuery()).thenReturn(mockResultSet);
         when(mockResultSet.next()).thenReturn(true, false);
         when(mockResultSet.getObject(anyInt())).thenReturn("value");
         when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
@@ -417,8 +535,9 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
 
         assertEquals(1, DataTransferUtil.copy(mockDataSource, mockDataSource, "src_table", "dst_table"));
 
-        verify(mockPreparedStatement, atLeastOnce()).setFetchSize(Math.max(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, JdbcUtil.DEFAULT_BATCH_SIZE));
-        verify(mockPreparedStatement, never()).setFetchSize(Integer.MIN_VALUE);
+        verify(selectStmt).setFetchSize(Math.max(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, JdbcUtil.DEFAULT_BATCH_SIZE));
+        verify(selectStmt, never()).setFetchSize(Integer.MIN_VALUE);
+        verify(mockPreparedStatement).executeBatch();
     }
 
     // Guard: distinct MySQL connections keep streaming the source row by row.
@@ -479,6 +598,32 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
         // The transaction's connection served both sides and stays open for the transaction.
         verify(fixture.dataSource, never()).getConnection();
         verify(fixture.conn, never()).close();
+    }
+
+    @Test
+    public void cyclicSpringConnectionProxiesFailBeforeStreaming() {
+        final ConnectionProxy first = mock(ConnectionProxy.class);
+        final ConnectionProxy second = mock(ConnectionProxy.class);
+        // End the chain on a second pass so a regression fails the assertion without hanging the suite.
+        final Connection fallback = mock(Connection.class);
+        when(first.getTargetConnection()).thenReturn(second, fallback);
+        when(second.getTargetConnection()).thenReturn(first);
+
+        assertThrows(IllegalStateException.class, () -> DataTransferUtil.isSameConnection(first, second));
+        verify(first).getTargetConnection();
+        verify(second).getTargetConnection();
+    }
+
+    @Test
+    void failedSpringConnectionLookupRestoresTheInterrupt() {
+        final ConnectionProxy proxy = mock(ConnectionProxy.class);
+        when(proxy.getTargetConnection()).thenThrow(new com.landawn.abacus.exception.UncheckedInterruptedException(new InterruptedException()));
+        try {
+            assertFalse(DataTransferUtil.isSameConnection(proxy, mock(Connection.class)));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     @Test

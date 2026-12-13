@@ -24,6 +24,31 @@ import com.landawn.abacus.util.function.QuadFunction;
 class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupport {
 
     @ParameterizedTest
+    @ValueSource(strings = { "H2", "HSQL Database Engine", "PostgreSQL", "Microsoft SQL Server", "SQLite", "Oracle" })
+    void standardSqlStringsCanEndInBackslashes(final String product) throws SQLException {
+        assertEquals("UPDATE records SET path = 'C:\\', score = 1",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting(product), "INSERT INTO records(path, score) VALUES ('C:\\', 1)"));
+    }
+
+    @Test
+    void standardAndEscapeStringsUseTheirOwnQuotingRulesInsideSubscripts() throws SQLException {
+        final String expression = "items[length('a]\\') + length(E'b\\'c,]')]";
+        assertEquals("UPDATE records SET score = " + expression + ", id = 1", JdbcCodeGenerationUtil
+                .convertInsertSqlToUpdateSql(dataSourceReporting("PostgreSQL"), "INSERT INTO records(score, id) VALUES (" + expression + ", 1)"));
+    }
+
+    @Test
+    void slashCommentsAreRecognizedOnlyOnH2() throws SQLException {
+        final String insert = "INSERT INTO records(score // ignored ) ,\r\n, id) VALUES (10 // also ignored ) ,\n, 1)";
+        assertEquals("UPDATE records SET score = 10 // also ignored ) ,\n, id = 1 WHERE id = 1",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting("H2"), insert, "id = 1"));
+
+        // A different database can use // as an operator. Do not skip the comma after it.
+        assertEquals("UPDATE records SET score = 10 // 2, id = 1",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting("PostgreSQL"), "INSERT INTO records(score, id) VALUES (10 // 2, 1)"));
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = { java.sql.Types.REAL, java.sql.Types.FLOAT, java.sql.Types.DATE, java.sql.Types.TIME, java.sql.Types.TIME_WITH_TIMEZONE,
             java.sql.Types.TIMESTAMP_WITH_TIMEZONE })
     void sqlTypeMappingsIncludeNumericAndTemporalTypes(final int sqlType) throws Exception {
@@ -43,12 +68,27 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "\"a\\b\"(id)", "\"a\"\"b\"(id)", "[a]]b](id)" })
+    @ValueSource(strings = { "\"a\\b\"(id)", "\"a\\\"(id)", "\"a\"\"b\"(id)", "[a]]b](id)" })
     void columnListScannerSkipsEscapedDelimiters(final String sql) throws Exception {
         final java.lang.reflect.Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("findColumnListOpeningParenthesis", String.class, int.class);
         method.setAccessible(true);
 
         assertEquals(sql.indexOf("(id)"), (int) method.invoke(null, sql, 0));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "INSERT INTO \"records(id) VALUES (1)", "INSERT INTO [records(id) VALUES (1)", "INSERT INTO records(id) VALUES ('one)",
+            "INSERT INTO records(id) VALUES (E'one\\')", "INSERT INTO records(id) VALUES (\"one)", "INSERT INTO records(id) VALUES (`one)" })
+    void conversionRejectsUnclosedDelimitedIdentifiersAndValues(final String sql) throws SQLException {
+        final DataSource ds = dataSourceReporting("PostgreSQL");
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(ds, sql));
+    }
+
+    @Test
+    void bracketedAliasWithAnApostropheIsNotAnArraySubscript() throws SQLException {
+        final String value = "(SELECT n [customer's number] FROM numbers)";
+        assertEquals("UPDATE records SET score = " + value + ", id = 1",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting("SQLite"), "INSERT INTO records(score, id) VALUES (" + value + ", 1)"));
     }
 
     @ParameterizedTest

@@ -1,6 +1,8 @@
 package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -16,11 +18,12 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.jdbc.annotation.Cache;
 import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.dao.NonUpdateCrudDao;
 
 /**
- * Regression tests for {@code @CacheResult(minSize, maxSize)}. The bounds used to apply only to {@code Collection} and
+ * Regression tests for result size and expiration bounds. Size checks used to apply only to {@code Collection} and
  * {@code Dataset} results, so a {@code Map} result (e.g. from {@code @MappedByKey}) or an object array of any size was
  * always cached and {@code maxSize} did not guard its memory. A primitive array such as a {@code byte[]} column value is
  * a single value and stays unbounded.
@@ -71,6 +74,21 @@ class DaoCacheResultSizeBoundsTest {
         return list;
     }
 
+    public interface ZeroLifetimeDao extends NonUpdateCrudDao<Value, Long, ZeroLifetimeDao> {
+        @CacheResult(enabled = true, maxLiveTimeMillis = 0)
+        default int findValue() {
+            return calls.incrementAndGet();
+        }
+    }
+
+    @Cache
+    @CacheResult(enabled = true, filter = "findValue", maxIdleTimeMillis = 0)
+    public interface ZeroIdleDao extends NonUpdateCrudDao<Value, Long, ZeroIdleDao> {
+        default int findValue() {
+            return calls.incrementAndGet();
+        }
+    }
+
     public interface BoundedDao extends NonUpdateCrudDao<Value, Long, BoundedDao> {
         @CacheResult(enabled = true, minSize = 2, maxSize = 3)
         default List<String> getList(final int size) {
@@ -112,6 +130,30 @@ class DaoCacheResultSizeBoundsTest {
         method.apply(size);
         method.apply(size);
         return calls.get();
+    }
+
+    @Test
+    void defaultCacheRejectsZeroTimeLimitsBeforeTheFirstCall() {
+        assertTrue(assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(ZeroLifetimeDao.class, dataSource)).getMessage()
+                .contains("maxLiveTimeMillis"));
+        assertTrue(assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(ZeroIdleDao.class, dataSource)).getMessage()
+                .contains("maxIdleTimeMillis"));
+        try (Jdbc.DefaultDaoCache cache = new Jdbc.DefaultDaoCache(4, 0)) {
+            final var options = JdbcUtil.DaoCreationOptions.builder().cache(cache).build();
+            assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(ZeroLifetimeDao.class, dataSource, options));
+        }
+        assertEquals(0, calls.get());
+    }
+
+    @Test
+    void suppliedMapCacheCanIgnoreZeroTimeLimits() {
+        final var options = JdbcUtil.DaoCreationOptions.builder().cache(Jdbc.DaoCache.createByMap()).build();
+        final ZeroLifetimeDao live = JdbcUtil.createDao(ZeroLifetimeDao.class, dataSource, options);
+        final ZeroIdleDao idle = JdbcUtil.createDao(ZeroIdleDao.class, dataSource, options);
+        assertEquals(1, live.findValue());
+        assertEquals(1, live.findValue());
+        assertEquals(2, idle.findValue());
+        assertEquals(2, idle.findValue());
     }
 
     @Test

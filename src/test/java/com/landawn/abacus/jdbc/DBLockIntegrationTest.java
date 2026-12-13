@@ -12,11 +12,14 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.sql.DataSource;
 
@@ -28,6 +31,34 @@ import com.landawn.abacus.TestBase;
 
 @Tag("integration")
 class DBLockIntegrationTest extends TestBase {
+
+    @Test
+    void renewalStartsAfterWaitingForAConnection() throws Exception {
+        final JdbcDataSource database = new JdbcDataSource();
+        database.setURL("jdbc:h2:mem:renewal_after_wait_" + System.nanoTime());
+        final DataSource observed = mock(DataSource.class);
+        final AtomicLong availableAt = new AtomicLong();
+        when(observed.getConnection()).thenAnswer(call -> {
+            Thread.sleep(40L);
+            availableAt.set(System.currentTimeMillis());
+            return database.getConnection();
+        });
+
+        try (Connection observer = database.getConnection();
+             DBLock lock = new DBLock(observed, "refresh_locks")) {
+            ((ScheduledFuture<?>) field(lock, "scheduledFuture")).cancel(false);
+            assertNotNull(lock.tryLock("resource", 60_000L, 0L));
+            lock.refreshLocks();
+
+            try (Statement stmt = observer.createStatement();
+                 ResultSet rows = stmt.executeQuery("SELECT update_time, expiry_time FROM refresh_locks")) {
+                assertTrue(rows.next());
+                final long refreshedAt = rows.getTimestamp(1).getTime();
+                assertTrue(refreshedAt >= availableAt.get(), "Waiting for a connection must not shorten the renewed lease");
+                assertEquals(refreshedAt + 60_000L, rows.getTimestamp(2).getTime());
+            }
+        }
+    }
 
     @Test
     void refreshTask_liveDatabase_renewsLeaseAndEvictsMissingRows() throws Exception {

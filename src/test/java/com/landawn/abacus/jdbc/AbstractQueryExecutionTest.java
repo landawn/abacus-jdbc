@@ -1,19 +1,25 @@
 package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.util.List;
 import java.util.function.Predicate;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 class AbstractQueryExecutionTest extends AbstractQueryTestSupport {
@@ -52,6 +58,57 @@ class AbstractQueryExecutionTest extends AbstractQueryTestSupport {
         // happened and the restoration in closeStatement was a no-op (default == -1).
         query.close();
         verify(preparedStatement).setFetchDirection(ResultSet.FETCH_REVERSE);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void unsupportedFetchDirectionIsOptionalOnlyForTheImplicitHint(final boolean failGetter) throws SQLException {
+        for (final Throwable failure : List.of(new SQLFeatureNotSupportedException(), new UnsupportedOperationException(), new AbstractMethodError())) {
+            final PreparedStatement statement = Mockito.mock(PreparedStatement.class);
+            final ResultSet rows = Mockito.mock(ResultSet.class);
+            when(statement.executeQuery()).thenReturn(rows);
+            when(rows.next()).thenReturn(true);
+
+            if (failGetter) {
+                when(statement.getFetchDirection()).thenThrow(failure);
+            } else {
+                when(statement.getFetchDirection()).thenReturn(ResultSet.FETCH_REVERSE);
+                doThrow(failure).when(statement).setFetchDirection(ResultSet.FETCH_FORWARD);
+            }
+
+            final PreparedQuery reusable = new PreparedQuery(statement).closeAfterExecution(false);
+            assertTrue(reusable.exists());
+            verify(rows).close();
+            assertSame(failure, assertThrows(failure.getClass(), reusable::setFetchDirectionToForward));
+            verify(statement, never()).setFetchDirection(ResultSet.FETCH_REVERSE);
+            verify(statement).close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void updateMappersCanReadGeneratedKeysByIndexWithoutMetadata(final boolean batch) throws SQLException {
+        final ResultSet keys = Mockito.mock(ResultSet.class);
+        when(preparedStatement.getGeneratedKeys()).thenReturn(keys);
+        when(keys.getMetaData()).thenThrow(new SQLFeatureNotSupportedException());
+        when(keys.next()).thenReturn(true, true, false);
+        when(keys.getLong(1)).thenReturn(17L, 18L);
+        final Jdbc.BiRowMapper<Long> keyMapper = (row, labels) -> {
+            assertTrue(labels.isEmpty());
+            return row.getLong(1);
+        };
+
+        if (batch) {
+            when(preparedStatement.executeBatch()).thenReturn(new int[] { 1, 1 });
+            assertEquals(List.of(17L, 18L), query.batchUpdateAndReturnGeneratedKeys(keyMapper)._2);
+        } else {
+            when(preparedStatement.executeUpdate()).thenReturn(2);
+            assertEquals(List.of(17L, 18L), query.updateAndReturnGeneratedKeys(keyMapper)._2);
+        }
+
+        verify(keys).getMetaData();
+        verify(keys).close();
+        verify(preparedStatement).close();
     }
 
     // batchInsert keeps the full key list (one id per row) when at least one key is non-default,

@@ -16,45 +16,46 @@ package com.landawn.abacus.jdbc;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.IdentityHashMap;
+import java.util.function.Consumer;
 
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.util.Throwables;
 
 /**
- * A JDBC transaction managed by this library, backed by a {@link Connection}. It is the transaction returned by
- * {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} and its overloads, the one that
- * {@link JdbcUtil#callInTransaction(javax.sql.DataSource, Throwables.Callable) callInTransaction} /
- * {@link JdbcUtil#runInTransaction(javax.sql.DataSource, Throwables.Runnable) runInTransaction} and DAO methods annotated with
- * {@link com.landawn.abacus.jdbc.annotation.Transactional @Transactional} run in, and the one that queries and DAO calls
- * enlist in. This class documentation describes how transactions work in this library.
+ * One scope of a JDBC transaction. Obtain a scope from {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}
+ * or let {@link JdbcUtil#callInTransaction(javax.sql.DataSource, Throwables.Callable) callInTransaction},
+ * {@link JdbcUtil#runInTransaction(javax.sql.DataSource, Throwables.Runnable) runInTransaction} or a
+ * {@link com.landawn.abacus.jdbc.annotation.Transactional @Transactional} DAO method manage it.
  *
- * <p><b>Bound to a thread and a data source</b></p>
- * <p>Instances are not created directly. {@code JdbcUtil.beginTransaction(ds)} acquires a connection through
- * {@link JdbcUtil#getConnection(javax.sql.DataSource)}, and, for a transaction of its own, disables its auto-commit mode,
- * applies the requested isolation level (unless it is {@link IsolationLevel#DEFAULT} or already in effect), and registers the
- * transaction under the pair (data source, current thread). A transaction of its own owns the connection for its lifetime and tracks
- * its status: when that transaction completes, the connection's original auto-commit mode and isolation level are restored
- * and the connection is released back to the data source (after a failed rollback the connection is aborted and released
- * without restoring them: restoring auto-commit would commit the work the rollback failed to undo; a connection Spring bound
- * to the thread for synchronization is taken from Spring as well, so that later work in its scope gets a new one).
- * A scope participating in a Spring-managed transaction leaves the connection's state, physical commit or rollback,
- * and final release to Spring; completing the participating scope does not complete Spring's transaction. Do not
- * close the connection manually while the transaction is active.</p>
+ * <p><b>Thread and data source ownership</b></p>
+ * <p>Queries and DAO calls on the same thread and data source join the active transaction. The library compares
+ * data sources by identity, so distinct objects that compare equal have separate registrations. Each nested scope
+ * has its own handle and shares the transaction's {@link Connection}. Always complete scopes on their owner thread,
+ * including on pooled workers. Terminating a thread does not commit or roll back its connection.</p>
  *
- * <p><b>&#9888; Warning:</b> A transaction and its connection must be used only on the thread that
- * started it. Transaction context is not propagated to executor tasks, asynchronous query execution
- * ({@code callAsync}/{@code runAsync}), parallel streams, or other threads: work started there does not see the
- * transaction (a lazy {@code Stream} a query prepared in the transaction returned is the one exception, see below). This is
- * enforced: {@link #connection()}, {@link #commit()}, {@link #rollback()},
- * {@link #rollbackIfNotCommitted()}, {@link #close()}, {@link #runOutsideTransaction(Throwables.Runnable)},
- * and {@link #callOutsideTransaction(Throwables.Callable)} all throw {@link IllegalStateException}
- * when invoked from any other thread. So does a query prepared from the data source in the transaction (it runs on the
- * transaction's connection), also once the transaction has completed and released its connection (for a transaction that
- * participates in a Spring-managed one, whose connection Spring keeps: once the completion of that Spring transaction has
- * started, as for {@link #commit()}); {@code callAsync} and {@code runAsync} reject such a
- * query, whatever the executor (also one that runs the task on the calling thread). The deferred execution of a lazy
- * {@code Stream} such a query returned is checked only for the transaction's completion, so that a parallel stream's worker
- * threads can run it while the owner thread waits: don't hand such a stream to another thread.</p>
+ * <p>For a new local transaction the library obtains the connection through
+ * {@link JdbcUtil#getConnection(javax.sql.DataSource)}, disables auto-commit and applies the requested isolation
+ * level unless it is {@link IsolationLevel#DEFAULT} or already in effect. At completion it restores the original
+ * connection settings and releases the connection. After a failed rollback, restoring auto-commit could commit
+ * pending work. The library instead attempts to abort and release the connection and detach it from any Spring
+ * synchronization so later work can obtain a new one.</p>
+ *
+ * <p>When the scope participates in a Spring-managed transaction, Spring controls the connection settings, physical
+ * commit or rollback and final release. Completing the scope leaves the Spring transaction open. In either case,
+ * do not close the connection manually.</p>
+ *
+ * <p><b>Thread confinement.</b> {@link #connection()}, {@link #commit()}, {@link #rollback()},
+ * {@link #rollbackIfNotCommitted()}, {@link #close()}, {@link #runOutsideTransaction(Throwables.Runnable)}
+ * and {@link #callOutsideTransaction(Throwables.Callable)} throw {@link IllegalStateException} on any other
+ * thread. Work dispatched to another thread does not inherit the transaction. A DAO executor that runs a task
+ * inline on the owner thread still sees the thread's current transaction.</p>
+ *
+ * <p>A query prepared on the transaction's connection through its data source rejects execution from another
+ * thread. Its {@code callAsync} and {@code runAsync} methods reject even an inline executor. It also rejects
+ * execution after the connection has been released or the participating Spring transaction has begun completion.
+ * A lazy stream from such a query checks the transaction's lifetime at deferred execution. Parallel workers may
+ * consume it while the owner waits. Do not hand the stream off to an independent thread.</p>
  *
  * <p><b>Starting and completing a transaction</b></p>
  * <pre>{@code
@@ -193,7 +194,9 @@ import com.landawn.abacus.util.Throwables;
  * call of a nested scope cannot restore the enclosing scope's isolation level (some drivers, such as PostgreSQL's, reject
  * isolation changes once the transaction has started), the scope is exited anyway and the transaction is marked
  * rollback-only; the outermost completion rolls back, restores the connection's original isolation level and releases the
- * connection.</p>
+ * connection. If a nested isolation change fails on entry or exit and the driver also fails to reinstate
+ * the previous level, the transaction is marked rollback-only because its actual isolation is unknown.
+ * Pending rollback actions run at that point, even if the nested scope could not be opened.</p>
  *
  * <p><b>Running work outside the transaction</b></p>
  * <ul>
@@ -247,10 +250,11 @@ import com.landawn.abacus.util.Throwables;
  *     <td>Runs outside the current transaction; {@code NEVER} throws {@link IllegalStateException} if there is one</td>
  *   </tr>
  * </table>
- * <p>There is no savepoint-based nested propagation. A method returning a lazy {@code Stream}, {@code Seq} or
- * {@code Iterator} cannot use {@code REQUIRED}, {@code REQUIRES_NEW}, {@code NOT_SUPPORTED} or {@code NEVER}: DAO creation
- * rejects it, as its result would run after the scope has completed. A result served from a DAO cache bypasses execution,
- * including the transaction handling and the {@code MANDATORY}/{@code NEVER} checks.</p>
+ * <p>There is no savepoint-based nested propagation. Methods returning a live JDBC query, a Java or Abacus
+ * stream, a {@code Seq} or an {@code Iterator} can use only {@code SUPPORTS} or {@code MANDATORY}. The other
+ * propagation modes cannot enforce the requested scope after the invocation ends. A declared incompatible
+ * return type fails DAO creation. A broader type that hides a live result can fail at invocation instead.
+ * Cache hits bypass method execution, transaction handling and the {@code MANDATORY}/{@code NEVER} checks.</p>
  *
  * <p><b>Inside a Spring-managed transaction:</b> With Spring JDBC on the class path, connections are acquired through Spring's
  * {@code DataSourceUtils}, so operations without a {@code JdbcUtil} transaction already run on the connection Spring bound to
@@ -280,10 +284,11 @@ import com.landawn.abacus.util.Throwables;
  * Nested scopes and queries on the data source on this thread use the participating transaction as they would any other,
  * except while Spring binds another transaction to the data source ({@code REQUIRES_NEW}) or none (it suspended its
  * transaction for {@code NOT_SUPPORTED}): they follow Spring's binding then, until Spring binds the
- * participated transaction again. A Spring transaction whose completion has been observed is not participated in: a
- * transaction begun there is one of its own, on a connection of its own (see {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}
- * for independent callback work). A participating scope left open into those callbacks can neither commit nor roll back
- * there (see {@link #commit()}), nor can a query prepared in it execute. Participation requires the actual owner to be
+ * participated transaction again. An unclosed scope in a completed {@code REQUIRES_NEW} transaction does not hide
+ * a resumed outer participant. A transaction begun in a completion callback uses an independent connection
+ * (see {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}), even if Spring still binds the completed owner's holder.
+ * A participating scope left open into those callbacks cannot commit there. Queries prepared in it also fail.
+ * Participation requires the actual owner to be
  * tracked before the transaction begins. Another manager's inner completion does not complete this scope's owner.
  * Register a {@link SpringTransactionTracker} with the transaction managers (first, before their other execution listeners,
  * as {@code SpringTransactionTracker.register} does, and with every one on the data source, as its {@code Registrar}
@@ -299,22 +304,28 @@ import com.landawn.abacus.util.Throwables;
  *
  * <p><b>Rollback actions</b></p>
  * <p>DAO inserts that write generated IDs back onto their entities register an action that puts the previous IDs back.
- * The actions run newest first when the transaction rolls back, or as soon as a nested scope marks it rollback-only (a
- * rollback-only transaction can only end rolled back; actions registered after the mark, by work in scopes begun since,
- * run when the outermost scope completes), so entities do not keep the IDs of rows that were never committed.
- * Spring decides the outcome of a participating transaction, so a nested scope's rollback does not run its actions. They are
- * registered with Spring's transaction synchronization: they run when the Spring transaction rolls back, or right away when
- * the participating transaction's outermost scope marks it rollback-only (inside a {@code PROPAGATION_NESTED} scope, only
- * those registered since the newest open savepoint), with Spring 6.2 or later: a Spring older than 6.2 reports no
- * savepoints, so none run at the mark, and all follow the Spring transaction's outcome; a Spring rollback to a savepoint
- * runs those registered since that savepoint, with Spring 6.2 or later. Without an active synchronization, they are recorded by the participating transaction
- * itself and run when its outermost scope marks the Spring transaction rollback-only; once its outermost scope has committed,
- * the IDs are kept even if Spring rolls back later. If the mark fails (see above), the IDs are left to the Spring
- * transaction's outcome (and kept, without an active synchronization), as Spring may still commit the rows. A failing
- * action is logged and does not stop the others; an {@link Error} thrown by an action run by a completion call (by the
- * transaction itself, or by Spring's transaction synchronization once the outermost scope has marked the Spring transaction
- * rollback-only) propagates from that call, once the scope has completed. An {@code Error} thrown by an action Spring runs
- * when its transaction completes is logged by Spring.</p>
+ * For a transaction managed by this library, rollback actions run newest first. A nested rollback marks the
+ * transaction rollback-only and runs the actions registered so far. Later actions run at outermost completion.</p>
+ *
+ * <p>For a participating scope, Spring decides the outcome. With synchronization enabled, actions follow
+ * the transaction that owns the connection. On Spring 6.2 and later, a rollback to a savepoint restores
+ * the IDs assigned since that savepoint. If the outermost participating scope marks the owner rollback-only,
+ * it restores IDs since the newest open savepoint immediately. Earlier assignments can still commit if
+ * Spring clears the rollback-only flag on a nested rollback. Older Spring versions report only the full
+ * transaction outcome. See {@link SpringTransactionTracker} for use with multiple transaction managers.</p>
+ *
+ * <p>With synchronization disabled on the owner, the participating scope keeps its own actions. It runs them
+ * when its outermost scope successfully marks the owner rollback-only. Committing that scope releases the
+ * actions even if Spring later rolls back. For {@code PROPAGATION_NESTED}, the execution listener protects
+ * IDs assigned before the current nested scope when the participant rolls back inside it, including
+ * from another manager's savepoint callback. If a listener prevents Spring from reporting whether
+ * a nested scope began, restoration can wait for that manager's completion. Without synchronization,
+ * manual savepoints and a rollback initiated by Spring alone cannot restore IDs.</p>
+ *
+ * <p>If marking the owner fails, IDs follow Spring's outcome when synchronization is enabled. Otherwise
+ * they stay on the entities. A failing action is logged and the remaining actions still run. A completion
+ * call rethrows the first {@link Error} from its actions after cleanup. Spring logs errors raised in its
+ * own completion callback.</p>
  *
  * <p><b>Completion scenarios</b></p>
  * <p>In the samples, {@code tran} is the outermost scope, begun by the first {@code JdbcUtil.beginTransaction(dataSource)}
@@ -625,9 +636,11 @@ import com.landawn.abacus.util.Throwables;
  *   <tr>
  *     <td><b>24. Complete a scope on another thread.</b>
  *       <pre>{@code
- * SqlTransaction tran = JdbcUtil.beginTransaction(dataSource);
- * dao.insert(entity);
- * executor.submit(() -> tran.commit()); // throws IllegalStateException in the task
+ * try (SqlTransaction tran = JdbcUtil.beginTransaction(dataSource)) {
+ *     dao.insert(entity);
+ *     // On a worker thread, commit throws IllegalStateException. get() reports it as the cause.
+ *     executor.submit(tran::commit).get();
+ * } // The owner thread rolls back during close.
  * }</pre></td>
  *     <td>{@code IllegalStateException}: the transaction is bound to the thread that began it. Every completion call
  *         ({@code commit()}, {@code rollback()}, {@code rollbackIfNotCommitted()}, {@code close()}) checks the thread
@@ -913,7 +926,8 @@ public final class SqlTransaction implements AutoCloseable {
      *
      * <p>If the driver fails to restore the enclosing scope's isolation level when this nested scope exits, the failure
      * propagates (an SQL error as an {@link UncheckedSQLException}, any other failure as it is) and this scope
-     * stays open, so its {@link #rollbackIfNotCommitted()} can complete it.</p>
+     * stays open, so its {@link #rollbackIfNotCommitted()} can complete it. If reinstating the nested level
+     * also fails, the transaction becomes rollback-only.</p>
      *
      * <p>When the outermost scope actually commits, the status becomes {@link Status#COMMITTED} on success. On failure the
      * transaction is rolled back automatically, leaving the status {@link Status#ROLLED_BACK} (or
@@ -925,8 +939,9 @@ public final class SqlTransaction implements AutoCloseable {
      * failure of the mark (the status is then {@link Status#FAILED_ROLLBACK}; see {@link #rollbackIfNotCommitted()}). If the
      * Spring transaction has completed already (the scope was left open past it), or runs its {@code afterCommit} or
      * {@code afterCompletion} callbacks (the scope was left open into them), the commit throws {@link IllegalStateException}
-     * and the status becomes {@link Status#FAILED_COMMIT}: Spring decided the outcome of the work without it (see row 27 of
-     * the completion scenarios for what is detected).</p>
+     * because Spring decided the outcome of the work without it. A nested scope exits without committing, leaving
+     * cleanup to the enclosing scope. An outermost commit in this state sets {@link Status#FAILED_COMMIT}
+     * (see row 27 of the completion scenarios).</p>
      *
      * <p>After a successful database commit, this library runs its actions registered to run after the commit (such as the
      * invalidation of DAO result caches). A failing one is logged; an {@link Error} thrown by one propagates from this method,
@@ -959,7 +974,7 @@ public final class SqlTransaction implements AutoCloseable {
      *         failed, or an enclosing scope completed and exited it while it was still open), if the outermost commit of a
      *         participating transaction marked rollback-only cannot mark the Spring transaction rollback-only (see
      *         {@link #rollbackIfNotCommitted()}), or if the Spring-managed transaction a participating transaction participates in
-     *         has completed, or begun to complete, before its outermost commit
+     *         has completed, or begun to complete, before this scope commits
      * @throws RollbackOnlyException if this is the outermost scope and the transaction was marked rollback-only, or a scope
      *         opened inside this one was never completed: the transaction has been rolled back (a participating transaction:
      *         the Spring-managed transaction has been marked rollback-only, so Spring rolls back the work)
@@ -1241,8 +1256,8 @@ public final class SqlTransaction implements AutoCloseable {
      * The status of a transaction, shared by all its scopes (see {@link SqlTransaction#status()}). It changes from
      * {@link #ACTIVE} only when the transaction is marked rollback-only or when its outermost scope completes:
      * <pre>
-     * ACTIVE → MARKED_ROLLBACK (a nested scope rolled back or was never completed, or the enclosing scope's isolation level
-     *                          could not be restored when a nested scope exited)
+     * ACTIVE → MARKED_ROLLBACK (a nested scope rolled back or was never completed, or the driver could not
+     *                          restore isolation during nested scope entry or exit)
      * ACTIVE → COMMITTED (the outermost commit() succeeds)
      * ACTIVE → FAILED_COMMIT → ROLLED_BACK / FAILED_ROLLBACK (a transaction of its own: the database commit fails, and is rolled back automatically)
      * ACTIVE → FAILED_COMMIT (participating: the Spring-managed transaction had completed before the outermost commit; final, nothing is rolled back)
@@ -1264,11 +1279,11 @@ public final class SqlTransaction implements AutoCloseable {
         ACTIVE,
 
         /**
-         * The transaction can only end rolled back: a nested scope rolled back (for example, its work threw and its cleanup call
-         * ended it), a scope completed while a scope opened inside it was still open, or the exit of a nested scope could not
-         * restore the enclosing scope's isolation level. Scopes begun meanwhile join the transaction, and their work is rolled
-         * back with it; the outermost scope rolls back even if it calls {@link SqlTransaction#commit()}, which then throws
-         * {@link RollbackOnlyException} (or the failure of that rollback).
+         * The outermost scope must roll back. This can happen when a nested scope rolls back, an enclosing scope
+         * completes with a nested scope still open, or the driver fails to restore isolation during nested scope
+         * entry or exit. New scopes still join this transaction and their work rolls back with it. Calling
+         * {@link SqlTransaction#commit()} on the outermost scope triggers the rollback and throws
+         * {@link RollbackOnlyException} or propagates the rollback failure.
          */
         MARKED_ROLLBACK,
 
@@ -1315,6 +1330,74 @@ public final class SqlTransaction implements AutoCloseable {
         /**
          * Transaction created by JdbcUtil for general database operations.
          */
-        JDBC_UTIL
+        JDBC_UTIL;
+
+        // Transaction lookup is confined to its owner thread. A process-wide registry kept an abandoned
+        // transaction, its connection and the terminated thread reachable forever. Identity also avoids
+        // depending on a mutable or user-defined DataSource.equals/hashCode on every JDBC operation.
+        private final ThreadLocal<IdentityHashMap<javax.sql.DataSource, TransactionContext>> registrations = new ThreadLocal<>();
+
+        TransactionContext current(final javax.sql.DataSource ds) {
+            final IdentityHashMap<javax.sql.DataSource, TransactionContext> contexts = registrations.get();
+            return contexts == null ? null : contexts.get(ds);
+        }
+
+        void forEachParticipantLog(final SpringTransactionOwners.Owner owner, final Consumer<RollbackActionLog> action) {
+            final IdentityHashMap<javax.sql.DataSource, TransactionContext> contexts = registrations.get();
+            if (contexts != null) {
+                for (final TransactionContext head : contexts.values()) {
+                    head.forEachParticipantLog(owner, action);
+                }
+            }
+        }
+
+        /** Drop a completed owner's participants even if this pooled thread never uses their data sources again. */
+        void detach(final SpringTransactionOwners.Owner owner) {
+            final IdentityHashMap<javax.sql.DataSource, TransactionContext> contexts = registrations.get();
+
+            if (contexts == null) {
+                return;
+            }
+
+            // Several data source wrappers can share one Spring holder. Keep unrelated and suspended owners.
+            for (final var entries = contexts.entrySet().iterator(); entries.hasNext();) {
+                final var entry = entries.next();
+                final TransactionContext head = entry.getValue();
+                final TransactionContext remaining = TransactionContext.compactOpenChain(head, owner);
+
+                if (remaining == null) {
+                    entries.remove();
+                } else if (remaining != head) {
+                    entry.setValue(remaining);
+                }
+            }
+
+            if (contexts.isEmpty()) {
+                registrations.remove();
+            }
+        }
+
+        /** Replaces or removes this thread's transaction chain for just this data source, returning its old head. */
+        TransactionContext replace(final javax.sql.DataSource ds, final TransactionContext head) {
+            IdentityHashMap<javax.sql.DataSource, TransactionContext> contexts = registrations.get();
+
+            if (head == null) {
+                if (contexts == null) {
+                    return null;
+                }
+
+                final TransactionContext previous = contexts.remove(ds);
+                if (contexts.isEmpty()) {
+                    registrations.remove();
+                }
+                return previous;
+            }
+
+            if (contexts == null) {
+                contexts = new IdentityHashMap<>(2);
+                registrations.set(contexts);
+            }
+            return contexts.put(ds, head);
+        }
     }
 }

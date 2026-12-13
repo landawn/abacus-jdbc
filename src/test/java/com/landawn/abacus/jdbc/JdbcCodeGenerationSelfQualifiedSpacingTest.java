@@ -16,6 +16,8 @@ import javax.tools.ToolProvider;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.EntityCodeConfig;
 
@@ -53,6 +55,20 @@ class JdbcCodeGenerationSelfQualifiedSpacingTest extends JdbcCodeGenerationUtilT
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> generateUser(body));
         assertTrue(failure.getMessage().contains("Generated class name 'user' obscures the package of type")
                 && failure.getMessage().contains("used by additional field 'address'"), failure.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "user.Address address;", "@Deprecated private user.Address address;", "private user.Address\n address;",
+            "private int other; user.Address address;", "java.util.List<user.Address> address;" })
+    void qualifiedTypesAreCheckedAcrossWholeFieldDeclarations(final String body) {
+        assertObscuresAddress(body);
+    }
+
+    @Test
+    void annotatedMultilineFieldMayUseAnActualMemberType(@TempDir final Path directory) throws IOException {
+        final String code = generateUser("@Deprecated user.Address\n address;\npublic static class Address { }");
+        assertTrue(code.contains("copy.address = this.address;"), code);
+        assertCompiles(directory, "user", code);
     }
 
     @Test

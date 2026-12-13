@@ -29,6 +29,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -55,6 +56,37 @@ class ResultSetProxyCloseHandlerTest {
         assertEquals(1, runs.get());
         verify(delegate, never()).close();
         verify(delegate, never()).next();
+    }
+
+    @Test
+    void failedCloseReleasesCachedLabelsAndCallbackWhilePreservingWrapperSemantics() throws Exception {
+        final ResultSet delegate = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(delegate.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(delegate.findColumn("id")).thenReturn(1);
+        when(delegate.getObject(1)).thenReturn(7);
+        final SQLException failure = new SQLException("close failed");
+        final ResultSetProxy proxy = ResultSetProxy.wrap(delegate, false, () -> {
+            throw failure;
+        });
+        assertEquals(7, proxy.getObject(1));
+        assertEquals(7, proxy.getObject("id"));
+        final var callbackField = ResultSetProxy.class.getDeclaredField("closeHandler");
+        callbackField.setAccessible(true);
+        final Object callback = callbackField.get(proxy);
+
+        assertSame(failure, assertThrows(SQLException.class, proxy::close));
+        assertNotSame(callback, callbackField.get(proxy));
+        for (final String name : new String[] { "columnGetters", "columnGettersByLabel" }) {
+            final var field = ResultSetProxy.class.getDeclaredField(name);
+            field.setAccessible(true);
+            assertNull(field.get(proxy));
+        }
+        assertTrue(proxy.reportsStatementErrorOnClose());
+        assertNotSame(proxy, ResultSetProxy.wrap(proxy));
+        proxy.close();
+        verify(delegate, never()).close();
     }
 
     @Test

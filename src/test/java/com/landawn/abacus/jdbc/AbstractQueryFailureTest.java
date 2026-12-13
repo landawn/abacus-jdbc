@@ -18,12 +18,72 @@ import java.util.stream.Stream;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Throwables;
 
 class AbstractQueryFailureTest extends AbstractQueryTestSupport {
+
+    @ParameterizedTest
+    @ValueSource(strings = { "exists", "forEach", "labels", "insert", "insertLabels", "batch", "batchLabels", "update", "batchUpdate" })
+    void repeatedCursorFailureDoesNotMaskTheReadOrPreventQueryCleanup(final String operation) throws SQLException {
+        final ResultSet rows = Mockito.mock(ResultSet.class);
+        final SQLException failure = new SQLException("closed connection");
+        final IllegalStateException cleanup = new IllegalStateException("close handler failed");
+        when(preparedStatement.executeQuery()).thenReturn(rows);
+        when(preparedStatement.getGeneratedKeys()).thenReturn(rows);
+        when(rows.next()).thenThrow(failure);
+        doThrow(failure).when(rows).close();
+        query.onClose(() -> {
+            throw cleanup;
+        });
+
+        assertSame(failure, assertThrows(SQLException.class, () -> {
+            switch (operation) {
+                case "exists" -> query.exists();
+                case "forEach" -> query.forEach(row -> {
+                });
+                case "labels" -> query.list((row, labels) -> row.getInt(1));
+                case "insert" -> query.insert();
+                case "insertLabels" -> query.insert((row, labels) -> row.getInt(1));
+                case "batch" -> query.batchInsert();
+                case "batchLabels" -> query.batchInsert((row, labels) -> row.getInt(1));
+                case "update" -> query.updateAndReturnGeneratedKeys(row -> row.getInt(1));
+                case "batchUpdate" -> query.batchUpdateAndReturnGeneratedKeys((row, labels) -> row.getInt(1));
+                default -> throw new AssertionError(operation);
+            }
+        }));
+        assertArrayEquals(new Throwable[] { cleanup }, failure.getSuppressed());
+        verify(rows).close();
+        verify(preparedStatement).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void cursorCloseFailureRetainsOwnershipAndInterruptStatus(final boolean readFails) throws SQLException {
+        final ResultSet rows = Mockito.mock(ResultSet.class);
+        final SQLException primary = new SQLException("read");
+        final InterruptedException interrupted = new InterruptedException("close");
+        when(preparedStatement.executeQuery()).thenReturn(rows);
+        if (readFails) {
+            when(rows.next()).thenThrow(primary);
+        }
+        Mockito.doAnswer(invocation -> {
+            throw interrupted;
+        }).when(rows).close();
+        try (TestQuery reusable = query.closeAfterExecution(false)) {
+            assertSame(readFails ? primary : interrupted, assertThrows(Throwable.class, reusable::queryForInt));
+            assertEquals(readFails, Thread.currentThread().isInterrupted());
+            if (readFails) {
+                assertArrayEquals(new Throwable[] { interrupted }, primary.getSuppressed());
+            }
+            verify(preparedStatement, never()).close();
+        } finally {
+            Thread.interrupted();
+        }
+    }
 
     @ParameterizedTest(name = "{0}, {2}, autoClose={3}")
     @MethodSource("executionFailures")
@@ -154,10 +214,10 @@ class AbstractQueryFailureTest extends AbstractQueryTestSupport {
                 operation("queryForByte", TestQuery::queryForByte), operation("queryForShort", TestQuery::queryForShort),
                 operation("queryForInt", TestQuery::queryForInt), operation("queryForLong", TestQuery::queryForLong),
                 operation("queryForFloat", TestQuery::queryForFloat), operation("queryForDouble", TestQuery::queryForDouble),
-                operation("queryForString", TestQuery::queryForString), operation("queryForBigDecimal", TestQuery::queryForBigDecimal),
-                operation("queryForDate", TestQuery::queryForDate), operation("queryForTime", TestQuery::queryForTime),
-                operation("queryForTimestamp", TestQuery::queryForTimestamp), operation("queryForBytes", TestQuery::queryForBytes),
-                operation("queryForSingleValue(type)", q -> q.queryForSingleValue(Type.of(String.class))),
+                operation("queryForString", TestQuery::queryForString), operation("queryForBigInteger", TestQuery::queryForBigInteger),
+                operation("queryForBigDecimal", TestQuery::queryForBigDecimal), operation("queryForDate", TestQuery::queryForDate),
+                operation("queryForTime", TestQuery::queryForTime), operation("queryForTimestamp", TestQuery::queryForTimestamp),
+                operation("queryForBytes", TestQuery::queryForBytes), operation("queryForSingleValue(type)", q -> q.queryForSingleValue(Type.of(String.class))),
                 operation("queryForSingleNonNull(type)", q -> q.queryForSingleNonNull(Type.of(String.class))),
                 operation("query3ResultSets", q -> q.query3ResultSets((rs, labels) -> 1, (rs, labels) -> 2, (rs, labels) -> 3)),
                 operation("queryAllResultSets", q -> q.queryAllResultSets((rs, labels) -> 1)),

@@ -2,11 +2,15 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -21,15 +25,19 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.Table;
+import com.landawn.abacus.jdbc.annotation.Bind;
 import com.landawn.abacus.jdbc.annotation.BindList;
+import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.jdbc.annotation.SqlFragment;
 import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.jdbc.dao.Dao;
+import com.landawn.abacus.jdbc.dao.ReadOnlyCrudDao;
 import com.landawn.abacus.jdbc.dao.UncheckedCrudDao;
 import com.landawn.abacus.jdbc.dao.UncheckedDao;
 import com.landawn.abacus.util.EntityId;
@@ -289,6 +297,43 @@ class DaoImplParameterBindingIntegrationTest extends TestBase {
     }
 
     interface RecordIdCompositeOrdinalRowDao extends CrudDao<CompositeOrdinalRow, CompositeOrdinalRecordId, RecordIdCompositeOrdinalRowDao> {
+    }
+
+    public record NameBoundId(Long tenantId, Level level) {
+    }
+
+    @CacheResult(enabled = true, filter = "list")
+    interface CachedCompositeDao extends ReadOnlyCrudDao<CompositeOrdinalRow, NameBoundId, CachedCompositeDao> {
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void cachedBatchLookupsDistinguishEntityAndIdBindingTypes(final boolean localScope) throws SQLException {
+        final JdbcDataSource source = new JdbcDataSource();
+        source.setURL("jdbc:h2:mem:dao_cached_typed_ids_" + UUID.randomUUID());
+
+        try (Connection conn = source.getConnection();
+             Statement statement = conn.createStatement();
+             JdbcUtil.DaoCacheScope ignored = localScope ? JdbcUtil.openDaoCacheScope(Jdbc.DaoCache.createByMap()) : null) {
+            statement.execute("CREATE TABLE composite_ordinal_row (tenant_id BIGINT, level VARCHAR(16), name VARCHAR(32))");
+            statement.executeUpdate("INSERT INTO composite_ordinal_row VALUES (1, '2', 'stored as ordinal')");
+            final CachedCompositeDao cached = JdbcUtil.createDao(CachedCompositeDao.class, source,
+                    JdbcUtil.DaoCreationOptions.builder().cache(Jdbc.DaoCache.createByMap()).build());
+
+            // The record binds HIGH by name. A batch refresh extracts an EntityId and binds HIGH as
+            // the entity's ordinal instead. Those nested list calls have identical projections and values.
+            final var selection = new LinkedHashSet<>(List.of("name", "tenantId", "level"));
+            assertTrue(cached.batchGet(List.of(new NameBoundId(1L, Level.HIGH)), selection, 10).isEmpty());
+            final CompositeOrdinalRow stale = compositeOrdinalRow(1L, Level.HIGH, "stale");
+            assertEquals(1, cached.batchRefresh(List.of(stale), List.of("name"), 10));
+            assertEquals("stored as ordinal", stale.getName());
+
+            // A fresh predicate with the same binding still uses the stored result.
+            statement.executeUpdate("DELETE FROM composite_ordinal_row");
+            final CompositeOrdinalRow another = compositeOrdinalRow(1L, Level.HIGH, "other");
+            assertEquals(1, cached.batchRefresh(List.of(another), List.of("name"), 10));
+            assertEquals("stored as ordinal", another.getName());
+        }
     }
 
     // update(Map, id) bound the id and the values with setObject (by their runtime class), so an id or a property with a custom
@@ -607,7 +652,24 @@ class DaoImplParameterBindingIntegrationTest extends TestBase {
     public record IdParameter(Long id) {
     }
 
+    @Test
+    void timestampParametersPreserveNanosAndRejectOverflowBeforeExecution() throws SQLException {
+        final Instant valid = Instant.parse("2026-01-02T03:04:05.123456789Z");
+        final Instant overflow = Instant.ofEpochMilli(Long.MAX_VALUE).plusMillis(1);
+
+        assertEquals(valid, dao.echoInstant(valid).toInstant());
+        assertEquals(valid, dao.echoNamedInstant(valid).toInstant());
+        assertThrows(IllegalArgumentException.class, () -> dao.echoInstant(overflow));
+        assertThrows(IllegalArgumentException.class, () -> dao.echoNamedInstant(overflow));
+    }
+
     interface BindingDao extends CrudDao<Record, Long, BindingDao> {
+        @Query("SELECT CAST(? AS TIMESTAMP(9))")
+        Timestamp echoInstant(Instant value) throws SQLException;
+
+        @Query("SELECT CAST(:t AS TIMESTAMP(9))")
+        Timestamp echoNamedInstant(@Bind("t") Instant value) throws SQLException;
+
         @Query("SELECT COUNT(*) FROM binding_record WHERE id IN ({values})")
         int ints(@BindList("values") int[] values) throws SQLException;
 

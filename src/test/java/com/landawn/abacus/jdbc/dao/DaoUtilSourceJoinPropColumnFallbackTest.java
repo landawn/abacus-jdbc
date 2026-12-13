@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
+import java.sql.SQLException;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
@@ -11,6 +12,7 @@ import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.query.condition.Condition;
 
 /**
  * The column-name fallback of {@code DaoUtil.containsSourceProp}: a selected spelling of the join key's column that the bean
@@ -71,6 +73,39 @@ public class DaoUtilSourceJoinPropColumnFallbackTest extends TestBase {
     interface LongColumnJoinDao extends Dao<LongColumnJoinSource, LongColumnJoinDao>, JoinEntityHelper<LongColumnJoinSource, LongColumnJoinDao> {
     }
 
+    interface LongColumnCrudDao extends CrudDao<LongColumnJoinSource, Long, LongColumnCrudDao> {
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    void batchGetRecognizesTheSelectedIdAcrossChunksWhenOnlyTheColumnMapResolvesIt() throws SQLException {
+        final String mixedCaseColumn = "Long" + LONG_COLUMN.substring(4);
+        final List<String> selected = List.of(mixedCaseColumn, "name");
+        final LongColumnCrudDao dao = Mockito.mock(LongColumnCrudDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.when(dao.targetEntityClass()).thenReturn(LongColumnJoinSource.class);
+        final LongColumnJoinSource row = new LongColumnJoinSource();
+        row.setUserId(1L);
+        Mockito.when(dao.list(Mockito.eq(selected), Mockito.any(Condition.class))).thenReturn(List.of(row));
+
+        assertEquals(List.of(row), dao.batchGet(List.of(1L, 2L), selected, 1));
+        Mockito.verify(dao, Mockito.times(2)).list(Mockito.eq(selected), Mockito.any(Condition.class));
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    void batchGetKeepsRowsFromEveryChunkWhenAnExpressionResemblesTheId() throws SQLException {
+        final List<String> selected = List.of("user - id", "name");
+        final LongColumnCrudDao dao = Mockito.mock(LongColumnCrudDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.when(dao.targetEntityClass()).thenReturn(LongColumnJoinSource.class);
+        // A projection without the ID leaves it null on both rows. They must not be deduplicated.
+        final LongColumnJoinSource first = new LongColumnJoinSource();
+        final LongColumnJoinSource second = new LongColumnJoinSource();
+        Mockito.when(dao.list(Mockito.eq(selected), Mockito.any(Condition.class))).thenReturn(List.of(first)).thenReturn(List.of(second));
+
+        assertEquals(List.of(first, second), dao.batchGet(List.of(1L, 2L), selected, 1));
+        Mockito.verify(dao, Mockito.times(2)).list(Mockito.eq(selected), Mockito.any(Condition.class));
+    }
+
     @SuppressWarnings({ "deprecation", "rawtypes", "unchecked" })
     @Test
     public void testIncludeSourceJoinPropNames_ColumnSpellingUnresolvedByBeanMetadata() {
@@ -89,5 +124,9 @@ public class DaoUtilSourceJoinPropColumnFallbackTest extends TestBase {
 
         final List<String> missingKey = List.of("name");
         assertEquals(List.of("name", "userId"), DaoUtil.includeSourceJoinPropNames(dao, missingKey, LongColumnJoinChild.class));
+
+        final List<String> expression = List.of("user - id");
+        assertEquals(List.of("user - id", "userId"), DaoUtil.includeSourceJoinPropNames(dao, expression, LongColumnJoinChild.class));
+        assertEquals(List.of("user - id", "userId"), DaoUtil.includeAllSourceJoinPropNames(dao, expression));
     }
 }

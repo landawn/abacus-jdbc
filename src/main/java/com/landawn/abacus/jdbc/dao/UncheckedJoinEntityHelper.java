@@ -29,6 +29,10 @@ import java.sql.SQLException;
  * See those interfaces for the individual operations; read-only unchecked DAOs mix in only
  * {@link UncheckedJoinEntityReadOps} (via {@link UncheckedReadOnlyJoinEntityHelper}).</p>
  *
+ * <p>Many-to-many reads follow {@link JoinEntityHelper}. Repeating a junction key pair
+ * does not repeat the target row. Batch reads may check ambiguous keys with
+ * additional single-owner queries.</p>
+ *
  * @param <T> the entity type that this helper manages
  * @param <TD> the companion {@link UncheckedDao} type that owns this helper
  * @see UncheckedJoinEntityReadOps

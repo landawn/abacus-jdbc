@@ -31,7 +31,6 @@ import com.landawn.abacus.query.condition.Condition;
 sealed interface DeleteOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> permits Dao, CrudDeleteOps, UncheckedDeleteOps {
     /**
      * Deletes all records matching the specified condition.
-     * Returns the count of deleted records.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

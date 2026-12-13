@@ -33,6 +33,51 @@ class DaoUtilWrapperSuppressedTest extends TestBase {
     private static final int COMPLETE_SUM = 2;
     private static final int UNCHECKED_COMPLETE_SUM = 3;
 
+    @Test
+    void submittedTaskErrorCannotDisplaceAWrappedVmError() {
+        final var vm = new OutOfMemoryError("simulated");
+        final var carrier = new java.util.concurrent.CompletionException(vm);
+        final var later = new AssertionError("later");
+        assertSame(carrier, DaoUtil.collectSubmittedTaskFailure(carrier, later));
+        assertSuppressed(carrier, later);
+    }
+
+    @Test
+    void promotionIndexesFailuresAlreadySuppressedByTheNewCarrier() {
+        final var error = new AssertionError("task error");
+        final var extra = new SQLException("cleanup");
+        final var promoted = new java.util.concurrent.CompletionException(error);
+        promoted.addSuppressed(extra);
+        final List<ContinuableFuture<Void>> tasks = new java.util.ArrayList<>();
+        for (final Exception failure : List.of(new SQLException("one"), new SQLException("two"), promoted,
+                new java.util.concurrent.CompletionException(extra))) {
+            tasks.add(ContinuableFuture.run(() -> {
+                throw failure;
+            }, Runnable::run));
+        }
+        assertSame(error, assertThrows(AssertionError.class, () -> DaoUtil.complete(tasks)));
+        assertSuppressed(error, extra);
+        assertTrue(Arrays.stream(error.getSuppressed()).noneMatch(e -> e.getCause() == extra));
+    }
+
+    @Test
+    void twoPromotionsDoNotReportTheFirstTaskTwice() {
+        final var first = new SQLException("first");
+        final var second = new AssertionError("second");
+        final var third = new StackOverflowError("third");
+        final List<ContinuableFuture<Void>> tasks = new java.util.ArrayList<>();
+        for (final Throwable error : List.of(first, second, third, first)) {
+            tasks.add(ContinuableFuture.run(() -> {
+                throw new java.util.concurrent.CompletionException(error);
+            }, Runnable::run));
+        }
+        assertSame(third, assertThrows(StackOverflowError.class, () -> DaoUtil.complete(tasks)));
+        assertSuppressed(third, second);
+        assertEquals(1, second.getSuppressed().length);
+        assertSame(first, second.getSuppressed()[0].getCause());
+        assertTrue(Arrays.stream(third.getSuppressed()).noneMatch(e -> e == first || e.getCause() == first));
+    }
+
     /** ITE(UTE(failure)), with {@code intermediate} suppressed on the UndeclaredThrowableException. */
     private static InvocationTargetException wrapped(final Throwable failure, final Throwable intermediate) {
         final UndeclaredThrowableException ute = new UndeclaredThrowableException(failure);

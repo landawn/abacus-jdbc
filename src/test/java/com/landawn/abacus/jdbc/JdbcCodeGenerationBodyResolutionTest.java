@@ -17,6 +17,7 @@ import java.util.List;
 import javax.tools.ToolProvider;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -53,6 +54,7 @@ class JdbcCodeGenerationBodyResolutionTest extends JdbcCodeGenerationUtilTestSup
     // name was rejected as shadowing the java.lang type of that name ("Generated class name 'Record' shadows
     // java.lang.Record"). The user wrote that source inside the class, where the name means the class itself: a
     // self-reference that compiles, and generated before.
+    @Tag("integration")
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = { "Record|private Record parent;", "Error|private java.util.List<Error> children;",
             "Error|private List<Error> children;", "Integer|private Integer extra;" })
@@ -79,6 +81,34 @@ class JdbcCodeGenerationBodyResolutionTest extends JdbcCodeGenerationUtilTestSup
                 failure.getMessage());
     }
 
+    @Tag("integration")
+    @Test
+    void aQualifiedJavaLangTypeAndAnAnnotationStringDoNotReferToTheGeneratedClass(@TempDir final Path directory) throws IOException {
+        final String body = "@java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE) @interface Label { String value(); }";
+        final String fieldType = "java.lang. @Label(\"Error\") Error";
+        final EntityCodeConfig config = EntityCodeConfig.builder()
+                .className("Error")
+                .additionalClassBodySource(body)
+                .fieldTypeConverter((table, field, column, type) -> "status".equals(field) ? fieldType : type)
+                .build();
+
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+        assertTrue(code.contains("private " + fieldType + " status;"), code);
+        assertCompiles(directory, "Error", code);
+    }
+
+    @Test
+    void unqualifiedJavaLangTypeIsCheckedAsJavacReadsIt() {
+        final EntityCodeConfig config = EntityCodeConfig.builder()
+                .className("Error")
+                .fieldTypeConverter((table, field, column, type) -> "status".equals(field) ? "java.util.List<Er" + (char) 0x200B + "ror>" : type)
+                .build();
+
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config));
+        assertTrue(failure.getMessage().contains("shadows java.lang.Error"), failure.getMessage());
+    }
+
     private static EntityCodeConfig waitFieldConfig(final String body) {
         return EntityCodeConfig.builder()
                 .className("OrderHistory")
@@ -91,6 +121,7 @@ class JdbcCodeGenerationBodyResolutionTest extends JdbcCodeGenerationUtilTestSup
     // BUG FIX (false rejection): Lombok completes a builder class the body declares (<className>Builder) and skips a builder
     // method whose name that class already declares. The additional-body check honored it, but a generated field "wait" of
     // type long was still rejected for Builder.wait(long) although the source compiles.
+    @Tag("integration")
     @Test
     void aGeneratedWaitFieldIsAcceptedWhenTheBodyDeclaresTheBuilderClass(@TempDir final Path directory) throws IOException {
         final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
@@ -119,6 +150,7 @@ class JdbcCodeGenerationBodyResolutionTest extends JdbcCodeGenerationUtilTestSup
 
     // BUG FIX: the built-in import pruning scanned the raw source, so an annotation of the additional body written with a
     // Unicode escape (read by javac as @Type) lost its import and the source did not compile.
+    @Tag("integration")
     @Test
     void aUnicodeEscapedBodyAnnotationKeepsItsImport(@TempDir final Path directory) throws IOException {
         final String body = "@" + ESCAPED_T + "ype(name = \"String\") private String note;";

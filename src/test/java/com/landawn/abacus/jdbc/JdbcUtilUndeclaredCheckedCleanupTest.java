@@ -2,6 +2,7 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -254,6 +255,58 @@ class JdbcUtilUndeclaredCheckedCleanupTest extends JdbcUtilTestSupport {
 
         assertSame(lookupFailure, assertThrows(UncheckedSQLException.class, () -> JdbcUtil.close(mockResultSet, true, true)).getCause());
         assertArrayEquals(new Throwable[] { closeFailure }, lookupFailure.getSuppressed());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "handler", "extractor", "parameters", "batch" })
+    void cleanupRethrowingTheExecutionInterruptionLeavesItForTheCaller(final String site) throws SQLException {
+        final InterruptedException failure = new InterruptedException(site);
+        final boolean[] cleanupRan = { false };
+        final Runnable cleanup = () -> {
+            cleanupRan[0] = true;
+            sneakyThrow(failure);
+        };
+        doAnswer(call -> {
+            throw failure;
+        }).when(mockPreparedStatement).executeUpdate();
+        doAnswer(call -> {
+            throw failure;
+        }).when(mockPreparedStatement).executeBatch();
+        switch (site) {
+            case "handler" -> JdbcUtil.setSqlLogHandler((sql, start, end) -> cleanup.run());
+            case "extractor" -> {
+                JdbcUtil.setSqlLogHandler((sql, start, end) -> {
+                });
+                JdbcUtil.setSqlExtractor(stmt -> {
+                    cleanup.run();
+                    return null;
+                });
+            }
+            case "parameters" -> doAnswer(call -> {
+                cleanup.run();
+                return null;
+            }).when(mockPreparedStatement).clearParameters();
+            case "batch" -> doAnswer(call -> {
+                cleanup.run();
+                return null;
+            }).when(mockPreparedStatement).clearBatch();
+            default -> throw new AssertionError(site);
+        }
+
+        try {
+            assertSame(failure, assertThrows(InterruptedException.class, () -> {
+                if ("batch".equals(site)) {
+                    JdbcUtil.executeBatch(mockPreparedStatement);
+                } else {
+                    JdbcUtil.executeUpdate(mockPreparedStatement);
+                }
+            }));
+            assertTrue(cleanupRan[0]);
+            assertEquals(0, failure.getSuppressed().length);
+            assertFalse(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     // An undeclared InterruptedException (a Kotlin SQL log handler blocking on BlockingQueue.put, a sneaky-throwing driver) was

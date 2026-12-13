@@ -27,10 +27,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.JoinInfo;
@@ -104,6 +106,27 @@ class DaoScopeRollbackFailureTest extends TestBase {
 
         assertSuppressed(primary, interrupted);
         assertTrue(Thread.interrupted());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void helperRestoresWrappedInterruptOnlyWhenSuppressed(final boolean fatalRollback) {
+        final UncheckedInterruptedException interrupt = new UncheckedInterruptedException(new InterruptedException("interrupted"));
+        if (fatalRollback) {
+            final StackOverflowError fatal = new StackOverflowError("rollback");
+            final SqlTransaction tran = sneakyFailingTransaction(fatal);
+            assertSame(fatal, assertThrows(StackOverflowError.class, () -> DaoUtil.rollbackIfNotCommitted(tran, interrupt)));
+            assertSuppressed(fatal, interrupt);
+        } else {
+            final SQLException primary = new SQLException("operation");
+            DaoUtil.rollbackIfNotCommitted(sneakyFailingTransaction(interrupt), primary);
+            assertSuppressed(primary, interrupt);
+        }
+        assertTrue(Thread.interrupted());
+
+        final SqlTransaction failing = sneakyFailingTransaction(interrupt);
+        assertSame(interrupt, assertThrows(UncheckedInterruptedException.class, () -> DaoUtil.rollbackIfNotCommitted(failing, null)));
+        assertFalse(Thread.interrupted());
     }
 
     @Test
@@ -308,6 +331,7 @@ class DaoScopeRollbackFailureTest extends TestBase {
         final Exception rollbackFailure = interrupted ? new InterruptedException("rollback interrupted") : new IOException("rollback failed");
         final SqlTransaction tran = sneakyFailingTransaction(rollbackFailure);
         doReturn(List.of(dbEntity)).when(dao).list(ArgumentMatchers.any(Condition.class));
+        doReturn(Optional.empty()).when(dao).findOnlyOne(ArgumentMatchers.any(Condition.class));
         doReturn(dataSource).when(dao).dataSource();
         doThrow(primary).when(dao).batchInsert(ArgumentMatchers.anyCollection(), ArgumentMatchers.anyInt());
 
@@ -335,7 +359,10 @@ class DaoScopeRollbackFailureTest extends TestBase {
     }
 
     private static MockedStatic<JdbcUtil> mockScope(final DataSource dataSource, final SqlTransaction tran) {
+        // Do not cache Mockito's empty metadata for the entity if this rollback test runs first.
+        final var columns = JdbcUtil.getSelectPropNames(IdAnnotatedEntity.class);
         final MockedStatic<JdbcUtil> jdbcUtil = mockStatic(JdbcUtil.class);
+        jdbcUtil.when(() -> JdbcUtil.getSelectPropNames(IdAnnotatedEntity.class)).thenReturn(columns);
         jdbcUtil.when(() -> JdbcUtil.isInTransaction(dataSource)).thenReturn(true);
         jdbcUtil.when(() -> JdbcUtil.beginTransaction(dataSource)).thenReturn(tran);
         return jdbcUtil;

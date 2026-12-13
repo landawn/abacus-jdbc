@@ -2,6 +2,7 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -619,6 +620,11 @@ class DaoCacheImmutableContainersTest {
         mapSerializer.setImmutable(true);
         final com.esotericsoftware.kryo.Registration collectionRegistration = kryo.register(ImmutableCollection.class, collectionSerializer, 2000002);
         final com.esotericsoftware.kryo.Registration mapRegistration = kryo.register(ImmutableMap.class, mapSerializer, 2000003);
+        final var timestampSerializer = new com.esotericsoftware.kryo.serializers.DefaultSerializers.DateSerializer();
+        timestampSerializer.setImmutable(true);
+        final com.esotericsoftware.kryo.Registration timestampRegistration = kryo.register(java.sql.Timestamp.class, timestampSerializer, 2000004);
+        final var recordSerializer = new com.esotericsoftware.kryo.serializers.RecordSerializer<>(Label.class);
+        final var recordRegistration = kryo.register(Label.class, recordSerializer, 2000005);
 
         // Install DAO defaults in an isolated Kryo without altering ParserFactory's global registrations.
         // The probe copies an ordinary list: stock collection/map copy overrides need not honor isImmutable.
@@ -632,10 +638,92 @@ class DaoCacheImmutableContainersTest {
         assertSame(mapRegistration, kryo.getClassResolver().getRegistration(ImmutableMap.class));
         assertSame(collectionSerializer, collectionRegistration.getSerializer());
         assertSame(mapSerializer, mapRegistration.getSerializer());
+        assertSame(timestampSerializer, timestampRegistration.getSerializer());
+        assertSame(recordSerializer, recordRegistration.getSerializer());
+        assertEquals(2000005, recordRegistration.getId());
+        final Label label = new Label(5, "registered");
+        assertSame(label, kryo.copy(envelope.newInstance(label)));
+        assertEquals(2000004, timestampRegistration.getId());
         assertEquals(2000002, collectionRegistration.getId());
         assertEquals(2000003, mapRegistration.getId());
         assertEquals(true, collectionRegistration.getSerializer().isImmutable());
         assertEquals(true, mapRegistration.getSerializer().isImmutable());
+    }
+
+    private record Label(long id, String text) {
+    }
+
+    private record Group(List<Object> items) {
+    }
+
+    @Test
+    void recordCopiesPreserveSharedComponentsAndIsolateMutableState() {
+        final Value value = new Value(1, "one");
+        final Group group = new Group(new ArrayList<>(List.of(value)));
+        final Label label = new Label(1, "label");
+        values.put("records", ImmutableList.of(group, group, value, label));
+        dao.getObjects("records");
+        group.items().clear();
+        value.setName("changed");
+
+        final ImmutableList<Object> copy = dao.getObjects("records");
+        assertEquals(label, copy.get(3));
+        assertSame(copy.get(0), copy.get(1));
+        final Group cached = (Group) copy.get(0);
+        assertNotSame(group, cached);
+        assertSame(copy.get(2), cached.items().getFirst());
+        assertEquals("one", ((Value) copy.get(2)).getName());
+        cached.items().clear();
+        assertEquals(1, ((Group) dao.getObjects("records").getFirst()).items().size());
+    }
+
+    @Test
+    void cycleThroughRecordConstructorFailsWithoutPublishingAnEntry() {
+        final Group group = new Group(new ArrayList<>());
+        group.items().add(group);
+        values.put("record-cycle", ImmutableList.of(group));
+        final var failure = assertThrows(UnsupportedOperationException.class, () -> dao.getObjects("record-cycle"));
+        assertTrue(failure.getMessage().contains(Group.class.getName()));
+        group.items().clear();
+        values.put("record-cycle", ImmutableList.of("resolved"));
+        assertEquals("resolved", dao.getObjects("record-cycle").getFirst());
+    }
+
+    @Test
+    void scalarKeysKeepTheirEncodingWhenSharingAParserWithTimestampLists() {
+        final var independent = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+        final Object[] ordinary = { 3L, "group", List.of("x", "y", "z"), new ArrayList<>(List.of(1, 2)), null };
+        final String expected = independent.serialize(ordinary);
+        assertEquals(independent.serialize(new Object[0]), DaoImpl.serializeCacheKey(new Object[0]));
+        assertEquals(expected, DaoImpl.serializeCacheKey(ordinary));
+
+        final var first = java.sql.Timestamp.valueOf("2024-01-02 03:04:05.123456789");
+        final var second = java.sql.Timestamp.valueOf("2024-01-02 03:04:05.123456788");
+        final Object[] left = { "x", new ArrayList<>(List.of(1L, first, 3L)), 4L };
+        final Object[] right = { "x", new ArrayList<>(List.of(1L, second, 3L)), 4L };
+        assertNotEquals(DaoImpl.serializeCacheKey(left), DaoImpl.serializeCacheKey(right));
+        assertEquals(expected, DaoImpl.serializeCacheKey(ordinary));
+    }
+
+    @Test
+    void timestampKeyAdapterHonorsApplicationSerializersAndLeavesOtherParsersAlone() {
+        final Object[] args = { java.sql.Timestamp.valueOf("2024-01-02 03:04:05.123456789") };
+        final var independent = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+        final String original = independent.serialize(args);
+        JdbcUtil.createCacheKey("events", "EventDao.get", "1", args, JdbcUtil.logger);
+        assertEquals(original, independent.serialize(args));
+
+        final var customized = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+        final var writes = new java.util.concurrent.atomic.AtomicInteger();
+        customized.register(java.sql.Timestamp.class, new com.esotericsoftware.kryo.serializers.DefaultSerializers.DateSerializer() {
+            @Override
+            public void write(final com.esotericsoftware.kryo.Kryo kryo, final com.esotericsoftware.kryo.io.Output output, final java.util.Date value) {
+                writes.incrementAndGet();
+                super.write(kryo, output, value);
+            }
+        });
+        assertEquals(customized.serialize(args), DaoImpl.serializeCacheKey(customized, args));
+        assertEquals(2, writes.get());
     }
 
     @Test

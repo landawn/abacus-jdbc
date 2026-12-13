@@ -26,8 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * Class-loader lifecycle of the KRYO cache copy of immutable containers and JDK views (DaoImpl's
- * {@code ImmutableContainerCopySerializer}).
+ * Class-loader lifecycle of DAO cache keys, cache copies, and the layouts for immutable containers and JDK views.
  */
 @Tag("2025")
 @Tag("integration")
@@ -40,7 +39,7 @@ class DaoImplKryoCopyLayoutLifecycleTest {
     // ContainerCopyLayout) on the copied class. For a JDK view such as Collections.unmodifiableList's class, a bootstrap
     // class, that kept the loader of a child-loaded abacus-jdbc (e.g. a redeployed web application's) reachable for good.
     @Test
-    void kryoCopyOfJdkView_childLoadedDaoImpl_doesNotRetainItsLoader() throws Exception {
+    void kryoCacheDoesNotKeepChildLibrariesOrApplicationValuesAlive() throws Exception {
         // The test log4j2.xml logs com.landawn.abacus at DEBUG, which by itself keeps the child-loaded classes reachable
         // through Log4j; error-level logging isolates the copy layouts.
         final Path quietLogging = directory.resolve("log4j2-quiet.xml");
@@ -100,8 +99,8 @@ class DaoImplKryoCopyLayoutLifecycleTest {
 
         try (ProbeClassLoader descendant = new ProbeClassLoader(DaoImpl.class.getClassLoader());
              ProbeClassLoader unrelated = new ProbeClassLoader(null)) {
-            final Class<?> descendantType = descendant.loadClass(ProbeContainer.class.getName());
-            final Class<?> unrelatedType = unrelated.loadClass(ProbeContainer.class.getName());
+            final Class<?> descendantType = descendant.loadClass(KryoProbeContainer.class.getName());
+            final Class<?> unrelatedType = unrelated.loadClass(KryoProbeContainer.class.getName());
             assertSame(descendant, descendantType.getClassLoader());
             assertSame(unrelated, unrelatedType.getClassLoader());
 
@@ -113,12 +112,7 @@ class DaoImplKryoCopyLayoutLifecycleTest {
         }
     }
 
-    /** A container-like class defined again by each {@link ProbeClassLoader}. */
-    static final class ProbeContainer {
-        Object value;
-    }
-
-    /** Defines its own copy of {@link ProbeContainer} and delegates every other class to {@code parent}. */
+    /** Defines its own copy of {@link KryoProbeContainer} and delegates every other class to {@code parent}. */
     private static final class ProbeClassLoader extends URLClassLoader {
         ProbeClassLoader(final ClassLoader parent) {
             super(new URL[0], parent);
@@ -126,7 +120,7 @@ class DaoImplKryoCopyLayoutLifecycleTest {
 
         @Override
         protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
-            if (!ProbeContainer.class.getName().equals(name)) {
+            if (!KryoProbeContainer.class.getName().equals(name)) {
                 return super.loadClass(name, resolve);
             }
 
@@ -139,7 +133,7 @@ class DaoImplKryoCopyLayoutLifecycleTest {
 
                 final String resource = name.replace('.', '/') + ".class";
 
-                try (java.io.InputStream in = ProbeContainer.class.getClassLoader().getResourceAsStream(resource)) {
+                try (java.io.InputStream in = KryoProbeContainer.class.getClassLoader().getResourceAsStream(resource)) {
                     final byte[] bytes = in.readAllBytes();
                     return defineClass(name, bytes, 0, bytes.length);
                 } catch (final java.io.IOException e) {
@@ -158,18 +152,46 @@ class DaoImplKryoCopyLayoutLifecycleTest {
             // child-loaded class is on the stack keeps that loader reachable whatever DaoImpl caches.
             copyUnmodifiableList(DaoImpl.class);
 
-            final WeakReference<ClassLoader> loader = copyThroughChildLoadedDaoImpl();
+            assertReleased(copyThroughChildLoadedDaoImpl(), "the loader of a child-loaded DaoImpl after copying a JDK view and resolving parent methods");
+            assertReleased(useChildValue(true), "the application loader after serializing an argument");
+            assertReleased(useChildValue(false), "the application loader after copying a result");
 
+            System.out.println("CHILD-LOADED DAOIMPL KRYO COPY PROBE PASSED");
+        }
+
+        private static void assertReleased(final WeakReference<ClassLoader> loader, final String description) throws InterruptedException {
             for (int attempt = 0; attempt < 50 && loader.get() != null; attempt++) {
                 System.gc();
                 Thread.sleep(20);
             }
 
             if (loader.get() != null) {
-                throw new AssertionError("A KRYO cache copy of a JDK view retains the loader of a child-loaded DaoImpl");
+                throw new AssertionError("The cache retained " + description);
             }
+        }
 
-            System.out.println("CHILD-LOADED DAOIMPL KRYO COPY PROBE PASSED");
+        private static WeakReference<ClassLoader> useChildValue(final boolean cacheKey) throws Exception {
+            try (ProbeClassLoader loader = new ProbeClassLoader(DaoImpl.class.getClassLoader())) {
+                final Class<?> beanType = loader.loadClass(KryoProbeContainer.class.getName());
+                final Constructor<?> constructor = beanType.getDeclaredConstructor();
+                constructor.setAccessible(true);
+                final Object bean = constructor.newInstance();
+
+                // Both roots are JDK containers. The child class is visible only once Kryo visits their contents.
+                final List<?> graph = new ArrayList<>(List.of(bean));
+                if (cacheKey) {
+                    if (JdbcUtil.createCacheKey("items", "ItemDao.get", "1", new Object[] { graph }, JdbcUtil.logger) == null) {
+                        throw new AssertionError("The application value could not be serialized");
+                    }
+                } else {
+                    final List<?> copy = (List<?>) copyForCache(DaoImpl.class, graph);
+                    if (copy.getFirst() == bean || copy.getFirst().getClass() != beanType) {
+                        throw new AssertionError("The application value was not copied");
+                    }
+                }
+
+                return new WeakReference<>(loader);
+            }
         }
 
         // Separate the setup frame from the reachability check so JVM local-variable liveness cannot retain the fixtures.
@@ -203,6 +225,14 @@ class DaoImplKryoCopyLayoutLifecycleTest {
                     }
 
                     copyUnmodifiableList(daoImpl);
+
+                    // A child-loaded DAO can also extend a bootstrap or application interface.
+                    // Neither parent may acquire a strong reference to the child library's method plans.
+                    final Class<?> metadata = loader.loadClass(daoImpl.getName() + "$MethodMetadata");
+                    final Method forMethod = metadata.getDeclaredMethod("forMethod", Method.class);
+                    forMethod.setAccessible(true);
+                    forMethod.invoke(null, AutoCloseable.class.getMethod("close"));
+                    forMethod.invoke(null, SharedApi.class.getMethod("label"));
                 } catch (final Throwable e) {
                     failure[0] = e;
                 }
@@ -219,28 +249,31 @@ class DaoImplKryoCopyLayoutLifecycleTest {
             return new WeakReference<>(loader);
         }
 
+        public interface SharedApi {
+            default String label() {
+                return "shared";
+            }
+        }
+
         /** Copies an unmodifiable list through the KRYO cache copy of {@code daoImpl} (the given loader's DaoImpl class). */
         private static void copyUnmodifiableList(final Class<?> daoImpl) throws Exception {
-            final Field kryoParserField = daoImpl.getDeclaredField("kryoParser");
-            kryoParserField.setAccessible(true);
-            final Object kryoParser = kryoParserField.get(null);
-
-            if (kryoParser == null) {
-                throw new AssertionError("The Kryo parser is unavailable in the DaoImpl of " + daoImpl.getClassLoader());
-            }
-
-            final Constructor<?> kryoCacheCopy = daoImpl.getClassLoader()
-                    .loadClass(DaoImpl.class.getName() + "$KryoCacheCopy")
-                    .getDeclaredConstructor(Object.class);
-            kryoCacheCopy.setAccessible(true);
-
             final List<String> source = Collections.unmodifiableList(new ArrayList<>(List.of("a", "b")));
-            final Method deepCopy = kryoParser.getClass().getMethod("deepCopy", Object.class);
-            final Object copy = deepCopy.invoke(kryoParser, kryoCacheCopy.newInstance(source));
+            final Object copy = copyForCache(daoImpl, source);
 
             if (copy == source || !source.equals(copy) || copy.getClass() != source.getClass()) {
                 throw new AssertionError("Unexpected copy of the unmodifiable list: " + copy);
             }
         }
+
+        private static Object copyForCache(final Class<?> daoImpl, final Object source) throws Exception {
+            final Method copy = daoImpl.getDeclaredMethod("copyForKryoCache", Object.class);
+            copy.setAccessible(true);
+            return copy.invoke(null, source);
+        }
     }
+}
+
+// Use a top-level class so Kryo can inspect it without resolving an enclosing class from a different loader.
+final class KryoProbeContainer {
+    Object value;
 }

@@ -3,10 +3,19 @@ package com.landawn.abacus.jdbc;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.StringReader;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.sql.Connection;
@@ -15,12 +24,14 @@ import java.sql.Statement;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -35,10 +46,13 @@ import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.annotation.Handler;
 import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.jdbc.annotation.RefreshCache;
+import com.landawn.abacus.jdbc.annotation.SqlLogEnabled;
+import com.landawn.abacus.jdbc.annotation.Transactional;
 import com.landawn.abacus.jdbc.dao.UncheckedCrudDao;
 import com.landawn.abacus.jdbc.dao.UncheckedNonUpdateCrudDao;
 import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.Tuple.Tuple3;
+import com.landawn.abacus.util.u;
 
 /**
  * The wrap-up of a DAO method (its handlers' {@code afterInvoke}, the cache update after a {@code @RefreshCache} write, the
@@ -49,6 +63,7 @@ import com.landawn.abacus.util.Tuple.Tuple3;
  * request.
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
+@Tag("integration")
 public class DaoImplWrapUpFailureTest extends TestBase {
 
     private final JdbcDataSource dataSource = new JdbcDataSource();
@@ -212,6 +227,156 @@ public class DaoImplWrapUpFailureTest extends TestBase {
         assertFalse(Thread.currentThread().isInterrupted());
     }
 
+    @Test
+    void failedRefreshClosesTheQueryThatTheCallerCannotReceive() {
+        final FailingUpdateCache cache = new FailingUpdateCache();
+        final RefreshDao dao = JdbcUtil.createDao(RefreshDao.class, dataSource, JdbcUtil.DaoCreationOptions.builder().cache(cache).build());
+        cache.updateFailure = new IllegalStateException("cache update failed");
+        final IllegalStateException closeFailure = new IllegalStateException("query close failed");
+
+        assertSame(cache.updateFailure, assertThrows(IllegalStateException.class, () -> dao.openAndRefresh(() -> {
+            throw closeFailure;
+        })));
+        assertArrayEquals(new Throwable[] { closeFailure }, cache.updateFailure.getSuppressed());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failedImmediateRefreshStillRegistersTheAfterCommitInvalidation(final boolean localScope) throws SQLException {
+        final FailingUpdateCache cache = new FailingUpdateCache();
+        final Jdbc.DaoCache shared = localScope ? Jdbc.DaoCache.createByMap() : cache;
+        final RefreshDao dao = JdbcUtil.createDao(RefreshDao.class, dataSource, JdbcUtil.DaoCreationOptions.builder().cache(shared).build());
+
+        try (JdbcUtil.DaoCacheScope ignored = localScope ? JdbcUtil.openDaoCacheScope(cache) : null) {
+            assertEquals(0, dao.countRows());
+            assertEquals(1, cache.store.size());
+            final AtomicInteger closed = new AtomicInteger();
+
+            try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource)) {
+                cache.updateFailure = new IllegalStateException("cache temporarily unavailable");
+                assertSame(cache.updateFailure, assertThrows(IllegalStateException.class, () -> dao.insertAndOpenQuery(closed::incrementAndGet)));
+                assertEquals(1, closed.get());
+                cache.updateFailure = null;
+                transaction.commit();
+            }
+
+            assertEquals(1, dao.countRows(), "the committed row must invalidate the cached count");
+        }
+    }
+
+    @Test
+    void neitherCacheStoresAnErasedSingleUseResult() {
+        final FailingUpdateCache cache = new FailingUpdateCache();
+        final RefreshDao dao = JdbcUtil.createDao(RefreshDao.class, dataSource, JdbcUtil.DaoCreationOptions.builder().cache(cache).build());
+
+        assertNotSame(dao.getIterator(), dao.getIterator());
+        assertNotSame(dao.getWrappedIterator().get(), dao.getWrappedIterator().get());
+        assertTrue(cache.store.isEmpty());
+        try (JdbcUtil.DaoCacheScope ignored = JdbcUtil.openDaoCacheScope(cache)) {
+            assertNotSame(dao.getIterator(), dao.getIterator());
+            assertNotSame(dao.getWrappedIterator().get(), dao.getWrappedIterator().get());
+            assertTrue(cache.store.isEmpty());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void bothCachesLeaveEachCallerAFreshInput(final boolean local) throws IOException {
+        final FailingUpdateCache cache = new FailingUpdateCache();
+        final RefreshDao dao = JdbcUtil.createDao(RefreshDao.class, dataSource, JdbcUtil.DaoCreationOptions.builder().cache(cache).build());
+
+        try (JdbcUtil.DaoCacheScope ignored = local ? JdbcUtil.openDaoCacheScope(cache) : null) {
+            for (int call = 0; call < 2; call++) {
+                try (InputStream bytes = dao.getBytes();
+                     StringReader reader = dao.getText().get().get()) {
+                    assertEquals(42, bytes.read());
+                    assertEquals('x', reader.read());
+                }
+            }
+            assertTrue(cache.store.isEmpty());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "connection", "statement", "cursor", "blob", "clob", "array", "xml" })
+    void neitherCacheSharesAJdbcHandle(final String kind) {
+        final FailingUpdateCache cache = new FailingUpdateCache();
+        final RefreshDao dao = JdbcUtil.createDao(RefreshDao.class, dataSource, JdbcUtil.DaoCreationOptions.builder().cache(cache).build());
+
+        assertNotSame(dao.getHandle(kind).get(), dao.getHandle(kind).get());
+        try (JdbcUtil.DaoCacheScope ignored = JdbcUtil.openDaoCacheScope(cache)) {
+            assertNotSame(dao.getHandle(kind).get(), dao.getHandle(kind).get());
+        }
+        assertTrue(cache.store.isEmpty());
+    }
+
+    @Test
+    void holderCannotHideAnUndeliveredLiveResult() {
+        final FailingUpdateCache cache = new FailingUpdateCache();
+        final RefreshDao dao = JdbcUtil.createDao(RefreshDao.class, dataSource, JdbcUtil.DaoCreationOptions.builder().cache(cache).build());
+        final AtomicInteger closed = new AtomicInteger();
+
+        assertThrows(UnsupportedOperationException.class, () -> dao.inTransaction(closed::incrementAndGet));
+        assertEquals(1, closed.get());
+
+        cache.updateFailure = new IllegalStateException("cache update failed");
+        assertSame(cache.updateFailure, assertThrows(IllegalStateException.class, () -> dao.openWrappedQuery(closed::incrementAndGet)));
+        assertEquals(2, closed.get());
+    }
+
+    @Test
+    void transactionRejectsAndClosesAnErasedLazyResultBeforeCommit() throws SQLException {
+        final RefreshDao dao = JdbcUtil.createDao(RefreshDao.class, dataSource,
+                JdbcUtil.DaoCreationOptions.builder().cache(Jdbc.DaoCache.createByMap()).build());
+        final AtomicInteger closed = new AtomicInteger();
+
+        assertThrows(UnsupportedOperationException.class, () -> dao.insertAndStream(closed::incrementAndGet));
+        assertEquals(1, closed.get());
+        try (Statement statement = keeper.createStatement();
+             java.sql.ResultSet rows = statement.executeQuery("SELECT * FROM wu_row")) {
+            assertFalse(rows.next());
+        }
+    }
+
+    @Test
+    void aPreparedQueryCannotBeCachedOrLeaveAnInvocationOwnedTransaction() {
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(CachedQueryDao.class, dataSource));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(TransactionalQueryDao.class, dataSource));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failedNestedCommitClosesAnUndeliveredMandatoryQuery(final boolean logged) throws SQLException {
+        final javax.sql.DataSource source = spy(dataSource);
+        final MandatoryQueryDao dao = JdbcUtil.createDao(MandatoryQueryDao.class, source);
+        final SQLException restoreFailure = new SQLException("driver rejects restoring isolation");
+        final IllegalStateException closeFailure = new IllegalStateException("query close failed");
+        final AtomicInteger closed = new AtomicInteger();
+        final Runnable onClose = () -> {
+            closed.incrementAndGet();
+            throw closeFailure;
+        };
+
+        try (Connection connection = spy(dataSource.getConnection())) {
+            doReturn(connection).when(source).getConnection();
+            doThrow(restoreFailure).doNothing().when(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+
+            try (SqlTransaction ignored = JdbcUtil.beginTransaction(source)) {
+                final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> {
+                    if (logged) {
+                        dao.loggedQuery(onClose);
+                    } else {
+                        dao.query(onClose);
+                    }
+                });
+
+                assertSame(restoreFailure, thrown.getCause());
+                assertEquals(1, closed.get());
+                assertTrue(Arrays.asList(thrown.getSuppressed()).contains(closeFailure));
+            }
+        }
+    }
+
     // The put-back of the IDs generated for a failed insert throws a StackOverflowError: the error propagates, holding the
     // insert's failure as suppressed.
     @Test
@@ -324,9 +489,95 @@ public class DaoImplWrapUpFailureTest extends TestBase {
 
     @CacheResult(enabled = true)
     public interface RefreshDao extends UncheckedNonUpdateCrudDao<WuRow, Long, RefreshDao> {
+        @Query("SELECT COUNT(*) FROM wu_row")
+        int countRows();
+
+        @RefreshCache
+        default PreparedQuery insertAndOpenQuery(final Runnable cleanup) throws SQLException {
+            prepareQuery("INSERT INTO wu_row (id, name) VALUES (1, 'first')").update();
+            return prepareQuery("SELECT 1").onClose(cleanup);
+        }
+
         @RefreshCache
         @Query("INSERT INTO wu_row (id, name) VALUES (:id, :name)")
         int insertRaw(@Bind("id") long id, @Bind("name") String name);
+
+        @RefreshCache
+        default PreparedQuery openAndRefresh(final Runnable cleanup) throws SQLException {
+            return prepareQuery("SELECT 1").onClose(cleanup);
+        }
+
+        default Object getIterator() {
+            return java.util.List.of(1).iterator();
+        }
+
+        default java.util.Optional<java.util.Iterator<Integer>> getWrappedIterator() {
+            return java.util.Optional.of(java.util.List.of(1).iterator());
+        }
+
+        default InputStream getBytes() {
+            return new ByteArrayInputStream(new byte[] { 42 });
+        }
+
+        default u.Optional<java.util.Optional<StringReader>> getText() {
+            return u.Optional.of(java.util.Optional.of(new StringReader("x")));
+        }
+
+        default u.Nullable<Object> getHandle(final String kind) {
+            return u.Nullable.of(switch (kind) {
+                case "connection" -> mock(Connection.class);
+                case "statement" -> mock(Statement.class);
+                case "cursor" -> mock(java.sql.ResultSet.class);
+                case "blob" -> mock(java.sql.Blob.class);
+                case "clob" -> mock(java.sql.Clob.class);
+                case "array" -> mock(java.sql.Array.class);
+                case "xml" -> mock(java.sql.SQLXML.class);
+                default -> throw new AssertionError(kind);
+            });
+        }
+
+        @Transactional
+        default u.Nullable<PreparedQuery> inTransaction(final Runnable cleanup) throws SQLException {
+            return u.Nullable.of(prepareQuery("SELECT 1").onClose(cleanup));
+        }
+
+        @RefreshCache
+        default u.Optional<PreparedQuery> openWrappedQuery(final Runnable cleanup) throws SQLException {
+            return u.Optional.of(prepareQuery("SELECT 1").onClose(cleanup));
+        }
+
+        @Transactional
+        default Object insertAndStream(final Runnable cleanup) {
+            insertRaw(1L, "rolled back");
+            return java.util.stream.Stream.of(1).onClose(cleanup);
+        }
+    }
+
+    public interface CachedQueryDao extends UncheckedNonUpdateCrudDao<WuRow, Long, CachedQueryDao> {
+        @CacheResult(enabled = true)
+        default PreparedQuery getQuery() throws SQLException {
+            return prepareQuery("SELECT 1");
+        }
+    }
+
+    public interface TransactionalQueryDao extends UncheckedNonUpdateCrudDao<WuRow, Long, TransactionalQueryDao> {
+        @Transactional
+        default PreparedQuery openQuery() throws SQLException {
+            return prepareQuery("SELECT 1");
+        }
+    }
+
+    public interface MandatoryQueryDao extends UncheckedCrudDao<WuRow, Long, MandatoryQueryDao> {
+        @Transactional(propagation = Propagation.MANDATORY, isolationLevel = IsolationLevel.SERIALIZABLE)
+        default PreparedQuery query(final Runnable cleanup) throws SQLException {
+            return prepareQuery("SELECT 1").onClose(cleanup);
+        }
+
+        @SqlLogEnabled(false)
+        @Transactional(propagation = Propagation.MANDATORY, isolationLevel = IsolationLevel.SERIALIZABLE)
+        default PreparedQuery loggedQuery(final Runnable cleanup) throws SQLException {
+            return prepareQuery("SELECT 1").onClose(cleanup);
+        }
     }
 
     /** A custom cache whose update throws the configured failure, also an undeclared checked exception. */

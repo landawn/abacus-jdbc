@@ -15,7 +15,9 @@ import java.io.File;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.io.Writer;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -24,10 +26,62 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.util.BufferedCsvWriter;
 import com.landawn.abacus.util.Objectory;
 
 class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
+
+    @Test
+    void automaticFetchHintsAreIndependentAndRespectTheStatementRowLimit() throws SQLException {
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("H2");
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("id");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn(7);
+        when(mockPreparedStatement.getMaxRows()).thenReturn(1);
+        Mockito.doThrow(new SQLFeatureNotSupportedException()).when(mockPreparedStatement).setFetchDirection(ResultSet.FETCH_FORWARD);
+        Mockito.doThrow(new UnsupportedOperationException()).when(mockPreparedStatement).setFetchSize(1);
+
+        final StringWriter output = new StringWriter();
+        assertEquals(1, DataTransferUtil.exportCsvFrom(mockConnection, "SELECT id FROM src").to(output));
+        assertEquals("id\n7", output.toString().replace("\"", ""));
+        verify(mockPreparedStatement).setFetchSize(1);
+        verify(mockResultSet).close();
+        verify(mockPreparedStatement).close();
+        verify(mockConnection, never()).close();
+    }
+
+    @Test
+    void automaticFetchHintPropagatesDriverFailuresOtherThanUnsupported() throws SQLException {
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("H2");
+        final SQLException failure = new SQLException("connection closed");
+        Mockito.doThrow(failure).when(mockPreparedStatement).setFetchSize(anyInt());
+
+        assertSame(failure,
+                assertThrows(SQLException.class, () -> DataTransferUtil.exportCsvFrom(mockConnection, "SELECT id FROM src").to(new StringWriter())));
+        verify(mockPreparedStatement, never()).executeQuery();
+        verify(mockPreparedStatement).close();
+    }
+
+    @Test
+    void sparseProjectionResolvesEachLabelOnceAndStopsAfterTheLastMatch() throws SQLException {
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1000);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("unused");
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("id");
+        when(mockResultSetMetaData.getColumnLabel(3)).thenReturn("id");
+        when(mockResultSetMetaData.getColumnLabel(4)).thenReturn("amount");
+        when(mockResultSet.next()).thenReturn(true, true, false);
+        when(mockResultSet.getObject(2)).thenReturn(1, 2);
+        when(mockResultSet.getObject(4)).thenReturn(10, 20);
+
+        final StringWriter csv = new StringWriter();
+        assertEquals(2, DataTransferUtil.exportCsvFrom(mockResultSet).columns(List.of("amount", "id", "id")).to(csv));
+        assertEquals("id,amount\n1,10\n2,20", csv.toString().replace("\"", ""));
+        verify(mockResultSetMetaData, never()).getColumnLabel(5);
+        verify(mockResultSet, never()).getObject(1);
+        verify(mockResultSet, never()).getObject(3);
+    }
 
     // Tests for exportCsv methods
 
@@ -290,6 +344,26 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
         assertEquals(0, e.getSuppressed().length);
     }
 
+    @Test
+    void recyclingRethrowsTheWriteInterruptionWithoutSettingTheFlag() throws Exception {
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("value");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn("x");
+        final Writer writer = Mockito.mock(Writer.class);
+        final UncheckedInterruptedException failure = new UncheckedInterruptedException(new InterruptedException());
+        Mockito.doThrow(failure).when(writer).write(Mockito.any(char[].class), anyInt(), anyInt());
+
+        try {
+            assertSame(failure, assertThrows(UncheckedInterruptedException.class, () -> DataTransferUtil.exportCsv(mockResultSet, writer)));
+            verify(writer, Mockito.times(2)).write(Mockito.any(char[].class), anyInt(), anyInt());
+            assertEquals(0, failure.getSuppressed().length);
+            assertFalse(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
     // exportCsv(PreparedStatement, File) - delegates to column-filtering version (line 2012-2013)
     @Test
     public void testExportCsvFromPreparedStatementToFile() throws SQLException, IOException {
@@ -419,7 +493,7 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
     @Test
     @Tag("2025")
     public void testExportCsvFromResultSet_NullOutputIsRejectedBeforeReadingMetadata() throws SQLException {
-        // The output check is free; resolveExportColumnNames() is a driver metadata round-trip, so the cheap
+        // The output check is free; resolveExportColumns() is a driver metadata round-trip, so the cheap
         // argument check must come first.
         assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.exportCsv(mockResultSet, Arrays.asList("col1"), (File) null));
         assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.exportCsv(mockResultSet, Arrays.asList("col1"), (Writer) null));
