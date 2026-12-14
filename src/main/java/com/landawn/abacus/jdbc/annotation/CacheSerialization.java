@@ -23,11 +23,16 @@ import com.landawn.abacus.annotation.Beta;
  * <p><strong>Note:</strong> Marked {@link Beta} along with {@link Cache}, {@link CacheResult},
  * and {@link RefreshCache}.</p>
  *
- * <p>The copying strategies bypass serialization for top-level values implementing
- * {@link com.landawn.abacus.util.Immutable}, except collections, maps and populated optional/nullable
- * wrappers whose contents may need copying. Other {@code Immutable} values are shared as-is; their contents
- * must be deeply immutable to avoid sharing mutable state. Values without this marker are copied even if their
- * Java types are immutable, except that {@link #JSON} shares {@code java.time} values and enum constants as-is.</p>
+ * <p>The copying strategies bypass serialization only for values on an explicit deeply-immutable allowlist:
+ * {@code null}, {@code String}, boxed primitives ({@code Boolean}, {@code Byte}, {@code Short}, {@code Integer},
+ * {@code Long}, {@code Float}, {@code Double}, {@code Character}), exact {@link java.math.BigInteger}, exact
+ * {@link java.math.BigDecimal}, {@link java.util.UUID}, {@code Enum} constants, primitive optional wrappers
+ * ({@code OptionalInt}/{@code OptionalLong}/{@code OptionalDouble} and their Abacus counterparts), empty
+ * {@code Optional}/{@code Nullable} wrappers, and present-{@code null} {@code Nullable} wrappers. Other values—including
+ * {@link com.landawn.abacus.util.Immutable} marker implementations (such as {@code ImmutableList},
+ * {@code ImmutableEntry}, or user-defined {@code Immutable} types), which may wrap mutable elements or state—are copied
+ * through the selected strategy, except that {@link #JSON} additionally shares {@code java.time} values and top-level
+ * {@code Optional}/{@code Nullable} wrappers holding an allowlisted value as-is.</p>
  *
  * @see CacheResult#serialization()
  */

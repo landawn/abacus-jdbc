@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -28,19 +29,23 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.sql.CallableStatement;
@@ -57,6 +62,7 @@ import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -79,18 +85,23 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.InOrder;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.jdbc.Jdbc.BiRowMapper;
 import com.landawn.abacus.jdbc.Jdbc.OutParamResult;
 import com.landawn.abacus.jdbc.Jdbc.RowMapper;
 import com.landawn.abacus.query.ParsedSql;
+import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.Tuple.Tuple2;
+import com.landawn.abacus.util.TypeReference;
 import com.landawn.abacus.util.u;
 
 /**
@@ -134,6 +145,18 @@ class QueryEngineReviewFixesTest extends TestBase {
         public ExtendedRow(final int id, final String name) {
             super(id, name);
         }
+    }
+
+    public static class SiblingRow extends SimpleRow {
+        public SiblingRow(final int id, final String name) {
+            super(id, name);
+        }
+    }
+
+    private static final class UnresolvableBatchClass {
+    }
+
+    private static final class FlakyTypeValue {
     }
 
     public static class HolderStreamBean {
@@ -1113,7 +1136,7 @@ class QueryEngineReviewFixesTest extends TestBase {
     }
 
     @Test
-    void testCallableQueryEmptyResultSetHandlerCloseClearsStatement() throws SQLException {
+    void testCallableQueryEmptyResultSetHandlerCloseClearsStatement() throws Exception {
         final CallableStatement cs = mock(CallableStatement.class);
         when(cs.execute()).thenReturn(false);
         when(cs.getUpdateCount()).thenReturn(-1);
@@ -1121,12 +1144,23 @@ class QueryEngineReviewFixesTest extends TestBase {
         final CallableQuery cq = new CallableQuery(cs);
         final ResultSet rs = cq.executeQuery();
 
-        assertEquals("EmptyResultSetHandler", Proxy.getInvocationHandler(rs).getClass().getSimpleName());
+        final Object handler = Proxy.getInvocationHandler(rs);
+        final Class<?> handlerClass = handler.getClass();
+        assertEquals("EmptyResultSetHandler", handlerClass.getSimpleName());
+
+        final Field stmtField = handlerClass.getDeclaredField("producingStatement");
+        final Field closedField = handlerClass.getDeclaredField("closed");
+        assertTrue(Modifier.isVolatile(stmtField.getModifiers()), "producingStatement must be volatile");
+        assertTrue(Modifier.isVolatile(closedField.getModifiers()), "closed must be volatile");
+        stmtField.setAccessible(true);
+        assertSame(cs, stmtField.get(handler));
+
         assertFalse(rs.isClosed());
         assertSame(cs, rs.getStatement());
 
         rs.close();
         assertTrue(rs.isClosed());
+        assertNull(stmtField.get(handler), "producingStatement must be cleared on close for GC");
         assertThrows(SQLException.class, rs::getStatement);
         // Repeated close is idempotent
         rs.close();
@@ -1256,13 +1290,703 @@ class QueryEngineReviewFixesTest extends TestBase {
 
     @Test
     void testAddBatchParametersEmptyCollectionResolvesDeclaredTypeEagerly() throws SQLException {
-        final PreparedStatement ps = mock(PreparedStatement.class);
-        final PreparedQuery pq = new PreparedQuery(ps);
+        // 1) Valid class on empty collection stays open and adds no batch rows.
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final PreparedQuery pq = new PreparedQuery(ps);
 
-        // Passing null class on an empty collection must still fail eagerly and close the query.
-        assertThrows(IllegalArgumentException.class, () -> pq.addBatchParameters(Collections.emptyList(), (Class<String>) null));
-        assertTrue(pq.isClosed);
-        verify(ps).close();
+            assertSame(pq, pq.addBatchParameters(Collections.<String> emptyList(), String.class));
+            assertFalse(pq.isClosed);
+            verify(ps, never()).addBatch();
+            verify(ps, never()).close();
+            pq.close();
+        }
+
+        // 2) Unresolvable class on empty collection still resolves eagerly, closes query, and suppresses close failures.
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final RuntimeException closeFailure = new RuntimeException("close failed");
+            final IllegalArgumentException typeFailure = new IllegalArgumentException("malformed type handler");
+            final PreparedQuery pq = new PreparedQuery(ps).onClose(() -> {
+                throw closeFailure;
+            });
+
+            try (MockedStatic<Type> types = Mockito.mockStatic(Type.class, Mockito.CALLS_REAL_METHODS)) {
+                types.when(() -> Type.of(UnresolvableBatchClass.class)).thenThrow(typeFailure);
+
+                final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                        () -> pq.addBatchParameters(Collections.<UnresolvableBatchClass> emptyList(), UnresolvableBatchClass.class));
+                assertSame(typeFailure, thrown);
+                assertArrayEquals(new Throwable[] { closeFailure }, thrown.getSuppressed());
+            }
+
+            assertTrue(pq.isClosed);
+            verify(ps).close();
+            verify(ps, never()).addBatch();
+        }
+
+        // 3) Null class on empty collection fails eagerly and closes query.
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final PreparedQuery pq = new PreparedQuery(ps);
+
+            assertThrows(IllegalArgumentException.class, () -> pq.addBatchParameters(Collections.emptyList(), (Class<String>) null));
+            assertTrue(pq.isClosed);
+            verify(ps).close();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Additional Query Engine verification tests
+    // -------------------------------------------------------------------------
+
+    @Test
+    void callableBatchReplacementClearsOutParametersForBothRowShapes() throws SQLException {
+        for (final List<?> rows : List.of(List.of(List.of(1), List.of(2)), List.of(new Object[] { 1 }, new Object[] { 2 }))) {
+            final CallableStatement cs = mock(CallableStatement.class);
+            when(cs.getUpdateCount()).thenReturn(-1);
+            try (CallableQuery query = new CallableQuery(cs)) {
+                query.registerOutParameter(2, Types.INTEGER).registerOutParameter("outName", Types.VARCHAR);
+                query.addBatchParameters(rows).clearBatch();
+                verify(cs, times(2)).clearParameters();
+                assertTrue(query.outParams.isEmpty());
+                query.registerOutParameter(3, Types.INTEGER).executeAndGetOutParameters();
+                verify(cs, never()).getInt(2);
+                verify(cs, never()).getString("outName");
+                verify(cs).getInt(3);
+            }
+        }
+    }
+
+    @Test
+    void callableEmptyAndScalarBatchesRetainOutParameters() throws SQLException {
+        final CallableStatement cs = mock(CallableStatement.class);
+        when(cs.getUpdateCount()).thenReturn(-1);
+        try (CallableQuery query = new CallableQuery(cs)) {
+            query.registerOutParameter(2, Types.INTEGER);
+            query.addBatchParameters(List.of()).addBatchParameters(List.of(1, 2).iterator()).clearBatch();
+            verify(cs, never()).clearParameters();
+            query.executeAndGetOutParameters();
+            verify(cs).getInt(2);
+        }
+    }
+
+    @Test
+    void testCallableQueryClearParametersClearsOutParamsAndClosesOnFailureAndNamedQueryClearMethods() throws SQLException {
+        // 1) CallableQuery with no registered OUT parameters does not NPE
+        {
+            final CallableStatement cs = mock(CallableStatement.class);
+            final CallableQuery cq = new CallableQuery(cs);
+            assertNull(cq.outParams);
+            assertSame(cq, cq.clearParameters());
+            verify(cs, times(1)).clearParameters();
+            assertFalse(cq.isClosed);
+            cq.close();
+            assertThrows(IllegalStateException.class, cq::clearParameters);
+        }
+
+        // 2) CallableQuery with registered OUT parameters clears outParams on success
+        {
+            final CallableStatement cs = mock(CallableStatement.class);
+            when(cs.getUpdateCount()).thenReturn(-1);
+            final CallableQuery cq = new CallableQuery(cs).registerOutParameter(1, Types.INTEGER).registerOutParameter("outName", Types.VARCHAR);
+            assertEquals(2, cq.outParams.size());
+
+            assertSame(cq, cq.clearParameters());
+            verify(cs, times(1)).clearParameters();
+            assertTrue(cq.outParams.isEmpty());
+
+            cq.executeAndGetOutParameters();
+            verify(cs, never()).getInt(anyInt());
+            verify(cs, never()).getString(anyString());
+        }
+
+        // 3) CallableQuery.clearParameters() failure closes query, suppresses close-handler failure, and does not clear outParams
+        {
+            final CallableStatement cs = mock(CallableStatement.class);
+            final SQLException clearFailure = new SQLException("clearParameters failed");
+            final RuntimeException closeFailure = new RuntimeException("close handler failed");
+            doThrow(clearFailure).when(cs).clearParameters();
+
+            final CallableQuery cq = new CallableQuery(cs).registerOutParameter(1, Types.INTEGER).onClose(() -> {
+                throw closeFailure;
+            });
+
+            final SQLException thrown = assertThrows(SQLException.class, cq::clearParameters);
+            assertSame(clearFailure, thrown);
+            assertArrayEquals(new Throwable[] { closeFailure }, thrown.getSuppressed());
+            assertTrue(cq.isClosed);
+            assertEquals(1, cq.outParams.size());
+            verify(cs).close();
+        }
+
+        // 4) NamedQuery.clearParameters() and clearBatch()
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :a"));
+            assertSame(nq, nq.clearParameters().clearBatch());
+            verify(ps, times(1)).clearParameters();
+            verify(ps, times(1)).clearBatch();
+
+            nq.close();
+            assertThrows(IllegalStateException.class, nq::clearParameters);
+            assertThrows(IllegalStateException.class, nq::clearBatch);
+
+            final PreparedStatement failingPs1 = mock(PreparedStatement.class);
+            final SQLException sqlEx1 = new SQLException("nq clearParameters failed");
+            final RuntimeException closeEx1 = new RuntimeException("nq close failed 1");
+            doThrow(sqlEx1).when(failingPs1).clearParameters();
+            final NamedQuery failingNq1 = new NamedQuery(failingPs1, ParsedSql.parse("SELECT :a")).onClose(() -> {
+                throw closeEx1;
+            });
+            final SQLException thrown1 = assertThrows(SQLException.class, failingNq1::clearParameters);
+            assertSame(sqlEx1, thrown1);
+            assertArrayEquals(new Throwable[] { closeEx1 }, thrown1.getSuppressed());
+            assertTrue(failingNq1.isClosed);
+            verify(failingPs1).close();
+
+            final PreparedStatement failingPs2 = mock(PreparedStatement.class);
+            final SQLException sqlEx2 = new SQLException("nq clearBatch failed");
+            final RuntimeException closeEx2 = new RuntimeException("nq close failed 2");
+            doThrow(sqlEx2).when(failingPs2).clearBatch();
+            final NamedQuery failingNq2 = new NamedQuery(failingPs2, ParsedSql.parse("SELECT :a")).onClose(() -> {
+                throw closeEx2;
+            });
+            final SQLException thrown2 = assertThrows(SQLException.class, failingNq2::clearBatch);
+            assertSame(sqlEx2, thrown2);
+            assertArrayEquals(new Throwable[] { closeEx2 }, thrown2.getSuppressed());
+            assertTrue(failingNq2.isClosed);
+            verify(failingPs2).close();
+        }
+    }
+
+    @Test
+    void testNamedQuerySetObjectNullWithSqlTypeRoutesDirectlyToSetNull() throws SQLException {
+        // Single placeholders (including negative scale with null)
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :a, :b"))) {
+                nq.setObject("a", null, Types.VARCHAR).setObject("b", null, Types.DECIMAL, -1);
+            }
+
+            verify(ps).setNull(1, Types.VARCHAR);
+            verify(ps).setNull(2, Types.DECIMAL);
+            verify(ps, never()).setObject(anyInt(), any(), anyInt());
+            verify(ps, never()).setObject(anyInt(), any(), anyInt(), anyInt());
+        }
+
+        // Repeated placeholders (including negative scale with null)
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :a, :a, :b, :b"))) {
+                nq.setObject("a", null, Types.INTEGER).setObject("b", null, Types.BINARY, -5);
+            }
+
+            verify(ps).setNull(1, Types.INTEGER);
+            verify(ps).setNull(2, Types.INTEGER);
+            verify(ps).setNull(3, Types.BINARY);
+            verify(ps).setNull(4, Types.BINARY);
+            verify(ps, never()).setObject(anyInt(), any(), anyInt());
+            verify(ps, never()).setObject(anyInt(), any(), anyInt(), anyInt());
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void testPositionalBindingsAddDoesNotPoisonLastClassCacheOnRuntimeTypeLookupFailure() throws SQLException {
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        final PositionalBindings bindings = new PositionalBindings(ps);
+        bindings.add("first");
+        verify(ps).setString(1, "first");
+
+        final FlakyTypeValue value = new FlakyTypeValue();
+        final RuntimeException transientFailure = new RuntimeException("transient lookup failure");
+        final Type<Object> stubType = mock(Type.class);
+        final AtomicInteger lookupCalls = new AtomicInteger();
+
+        try (MockedStatic<Type> types = Mockito.mockStatic(Type.class, Mockito.CALLS_REAL_METHODS)) {
+            types.when(() -> Type.of(FlakyTypeValue.class)).thenAnswer(inv -> {
+                if (lookupCalls.incrementAndGet() == 1) {
+                    throw transientFailure;
+                }
+                return stubType;
+            });
+
+            // First call throws; lastClass must NOT be updated to FlakyTypeValue.class.
+            assertSame(transientFailure, assertThrows(RuntimeException.class, () -> bindings.add(value)));
+
+            // Second call retries lookup and binds with the resolved type instead of reusing StringType.
+            bindings.add(value);
+            // Third call hits the now-valid lastClass cache without another Type.of lookup.
+            bindings.add(value);
+        }
+
+        assertEquals(2, lookupCalls.get());
+        verify(stubType).set(ps, 2, value);
+        verify(stubType).set(ps, 3, value);
+    }
+
+    @Test
+    void testAbstractQuerySetParametersFromArrayTypedVsUntypedAndTypeOrCloseAndEmpty() throws SQLException {
+        // 1) byte[][] has component type byte[].class (in stmtParameterClasses) -> null uses typed setBytes(2, null)
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final byte[] payload = new byte[] { 1, 2, 3 };
+            try (PreparedQuery pq = new PreparedQuery(ps)) {
+                pq.setParametersFrom(1, new byte[][] { payload, null });
+            }
+            verify(ps).setBytes(1, payload);
+            verify(ps).setBytes(2, null);
+            verify(ps, never()).setObject(eq(2), any());
+        }
+
+        // 2) Integer[][] has component type Integer[].class (NOT in stmtParameterClasses) -> null uses untyped setObject(2, null)
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            try (PreparedQuery pq = new PreparedQuery(ps)) {
+                pq.setParametersFrom(1, new Integer[][] { new Integer[] { 10, 20 }, null });
+            }
+            verify(ps).setString(eq(1), anyString());
+            verify(ps).setObject(2, null);
+            verify(ps, never()).setString(eq(2), any());
+        }
+
+        // 3) typeOrClose failure closes query and suppresses close-handler failure
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final IllegalArgumentException typeFailure = new IllegalArgumentException("broken BigDecimal type");
+            final RuntimeException closeFailure = new RuntimeException("close failed");
+            final PreparedQuery pq = new PreparedQuery(ps).onClose(() -> {
+                throw closeFailure;
+            });
+
+            try (MockedStatic<Type> types = Mockito.mockStatic(Type.class, Mockito.CALLS_REAL_METHODS)) {
+                types.when(() -> Type.of(BigDecimal.class)).thenThrow(typeFailure);
+
+                final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                        () -> pq.setParametersFrom(1, new BigDecimal[] { BigDecimal.ONE }));
+                assertSame(typeFailure, thrown);
+                assertArrayEquals(new Throwable[] { closeFailure }, thrown.getSuppressed());
+            }
+
+            assertTrue(pq.isClosed);
+            verify(ps).close();
+        }
+
+        // 4) Empty new Integer[0] is a no-op and does not close query or overflow start index
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final PreparedQuery pq = new PreparedQuery(ps);
+            assertSame(pq, pq.setParametersFrom(1, new Integer[0]));
+            assertSame(pq, pq.setParametersFrom(Integer.MAX_VALUE, new Integer[0]));
+            assertFalse(pq.isClosed);
+            verifyNoInteractions(ps);
+            pq.close();
+        }
+    }
+
+    @Test
+    void testOnCloseDeferredTransactionExpiryWithCloseAfterExecutionFalseAndFailingCloseHandler() throws Exception {
+        // 1) closeAfterExecution(false): query stays open on deferred transaction expiry
+        {
+            final DataSource ds = mock(DataSource.class);
+            final Connection conn = mock(Connection.class);
+            when(ds.getConnection()).thenReturn(conn);
+            when(conn.getAutoCommit()).thenReturn(true);
+            when(conn.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
+
+            final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
+            try {
+                final PreparedStatement stmt = mock(PreparedStatement.class);
+                final TransactionalOnCloseTestQuery query = new TransactionalOnCloseTestQuery(stmt, tran).closeAfterExecution(false);
+                final AtomicInteger firstCalls = new AtomicInteger();
+                final AtomicInteger secondCalls = new AtomicInteger();
+
+                query.commitAfterOuterCheck = false;
+                query.onClose(firstCalls::incrementAndGet);
+                query.commitAfterOuterCheck = true;
+
+                assertThrows(IllegalStateException.class, () -> query.onClose(secondCalls::incrementAndGet));
+                assertFalse(query.isClosed, "reusable query must stay open when closeAfterExecution is false");
+                assertEquals(0, firstCalls.get());
+                assertEquals(0, secondCalls.get());
+                verify(stmt, never()).close();
+
+                query.close();
+                assertEquals(1, firstCalls.get());
+                assertEquals(0, secondCalls.get());
+                verify(stmt, times(1)).close();
+            } finally {
+                tran.close();
+            }
+        }
+
+        // 2) Failing close handler is suppressed on txFailure when closeAfterExecution is true
+        {
+            final DataSource ds = mock(DataSource.class);
+            final Connection conn = mock(Connection.class);
+            when(ds.getConnection()).thenReturn(conn);
+            when(conn.getAutoCommit()).thenReturn(true);
+            when(conn.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
+
+            final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
+            try {
+                final PreparedStatement stmt = mock(PreparedStatement.class);
+                final TransactionalOnCloseTestQuery query = new TransactionalOnCloseTestQuery(stmt, tran);
+                final RuntimeException handlerFailure = new RuntimeException("close handler exploded");
+
+                query.commitAfterOuterCheck = false;
+                query.onClose(() -> {
+                    throw handlerFailure;
+                });
+                query.commitAfterOuterCheck = true;
+
+                final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> query.onClose(() -> {
+                }));
+                assertArrayEquals(new Throwable[] { handlerFailure }, thrown.getSuppressed());
+                assertTrue(query.isClosed);
+                verify(stmt, times(1)).close();
+            } finally {
+                tran.close();
+            }
+        }
+    }
+
+    @Test
+    void testApplyAutomaticFetchSizeExactMinusOneSentinelAndGetFetchDirectionUnsupported() throws SQLException {
+        // Exact -1 fetch size with preserveStreaming=false returns OptionalInt.of(-1) rather than treating -1 as absent
+        {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            when(stmt.getFetchSize()).thenReturn(-1);
+            assertEquals(u.OptionalInt.of(-1), AbstractQuery.applyAutomaticFetchSize(stmt, 50, true, false));
+            verify(stmt).setFetchSize(50);
+        }
+
+        // Exact -1 fetch size with preserveStreaming=true leaves fetch size untouched
+        {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            when(stmt.getFetchSize()).thenReturn(-1);
+            assertEquals(u.OptionalInt.empty(), AbstractQuery.applyAutomaticFetchSize(stmt, 50, true, true));
+            verify(stmt, never()).setFetchSize(anyInt());
+        }
+
+        // getFetchDirection throwing SQLFeatureNotSupportedException caches isFetchDirectionSet=true without retrying
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final ResultSet emptyRs = mockEmptyResultSet();
+            when(ps.getFetchDirection()).thenThrow(new SQLFeatureNotSupportedException("getFetchDirection unsupported"));
+            when(ps.executeQuery()).thenReturn(emptyRs);
+
+            try (PreparedQuery pq = new PreparedQuery(ps).closeAfterExecution(false)) {
+                pq.list(rs -> rs.getInt(1));
+                assertTrue(pq.isFetchDirectionSet);
+                pq.list(rs -> rs.getInt(1));
+            }
+            verify(ps, times(1)).getFetchDirection();
+            verify(ps, never()).setFetchDirection(anyInt());
+        }
+    }
+
+    @Test
+    void testSetObjectForIndicesWithHolderReaderAbacusOptionalReaderAndSingleIndexOptionalStream() throws Exception {
+        // 1) Holder<Reader> across multiple indices
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final Map<Integer, String> captured = new LinkedHashMap<>();
+            doAnswer(inv -> {
+                captured.put(inv.getArgument(0), readAllChars(inv.getArgument(1, Reader.class)));
+                return null;
+            }).when(ps).setCharacterStream(anyInt(), any(Reader.class));
+
+            try (PreparedQuery pq = new PreparedQuery(ps)) {
+                pq.setObjectForIndices(Holder.of(new StringReader("holder-reader-data")), 1, 3);
+            }
+            assertEquals(Map.of(1, "holder-reader-data", 3, "holder-reader-data"), captured);
+        }
+
+        // 2) u.Optional<Reader> across multiple indices
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final Map<Integer, String> captured = new LinkedHashMap<>();
+            doAnswer(inv -> {
+                captured.put(inv.getArgument(0), readAllChars(inv.getArgument(1, Reader.class)));
+                return null;
+            }).when(ps).setCharacterStream(anyInt(), any(Reader.class));
+
+            try (PreparedQuery pq = new PreparedQuery(ps)) {
+                pq.setObjectForIndices(u.Optional.of(new StringReader("u-opt-reader-data")), 2, 4);
+            }
+            assertEquals(Map.of(2, "u-opt-reader-data", 4, "u-opt-reader-data"), captured);
+        }
+
+        // 3) Single-index Optional<InputStream> unwraps and passes original stream directly without buffering
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final AtomicReference<InputStream> boundRef = new AtomicReference<>();
+            doAnswer(inv -> {
+                boundRef.set(inv.getArgument(1, InputStream.class));
+                return null;
+            }).when(ps).setBinaryStream(eq(1), any(InputStream.class));
+
+            final InputStream singleStream = new ByteArrayInputStream("single-opt".getBytes(StandardCharsets.UTF_8));
+            try (PreparedQuery pq = new PreparedQuery(ps)) {
+                pq.setObjectForIndices(Optional.of(singleStream), 1);
+            }
+            assertSame(singleStream, boundRef.get());
+        }
+    }
+
+    @Test
+    void testNamedQueryThreeArgSetObjectHolderStreamsRepeatedOptionalEmptyAndClosedStreamRejection() throws Exception {
+        // 1) 3-arg setObject(String, Optional<InputStream>, Type) with repeated placeholders & single Holder<Reader>
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final List<String> capturedBytes = new ArrayList<>();
+            doAnswer(inv -> {
+                capturedBytes.add(new String(inv.getArgument(1, InputStream.class).readAllBytes(), StandardCharsets.UTF_8));
+                return null;
+            }).when(ps).setBinaryStream(anyInt(), any(InputStream.class));
+
+            final InputStream stream = new ByteArrayInputStream("typed-3arg-stream".getBytes(StandardCharsets.UTF_8));
+            final Type<Optional<InputStream>> optStreamType = Type.of(new TypeReference<Optional<InputStream>>() {
+            });
+            try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :p, :p"))) {
+                nq.setObject("p", Optional.of(stream), optStreamType);
+            }
+            assertEquals(List.of("typed-3arg-stream", "typed-3arg-stream"), capturedBytes);
+
+            final PreparedStatement ps2 = mock(PreparedStatement.class);
+            final Reader reader = new StringReader("typed-3arg-reader");
+            final Type<Holder<Reader>> holderReaderType = Type.of(new TypeReference<Holder<Reader>>() {
+            });
+            try (NamedQuery nq = new NamedQuery(ps2, ParsedSql.parse("SELECT :r"))) {
+                nq.setObject("r", Holder.of(reader), holderReaderType);
+            }
+            verify(ps2).setCharacterStream(1, reader);
+        }
+
+        // 2) Repeated Optional.empty() via bindObject (both 2-arg and 3-arg typed overloads)
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final Type<Optional<String>> optStringType = Type.of(new TypeReference<Optional<String>>() {
+            });
+            try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :a, :a, :b, :b"))) {
+                nq.setObject("a", Optional.empty());
+                nq.setObject("b", Optional.<String> empty(), optStringType);
+            }
+            verify(ps).setObject(1, null);
+            verify(ps).setObject(2, null);
+            verify(ps).setString(3, null);
+            verify(ps).setString(4, null);
+        }
+
+        // 3) Closed NamedQuery rejects before buffering/reading repeated stream
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :p, :p"));
+            nq.close();
+
+            final AtomicInteger readCalls = new AtomicInteger();
+            final InputStream unreadStream = new InputStream() {
+                @Override
+                public int read() throws IOException {
+                    readCalls.incrementAndGet();
+                    return -1;
+                }
+            };
+
+            assertThrows(IllegalStateException.class, () -> nq.setObject("p", Optional.of(unreadStream)));
+            assertThrows(IllegalStateException.class, () -> nq.setObject("p", unreadStream));
+            assertEquals(0, readCalls.get(), "closed NamedQuery must reject before reading repeated stream");
+            verify(ps, never()).setBinaryStream(anyInt(), any());
+        }
+    }
+
+    @Test
+    void testNamedQueryAndCallableQueryBindArgumentsAndSubsetAliasingWithHolderStreams() throws Exception {
+        // 1) NamedQuery.bindArguments with aliased holder-wrapped streams across repeated placeholder and distinct names
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final Map<Integer, String> captured = new LinkedHashMap<>();
+            doAnswer(inv -> {
+                captured.put(inv.getArgument(0), new String(inv.getArgument(1, InputStream.class).readAllBytes(), StandardCharsets.UTF_8));
+                return null;
+            }).when(ps).setBinaryStream(anyInt(), any(InputStream.class));
+
+            final InputStream shared = new ByteArrayInputStream("nq-bindargs-aliased".getBytes(StandardCharsets.UTF_8));
+            try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :a, :a, :b"))) {
+                nq.bindArguments(new Object[] { Optional.of(shared), u.Nullable.of(shared) }, new int[] { 0, 1 }, new String[] { "a", "b" });
+            }
+            assertEquals(Map.of(1, "nq-bindargs-aliased", 2, "nq-bindargs-aliased", 3, "nq-bindargs-aliased"), captured);
+        }
+
+        // 2) NamedQuery.bindArguments with non-aliased holder-wrapped stream (passes original instance without buffering)
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final InputStream singleStream = new ByteArrayInputStream("nq-bindargs-single".getBytes(StandardCharsets.UTF_8));
+            try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :a, :b"))) {
+                nq.bindArguments(new Object[] { Optional.of(singleStream), "plain" }, new int[] { 0, 1 }, new String[] { "a", "b" });
+            }
+            verify(ps).setBinaryStream(1, singleStream);
+            verify(ps).setString(2, "plain");
+        }
+
+        // 3) CallableQuery.bindArguments with aliased and non-aliased holder-wrapped streams
+        {
+            final CallableStatement cs = mock(CallableStatement.class);
+            final Map<String, String> captured = new LinkedHashMap<>();
+            doAnswer(inv -> {
+                captured.put(inv.getArgument(0), new String(inv.getArgument(1, InputStream.class).readAllBytes(), StandardCharsets.UTF_8));
+                return null;
+            }).when(cs).setBinaryStream(anyString(), any(InputStream.class));
+
+            final InputStream shared = new ByteArrayInputStream("cq-bindargs-shared".getBytes(StandardCharsets.UTF_8));
+            try (CallableQuery cq = new CallableQuery(cs)) {
+                cq.bindArguments(new Object[] { Optional.of(shared), Holder.of(shared) }, new int[] { 0, 1 }, new String[] { "p1", "p2" });
+            }
+            assertEquals(Map.of("p1", "cq-bindargs-shared", "p2", "cq-bindargs-shared"), captured);
+
+            final CallableStatement cs2 = mock(CallableStatement.class);
+            final Reader reader = new StringReader("cq-bindargs-single");
+            try (CallableQuery cq = new CallableQuery(cs2)) {
+                cq.bindArguments(new Object[] { u.Optional.of(reader), 42 }, new int[] { 0, 1 }, new String[] { "r", "n" });
+            }
+            verify(cs2).setCharacterStream("r", reader);
+            verify(cs2).setInt("n", 42);
+        }
+
+        // 4) NamedQuery.setParameters(Object, Collection<String>) with two distinct names aliasing same stream + repeated placeholder
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final Map<Integer, String> captured = new LinkedHashMap<>();
+            doAnswer(inv -> {
+                captured.put(inv.getArgument(0), new String(inv.getArgument(1, InputStream.class).readAllBytes(), StandardCharsets.UTF_8));
+                return null;
+            }).when(ps).setBinaryStream(anyInt(), any(InputStream.class));
+
+            final InputStream shared = new ByteArrayInputStream("nq-subset-aliased".getBytes(StandardCharsets.UTF_8));
+            final HolderStreamBean bean = new HolderStreamBean();
+            bean.setJdkOptStream(Optional.of(shared));
+            bean.setSecondOptStream(Optional.of(shared));
+
+            try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :jdkOptStream, :jdkOptStream, :secondOptStream"))) {
+                nq.setParameters(bean, List.of("jdkOptStream", "secondOptStream"));
+            }
+            assertEquals(Map.of(1, "nq-subset-aliased", 2, "nq-subset-aliased", 3, "nq-subset-aliased"), captured);
+        }
+    }
+
+    @Test
+    void testNamedQueryAddBatchParametersSingleParamScalarTypeCacheWithInterleavedNull() throws SQLException {
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        final List<Object> rows = Arrays.asList("a", null, "b", 42);
+
+        try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :x"));
+                MockedStatic<Type> types = Mockito.mockStatic(Type.class, Mockito.CALLS_REAL_METHODS)) {
+            nq.addBatchParameters(rows.iterator());
+
+            // String type cached across the interleaved null; Integer triggers a fresh lookup.
+            types.verify(() -> Type.of(String.class), times(1));
+            types.verify(() -> Type.of(Integer.class), times(1));
+        }
+
+        final InOrder order = inOrder(ps);
+        order.verify(ps).setString(1, "a");
+        order.verify(ps).addBatch();
+        order.verify(ps).setObject(1, null);
+        order.verify(ps).addBatch();
+        order.verify(ps).setString(1, "b");
+        order.verify(ps).addBatch();
+        order.verify(ps).setInt(1, 42);
+        order.verify(ps).addBatch();
+    }
+
+    @Test
+    void testNamedQueryCalendarOverloadsSmallParamCountNullValuesAndUnknownName() throws SQLException {
+        final Calendar utc = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+        final Date sqlDate = Date.valueOf(LocalDate.of(2026, 5, 1));
+        final Time sqlTime = Time.valueOf("12:34:56");
+        final Timestamp sqlTs = Timestamp.valueOf("2026-05-01 12:34:56.123");
+
+        // 1) < 5 parameters (linear-scan lookup path) with non-null values
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :d, :t, :ts"))) {
+                nq.setDate("d", sqlDate, utc).setTime("t", sqlTime, utc).setTimestamp("ts", sqlTs, utc);
+            }
+            verify(ps).setDate(1, sqlDate, utc);
+            verify(ps).setTime(2, sqlTime, utc);
+            verify(ps).setTimestamp(3, sqlTs, utc);
+        }
+
+        // 2) < 5 parameters with null for setTime & setTimestamp (including repeated placeholders)
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :t, :t, :ts, :ts"))) {
+                nq.setTime("t", (Time) null, utc).setTimestamp("ts", (Timestamp) null, utc);
+            }
+            verify(ps).setTime(1, null, utc);
+            verify(ps).setTime(2, null, utc);
+            verify(ps).setTimestamp(3, null, utc);
+            verify(ps).setTimestamp(4, null, utc);
+        }
+
+        // 3) Unknown parameter name closes query for all three Calendar overloads
+        for (int overload = 0; overload < 3; overload++) {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :d"));
+            final int current = overload;
+
+            assertThrows(IllegalArgumentException.class, () -> {
+                switch (current) {
+                    case 0 -> nq.setDate("missing", sqlDate, utc);
+                    case 1 -> nq.setTime("missing", sqlTime, utc);
+                    default -> nq.setTimestamp("missing", sqlTs, utc);
+                }
+            });
+
+            assertTrue(nq.isClosed);
+            verify(ps).close();
+            verify(ps, never()).setDate(anyInt(), any(), any());
+            verify(ps, never()).setTime(anyInt(), any(), any());
+            verify(ps, never()).setTimestamp(anyInt(), any(), any());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "SELECT 1", "SELECT :now", "SELECT :sysTime", "SELECT :sysDate" })
+    void testNamedQueryAddBatchParametersZeroAndReservedOnlyRejectsSiblingSubclassesAndSysTimeSysDate(final String sql) throws SQLException {
+        // Sibling subclasses (ExtendedRow -> SiblingRow) fail exact-class check when hasBeanProperty == false
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final NamedQuery nq = new NamedQuery(ps, ParsedSql.parse(sql));
+            final List<Object> siblingRows = List.of(new ExtendedRow(1, "a"), new SiblingRow(2, "b"));
+
+            assertThrows(ClassCastException.class, () -> nq.addBatchParameters(siblingRows.iterator()));
+            assertTrue(nq.isClosed);
+            verify(ps).close();
+        }
+
+        // Unrelated type rejected on :sysTime / :sysDate as well
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final NamedQuery nq = new NamedQuery(ps, ParsedSql.parse(sql));
+            final List<Object> mixedRows = List.of(new SimpleRow(1, "a"), "unrelated");
+
+            assertThrows(ClassCastException.class, () -> nq.addBatchParameters(mixedRows.iterator()));
+            assertTrue(nq.isClosed);
+            verify(ps).close();
+        }
+
+        // Compatible subclass row succeeds for :sysTime / :sysDate as well
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final List<Object> compatibleRows = List.of(new SimpleRow(1, "a"), new ExtendedRow(2, "b"));
+            try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse(sql))) {
+                nq.addBatchParameters(compatibleRows.iterator());
+            }
+            verify(ps, times(2)).addBatch();
+        }
     }
 
     // -------------------------------------------------------------------------

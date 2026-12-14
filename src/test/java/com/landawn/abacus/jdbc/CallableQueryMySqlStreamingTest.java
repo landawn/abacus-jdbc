@@ -551,6 +551,287 @@ class CallableQueryMySqlStreamingTest {
         verify(fixture.callable, never()).setFetchDirection(ResultSet.FETCH_REVERSE);
     }
 
+    @ParameterizedTest(name = "labels={0}")
+    @ValueSource(booleans = { false, true })
+    void queryAllResultSetsAndGetOutParameters_streamingEarlyExit_drainsUnreadRowsAndRestoresFetchDirection(final boolean labels) throws Exception {
+        final Fixture fixture = new Fixture(true, 4, 3, 2);
+        final CallableQuery query = new CallableQuery(fixture.callable);
+
+        final Tuple2<List<Integer>, Jdbc.OutParamResult> result = extractAll(query, labels, rs -> {
+            assertEquals(ResultSet.FETCH_FORWARD, fixture.fetchDirection);
+            return read(rs, false);
+        });
+
+        assertEquals(List.of(1, 1, 1), result._1);
+        assertNotNull(result._2);
+        assertEquals(List.of(4, 3, 2), fixture.cursors.stream().map(cursor -> cursor.position).toList());
+        for (final Cursor cursor : fixture.cursors) {
+            assertTrue(cursor.eof, "every streamed result must be drained to EOF after early extractor exit");
+        }
+        assertTrue(fixture.cursors.get(2).result.isClosed());
+        fixture.assertExhausted();
+        assertEquals(ResultSet.FETCH_REVERSE, fixture.fetchDirection, "Restore original fetch direction on query close");
+        verify(fixture.callable).close();
+    }
+
+    @ParameterizedTest(name = "labels={0}")
+    @ValueSource(booleans = { false, true })
+    void queryAllResultSetsAndGetOutParameters_streamingExtractorFailure_drainsRemainingAndSuppressesCleanupError(final boolean labels) throws Exception {
+        // Case 1: Extractor fails on result 2 -> remaining rows of result 2 and all of result 3 are still drained cleanly.
+        {
+            final Fixture fixture = new Fixture(true, 4, 3, 2);
+            final IllegalStateException failure = new IllegalStateException("extractor failed on result 2");
+            final java.util.concurrent.atomic.AtomicInteger resultIndex = new java.util.concurrent.atomic.AtomicInteger();
+            final CallableQuery query = new CallableQuery(fixture.callable);
+
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> extractAll(query, labels, rs -> {
+                if (resultIndex.incrementAndGet() == 2) {
+                    assertTrue(rs.next());
+                    throw failure;
+                }
+                return read(rs, false);
+            }));
+
+            assertSame(failure, thrown);
+            assertEquals(0, thrown.getSuppressed().length);
+            assertEquals(List.of(4, 3, 2), fixture.cursors.stream().map(cursor -> cursor.position).toList());
+            assertTrue(fixture.cursors.get(2).result.isClosed());
+            fixture.assertExhausted();
+            assertEquals(ResultSet.FETCH_REVERSE, fixture.fetchDirection);
+            verify(fixture.callable).close();
+        }
+
+        // Case 2: Extractor fails on result 1 and draining result 3 fails -> extractor failure stays primary with drain failure suppressed.
+        {
+            final Fixture fixture = new Fixture(true, 3, 2, 2);
+            final SQLException drainFailure = new SQLException("procedure failed while draining trailing result", "45000");
+            fixture.cursors.get(2).eofFailure = drainFailure;
+            final IllegalStateException extractionFailure = new IllegalStateException("extractor failed on result 1");
+            final CallableQuery query = new CallableQuery(fixture.callable);
+
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> extractAll(query, labels, rs -> {
+                assertTrue(rs.next());
+                throw extractionFailure;
+            }));
+
+            assertSame(extractionFailure, thrown);
+            assertTrue(hasSuppressed(thrown, drainFailure), "Preserve the streaming drain failure in the primary exception's suppressed chain");
+            assertEquals(List.of(3, 2, 2), fixture.cursors.stream().map(cursor -> cursor.position).toList());
+            assertEquals(ResultSet.FETCH_REVERSE, fixture.fetchDirection);
+            verify(fixture.callable).close();
+        }
+    }
+
+    @ParameterizedTest(name = "variant={0}")
+    @ValueSource(ints = { 0, 1, 2, 3 })
+    void listAllResultSetsAndGetOutParameters_streaming_listsAllAndSuppressesDrainFailureOnMapperFailure(final int variant) throws Exception {
+        // Case 1: Lists all streamed results and drains/restores cleanly.
+        {
+            final Fixture fixture = new Fixture(true, 3, 2, 1);
+            final CallableQuery query = new CallableQuery(fixture.callable);
+
+            final Tuple2<List<List<Integer>>, Jdbc.OutParamResult> result = listAll(query, variant, rs -> {
+                assertEquals(ResultSet.FETCH_FORWARD, fixture.fetchDirection);
+                return 1;
+            });
+
+            assertEquals(List.of(List.of(1, 1, 1), List.of(1, 1), List.of(1)), result._1);
+            assertNotNull(result._2);
+            assertEquals(List.of(3, 2, 1), fixture.cursors.stream().map(cursor -> cursor.position).toList());
+            assertTrue(fixture.cursors.get(2).result.isClosed());
+            fixture.assertExhausted();
+            assertEquals(ResultSet.FETCH_REVERSE, fixture.fetchDirection);
+            verify(fixture.callable).close();
+        }
+
+        // Case 2: Mapper fails on result 1 and draining result 2 raises SQLException -> mapper failure stays primary with drain failure suppressed.
+        {
+            final Fixture fixture = new Fixture(true, 3, 2);
+            final SQLException drainFailure = new SQLException("procedure failed at later result EOF", "45000");
+            fixture.cursors.get(1).eofFailure = drainFailure;
+            final IllegalStateException mapperFailure = new IllegalStateException("mapper failed");
+            final CallableQuery query = new CallableQuery(fixture.callable);
+
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> listAll(query, variant, rs -> {
+                throw mapperFailure;
+            }));
+
+            assertSame(mapperFailure, thrown);
+            assertTrue(hasSuppressed(thrown, drainFailure));
+            assertEquals(List.of(3, 2), fixture.cursors.stream().map(cursor -> cursor.position).toList());
+            assertEquals(ResultSet.FETCH_REVERSE, fixture.fetchDirection);
+            verify(fixture.callable).close();
+        }
+    }
+
+    @ParameterizedTest(name = "mode={0}")
+    @ValueSource(ints = { 0, 1, 2 })
+    void queryAllAndNResultSetsAndGetOutParameters_setsRestoresAndPreservesFetchDirection(final int mode) throws Exception {
+        // Implicit FETCH_FORWARD setup during execution and restore to FETCH_REVERSE on close.
+        {
+            final Fixture fixture = new Fixture(false, 2, 2, 2);
+            final CallableQuery query = new CallableQuery(fixture.callable);
+
+            switch (mode) {
+                case 0 -> {
+                    final Tuple2<List<Integer>, Jdbc.OutParamResult> res = query.queryAllResultSetsAndGetOutParameters((rs, labels) -> {
+                        assertEquals(ResultSet.FETCH_FORWARD, fixture.fetchDirection);
+                        return read(rs, true);
+                    });
+                    assertEquals(List.of(2, 2, 2), res._1);
+                }
+                case 1 -> {
+                    final com.landawn.abacus.util.Tuple.Tuple3<Integer, Integer, Jdbc.OutParamResult> res = query.query2ResultSetsAndGetOutParameters(
+                            (rs, labels) -> {
+                                assertEquals(ResultSet.FETCH_FORWARD, fixture.fetchDirection);
+                                return read(rs, true);
+                            }, (rs, labels) -> {
+                                assertEquals(ResultSet.FETCH_FORWARD, fixture.fetchDirection);
+                                return read(rs, true);
+                            });
+                    assertEquals(Integer.valueOf(2), res._1);
+                    assertEquals(Integer.valueOf(2), res._2);
+                }
+                default -> {
+                    final com.landawn.abacus.util.Tuple.Tuple4<Integer, Integer, Integer, Jdbc.OutParamResult> res = query.query3ResultSetsAndGetOutParameters(
+                            (rs, labels) -> {
+                                assertEquals(ResultSet.FETCH_FORWARD, fixture.fetchDirection);
+                                return read(rs, true);
+                            }, (rs, labels) -> {
+                                assertEquals(ResultSet.FETCH_FORWARD, fixture.fetchDirection);
+                                return read(rs, true);
+                            }, (rs, labels) -> {
+                                assertEquals(ResultSet.FETCH_FORWARD, fixture.fetchDirection);
+                                return read(rs, true);
+                            });
+                    assertEquals(Integer.valueOf(2), res._1);
+                    assertEquals(Integer.valueOf(2), res._2);
+                    assertEquals(Integer.valueOf(2), res._3);
+                }
+            }
+
+            assertEquals(ResultSet.FETCH_REVERSE, fixture.fetchDirection);
+            verify(fixture.callable).close();
+        }
+
+        // Explicit fetch direction is preserved without requesting FETCH_FORWARD.
+        {
+            final Fixture fixture = new Fixture(false, 2, 2, 2);
+            final CallableQuery query = new CallableQuery(fixture.callable).setFetchDirection(FetchDirection.REVERSE);
+
+            switch (mode) {
+                case 0 -> query.queryAllResultSetsAndGetOutParameters((rs, labels) -> {
+                    assertEquals(ResultSet.FETCH_REVERSE, fixture.fetchDirection);
+                    return read(rs, true);
+                });
+                case 1 -> query.query2ResultSetsAndGetOutParameters((rs, labels) -> {
+                    assertEquals(ResultSet.FETCH_REVERSE, fixture.fetchDirection);
+                    return read(rs, true);
+                }, (rs, labels) -> {
+                    assertEquals(ResultSet.FETCH_REVERSE, fixture.fetchDirection);
+                    return read(rs, true);
+                });
+                default -> query.query3ResultSetsAndGetOutParameters((rs, labels) -> {
+                    assertEquals(ResultSet.FETCH_REVERSE, fixture.fetchDirection);
+                    return read(rs, true);
+                }, (rs, labels) -> {
+                    assertEquals(ResultSet.FETCH_REVERSE, fixture.fetchDirection);
+                    return read(rs, true);
+                }, (rs, labels) -> {
+                    assertEquals(ResultSet.FETCH_REVERSE, fixture.fetchDirection);
+                    return read(rs, true);
+                });
+            }
+
+            verify(fixture.callable, never()).setFetchDirection(ResultSet.FETCH_FORWARD);
+            verify(fixture.callable).close();
+        }
+    }
+
+    @ParameterizedTest(name = "mode={0}")
+    @ValueSource(ints = { 0, 1, 2 })
+    void queryAllAndNResultSetsAndGetOutParameters_advancePastNullResultSetSkipsFalseResultClaim(final int mode) throws SQLException {
+        final CallableStatement statement = mock(CallableStatement.class);
+        final ResultSet rs1 = mockSingleRowResultSet();
+        final ResultSet rs2 = mockSingleRowResultSet();
+        final ResultSet rs3 = mode == 2 ? mockSingleRowResultSet() : null;
+
+        when(statement.execute()).thenReturn(true);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        when(statement.getInt(1)).thenReturn(42);
+        if (mode == 2) {
+            when(statement.getResultSet()).thenReturn(null, rs1, rs2, rs3);
+            when(statement.getMoreResults()).thenReturn(true, false);
+            when(statement.getMoreResults(Statement.KEEP_CURRENT_RESULT)).thenReturn(true, true, false);
+        } else {
+            when(statement.getResultSet()).thenReturn(null, rs1, rs2);
+            when(statement.getMoreResults()).thenReturn(true, false);
+            when(statement.getMoreResults(Statement.KEEP_CURRENT_RESULT)).thenReturn(true, false);
+        }
+
+        final CallableQuery query = new CallableQuery(statement).registerOutParameter(1, Types.INTEGER);
+
+        switch (mode) {
+            case 0 -> {
+                final Tuple2<List<Integer>, Jdbc.OutParamResult> result = query.queryAllResultSetsAndGetOutParameters((rs, labels) -> read(rs, true));
+                assertEquals(List.of(1, 1), result._1);
+                assertEquals(Integer.valueOf(42), result._2.getOutParamValue(1));
+                verify(rs1).close();
+                verify(rs2).close();
+            }
+            case 1 -> {
+                final com.landawn.abacus.util.Tuple.Tuple3<Integer, Integer, Jdbc.OutParamResult> result = query
+                        .query2ResultSetsAndGetOutParameters((rs, labels) -> read(rs, true), (rs, labels) -> read(rs, true));
+                assertEquals(Integer.valueOf(1), result._1);
+                assertEquals(Integer.valueOf(1), result._2);
+                assertEquals(Integer.valueOf(42), result._3.getOutParamValue(1));
+                verify(rs1).close();
+                verify(rs2).close();
+            }
+            default -> {
+                final com.landawn.abacus.util.Tuple.Tuple4<Integer, Integer, Integer, Jdbc.OutParamResult> result = query.query3ResultSetsAndGetOutParameters(
+                        (rs, labels) -> read(rs, true), (rs, labels) -> read(rs, true), (rs, labels) -> read(rs, true));
+                assertEquals(Integer.valueOf(1), result._1);
+                assertEquals(Integer.valueOf(1), result._2);
+                assertEquals(Integer.valueOf(1), result._3);
+                assertEquals(Integer.valueOf(42), result._4.getOutParamValue(1));
+                verify(rs1).close();
+                verify(rs2).close();
+                verify(rs3).close();
+            }
+        }
+
+        verify(statement).close();
+    }
+
+    private static ResultSet mockSingleRowResultSet() throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(rs.next()).thenReturn(true, false);
+        when(rs.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("value");
+        return rs;
+    }
+
+    private static Tuple2<List<List<Integer>>, Jdbc.OutParamResult> listAll(final CallableQuery query, final int variant, final Jdbc.RowMapper<Integer> mapper)
+            throws SQLException {
+        return switch (variant) {
+            case 0 -> query.listAllResultSetsAndGetOutParameters(mapper);
+            case 1 -> query.listAllResultSetsAndGetOutParameters(rs -> true, mapper);
+            case 2 -> query.listAllResultSetsAndGetOutParameters((rs, labels) -> mapper.apply(rs));
+            default -> query.listAllResultSetsAndGetOutParameters((rs, labels) -> true, (rs, labels) -> mapper.apply(rs));
+        };
+    }
+
+    private static Tuple2<List<Integer>, Jdbc.OutParamResult> extractAll(final CallableQuery query, final boolean labels,
+            final Jdbc.ResultExtractor<Integer> extractor) throws SQLException {
+        return labels ? query.queryAllResultSetsAndGetOutParameters((rs, names) -> {
+            assertEquals(List.of("value"), names);
+            return extractor.apply(rs);
+        }) : query.queryAllResultSetsAndGetOutParameters(extractor);
+    }
+
     // Execution advances past the leading update count with one getMoreResults() call, as usual; every later call (the drain of
     // the remaining results, once the first result was handed out and closed) fails, as a procedure raising there does.
     private static void failDrainPastFirstResult(final Fixture fixture, final SQLException failure) throws SQLException {

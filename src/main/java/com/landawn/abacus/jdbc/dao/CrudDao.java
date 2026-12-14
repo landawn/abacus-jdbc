@@ -142,7 +142,7 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * @throws UncheckedSQLException if direct connection acquisition or transaction management fails with a SQL error.
      *         Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if looking up an existing row or executing the required INSERT or UPDATE statement fails
-     * @throws DuplicateResultException if more than one record matches the entity's ID properties
+     * @throws DuplicateResultException if more than one record matches the entity's ID properties or is affected by the update
      * @throws IllegalStateException if the call runs inside a Spring-managed transaction it cannot participate in (see
      *         {@link #upsert(Object, Condition)})
      * @throws UnsupportedOperationException if no existing row is found,

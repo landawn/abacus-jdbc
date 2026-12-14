@@ -415,33 +415,60 @@ public final class Jdbc {
     }
 
     /**
-     * Binds a value with its declared JDBC type, checking conversions to {@link Timestamp} and {@link Date} before
-     * they can wrap around to an unrelated date. Custom types retain their own conversion rules.
+     * Binds a value with its declared JDBC type, preventing lossy overflow in conversions to {@link Timestamp}
+     * and {@link Date}. Built-in {@code LocalDateTime} and {@code LocalDate} bindings fall back directly to
+     * JDBC 4.2 {@code setObject} when a value lies outside {@link Timestamp} or {@link Date} range (skipping
+     * the lossy retry), while conversions that require {@link Timestamp} fail fast with an
+     * {@link IllegalArgumentException}. If {@code type} is {@code null}, binds via {@code statement.setObject}.
+     * Custom types retain their own conversion rules.
      *
      * @param <T> the parameter type
      * @param statement the statement to bind
      * @param index the one-based parameter index
-     * @param type the JDBC binding
+     * @param type the JDBC binding, or {@code null} to fall back to {@code statement.setObject}
      * @param value the parameter value, possibly {@code null}
      * @throws IllegalArgumentException if a required conversion would overflow
      * @throws SQLException if the driver rejects the value
      */
     @Internal
     public static <T> void setTypedParameter(final PreparedStatement statement, final int index, final Type<T> type, final T value) throws SQLException {
-        final UnwrappedParameter unwrapped = unwrapBuiltInHolder(value, type);
-        if (canUseTypeBinding(unwrapped.type(), unwrapped.value())) {
-            unwrapped.type().set(statement, index, unwrapped.value());
+        if (needsHolderUnwrap(value, type)) {
+            final UnwrappedParameter unwrapped = unwrapBuiltInHolder(value, type);
+            setUnwrappedTypedParameter(statement, index, unwrapped.type(), unwrapped.value());
         } else {
-            statement.setObject(index, unwrapped.value());
+            setUnwrappedTypedParameter(statement, index, type, value);
         }
     }
 
     static <T> void setTypedParameter(final CallableStatement statement, final String name, final Type<T> type, final T value) throws SQLException {
-        final UnwrappedParameter unwrapped = unwrapBuiltInHolder(value, type);
-        if (canUseTypeBinding(unwrapped.type(), unwrapped.value())) {
-            unwrapped.type().set(statement, name, unwrapped.value());
+        if (needsHolderUnwrap(value, type)) {
+            final UnwrappedParameter unwrapped = unwrapBuiltInHolder(value, type);
+            setUnwrappedTypedParameter(statement, name, unwrapped.type(), unwrapped.value());
         } else {
-            statement.setObject(name, unwrapped.value());
+            setUnwrappedTypedParameter(statement, name, type, value);
+        }
+    }
+
+    static boolean needsHolderUnwrap(final Object value, final Type<?> type) {
+        return value != null && type != null
+                && (isBuiltInHolder(type, value) || (type.getClass() == ObjectType.class && (value instanceof InputStream || value instanceof Reader)));
+    }
+
+    @SuppressWarnings("unchecked")
+    static void setUnwrappedTypedParameter(final PreparedStatement statement, final int index, final Type<?> type, final Object value) throws SQLException {
+        if (canUseTypeBinding(type, value)) {
+            ((Type<Object>) type).set(statement, index, value);
+        } else {
+            statement.setObject(index, value);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    static void setUnwrappedTypedParameter(final CallableStatement statement, final String name, final Type<?> type, final Object value) throws SQLException {
+        if (canUseTypeBinding(type, value)) {
+            ((Type<Object>) type).set(statement, name, value);
+        } else {
+            statement.setObject(name, value);
         }
     }
 
@@ -472,7 +499,11 @@ public final class Jdbc {
     }
 
     private static boolean canUseTypeBinding(final Type<?> type, final Object value) {
-        if (type == null || value == null) {
+        // WHY: A null type cannot invoke type.set(...), so fall back to statement.setObject(...) instead of throwing NPE.
+        if (type == null) {
+            return false;
+        }
+        if (value == null) {
             return true;
         }
 
@@ -482,9 +513,10 @@ public final class Jdbc {
             return inTimestampRange(local);
         }
 
+        // WHY: Like LocalDateTimeType, LocalDateType first tries JDBC 4.2 setObject and retries with java.sql.Date
+        // on SQLException. Returning false for out-of-range LocalDate keeps native JDBC 4.2 setObject while skipping the lossy retry.
         if (value instanceof final LocalDate localDate && type.getClass() == LocalDateType.class) {
-            N.checkArgument(inSqlDateRange(localDate), "LocalDate is outside the range of java.sql.Date");
-            return true;
+            return inSqlDateRange(localDate);
         }
 
         final boolean valid;
@@ -3851,8 +3883,8 @@ public final class Jdbc {
          * streams.
          * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
          * and the cached metadata is rebuilt when they differ.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
+         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>This is equivalent to {@code to(targetClass, false)}: for a bean target, the returned mapper's
@@ -3892,8 +3924,8 @@ public final class Jdbc {
          * so it must not be shared between threads or used in parallel streams.
          * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
          * and the cached metadata is rebuilt when they differ.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
+         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>For a reference-array target such as {@code String[]}, each included column is read through
@@ -3928,8 +3960,8 @@ public final class Jdbc {
          * so it must not be shared between threads or used in parallel streams.
          * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
          * and the cached metadata is rebuilt when they differ.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
+         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>This is equivalent to {@code to(targetClass, columnNameFilter, columnNameConverter, false)}: for a bean
@@ -3978,8 +4010,8 @@ public final class Jdbc {
          * so it must not be shared between threads or used in parallel streams.
          * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
          * and the cached metadata is rebuilt when they differ.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
+         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>Positional targets represent a filtered-out column differently: for an array target the
@@ -4434,8 +4466,8 @@ public final class Jdbc {
          * so it must not be shared between threads or used in parallel streams.
          * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
          * and the cached metadata is rebuilt when they differ.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
+         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>This is equivalent to {@code to(entityClass, prefixAndPropNameMap, false)}: for a bean target, the
@@ -4476,8 +4508,8 @@ public final class Jdbc {
          * so it must not be shared between threads or used in parallel streams.
          * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
          * and the cached metadata is rebuilt when they differ.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
+         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>The mapper takes a snapshot of the prefix map. A {@link SortedMap} retains its comparator,
@@ -4755,8 +4787,8 @@ public final class Jdbc {
          * It must not be shared between threads or used in parallel streams.
          * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
          * and the cached metadata is rebuilt when they differ.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
+         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
          * Failed name conversion is retried on the next invocation; partially converted keys are not cached.
          * </p>
          *
@@ -4790,8 +4822,8 @@ public final class Jdbc {
          * It must not be shared between threads or used in parallel streams.
          * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
          * and the cached metadata is rebuilt when they differ.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
+         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
          * Failed name conversion is retried on the next invocation; partially converted keys are not cached.
          * </p>
          *
@@ -4895,8 +4927,11 @@ public final class Jdbc {
          * It must not be shared between threads or used in parallel streams.
          * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
          * and the cached metadata is rebuilt when they differ.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
+         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
+         * A stateful {@code rowExtractor} (such as one from {@link RowExtractor#forType(Class)}) still follows its own
+         * per-{@code ResultSet} layout reuse rules, including for a {@code ResultSet} object reused across executions of one
+         * {@code Statement} (as sqlite-jdbc does).
          * Failed name conversion is retried on the next invocation; partially converted keys are not cached.
          * </p>
          *
@@ -5132,8 +5167,8 @@ public final class Jdbc {
          * between threads or use it in parallel streams.
          * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
          * and the cached metadata is rebuilt when they differ.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
+         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>Columns that cannot be matched to a property of {@code entityClass} are not skipped; they are
@@ -5256,8 +5291,8 @@ public final class Jdbc {
          * as they cache metadata for the {@code ResultSet} they are applied to, so they must not be shared between
          * threads or used in parallel streams. They can be reused with other result sets: the column labels are
          * compared once per {@code ResultSet}, and the cached metadata is rebuilt when they differ.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * They also track the supplied column-label list identity and size, so passing a new or resized label list detects
+         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>Calling a terminal {@code to(...)} operation snapshots the configured getters. Later changes
@@ -5625,8 +5660,8 @@ public final class Jdbc {
              * <p>
              * <b>Warning:</b> The returned mapper is stateful. Do not share it between threads or use it in parallel streams.
              * It can be reused with another {@code ResultSet}; it re-initializes when the column labels differ.
-             * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-             * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+             * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
+             * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
              * </p>
              *
              * <p>The configured getters are snapshotted when this method is called. A column whose resolved getter is
@@ -5664,8 +5699,8 @@ public final class Jdbc {
              * <p>
              * <b>Warning:</b> The returned mapper is stateful. Do not share it between threads or use it in parallel streams.
              * It can be reused with another {@code ResultSet}; it re-initializes when the column labels differ.
-             * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-             * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+             * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
+             * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
              * </p>
              *
              * <p>Getters are resolved as in {@link #to(Class)}. A custom getter for a scalar must return a value
@@ -6326,8 +6361,8 @@ public final class Jdbc {
          * This consumer must not be shared between threads or used in parallel streams.
          * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
          * and the cached metadata is rebuilt when they differ.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).</p>
+         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
+         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).</p>
          *
          * <p>Columns whose label does not match any property of {@code entityClass} are not skipped; they are read
          * with {@link JdbcUtil#getColumnValue(ResultSet, int)} instead of a property type.</p>

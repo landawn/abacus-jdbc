@@ -15,8 +15,8 @@
  */
 package com.landawn.abacus.jdbc;
 
-import java.util.List;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -24,6 +24,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.landawn.abacus.util.AsyncExecutor;
@@ -67,8 +68,25 @@ final class JdbcWorkerFactory implements ThreadFactory {
         return executor;
     }
 
-    private static final class ElasticThreadPoolExecutor extends ThreadPoolExecutor {
-        private final AtomicInteger submittedTasks = new AtomicInteger();
+    static final class ElasticThreadPoolExecutor extends ThreadPoolExecutor {
+        // ThreadPoolExecutor can call remove(command) and reject(command) after a successful offer.
+        // Track the handoff for this submission, including reentrant calls from a rejection handler.
+        private static final ThreadLocal<ExecuteFrame> EXECUTE_FRAME = new ThreadLocal<>();
+
+        private static final class ExecuteFrame {
+            final ElasticThreadPoolExecutor pool;
+            final Runnable command;
+            boolean queued;
+
+            ExecuteFrame(final ElasticThreadPoolExecutor pool, final Runnable command) {
+                this.pool = pool;
+                this.command = command;
+            }
+        }
+
+        // Queue size accounts for waiting tasks, including concurrent removals, purges and shutdownNow drains.
+        // Count only pending submissions and tasks owned by a worker here.
+        private final AtomicInteger nonQueuedTasks = new AtomicInteger();
 
         ElasticThreadPoolExecutor(final int corePoolSize, final int maximumPoolSize, final long keepAliveTime, final TimeUnit unit,
                 final ElasticTaskQueue workQueue) {
@@ -76,56 +94,78 @@ final class JdbcWorkerFactory implements ThreadFactory {
         }
 
         int submittedTaskCount() {
-            return submittedTasks.get();
+            return nonQueuedTasks.get() + getQueue().size();
         }
 
         @Override
         public void execute(final Runnable command) {
-            submittedTasks.incrementAndGet();
+            final ExecuteFrame parent = EXECUTE_FRAME.get();
+            final ExecuteFrame frame = new ExecuteFrame(this, command);
+            EXECUTE_FRAME.set(frame);
+            nonQueuedTasks.incrementAndGet();
             try {
-                super.execute(command);
-            } catch (final RejectedExecutionException ex) {
-                if (isShutdown()) {
-                    submittedTasks.decrementAndGet();
-                    throw ex;
-                }
-                // Concurrent submissions may race past ElasticTaskQueue.offer() just as maximumPoolSize is reached.
-                // Enqueue unconditionally so bursts above maximumPoolSize wait in the queue instead of rejecting.
-                final ElasticTaskQueue queue = (ElasticTaskQueue) getQueue();
-                if (!queue.forceOffer(command)) {
-                    submittedTasks.decrementAndGet();
-                    throw ex;
-                }
-                if (isShutdown() && remove(command)) {
-                    submittedTasks.decrementAndGet();
-                    throw ex;
-                }
-                if (getPoolSize() == 0) {
-                    prestartCoreThread();
+                try {
+                    super.execute(command);
+                } catch (final RejectedExecutionException ex) {
+                    // Concurrent submissions can race past offer() as the last worker slot is filled.
+                    if (frame.queued || isShutdown() || !((ElasticTaskQueue) getQueue()).forceOffer(command)) {
+                        throw ex;
+                    }
+                    if (isShutdown() && remove(command)) {
+                        throw ex;
+                    }
+                    if (getPoolSize() == 0) {
+                        prestartCoreThread();
+                    }
                 }
             } catch (final Throwable t) {
-                submittedTasks.decrementAndGet();
+                if (!frame.queued) {
+                    nonQueuedTasks.decrementAndGet();
+                }
                 throw t;
+            } finally {
+                if (parent == null) {
+                    EXECUTE_FRAME.remove();
+                } else {
+                    EXECUTE_FRAME.set(parent);
+                }
+            }
+        }
+
+        @Override
+        public boolean remove(final Runnable task) {
+            final ExecuteFrame frame = EXECUTE_FRAME.get();
+            if (frame == null || frame.pool != this || frame.command != task || !frame.queued) {
+                return super.remove(task);
+            }
+
+            // Shutdown rollback must remove only this submission. Equality-based removal can discard
+            // an earlier, accepted future and leave the rejected one in the queue.
+            final AtomicBoolean matched = new AtomicBoolean();
+            final boolean removed = getQueue().removeIf(queued -> queued == task && matched.compareAndSet(false, true));
+            super.remove(null); // LinkedBlockingQueue has no null elements. Recheck termination after removal.
+            return removed;
+        }
+
+        @Override
+        public void purge() {
+            // One bulk traversal tests each queued instance directly. Counting predicate matches would
+            // double-count entries that a worker claims before the queue unlinks them.
+            getQueue().removeIf(task -> task instanceof final Future<?> future && future.isCancelled());
+            if (isShutdown()) {
+                // LinkedBlockingQueue never contains null. Let ThreadPoolExecutor recheck termination.
+                super.remove(null);
             }
         }
 
         @Override
         protected void afterExecute(final Runnable r, final Throwable t) {
-            submittedTasks.decrementAndGet();
+            nonQueuedTasks.decrementAndGet();
             super.afterExecute(r, t);
-        }
-
-        @Override
-        public List<Runnable> shutdownNow() {
-            final List<Runnable> drained = super.shutdownNow();
-            if (!drained.isEmpty()) {
-                submittedTasks.addAndGet(-drained.size());
-            }
-            return drained;
         }
     }
 
-    private static final class ElasticTaskQueue extends LinkedBlockingQueue<Runnable> {
+    static class ElasticTaskQueue extends LinkedBlockingQueue<Runnable> {
         private static final long serialVersionUID = 1L;
         private volatile ElasticThreadPoolExecutor pool;
 
@@ -134,7 +174,38 @@ final class JdbcWorkerFactory implements ThreadFactory {
         }
 
         boolean forceOffer(final Runnable task) {
-            return super.offer(task);
+            return enqueue(task);
+        }
+
+        private boolean enqueue(final Runnable task) {
+            if (!super.offer(task)) {
+                return false;
+            }
+            final var frame = ElasticThreadPoolExecutor.EXECUTE_FRAME.get();
+            if (frame != null && frame.pool == pool && frame.command == task && !frame.queued) {
+                frame.queued = true;
+                frame.pool.nonQueuedTasks.decrementAndGet();
+            }
+            return true;
+        }
+
+        // ThreadPoolExecutor acquires queued work via take or timed poll, depending on worker timeout.
+        @Override
+        public Runnable take() throws InterruptedException {
+            final Runnable task = super.take();
+            if (pool != null) {
+                pool.nonQueuedTasks.incrementAndGet();
+            }
+            return task;
+        }
+
+        @Override
+        public Runnable poll(final long timeout, final TimeUnit unit) throws InterruptedException {
+            final Runnable task = super.poll(timeout, unit);
+            if (task != null && pool != null) {
+                pool.nonQueuedTasks.incrementAndGet();
+            }
+            return task;
         }
 
         @Override
@@ -145,12 +216,12 @@ final class JdbcWorkerFactory implements ThreadFactory {
             }
             final int currentPoolSize = executor.getPoolSize();
             if (executor.submittedTaskCount() <= currentPoolSize) {
-                return super.offer(task);
+                return enqueue(task);
             }
             if (currentPoolSize < executor.getMaximumPoolSize()) {
                 return false;
             }
-            return super.offer(task);
+            return enqueue(task);
         }
     }
 

@@ -75,7 +75,7 @@ import com.landawn.abacus.util.stream.Stream;
  * parameters, so two dialects differing only in a named-parameter handler share the same plans.</p>
  *
  * <p>DAO batch reads can check ambiguous keys with an additional query per distinct key.
- * They also check unmatched text and temporal keys in groups, splitting a group only when a row matches.
+ * They also check unmatched text, temporal, binary, and custom scalar keys in groups, splitting a group only when a row matches.
  * Use consistent spellings for non-unique text keys. If a collation equates two spellings that
  * both match returned groups exactly, each owner can receive only its exact group.
  * Assignments from caller-supplied collections or maps have no database to consult and require
@@ -285,6 +285,8 @@ public final class JoinInfo {
                     "Property '" + joinPropInfo.name + "' in class: " + ClassUtil.getCanonicalClassName(entityClass) + " cannot be annotated with @Column");
         }
 
+        // WHY: a raw Map (unparameterized) has null or fewer than 2 type parameters, and a raw Collection has a null
+        // elementType; guarding here prevents IndexOutOfBoundsException/NPE and reports a clear non-entity error below.
         if (joinPropInfo.type.isMap()) {
             final var paramTypes = joinPropInfo.type.parameterTypes();
             referencedEntityType = paramTypes != null && paramTypes.size() >= 2 ? paramTypes.get(1) : null;
@@ -473,6 +475,8 @@ public final class JoinInfo {
                 final int whereIndex = leftSelectSql.lastIndexOf(" WHERE ");
                 N.checkState(whereIndex >= 0, "SQL query does not contain ' WHERE ' clause: %s", leftSelectSql);
                 final String wherePart = leftSelectSql.substring(whereIndex);
+                // WHY: verify the generated IN placeholder list appears in WHERE before substituting the middle
+                // SELECT subquery; otherwise replace() would silently leave the query malformed and fail later.
                 N.checkState(wherePart.contains(inCondToReplace), "SQL WHERE clause does not contain expected IN placeholders '%s': %s", inCondToReplace,
                         leftSelectSql);
                 final String middleSelectSqlWhereIn = wherePart.replace(inCondToReplace, middleSelectSql);
@@ -531,8 +535,9 @@ public final class JoinInfo {
                 final String pairCondition = ")) " + links + " ON " + leftCondPropName + " = " + linkTarget;
                 final String batchJoin;
                 final String batchJoinOn;
-                final Class<?> targetType = ClassUtil.wrap(referencedPropInfos[0].clazz);
 
+                // Even a concrete enum can implement CharSequence and use a case-insensitive text column.
+                final Class<?> targetType = referencedPropInfos[0].clazz;
                 if (DaoUtil.mayHaveKeyAliases(targetType) || CharSequence.class.isAssignableFrom(targetType)) {
                     // WHY: any target key type where distinct junction values can compare equal in SQL
                     // (e.g. case-insensitive text, BigDecimal scales, temporal offsets/precision, byte[]
@@ -584,6 +589,9 @@ public final class JoinInfo {
                 N.checkState(rawDeleteSql.contains(inCondToReplace), "SQL DELETE statement does not contain expected IN placeholders '%s': %s", inCondToReplace,
                         rawDeleteSql);
                 final String deleteSql = rawDeleteSql.replace(inCondToReplace, middleSelectSql);
+                // WHY lastIndexOf and preserving trailing suffix: a quoted table/column identifier earlier in the
+                // DELETE statement may literally contain " = ?)", and dialect-specific syntax can follow the closing
+                // parenthesis of the IN subquery, so anchor on the final predicate and preserve everything after it.
                 final int eqIdx = deleteSql.lastIndexOf(" = ?)");
                 N.checkState(eqIdx >= 0, "SQL DELETE statement does not contain expected ' = ?)' predicate: %s", deleteSql);
                 final String batchDeleteSqlHeader = deleteSql.substring(0, eqIdx) + " IN (";
@@ -836,19 +844,20 @@ public final class JoinInfo {
     }
 
     // WHY: a map-valued join allows at most one referenced entity per owner key, so capping the
-    // read at two rows detects duplicates without materializing an arbitrarily large result set.
+    // read at two rows detects duplicates without materializing an arbitrarily large result set;
+    // row 2 only needs a null sentinel because setJoinMap rejects rows.size() > 1 without reading it.
     private List<Object> loadAtMostTwoRows(final PreparedQuery query) throws SQLException {
         query.setFetchSizeHint(2);
 
         return query.query((rs, labels) -> {
             final List<Object> rows = new ArrayList<>(2);
-            final Jdbc.BiRowMapper<?> mapper = Jdbc.BiRowMapper.to(referencedEntityClass);
 
-            while (rs.next()) {
+            if (rs.next()) {
+                final Jdbc.BiRowMapper<?> mapper = Jdbc.BiRowMapper.to(referencedEntityClass);
                 rows.add(mapper.apply(rs, labels));
 
-                if (rows.size() > 1) {
-                    break;
+                if (rs.next()) {
+                    rows.add(null);
                 }
             }
 

@@ -346,7 +346,7 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
      *
      * @param entities the collection of entities for which to delete join entities. If {@code null} or empty, 0 is returned once
      *         {@code joinEntityPropNames} is checked
-     * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned
+     * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned after argument validation
      * @return the total number of deleted records, or 0 if {@code entities} or {@code joinEntityPropNames} is {@code null} or empty
      * @throws IllegalArgumentException if any property name in {@code joinEntityPropNames} is {@code null}, empty, does not exist,
      *         or is not annotated with {@code @JoinedBy},
@@ -379,7 +379,7 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
      *
      * @param entities the collection of entities for which to delete join entities. If {@code null} or empty, 0 is returned once
      *         {@code joinEntityPropNames} is checked
-     * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned
+     * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned after argument validation
      * @param inParallel if {@code true}, join entities will be deleted in parallel
      * @return the total number of deleted records, or 0 if {@code entities} or {@code joinEntityPropNames} is {@code null} or empty
      * @throws IllegalArgumentException if any property name in {@code joinEntityPropNames} is {@code null}, empty, does not exist,
@@ -427,7 +427,7 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
      *
      * @param entities the collection of entities for which to delete join entities. If {@code null} or empty, 0 is returned once
      *         {@code joinEntityPropNames} is checked
-     * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned
+     * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned after argument validation
      * @param executor the executor to use for parallel deletion; not used inside a transaction on the DAO's data source, where the
      *         joins are deleted on the calling thread, in the transaction
      * @return the total number of deleted records, or 0 if {@code entities} or {@code joinEntityPropNames} is {@code null} or empty

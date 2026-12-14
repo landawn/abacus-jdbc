@@ -18,10 +18,14 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.AbstractMap;
+import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
@@ -388,6 +392,19 @@ class DaoCacheRuntimeCompatibilityTest {
             assertNotEquals(nameKey, ordinalKey);
             assertEquals(nameKey, JdbcUtil.createCacheKey("events", "EventDao.list", "1", names, JdbcUtil.logger));
 
+            // A second iterator would reverse the prefix and suffix around the condition.
+            final var criteria = Filters.eq("id", 1);
+            assertNotEquals(jsonKey(orderedSet(List.of("common", criteria, "first"), true)), jsonKey(orderedSet(List.of("common", criteria, "second"), true)));
+            assertNotEquals(jsonKey(alternatingMap("first")), jsonKey(alternatingMap("second")));
+            // Integer and Long render identically. Record each value and its type on the same pass.
+            assertNotEquals(jsonKey(orderedSet(List.of(1, criteria, 2L), true)), jsonKey(orderedSet(List.of(2, criteria, 1L), false)));
+
+            // A container bound as one condition operand can change order between rendering and binding.
+            for (final Object operand : List.of(orderedSet(List.of(1, 2L), true), alternatingMap("first"))) {
+                final Object[] args = { Filters.and(Filters.eq("code", operand), criteria) };
+                assertNull(JdbcUtil.createCacheKey("events", "EventDao.list", "1", args, JdbcUtil.logger));
+            }
+
             // Discovering an anonymous argument's enclosing method can load Probe's optional Kryo signatures.
             // A named bean whose getter fails exercises the JSON serialization failure path when Kryo is absent.
             final Object anonymous = new Object() {
@@ -403,6 +420,36 @@ class DaoCacheRuntimeCompatibilityTest {
                 }
             });
             assertEquals(2, warnings.get());
+        }
+
+        private static <T> Set<T> orderedSet(final List<T> elements, final boolean alternate) {
+            return new AbstractSet<>() {
+                private boolean reverse;
+
+                @Override
+                public Iterator<T> iterator() {
+                    final List<T> order = reverse ? elements.reversed() : elements;
+                    reverse = alternate && !reverse;
+                    return order.iterator();
+                }
+
+                @Override
+                public int size() {
+                    return elements.size();
+                }
+            };
+        }
+
+        private static Map<String, Object> alternatingMap(final String value) {
+            return new AbstractMap<>() {
+                private final Set<Entry<String, Object>> entries = orderedSet(
+                        List.of(Map.entry("common", "common"), Map.entry("condition", Filters.eq("id", 1)), Map.entry("value", value)), true);
+
+                @Override
+                public Set<Entry<String, Object>> entrySet() {
+                    return entries;
+                }
+            };
         }
 
         private static void verifyAdapterWithoutUnsafe() throws Exception {

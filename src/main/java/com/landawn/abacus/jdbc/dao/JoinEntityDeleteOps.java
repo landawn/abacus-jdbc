@@ -323,8 +323,8 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             return deleteJoinEntities(entity, N.firstOrNullIfEmpty(distinctPropNames));
         }
 
-        // Before the scope begins, as the names are: a disallowed null/default join key was rejected only while the first DELETE
-        // was bound inside the scope, whose failure then marked the caller's transaction rollback-only.
+        // WHY: validate join keys before the transaction scope begins; otherwise a disallowed null/default key
+        // rejected while binding the first DELETE would mark an enclosing caller transaction rollback-only.
         DaoUtil.checkJoinKeys(this, distinctPropNames, entity);
 
         return deleteInTransaction(distinctPropNames, name -> deleteJoinEntities(entity, name));
@@ -450,7 +450,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             return 0;
         }
 
-        // WHY: validate property names and join keys BEFORE consulting JoinTasks.isInTransaction(this)
+        // WHY: validate property names and join keys BEFORE consulting JoinTasks.transactionState(this)
         // so invalid arguments fail fast with IllegalArgumentException instead of touching dataSource()
         // or transaction state first, and before submitting any task to executor.
         final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
@@ -464,7 +464,8 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         if (txState.inTransaction()) {
             if (distinctPropNames.size() == 1) {
                 final String propName = N.firstOrNullIfEmpty(distinctPropNames);
-                if (txState.dao() != null && txState.dataSource() != null) {
+                // WHY: skip pushing a redundant ThreadLocal pin frame when the resolved data source is already pinned.
+                if (txState.dao() != null && txState.dataSource() != null && DaoUtil.pinnedDataSource(txState.dao()) != txState.dataSource()) {
                     return DaoUtil.withPinnedDataSource(txState.dao(), txState.dataSource(), () -> deleteJoinEntities(entity, propName));
                 }
 
@@ -478,7 +479,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             return deleteInTransaction(distinctPropNames, name -> deleteJoinEntities(entity, name));
         }
 
-        return JoinTasks.delete(this, distinctPropNames, executor, name -> deleteJoinEntities(entity, name));
+        return JoinTasks.delete(this, txState, distinctPropNames, executor, name -> deleteJoinEntities(entity, name));
     }
 
     /**
@@ -494,7 +495,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *
      * @param entities the collection of entities for which to delete join entities. If {@code null} or empty, 0 is returned once
      *                 {@code joinEntityPropNames} is checked
-     * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned
+     * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned after argument validation
      * @return the total number of deleted records, or 0 if {@code entities} or {@code joinEntityPropNames} is {@code null} or empty
      * @throws IllegalArgumentException if any property name in {@code joinEntityPropNames} is {@code null}, empty, does not exist,
      *                                  or is not annotated with {@code @JoinedBy},
@@ -515,6 +516,8 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, SQLException, ArithmeticException {
         if (N.isEmpty(joinEntityPropNames)) {
             if (N.notEmpty(entities)) {
+                // WHY: validate non-null elements even when joinEntityPropNames is null/empty so invalid input
+                // is never silently accepted by a no-op early return.
                 DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
             }
             return 0;
@@ -559,7 +562,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *
      * @param entities the collection of entities for which to delete join entities. If {@code null} or empty, 0 is returned once
      *                 {@code joinEntityPropNames} is checked
-     * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned
+     * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned after argument validation
      * @param inParallel if {@code true}, join entities will be deleted in parallel
      * @return the total number of deleted records, or 0 if {@code entities} or {@code joinEntityPropNames} is {@code null} or empty
      * @throws IllegalArgumentException if any property name in {@code joinEntityPropNames} is {@code null}, empty, does not exist,
@@ -623,7 +626,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *
      * @param entities the collection of entities for which to delete join entities. If {@code null} or empty, 0 is returned once
      *                 {@code joinEntityPropNames} is checked
-     * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned
+     * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned after argument validation
      * @param executor the executor to use for parallel deletion; not used inside a transaction on the DAO's data source, where the
      *        joins are deleted on the calling thread, in the transaction
      * @return the total number of deleted records, or 0 if {@code entities} or {@code joinEntityPropNames} is {@code null} or empty
@@ -664,13 +667,15 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
 
         if (N.isEmpty(joinEntityPropNames)) {
             if (N.notEmpty(entities)) {
+                // WHY: validate non-null elements even when joinEntityPropNames is null/empty so invalid input
+                // is never silently accepted by a no-op early return.
                 DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
             }
             return 0;
         }
 
         // WHY: validate property names, non-null elements, and join keys BEFORE consulting
-        // JoinTasks.isInTransaction(this) so invalid arguments fail fast without touching dataSource()
+        // JoinTasks.transactionState(this) so invalid arguments fail fast without touching dataSource()
         // or transaction state first, and before submitting any task to executor.
         final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
         JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
@@ -689,7 +694,8 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         if (txState.inTransaction()) {
             if (distinctPropNames.size() == 1) {
                 final String propName = N.firstOrNullIfEmpty(distinctPropNames);
-                if (txState.dao() != null && txState.dataSource() != null) {
+                // WHY: skip pushing a redundant ThreadLocal pin frame when the resolved data source is already pinned.
+                if (txState.dao() != null && txState.dataSource() != null && DaoUtil.pinnedDataSource(txState.dao()) != txState.dataSource()) {
                     return DaoUtil.withPinnedDataSource(txState.dao(), txState.dataSource(), () -> deleteJoinEntities(entities, propName));
                 }
 
@@ -703,7 +709,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             return deleteInTransaction(distinctPropNames, name -> deleteJoinEntities(entities, name));
         }
 
-        return JoinTasks.delete(this, distinctPropNames, executor, name -> deleteJoinEntities(entities, name));
+        return JoinTasks.delete(this, txState, distinctPropNames, executor, name -> deleteJoinEntities(entities, name));
     }
 
     /**
@@ -1015,8 +1021,12 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
     // Callers validate every key before opening this scope. A failed nested scope marks its outer
     // transaction rollback-only, which would be surprising for an input validation error.
     private int deleteInTransaction(final Collection<String> names, final Throwables.ToIntFunction<String, SQLException> delete) throws SQLException {
-        final DaoBase<?, ?> readOps = DaoUtil.getReadOps(this);
-        return deleteInTransaction(readOps, readOps.dataSource(), names, delete);
+        final DaoBase<?, ?> daoBase = DaoUtil.getReadOps(this);
+        // WHY: honor an active outer DaoUtil.withPinnedDataSource on a custom DaoBase instead of
+        // re-querying dataSource(), which could route to a different target or overwrite the outer pin.
+        final DataSource pinned = DaoUtil.pinnedDataSource(daoBase);
+        final DataSource ds = pinned != null ? pinned : daoBase.dataSource();
+        return deleteInTransaction(daoBase, ds, names, delete);
     }
 
     private int deleteInTransaction(final DaoBase<?, ?> readOps, final DataSource ds, final Collection<String> names,
@@ -1025,15 +1035,17 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         Throwable failure = null;
 
         try {
-            // WHY: pin the transaction's DataSource across all property deletes so a dynamically
-            // routed dataSource() cannot switch targets mid-transaction.
-            final int count = DaoUtil.withPinnedDataSource(readOps, ds, () -> {
+            final Throwables.Supplier<Integer, SQLException> deleteAll = () -> {
                 int deleted = 0;
                 for (final String name : names) {
                     deleted = Math.addExact(deleted, delete.applyAsInt(name));
                 }
                 return deleted;
-            });
+            };
+            // WHY: pin the transaction's DataSource across all property deletes so a dynamically
+            // routed dataSource() cannot switch targets mid-transaction, skipping a redundant frame
+            // whenever ds is already pinned on the calling thread.
+            final int count = DaoUtil.pinnedDataSource(readOps) == ds ? deleteAll.get() : DaoUtil.withPinnedDataSource(readOps, ds, deleteAll);
 
             transaction.commit();
             return count;

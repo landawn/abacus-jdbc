@@ -373,7 +373,7 @@ public final class DataTransferUtil {
             try {
                 target = proxy.getTargetConnection();
             } catch (final Exception e) {
-                // WHY Exception (not only RuntimeException): a proxy/InvocationHandler or Kotlin/sneaky-throwing wrapper
+                // WHY Exception (not only RuntimeException): a bytecode proxy or Kotlin/sneaky-throwing wrapper
                 // can throw an undeclared checked exception (e.g. SQLException or InterruptedException); fall back to the
                 // proxy handle (the statement prepared on it reports the failure) and preserve interrupt status, while
                 // still letting Error (such as LinkageError) propagate.
@@ -681,7 +681,7 @@ public final class DataTransferUtil {
     @Deprecated
     public static int importData(final Dataset dataset, final Connection conn, final String insertSql, final int batchSize, final long batchIntervalInMillis,
             final Map<String, ? extends Type> columnTypeMap) throws IllegalArgumentException, SQLException {
-        return importData(dataset, row -> true, conn, insertSql, batchSize, batchIntervalInMillis, columnTypeMap);
+        return importData(dataset, ACCEPT_ALL_DATASET_ROWS, conn, insertSql, batchSize, batchIntervalInMillis, columnTypeMap);
     }
 
     /**
@@ -804,7 +804,7 @@ public final class DataTransferUtil {
     @Deprecated
     public static int importData(final Dataset dataset, final Connection conn, final String insertSql, final int batchSize, final long batchIntervalInMillis,
             final Throwables.BiConsumer<? super PreparedQuery, ? super Object[], SQLException> parameterSetter) throws IllegalArgumentException, SQLException {
-        return importData(dataset, row -> true, conn, insertSql, batchSize, batchIntervalInMillis, parameterSetter);
+        return importData(dataset, ACCEPT_ALL_DATASET_ROWS, conn, insertSql, batchSize, batchIntervalInMillis, parameterSetter);
     }
 
     /**
@@ -1195,7 +1195,7 @@ public final class DataTransferUtil {
     @Deprecated
     public static int importData(final Dataset dataset, final PreparedStatement stmt, final int batchSize, final long batchIntervalInMillis,
             final Map<String, ? extends Type> columnTypeMap) throws IllegalArgumentException, SQLException {
-        return importData(dataset, row -> true, stmt, batchSize, batchIntervalInMillis, columnTypeMap);
+        return importData(dataset, ACCEPT_ALL_DATASET_ROWS, stmt, batchSize, batchIntervalInMillis, columnTypeMap);
     }
 
     /**
@@ -1359,7 +1359,7 @@ public final class DataTransferUtil {
     @Deprecated
     public static int importData(final Dataset dataset, final PreparedStatement stmt, final int batchSize, final long batchIntervalInMillis,
             final Throwables.BiConsumer<? super PreparedQuery, ? super Object[], SQLException> parameterSetter) throws IllegalArgumentException, SQLException {
-        return importData(dataset, row -> true, stmt, batchSize, batchIntervalInMillis, parameterSetter);
+        return importData(dataset, ACCEPT_ALL_DATASET_ROWS, stmt, batchSize, batchIntervalInMillis, parameterSetter);
     }
 
     /**
@@ -1444,7 +1444,7 @@ public final class DataTransferUtil {
                     row[j] = dataset.get(i, selectedColumnIndices == null ? j : selectedColumnIndices[j]);
                 }
 
-                if (!filter.test(row)) {
+                if (filter != ACCEPT_ALL_DATASET_ROWS && !filter.test(row)) {
                     continue;
                 }
 
@@ -1933,7 +1933,7 @@ public final class DataTransferUtil {
     public static long importCsv(final File file, final PreparedStatement stmt, final int batchSize, final long batchIntervalInMillis,
             final Throwables.BiConsumer<? super PreparedQuery, ? super String[], SQLException> parameterSetter)
             throws IllegalArgumentException, UncheckedIOException, ParsingException, SQLException {
-        return importCsv(file, row -> true, stmt, batchSize, batchIntervalInMillis, parameterSetter);
+        return importCsv(file, ACCEPT_ALL_CSV_ROWS, stmt, batchSize, batchIntervalInMillis, parameterSetter);
     }
 
     /**
@@ -2142,7 +2142,7 @@ public final class DataTransferUtil {
     public static long importCsv(final Reader reader, final PreparedStatement stmt, final int batchSize, final long batchIntervalInMillis,
             final Throwables.BiConsumer<? super PreparedQuery, ? super String[], SQLException> parameterSetter)
             throws IllegalArgumentException, UncheckedIOException, ParsingException, SQLException {
-        return importCsv(reader, row -> true, stmt, batchSize, batchIntervalInMillis, parameterSetter);
+        return importCsv(reader, ACCEPT_ALL_CSV_ROWS, stmt, batchSize, batchIntervalInMillis, parameterSetter);
     }
 
     /**
@@ -2242,7 +2242,7 @@ public final class DataTransferUtil {
             while ((line = nextCsvRecord(records, lineParser)) != null) {
                 parseCsvRow(lineParser, line, output);
 
-                if (filter.test(output)) {
+                if (filter == ACCEPT_ALL_CSV_ROWS || filter.test(output)) {
                     parameterSetter.accept(batch.query, output);
                     batch.add();
                 }

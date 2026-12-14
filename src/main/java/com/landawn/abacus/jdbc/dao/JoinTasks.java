@@ -18,6 +18,7 @@ package com.landawn.abacus.jdbc.dao;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -28,9 +29,13 @@ import java.util.function.Function;
 
 import javax.sql.DataSource;
 
+import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.JdbcUtil;
+import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.ContinuableFuture;
+import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.Throwables;
+import com.landawn.abacus.util.stream.Stream;
 
 /**
  * Submits a group of join operations in encounter order. An executor can cancel a future while its
@@ -43,15 +48,19 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
     private final long callerId = Thread.currentThread().threadId();
     private final Executor executor;
     private final Throwables.Function<String, R, SQLException> action;
+    private final DaoBase<?, ?> daoBase;
+    private final DataSource dataSource;
     private final List<JoinAction> submitted = new ArrayList<>();
     private boolean callerInterrupted;
     private InterruptedException waitInterruption;
     private boolean waitInterruptionReported;
     private JoinAction submitting;
 
-    private JoinTasks(final Executor executor, final Throwables.Function<String, R, SQLException> action) {
+    private JoinTasks(final Executor executor, final Throwables.Function<String, R, SQLException> action, final TransactionState txState) {
         this.executor = executor;
         this.action = action;
+        this.daoBase = txState != null ? txState.dao() : null;
+        this.dataSource = txState != null ? txState.dataSource() : null;
     }
 
     /** Captures a DAO's resolved data source and whether it is currently in a transaction from a single lookup. */
@@ -88,7 +97,8 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
                 return null;
             };
 
-            if (txState.dao() != null && txState.dataSource() != null) {
+            // WHY: skip pushing a redundant ThreadLocal pin frame when the resolved data source is already pinned.
+            if (txState.dao() != null && txState.dataSource() != null && DaoUtil.pinnedDataSource(txState.dao()) != txState.dataSource()) {
                 DaoUtil.withPinnedDataSource(txState.dao(), txState.dataSource(), sequentialLoad);
             } else {
                 sequentialLoad.get();
@@ -100,7 +110,7 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
         final JoinTasks<Void> tasks = new JoinTasks<>(requested, name -> {
             action.accept(name);
             return null;
-        });
+        }, txState);
 
         try {
             final List<ContinuableFuture<Void>> futures = submit(names, tasks);
@@ -118,7 +128,17 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
     /** Runs validated, independent deletes outside a transaction and returns their total affected-row count. */
     static int delete(final JoinEntityBase<?, ?> dao, final Collection<String> names, final Executor executor,
             final Throwables.Function<String, Integer, SQLException> action) throws SQLException {
-        final JoinTasks<Integer> tasks = new JoinTasks<>(executor, action);
+        final DaoBase<?, ?> daoBase = dao instanceof final DaoBase<?, ?> base ? base : null;
+        // WHY: honor any active outer pin before calling dataSource() once so worker threads share one target.
+        final DataSource pinned = DaoUtil.pinnedDataSource(daoBase);
+        final DataSource ds = pinned != null ? pinned : (daoBase != null ? daoBase.dataSource() : null);
+        return delete(dao, new TransactionState(daoBase, ds, false), names, executor, action);
+    }
+
+    /** Runs validated, independent deletes outside a transaction using an already-resolved {@link TransactionState}. */
+    static int delete(final JoinEntityBase<?, ?> dao, final TransactionState txState, final Collection<String> names, final Executor executor,
+            final Throwables.Function<String, Integer, SQLException> action) throws SQLException {
+        final JoinTasks<Integer> tasks = new JoinTasks<>(executor, action, txState);
         try {
             final List<ContinuableFuture<Integer>> futures = submit(names, tasks);
             return dao instanceof UncheckedJoinEntityDeleteOps<?, ?> ? DaoUtil.completeSum(futures, tasks, DaoUtil.throwUncheckedSQLException)
@@ -161,6 +181,13 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
             }
 
             try {
+                // WHY: pin the resolved DataSource on worker threads so dynamically routed DAOs or
+                // operations under a calling-thread pin target the same database across all workers,
+                // skipping a redundant frame if the executor runs inline with ds already pinned.
+                if (daoBase != null && dataSource != null && DaoUtil.pinnedDataSource(daoBase) != dataSource) {
+                    return DaoUtil.withPinnedDataSource(daoBase, dataSource, () -> action.apply(name));
+                }
+
                 return action.apply(name);
             } catch (final Throwable ex) {
                 failure = ex;
@@ -253,10 +280,13 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
         }
     }
 
-    /** Resolves the DAO's data source once and determines whether that data source is in a transaction. */
+    /** Resolves the DAO's data source once (honoring any active pin) and determines whether it is in a transaction. */
     static TransactionState transactionState(final JoinEntityBase<?, ?> dao) {
         final DaoBase<?, ?> daoBase = dao instanceof final DaoBase<?, ?> base ? base : null;
-        final DataSource ds = daoBase != null ? daoBase.dataSource() : null;
+        // WHY: honor an active outer DaoUtil.withPinnedDataSource on a custom DaoBase instead of
+        // re-querying dataSource(), which could route to a different target or overwrite the outer pin.
+        final DataSource pinned = DaoUtil.pinnedDataSource(daoBase);
+        final DataSource ds = pinned != null ? pinned : (daoBase != null ? daoBase.dataSource() : null);
 
         if (ds == null) {
             return new TransactionState(daoBase, null, true);
@@ -274,28 +304,79 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
         }
     }
 
-    /** If transaction state is unavailable, stay on the calling thread and preserve an interrupted lookup. */
-    static boolean isInTransaction(final JoinEntityBase<?, ?> dao) {
-        return transactionState(dao).inTransaction();
-    }
-
     /**
      * Resolves {@code dao}'s data source once and pins it across {@code action} when not already pinned,
      * so sequential multi-property join loads on a dynamically routed DAO stay on a single database.
      */
     static void runPinned(final JoinEntityBase<?, ?> dao, final Throwables.Runnable<SQLException> action) throws SQLException {
-        if (dao instanceof final DaoBase<?, ?> daoBase) {
+        callPinned(dao, () -> {
+            action.run();
+            return null;
+        });
+    }
+
+    /**
+     * Resolves {@code dao}'s data source once and pins it across {@code action} when not already pinned,
+     * returning {@code action}'s result so a parent query and its join loads stay on a single database.
+     */
+    static <R> R callPinned(final JoinEntityBase<?, ?> dao, final Throwables.Supplier<R, SQLException> action) throws SQLException {
+        // WHY: check whether a pin is already active before calling dataSource() so a nested call
+        // never re-queries a dynamically routed DAO or overrides an outer pin on a custom DaoBase.
+        if (dao instanceof final DaoBase<?, ?> daoBase && DaoUtil.pinnedDataSource(daoBase) == null) {
             final DataSource ds = daoBase.dataSource();
-            if (ds != null && DaoUtil.pinnedDataSource(daoBase) != ds) {
-                DaoUtil.withPinnedDataSource(daoBase, ds, () -> {
-                    action.run();
-                    return null;
-                });
-                return;
+            if (ds != null) {
+                return DaoUtil.withPinnedDataSource(daoBase, ds, action);
             }
         }
 
-        action.run();
+        return action.get();
+    }
+
+    /**
+     * Resolves the route on first traversal and pins it during parent stream construction, batch reads
+     * and join loads. Caller code sees its original route between batches.
+     */
+    @SuppressWarnings("resource")
+    static <T> Stream<T> streamPinned(final ReadOps<T, ?> dao, final Collection<String> names, final Condition cond,
+            final Throwables.Consumer<List<T>, SQLException> batchLoader) {
+        // The caller may mutate the projection before traversal. Keep the original selection, including null for defaults.
+        final List<String> selection = names == null ? null : List.copyOf(names);
+        return Stream.defer(() -> {
+            final DataSource pinned = DaoUtil.pinnedDataSource(dao);
+            final DataSource ds = pinned != null ? pinned : dao.dataSource();
+
+            // A stream override can capture dataSource() immediately even when the query itself is lazy.
+            return withStreamPin(dao, ds, () -> {
+                final Stream<T> parent = dao.stream(selection, cond);
+                try {
+                    final Stream<List<T>> batches = parent.split(JdbcUtil.DEFAULT_BATCH_SIZE).onEach(batch -> {
+                        try {
+                            batchLoader.accept(batch);
+                        } catch (final SQLException e) {
+                            throw new UncheckedSQLException(e);
+                        }
+                    });
+                    if (ds == null) {
+                        return batches.flatmap(Fn.identity());
+                    }
+
+                    // Either iterator operation can fetch another page. Flatten outside the pin before invoking caller code.
+                    final Iterator<List<T>> iterator = Stream.iteratorWithoutCloseWarning(batches);
+                    return Stream.iterate(() -> withStreamPin(dao, ds, iterator::hasNext), () -> withStreamPin(dao, ds, iterator::next))
+                            .onClose(batches::close)
+                            .flatmap(Fn.identity());
+                } catch (final Throwable failure) {
+                    // Stream.defer can only close a successfully constructed pipeline.
+                    try (parent) {
+                        throw failure;
+                    }
+                }
+            });
+        });
+    }
+
+    private static <T> T withStreamPin(final DaoBase<?, ?> dao, final DataSource ds, final Throwables.Supplier<T, RuntimeException> operation) {
+        return ds == null || DaoUtil.pinnedDataSource(dao) == ds ? operation.get() : DaoUtil.withPinnedDataSource(dao, ds, operation);
     }
 
     /**

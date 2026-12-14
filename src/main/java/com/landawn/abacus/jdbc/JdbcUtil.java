@@ -356,6 +356,8 @@ public final class JdbcUtil {
 
         if ((clsName.startsWith("com.zaxxer.hikari") || clsName.startsWith("com.mchange.v2.c3p0")) && stmt.isWrapperFor(Statement.class)) {
             final Statement unwrapped = stmt.unwrap(Statement.class);
+            // WHY: Guard against non-compliant pool/proxy wrappers whose unwrap(Statement.class) returns null
+            // even though isWrapperFor(Statement.class) returned true, avoiding an NPE when inspecting the delegate.
             if (unwrapped != null) {
                 stmtToUse = unwrapped;
                 clsName = stmtToUse.getClass().getName();
@@ -1096,7 +1098,11 @@ public final class JdbcUtil {
     }
 
     private static Class<?> loadDriverClassWithoutInit(final String driverClass) throws IllegalArgumentException {
-        final ClassLoader contextLoader = Thread.currentThread().getContextClassLoader();
+        return loadDriverClassWithoutInit(driverClass, Thread.currentThread().getContextClassLoader(), jdbcUtilClassLoader);
+    }
+
+    static Class<?> loadDriverClassWithoutInit(final String driverClass, final ClassLoader contextLoader, final ClassLoader fallbackLoader)
+            throws IllegalArgumentException {
         ClassNotFoundException firstFailure = null;
 
         if (contextLoader != null) {
@@ -1107,9 +1113,11 @@ public final class JdbcUtil {
             }
         }
 
-        if (jdbcUtilClassLoader != contextLoader) {
+        // WHY contextLoader == null || ...: when both contextLoader and fallbackLoader are null (bootstrap
+        // class loader), the first block above was skipped so we must still attempt Class.forName with null.
+        if (contextLoader == null || fallbackLoader != contextLoader) {
             try {
-                return Class.forName(driverClass, false, jdbcUtilClassLoader);
+                return Class.forName(driverClass, false, fallbackLoader);
             } catch (final ClassNotFoundException e) {
                 if (firstFailure == null) {
                     firstFailure = e;
@@ -2932,7 +2940,8 @@ public final class JdbcUtil {
      * }</pre>
      *
      * @param rs The {@link ResultSet} to read; must not be {@code null}.
-     * @return A {@link List} of column labels (or column names when no label is set), in column-order.
+     * @return A {@link List} of column labels (or column names when no label is set), in column-order,
+     *         or an empty list if {@code rs.getMetaData()} returns {@code null}.
      * @throws IllegalArgumentException if {@code rs} is {@code null}.
      * @throws SQLException if obtaining metadata or reading column labels and names fails.
      * @see #getColumnLabel(ResultSetMetaData, int)
@@ -2942,6 +2951,8 @@ public final class JdbcUtil {
         N.checkArgNotNull(rs, cs.rs);
 
         final ResultSetMetaData metaData = rs.getMetaData();
+        // WHY: Some drivers/mocks return null from getMetaData() (e.g., empty or generated-keys ResultSets);
+        // return an empty list instead of throwing NullPointerException.
         if (metaData == null) {
             return new ArrayList<>();
         }
@@ -4051,9 +4062,10 @@ public final class JdbcUtil {
      * // Assuming a table with an auto-incrementing 'id' and a 'created_at' column with a default value.
      * String query = "INSERT INTO logs (message) VALUES (?)";
      *
+     * // Use insert(RowMapper) to read the requested generated column(s)
      * Optional<Long> newId = JdbcUtil.prepareQuery(dataSource, query, new String[]{"id", "created_at"})
      *     .setString(1, "User logged in")
-     *     .insert();
+     *     .insert(rs -> rs.getLong("id"));
      *
      * newId.ifPresent(id ->
      *     System.out.println("New log entry created with ID: " + id));
@@ -4190,10 +4202,11 @@ public final class JdbcUtil {
      * <pre>{@code
      * try (Connection conn = dataSource.getConnection()) {
      *     // Assumes columns 1 ('id') and 4 ('creation_ts') are auto-generated
+     *     // Use insert(RowMapper) to read the generated column(s)
      *     Optional<Long> generatedId = JdbcUtil.prepareQuery(conn,
      *             "INSERT INTO events (message) VALUES (?)", new int[]{1, 4})
      *         .setString(1, "System startup")
-     *         .insert();
+     *         .insert(rs -> rs.getLong(1));
      *     generatedId.ifPresent(id ->
      *         System.out.println("New event ID: " + id));
      * } catch (SQLException e) {
@@ -4227,10 +4240,11 @@ public final class JdbcUtil {
      * <pre>{@code
      * try (Connection conn = dataSource.getConnection()) {
      *     // Assumes columns 'id' and 'creation_ts' are auto-generated
+     *     // Use insert(RowMapper) to read the requested generated column(s)
      *     Optional<Long> generatedId = JdbcUtil.prepareQuery(conn,
      *             "INSERT INTO events (message) VALUES (?)", new String[]{"id", "creation_ts"})
      *         .setString(1, "System shutdown")
-     *         .insert();
+     *         .insert(rs -> rs.getLong("id"));
      *     generatedId.ifPresent(id ->
      *         System.out.println("New event ID: " + id));
      * } catch (SQLException e) {
@@ -4669,11 +4683,12 @@ public final class JdbcUtil {
      * <pre>{@code
      * try (Connection conn = dataSource.getConnection()) {
      *     // Assumes columns 1 ('id') and 4 ('creation_ts') are auto-generated
+     *     // Use insert(RowMapper) to read the generated column(s)
      *     Optional<Long> generatedId = JdbcUtil.prepareNamedQuery(conn,
      *             "INSERT INTO events (event_type, message) VALUES (:type, :msg)", new int[]{1, 4})
      *         .setString("type", "SYSTEM")
      *         .setString("msg", "System startup")
-     *         .insert();
+     *         .insert(rs -> rs.getLong(1));
      *     generatedId.ifPresent(id ->
      *         System.out.println("New event ID: " + id));
      * } catch (SQLException e) {
@@ -4709,12 +4724,13 @@ public final class JdbcUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * try (Connection conn = dataSource.getConnection()) {
+     *     // Use insert(RowMapper) to read the requested generated column(s)
      *     Optional<Long> newId = JdbcUtil.prepareNamedQuery(conn,
      *             "INSERT INTO notifications (user_id, message) VALUES (:userId, :msg)",
      *             new String[]{"id", "created_at"})
      *         .setInt("userId", 123)
      *         .setString("msg", "Welcome to the system")
-     *         .insert();
+     *         .insert(rs -> rs.getLong("id"));
      *
      *     newId.ifPresent(id ->
      *         System.out.println("New notification ID: " + id));
@@ -18799,19 +18815,7 @@ public final class JdbcUtil {
             if (ParserFactory.isKryoParserAvailable()) {
                 paramKey = DaoImpl.serializeCacheKey(cacheKeyArgs);
             } else {
-                final List<Object> values = new ArrayList<>(cacheKeyArgs.length);
-                for (final Object arg : cacheKeyArgs) {
-                    if (arg == null) {
-                        values.add(null);
-                        continue;
-                    }
-
-                    final Type<?> type = N.typeOf(arg.getClass());
-                    values.add(type.isSerializable() || type.isCollection() || type.isMap() || type.isArray() || type.isBean() || type.isEntityId() ? arg
-                            : arg.toString());
-                }
-
-                paramKey = N.toJson(values);
+                paramKey = N.toJson(cacheKeyArgs);
             }
         } catch (final Exception | LinkageError e) {
             // Type discovery may resolve an optional class in the enclosing method's signature, even

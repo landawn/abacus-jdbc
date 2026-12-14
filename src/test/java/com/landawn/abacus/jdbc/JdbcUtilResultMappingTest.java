@@ -879,6 +879,26 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
     }
 
     @Test
+    void checkPrefixIgnoresNullAndEmptyMappedPropertyNames() {
+        final var beanInfo = ParserUtil.getBeanInfo(PrefixContainer.class);
+
+        final Map<String, String> nullMappedOrder = new java.util.HashMap<>();
+        nullMappedOrder.put("order", null);
+        // Null mapping falls through cleanly to plural prefix resolution without NPE.
+        assertEquals("orders.total", JdbcUtil.checkPrefix(beanInfo, "order.total", nullMappedOrder, List.of("order.total")));
+
+        // Empty mapping falls through cleanly to plural prefix resolution.
+        assertEquals("orders.total", JdbcUtil.checkPrefix(beanInfo, "order.total", Map.of("order", ""), List.of("order.total")));
+
+        // Null/empty mappings with no matching plural property return the original column name unchanged.
+        final Map<String, String> nullAndEmptyUnknown = new java.util.HashMap<>();
+        nullAndEmptyUnknown.put("missing", null);
+        nullAndEmptyUnknown.put("other", "");
+        assertEquals("missing.city", JdbcUtil.checkPrefix(beanInfo, "missing.city", nullAndEmptyUnknown, List.of("missing.city")));
+        assertEquals("other.city", JdbcUtil.checkPrefix(beanInfo, "other.city", nullAndEmptyUnknown, List.of("other.city")));
+    }
+
+    @Test
     void generatedCompositeEntityIdMapsKnownColumnsAndRetainsUnknownDriverColumns() throws SQLException {
         final var accessors = JdbcUtil.getIdGeneratorGetterSetter(CrudDao.class, ColumnMappedCompositeIdEntity.class, NamingPolicy.SNAKE_CASE, EntityId.class);
         when(mockResultSet.getLong(1)).thenReturn(3L);

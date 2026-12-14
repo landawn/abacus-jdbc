@@ -1,8 +1,11 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -14,6 +17,7 @@ import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
+import java.util.Date;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1156,5 +1160,206 @@ class RollbackActionLogTest extends TestBase {
         snapshot.run();
 
         assertTrue(Arrays.equals(new byte[] { 4, 5 }, entity.getId()));
+    }
+
+    public static final class CountingMutableIdEntity {
+        // Differently named backing fields force ParserUtil/PropInfo to invoke the getters and setters.
+        private byte[] storedBytesId;
+        private Date storedDateId;
+        private StringBuilder storedTextId;
+        int getterCalls;
+
+        public byte[] getBytesId() {
+            getterCalls++;
+            return storedBytesId;
+        }
+
+        public void setBytesId(final byte[] bytesId) {
+            storedBytesId = bytesId;
+        }
+
+        public Date getDateId() {
+            getterCalls++;
+            return storedDateId;
+        }
+
+        public void setDateId(final Date dateId) {
+            storedDateId = dateId;
+        }
+
+        public StringBuilder getTextId() {
+            getterCalls++;
+            return storedTextId;
+        }
+
+        public void setTextId(final StringBuilder textId) {
+            storedTextId = textId;
+        }
+    }
+
+    @Test
+    void copyInitialValuesDoesNotReinvokeGettersAndIsolatesMutableValuesWrittenValuesAndSlotClearing() throws Exception {
+        final BeanInfo info = ParserUtil.getBeanInfo(CountingMutableIdEntity.class);
+        final List<String> props = List.of("bytesId", "dateId", "textId");
+
+        final CountingMutableIdEntity e1 = new CountingMutableIdEntity();
+        e1.setBytesId(new byte[] { 1, 2, 3 });
+        e1.setDateId(new Date(1_700_000_000_000L));
+        e1.setTextId(new StringBuilder("init-1"));
+
+        final CountingMutableIdEntity e2 = new CountingMutableIdEntity();
+        e2.setBytesId(new byte[] { 4, 5 });
+        e2.setDateId(new Date(1_700_000_001_000L));
+        e2.setTextId(new StringBuilder("init-2"));
+
+        final RollbackActionLog.IdSnapshot original = RollbackActionLog.captureIdValues(List.of(e1, e2), props, info);
+        assertEquals(3, e1.getterCalls);
+        assertEquals(3, e2.getterCalls);
+
+        // Reset counters and verify copyInitialValues() does NOT re-invoke getters.
+        e1.getterCalls = 0;
+        e2.getterCalls = 0;
+        final RollbackActionLog.IdSnapshot copy = original.copyInitialValues();
+        assertEquals(0, e1.getterCalls, "copyInitialValues() must not re-invoke entity getters");
+        assertEquals(0, e2.getterCalls, "copyInitialValues() must not re-invoke entity getters");
+
+        // Verify mutable initial values are deep-copied and isolated between original and copy.
+        final var idValuesField = RollbackActionLog.IdSnapshot.class.getDeclaredField("idValues");
+        idValuesField.setAccessible(true);
+        final Object[] origValues = (Object[]) idValuesField.get(original);
+        final Object[] copyValues = (Object[]) idValuesField.get(copy);
+
+        assertNotSame(origValues, copyValues);
+        assertNotSame(origValues[0], copyValues[0], "byte[] initial value must be deep-copied");
+        assertNotSame(origValues[1], copyValues[1], "Date initial value must be deep-copied");
+        assertNotSame(origValues[2], copyValues[2], "StringBuilder initial value must be deep-copied");
+
+        // Mutate original's captured values in place and verify copy still restores pristine initial values.
+        ((byte[]) origValues[0])[0] = 99;
+        ((Date) origValues[1]).setTime(123L);
+        ((StringBuilder) origValues[2]).append("-mutated");
+
+        // Verify writtenValues stay isolated: recording written values on original leaves copy's writtenValues null.
+        e1.setBytesId(new byte[] { 10, 20 });
+        e1.setDateId(new Date(1_800_000_000_000L));
+        e1.setTextId(new StringBuilder("written-1"));
+        original.recordWrittenValues();
+
+        final var writtenField = RollbackActionLog.IdSnapshot.class.getDeclaredField("writtenValues");
+        writtenField.setAccessible(true);
+        assertNotNull(writtenField.get(original));
+        assertNull(writtenField.get(copy), "copy must keep writtenValues isolated from original");
+
+        // Application edits e1 after original recorded writtenValues: original leaves e1 alone, copy restores initial values.
+        e1.setBytesId(new byte[] { 77, 88 });
+        e1.setDateId(new Date(1_900_000_000_000L));
+        e1.setTextId(new StringBuilder("app-edit"));
+        original.run();
+        assertArrayEquals(new byte[] { 77, 88 }, e1.getBytesId());
+        assertEquals(1_900_000_000_000L, e1.getDateId().getTime());
+        assertEquals("app-edit", e1.getTextId().toString());
+
+        copy.run();
+        assertArrayEquals(new byte[] { 1, 2, 3 }, e1.getBytesId());
+        assertEquals(1_700_000_000_000L, e1.getDateId().getTime());
+        assertEquals("init-1", e1.getTextId().toString());
+
+        // Verify GC slot-clearing stays isolated between original and copy.
+        final Key k1 = key(1L, 10);
+        final Key k2 = key(2L, 20);
+        final RollbackActionLog.IdSnapshot origKeys = RollbackActionLog.captureIdValues(List.of(k1, k2), KEY_ID_PROPS, KEY_INFO);
+        final RollbackActionLog.IdSnapshot copyKeys = origKeys.copyInitialValues();
+
+        final var entityRefsField = RollbackActionLog.IdSnapshot.class.getDeclaredField("entityRefs");
+        entityRefsField.setAccessible(true);
+        final WeakReference<?>[] origRefs = (WeakReference<?>[]) entityRefsField.get(origKeys);
+        final WeakReference<?>[] copyRefs = (WeakReference<?>[]) entityRefsField.get(copyKeys);
+        assertNotSame(origRefs, copyRefs);
+
+        // Simulate slot 1 collection on origKeys only (distinct cleared ref so copyKeys keeps k2 live).
+        origRefs[1] = new WeakReference<>(null);
+        final var purgeMethod = RollbackActionLog.IdSnapshot.class.getDeclaredMethod("purgeCollectedEntities");
+        purgeMethod.setAccessible(true);
+        assertFalse((Boolean) purgeMethod.invoke(origKeys));
+
+        assertNull(origRefs[1], "origKeys slot 1 must be nulled after purge");
+        assertNotNull(copyRefs[1], "copyKeys slot 1 must remain intact after origKeys purge");
+        assertSame(k2, copyRefs[1].get());
+
+        final Object[] origKeyVals = (Object[]) idValuesField.get(origKeys);
+        final Object[] copyKeyVals = (Object[]) idValuesField.get(copyKeys);
+        assertNull(origKeyVals[2]);
+        assertNull(origKeyVals[3]);
+        assertEquals(2L, copyKeyVals[2]);
+        assertEquals(20, copyKeyVals[3]);
+
+        k2.setOrderId(999L);
+        copyKeys.run();
+        assertEquals(2L, k2.getOrderId());
+    }
+
+    @Test
+    void purgeCollectedEntitiesNullsSlotsSkipsNulledSlotsOnSecondPassAndAllowsRecordWrittenValuesAfterPurge() throws Exception {
+        final Key first = key(1L, 10);
+        final Key second = key(2L, 20);
+        final Key third = key(3L, 30);
+        final RollbackActionLog.IdSnapshot snapshot = RollbackActionLog.captureIdValues(List.of(first, second, third), KEY_ID_PROPS, KEY_INFO);
+
+        first.setOrderId(11L);
+        second.setOrderId(22L);
+        third.setOrderId(33L);
+        snapshot.recordWrittenValues();
+
+        final var entityRefsField = RollbackActionLog.IdSnapshot.class.getDeclaredField("entityRefs");
+        entityRefsField.setAccessible(true);
+        final WeakReference<?>[] refs = (WeakReference<?>[]) entityRefsField.get(snapshot);
+
+        final var idValuesField = RollbackActionLog.IdSnapshot.class.getDeclaredField("idValues");
+        idValuesField.setAccessible(true);
+        final Object[] idValues = (Object[]) idValuesField.get(snapshot);
+
+        final var writtenField = RollbackActionLog.IdSnapshot.class.getDeclaredField("writtenValues");
+        writtenField.setAccessible(true);
+        final Object[] writtenValues = (Object[]) writtenField.get(snapshot);
+
+        final var purgeMethod = RollbackActionLog.IdSnapshot.class.getDeclaredMethod("purgeCollectedEntities");
+        purgeMethod.setAccessible(true);
+
+        // Pass 1: clear slot 1 and purge -> slot 1 is nulled, idValues & writtenValues cleared, snapshot not empty.
+        refs[1].clear();
+        assertFalse((Boolean) purgeMethod.invoke(snapshot));
+        assertNull(refs[1], "collected entity's WeakReference slot must be nulled");
+        assertNotNull(refs[0]);
+        assertNotNull(refs[2]);
+        assertNull(idValues[2]);
+        assertNull(idValues[3]);
+        assertNull(writtenValues[2]);
+        assertNull(writtenValues[3]);
+
+        // Pass 2: running purge again safely skips already-nulled slot 1 without NPE.
+        assertFalse((Boolean) assertDoesNotThrow(() -> purgeMethod.invoke(snapshot)));
+        assertNull(refs[1]);
+        assertNotNull(refs[0]);
+        assertNotNull(refs[2]);
+
+        // recordWrittenValues() works cleanly after slot 1 was purged to null.
+        first.setOrderId(100L);
+        third.setOrderId(300L);
+        assertDoesNotThrow(snapshot::recordWrittenValues);
+
+        // Application edits third after second recordWrittenValues(): first restores, second stays untouched, third preserves edit.
+        third.setOrderId(999L);
+        snapshot.run();
+        assertEquals(1L, first.getOrderId());
+        assertEquals(22L, second.getOrderId());
+        assertEquals(999L, third.getOrderId());
+
+        // Pass 3: clearing remaining live slots causes purgeCollectedEntities() to return true and null every slot.
+        refs[0].clear();
+        refs[2].clear();
+        assertTrue((Boolean) purgeMethod.invoke(snapshot));
+        assertNull(refs[0]);
+        assertNull(refs[1]);
+        assertNull(refs[2]);
     }
 }

@@ -41,11 +41,13 @@ import com.landawn.abacus.util.N;
  * object is changed several times within the transaction, undoing the snapshots in reverse leaves the oldest one, the state
  * before the transaction, in place. Not thread-safe: a transaction registers and runs its actions on its own thread.</p>
  *
- * <p>A transaction that rolls back to a savepoint (Spring's {@code PROPAGATION_NESTED}) undoes only the work since that
- * savepoint: {@link #mark(Object)} records the savepoint's position in the log, and {@link #runNewestFirstSince(Object, Consumer)}
- * runs the actions registered after it, leaving the earlier ones for the transaction's outcome. A participating
- * transaction rolled back while such a savepoint is open undoes only the work since the newest open savepoint right away
- * (see {@link #runNewestFirstSinceNewestMark(Object, Consumer)}): the enclosing transaction may still commit its own work.</p>
+ * <p>A transaction that rolls back to a savepoint undoes only the work since that savepoint: {@link #mark(Object)} records
+ * the savepoint's position in the log; {@link #runNewestFirstSince(Object, Consumer)} runs the actions registered after a
+ * manual savepoint, whereas a tracked Spring {@code PROPAGATION_NESTED} savepoint defers running those actions until
+ * {@link #completeNestedRollback(Object, Consumer)} is called after the database savepoint rollback succeeds, leaving the
+ * earlier actions for the enclosing transaction's outcome. A participating transaction rolled back while such a savepoint is
+ * open undoes only the work since the newest open savepoint right away (see
+ * {@link #runNewestFirstSinceNewestMark(Object, Consumer)}): the enclosing transaction may still commit its own work.</p>
  */
 final class RollbackActionLog {
 
@@ -108,10 +110,11 @@ final class RollbackActionLog {
 
     /**
      * Records the position of a savepoint created now: {@link #runNewestFirstSince(Object, Consumer)} runs the actions added
-     * after this point. A mark takes no part in {@link #size()}. It holds the savepoint weakly and is purged (with the
-     * obsolete ID snapshots, see {@link #add(Object, Runnable)}) once the savepoint object has been garbage collected or
-     * the enclosing nested status has reported its release. A manual savepoint has no release callback, so a retained
-     * manual savepoint keeps its mark.
+     * after this point for a manual savepoint, while a mark bound to a tracked {@code PROPAGATION_NESTED} scope runs its
+     * actions in {@link #completeNestedRollback(Object, Consumer)} once the database savepoint rollback succeeds. A mark takes
+     * no part in {@link #size()}. It holds the savepoint weakly and is purged (with the obsolete ID snapshots, see
+     * {@link #add(Object, Runnable)}) once the savepoint object has been garbage collected or the enclosing nested status has
+     * reported its release. A manual savepoint has no release callback, so a retained manual savepoint keeps its mark.
      *
      * @param savepoint the savepoint, compared by identity; must not be {@code null}
      * @return this log's mark, which can be transferred to the actual owner of a nested transaction
@@ -197,13 +200,16 @@ final class RollbackActionLog {
     }
 
     /**
-     * Runs the actions added after the mark of {@code savepoint} (see {@link #mark(Object)}) newest first and removes them
-     * from the log; the actions added before the mark stay, for the transaction's outcome, and so does the mark: a
+     * Runs the actions added after the mark of a manual {@code savepoint} (see {@link #mark(Object)}) newest first and removes
+     * them from the log; the actions added before the mark stay, for the transaction's outcome, and so does the mark: a
      * programmatic savepoint stays usable after a rollback to it, and a later rollback to it must again undo only the work
-     * since it (marks of savepoints created after it go with the actions). Without a mark for {@code savepoint}, every action
-     * runs: the log was then started after the savepoint was created (a synchronization registered inside the nested
-     * transaction), so all of its actions belong to work since the savepoint. A {@code null} savepoint runs nothing and keeps
-     * the log as it is. A failing action does not stop the remaining ones: its failure is passed to {@code failureHandler}.
+     * since it (marks of savepoints created after it go with the actions). If the matching mark is bound to a live tracked
+     * {@code PROPAGATION_NESTED} scope, the mark and the actions added after it are left intact rather than run immediately so
+     * {@link #completeNestedRollback(Object, Consumer)} can run them once the database savepoint rollback succeeds. Without a
+     * mark for {@code savepoint}, every action runs: the log was then started after the savepoint was created (a
+     * synchronization registered inside the nested transaction), so all of its actions belong to work since the savepoint. A
+     * {@code null} savepoint runs nothing and keeps the log as it is. A failing action does not stop the remaining ones: its
+     * failure is passed to {@code failureHandler}.
      *
      * @param savepoint the savepoint the transaction rolls back to, compared by identity; {@code null} runs nothing
      * @param failureHandler receives the failure of each action that throws
@@ -450,10 +456,6 @@ final class RollbackActionLog {
 
         boolean isConfirmed() {
             return confirmed && !cancelled;
-        }
-
-        boolean isCancelled() {
-            return cancelled;
         }
 
         boolean isObsolete() {

@@ -36,8 +36,9 @@ import com.landawn.abacus.annotation.JoinedBy;
  * same ID are combined into one entity, with collection properties populated from the multiple rows.</p>
  *
  * <p>Per its {@code @Target}, this annotation applies only to abstract query {@link Query @Query}
- * methods (declaring it on an {@code INSERT}/{@code UPDATE}/{@code DELETE} statement or a {@code default}
- * method is rejected at DAO initialization). The method must return the entity type
+ * methods; declaring it on an {@code INSERT}/{@code UPDATE}/{@code DELETE} statement, a {@code default}
+ * method, or a built-in DAO method re-declaration is rejected at DAO initialization with
+ * {@code IllegalArgumentException}. The method must return the entity type
  * produced by a one-to-many join (or a supertype, declared as a concrete type argument rather than a
  * wildcard) wrapped in a {@code List} or other {@code Collection},
  * with {@code QueryOperation} {@code DEFAULT} or {@code list}, or in a

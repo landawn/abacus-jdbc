@@ -619,7 +619,7 @@ class JoinEntityParallelTaskErrorTest extends TestBase {
     void parallelJoinLoadTaskInterruptedOnTheCallingThreadRestoresTheInterruptStatus(final boolean unchecked, final boolean inTransaction,
             final boolean collection) throws SQLException {
         final JoinEntityBase<Parent, ?> dao = unchecked ? mock(UncheckedParentDao.class, CALLS_REAL_METHODS) : mock(CheckedParentDao.class, CALLS_REAL_METHODS);
-        // No data source: taken to be in a transaction (JoinTasks.isInTransaction), so the tasks run on this thread.
+        // No data source: taken to be in a transaction (JoinTasks.transactionState), so the tasks run on this thread.
         when(((DaoBase<Parent, ?>) dao).dataSource()).thenReturn(inTransaction ? null : mock(DataSource.class));
         final Parent parent = new Parent();
         final List<Parent> parents = List.of(parent);

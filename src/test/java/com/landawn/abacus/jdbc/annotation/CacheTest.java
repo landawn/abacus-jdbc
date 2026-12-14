@@ -48,6 +48,15 @@ public class CacheTest extends TestBase {
     }
 
     @Test
+    public void testBetaAnnotation() throws Exception {
+        // @Beta has CLASS retention, so verify its RuntimeInvisibleAnnotations entry in bytecode.
+        try (var in = Cache.class.getResourceAsStream(Cache.class.getSimpleName() + ".class")) {
+            assertNotNull(in);
+            assertTrue(new String(in.readAllBytes(), java.nio.charset.StandardCharsets.ISO_8859_1).contains("Lcom/landawn/abacus/annotation/Beta;"));
+        }
+    }
+
+    @Test
     public void testIsAnnotation() {
         assertTrue(Cache.class.isAnnotation());
     }

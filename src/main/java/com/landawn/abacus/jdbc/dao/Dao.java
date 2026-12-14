@@ -562,7 +562,10 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
                 Beans.mergeInto(entity, row);
             }
             if (crud != null) {
-                crud.update(row);
+                // WHY: a concurrent insert or missing unique constraint can cause >1 row to match between findOnlyOne and update.
+                if (crud.update(row) > 1) {
+                    throw new DuplicateResultException("More than one record updated for condition: " + cond);
+                }
             } else if (N.notEmpty(JdbcUtil.getUpdatePropNames(type))) {
                 if (update(row, cond) > 1) {
                     throw new DuplicateResultException("More than one record updated for condition: " + cond);
@@ -582,7 +585,10 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
         }
         if (crud != null && !hasNullId) {
             // Use the by-ID binder, including the property's declared JDBC conversion.
-            crud.update(row);
+            // WHY: a concurrent insert or missing unique constraint can cause >1 row to match the ID between findOnlyOne and update.
+            if (crud.update(row) > 1) {
+                throw new DuplicateResultException("More than one record updated for ID properties " + ids);
+            }
             return;
         }
 

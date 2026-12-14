@@ -1399,7 +1399,7 @@ public class DaoUtilTest extends TestBase {
                     final InterruptedException interrupted = new InterruptedException("task interrupted");
                     final List<ContinuableFuture<Void>> runs = List.of(ContinuableFuture.run(() -> {
                         throw interrupted;
-                    }, DaoUtil.CALLING_THREAD));
+                    }, Runnable::run));
 
                     final UncheckedInterruptedException thrown = assertThrows(UncheckedInterruptedException.class, () -> {
                         if (v == 0) {
@@ -1417,9 +1417,9 @@ public class DaoUtilTest extends TestBase {
                     final InterruptedException laterInterrupted = new InterruptedException("second task interrupted");
                     final List<ContinuableFuture<Void>> twoRuns = List.of(ContinuableFuture.run(() -> {
                         throw first;
-                    }, DaoUtil.CALLING_THREAD), ContinuableFuture.run(() -> {
+                    }, Runnable::run), ContinuableFuture.run(() -> {
                         throw laterInterrupted;
-                    }, DaoUtil.CALLING_THREAD));
+                    }, Runnable::run));
 
                     final Exception primary = assertThrows(Exception.class, () -> {
                         if (v == 0) {

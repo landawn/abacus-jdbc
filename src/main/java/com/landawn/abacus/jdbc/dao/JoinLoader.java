@@ -36,11 +36,16 @@ final class JoinLoader {
 
         if (classes.size() > 1) {
             checkKeys(dao, List.of(parent), classes);
+            // WHY: pin dynamically routed dataSource() once across all per-class join loads after key validation.
+            JoinTasks.runPinned(dao, () -> {
+                for (final Class<?> type : classes) {
+                    dao.loadJoinEntities(parent, type);
+                }
+            });
+            return;
         }
 
-        for (final Class<?> type : classes) {
-            dao.loadJoinEntities(parent, type);
-        }
+        dao.loadJoinEntities(parent, N.firstOrNullIfEmpty(classes));
     }
 
     static <T> void loadBatches(final JoinEntityReadOps<T, ?> dao, final List<T> parents, final Collection<Class<?>> classes, final int batchSize)
@@ -53,13 +58,19 @@ final class JoinLoader {
         // the first loader can mutate a parent. A stream supplies only its current batch here.
         if (classes.size() > 1 || parents.size() > batchSize) {
             checkKeys(dao, parents, classes);
+            // WHY: pin dynamically routed dataSource() once across multi-class or multi-batch join loads
+            // after key validation so every class and batch reads from the same database.
+            JoinTasks.runPinned(dao, () -> {
+                if (parents.size() <= batchSize) {
+                    loadBatch(dao, parents, classes);
+                } else {
+                    N.runByBatch(parents, batchSize, batch -> loadBatch(dao, batch, classes));
+                }
+            });
+            return;
         }
 
-        if (parents.size() <= batchSize) {
-            loadBatch(dao, parents, classes);
-        } else {
-            N.runByBatch(parents, batchSize, batch -> loadBatch(dao, batch, classes));
-        }
+        loadBatch(dao, parents, classes);
     }
 
     private static <T> void loadBatch(final JoinEntityReadOps<T, ?> dao, final Collection<T> parents, final Collection<Class<?>> classes) throws SQLException {
@@ -77,7 +88,9 @@ final class JoinLoader {
             dao.loadAllJoinEntities(parents);
         } else {
             checkKeys(dao, parents, null);
-            N.runByBatch(parents, batchSize, dao::loadAllJoinEntities);
+            // WHY: pin dynamically routed dataSource() once across multi-batch loads after key validation
+            // so all batches read from the same database.
+            JoinTasks.runPinned(dao, () -> N.runByBatch(parents, batchSize, dao::loadAllJoinEntities));
         }
     }
 

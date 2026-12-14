@@ -78,7 +78,7 @@ class ResultSetProxyCloseHandlerTest {
 
         assertSame(failure, assertThrows(SQLException.class, proxy::close));
         assertNotSame(callback, callbackField.get(proxy));
-        for (final String name : new String[] { "columnGetters", "columnGettersByLabel" }) {
+        for (final String name : new String[] { "columnGetters", "columnGettersByLabel", "metaData" }) {
             final var field = ResultSetProxy.class.getDeclaredField(name);
             field.setAccessible(true);
             assertNull(field.get(proxy));

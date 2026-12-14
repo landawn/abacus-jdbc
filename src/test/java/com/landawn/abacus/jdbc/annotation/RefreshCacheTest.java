@@ -14,7 +14,6 @@ import java.lang.reflect.Method;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
-import com.landawn.abacus.annotation.Beta;
 
 public class RefreshCacheTest extends TestBase {
 

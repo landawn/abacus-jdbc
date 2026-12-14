@@ -48,8 +48,9 @@ import java.sql.Types;
  * {@code @OutParameter} annotations on a method must use the same style (either all named or all
  * positional). Declaring an {@code @OutParameter} on a non-procedure query, repeating a name or
  * position, mixing named ({@link #name()}) and positional ({@link #position()}) declarations on the
- * same method, specifying an invalid name/position combination, or setting both {@link #scale()} and
- * {@link #typeName()} simultaneously fails DAO initialization with
+ * same method, specifying an invalid name/position combination, setting {@link #scale()} to a value
+ * less than {@code -1}, supplying a blank (whitespace-only) {@link #typeName()}, or setting both
+ * {@link #scale()} and {@link #typeName()} simultaneously fails DAO initialization with
  * {@code UnsupportedOperationException}.</p>
  *
  * <p><b>Usage Example:</b></p>
@@ -194,7 +195,8 @@ public @interface OutParameter {
      * <p>When {@code scale >= 0}, the proxy registers the parameter via
      * {@link CallableStatement#registerOutParameter(String, int, int)} (for named parameters) or
      * {@link CallableStatement#registerOutParameter(int, int, int)} (for positional parameters). When
-     * left at the default {@code -1}, no scale is passed to the JDBC driver.</p>
+     * left at the default {@code -1}, no scale is passed to the JDBC driver. Supplying a value less
+     * than {@code -1} fails DAO initialization with {@code UnsupportedOperationException}.</p>
      *
      * <p>Setting both {@code scale >= 0} and a non-empty {@link #typeName()} on the same
      * {@code @OutParameter} is rejected at DAO creation with {@code UnsupportedOperationException}.</p>
@@ -221,7 +223,8 @@ public @interface OutParameter {
      * {@link CallableStatement#registerOutParameter(String, int, String)} (for named parameters) or
      * {@link CallableStatement#registerOutParameter(int, int, String)} (for positional parameters).
      * When left at the default empty string ({@code ""}), no SQL type name is passed to the JDBC
-     * driver.</p>
+     * driver. A non-empty blank (whitespace-only) {@code typeName} fails DAO initialization with
+     * {@code UnsupportedOperationException}.</p>
      *
      * <p>Setting both a non-empty {@code typeName} and {@link #scale()} ({@code >= 0}) on the same
      * {@code @OutParameter} is rejected at DAO creation with {@code UnsupportedOperationException}.</p>

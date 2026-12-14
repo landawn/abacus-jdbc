@@ -824,10 +824,11 @@ final class DaoImpl {
      * arguments. If a typed value has no reliable representation, the invocation bypasses the cache.
      *
      * @param args the non-null invocation arguments
-     * @return the same array, a copy with an additional discriminator, or {@code null} to skip caching
+     * @return the original arguments or a snapshot with a binding discriminator, or {@code null} to skip caching
      */
     static Object[] cacheKeyArguments(final Object[] args) {
         final boolean json = !ParserFactory.isKryoParserAvailable();
+        final List<Object> jsonArgs = json && args.length > 0 ? new ArrayList<>(args.length + 1) : null;
         CacheKeyBindings bindings = null;
 
         for (int i = 0; i < args.length; i++) {
@@ -842,7 +843,7 @@ final class DaoImpl {
 
                 bindings.argument = i;
                 bindings.position = 0;
-                if (!bindings.collect(args[i], 0)) {
+                if (!bindings.collect(args[i], 0, jsonArgs)) {
                     return null;
                 }
             }
@@ -850,6 +851,11 @@ final class DaoImpl {
 
         if (bindings == null || bindings.signature == null) {
             return args;
+        }
+
+        if (jsonArgs != null) {
+            jsonArgs.add(bindings.signature.toString());
+            return jsonArgs.toArray();
         }
 
         final Object[] keyArgs = Arrays.copyOf(args, args.length + 1, Object[].class);
@@ -980,38 +986,67 @@ final class DaoImpl {
         }
 
         private boolean collect(final Object value, final int depth) {
+            return collect(value, depth, null);
+        }
+
+        // Capture the JSON value in the same traversal as its type and binding information. A second
+        // iterator can reorder a collection or map, pairing the recorded types with the wrong values.
+        // Kryo and the operands of a rendered condition only need the binding signature.
+        private boolean collect(final Object value, final int depth, final List<Object> jsonValues) {
             // JSON also loses timestamps in ordinary ID lists and maps, before a nested query can see its
-            // typed predicate. Bound this extra traversal so a cyclic or unbounded argument bypasses caching.
+            // typed predicate. Bound the traversal so a cyclic or unbounded argument bypasses caching.
             if (depth > MAX_NESTING || remaining-- == 0) {
+                return false;
+            }
+
+            // A collection used as one bound operand is rendered again by Condition.toString() and later by JDBC.
+            // Its order can change between traversals. Bypass JSON caching before touching it. IN lists still
+            // visit their individual operands, and ordinary container arguments are snapshotted below.
+            if (json && jsonValues == null && (value instanceof Collection || value instanceof Map || value instanceof EntityId)) {
                 return false;
             }
 
             if (value instanceof final Condition condition) {
                 recordJsonType(condition);
-                return collectCondition(condition, depth);
-            } else if (value instanceof final Collection<?> items) {
-                recordJsonType(items);
-                return collectChildren(items, depth);
-            } else if (value instanceof final Object[] items) {
-                recordJsonType(items);
-                for (final Object item : items) {
-                    if (!collect(item, depth + 1)) {
-                        return false;
-                    }
+                if (!collectCondition(condition, depth)) {
+                    return false;
+                }
+                if (jsonValues != null) {
+                    // Bean serialization omits parts of conditions such as Criteria predicates and limits.
+                    jsonValues.add(condition.toString());
+                }
+            } else if (value instanceof Collection || value instanceof Object[]) {
+                recordJsonType(value);
+                final Collection<?> items = value instanceof final Collection<?> collection ? collection : Arrays.asList((Object[]) value);
+                final List<Object> elements = jsonValues == null ? null : new ArrayList<>();
+                if (!collectChildren(items, depth, elements)) {
+                    return false;
+                }
+                if (jsonValues != null) {
+                    jsonValues.add(elements);
                 }
             } else if (value instanceof Map || value instanceof EntityId) {
                 recordJsonType(value);
                 final Set<? extends Map.Entry<?, ?>> entries = value instanceof final Map<?, ?> map ? map.entrySet() : ((EntityId) value).entrySet();
+                final List<List<Object>> pairs = jsonValues == null ? null : new ArrayList<>();
                 for (final Map.Entry<?, ?> entry : entries) {
-                    if (!collect(entry.getKey(), depth + 1) || !collect(entry.getValue(), depth + 1)) {
+                    // Distinct keys can render as the same string. Keep each key paired with its own value.
+                    final List<Object> pair = jsonValues == null ? null : new ArrayList<>(2);
+                    if (!collect(entry.getKey(), depth + 1, pair) || !collect(entry.getValue(), depth + 1, pair)) {
                         return false;
                     }
+                    if (pairs != null) {
+                        pairs.add(pair);
+                    }
+                }
+                if (jsonValues != null) {
+                    jsonValues.add(value instanceof final EntityId entityId ? new Object[] { entityId.entityName(), pairs } : pairs);
                 }
             } else {
                 final Object held = heldValue(value);
                 if (held != null) {
                     recordJsonType(value);
-                    return collect(held, depth + 1);
+                    return collect(held, depth + 1, jsonValues);
                 }
                 if (json && isValueHolder(value)) {
                     // JSON writes null for both states. Include the end position as well because
@@ -1019,12 +1054,25 @@ final class DaoImpl {
                     recordJsonType(value);
                     final boolean presentNull = value instanceof final u.Nullable<?> nullable && nullable.isPresent();
                     signature.append(presentNull ? 'p' : 'h').append(jsonPosition).append(';');
-                    return true;
+                    if (jsonValues != null) {
+                        jsonValues.add(null);
+                    }
+                } else if (!add(value)) {
+                    return false;
+                } else if (jsonValues != null) {
+                    jsonValues.add(jsonScalar(value));
                 }
-                return add(value);
             }
 
             return true;
+        }
+
+        private static Object jsonScalar(final Object value) {
+            if (value == null) {
+                return null;
+            }
+            final var type = N.typeOf(value.getClass());
+            return type.isSerializable() || type.isArray() || type.isBean() ? value : value.toString();
         }
 
         private boolean collectCondition(final Condition condition, final int depth) {
@@ -1045,6 +1093,7 @@ final class DaoImpl {
             } else if (condition instanceof final AbstractInSubQuery in) {
                 return collect(in.subQuery(), depth + 1);
             } else if (condition instanceof final Cell cell) {
+                // Limit extends Clause extends Cell (wrapping a SqlExpression, or null for the no-arg ctor), so it is handled here.
                 return collect(cell.condition(), depth + 1);
             } else if (condition instanceof final ComposableCell cell) {
                 return collect(cell.condition(), depth + 1);
@@ -1053,19 +1102,19 @@ final class DaoImpl {
             }
 
             if (condition instanceof final AbstractIn in) {
-                return collectChildren(in.values(), depth);
+                return collectChildren(in.values(), depth, null);
             } else if (condition instanceof final Junction junction) {
-                return collectChildren(junction.conditions(), depth);
+                return collectChildren(junction.conditions(), depth, null);
             } else if (condition instanceof final Criteria criteria) {
-                return collectChildren(criteria.conditions(), depth);
+                return collectChildren(criteria.conditions(), depth, null);
             }
 
-            return !json || condition instanceof SqlExpression || condition instanceof Limit;
+            return !json || condition instanceof SqlExpression;
         }
 
-        private boolean collectChildren(final Collection<?> children, final int depth) {
+        private boolean collectChildren(final Collection<?> children, final int depth, final List<Object> jsonValues) {
             for (final Object child : children) {
-                if (!collect(child, depth + 1)) {
+                if (!collect(child, depth + 1, jsonValues)) {
                     return false;
                 }
             }
@@ -1773,6 +1822,8 @@ final class DaoImpl {
                         + resolveBoundTypeDeeply(method.getGenericReturnType(), daoTypeBindings));
             }
 
+            // WHY: When op is DEFAULT and the declared return type is Jdbc.OutParamResult, infer
+            // executeAndGetOutParameters() so callers do not have to specify op explicitly.
             if (queryOperation == QueryOperation.executeAndGetOutParameters
                     || (queryOperation == QueryOperation.DEFAULT && Jdbc.OutParamResult.class.equals(returnType))) {
                 return (preparedQuery, args) -> ((CallableQuery) preparedQuery).executeAndGetOutParameters();
@@ -1818,6 +1869,8 @@ final class DaoImpl {
                         return (preparedQuery, args) -> ((CallableQuery) preparedQuery).listAllResultSetsAndGetOutParameters(firstReturnEleEleEleType);
                     }
                 } else {
+                    // WHY: listAllResultSets returns an ArrayList, so any Collection supertype accepting ArrayList
+                    // (e.g. Collection, List) is valid while incompatible collections like Set/Queue are rejected.
                     if (!Collection.class.isAssignableFrom(returnType) || !returnType.isAssignableFrom(ArrayList.class)) {
                         throw new UnsupportedOperationException("The return type: " + returnType + " of method: " + fullClassMethodName
                                 + " is not supported by the specified queryOperation: " + queryOperation);
@@ -1875,6 +1928,9 @@ final class DaoImpl {
                                     + " is not supported by the specified queryOperation: " + queryOperation);
                         }
                     } else {
+                        // WHY isAssignableFrom(RowDataset.class): queryAllResultSetsAndGetOutParameters produces
+                        // RowDataset instances, so the declared element type must accept RowDataset (e.g., Dataset,
+                        // RowDataset, Cloneable, or Object) rather than the inverted Dataset.class.isAssignableFrom check.
                         if (firstReturnEleEleType == null || !firstReturnEleEleType.isAssignableFrom(com.landawn.abacus.util.RowDataset.class)) {
                             throw new UnsupportedOperationException("The return type: " + returnType + " of method: " + fullClassMethodName
                                     + " is not supported by the specified queryOperation: " + queryOperation);
@@ -1884,6 +1940,8 @@ final class DaoImpl {
                     }
 
                 } else {
+                    // WHY: queryAllResultSets returns an ArrayList, so any Collection supertype accepting ArrayList
+                    // (e.g. Collection, List) is valid while incompatible collections like Set/Queue are rejected.
                     if (!Collection.class.isAssignableFrom(returnType) || !returnType.isAssignableFrom(ArrayList.class)) {
                         throw new UnsupportedOperationException("The return type: " + returnType + " of method: " + fullClassMethodName
                                 + " is not supported by the specified queryOperation: " + queryOperation);
@@ -1899,6 +1957,8 @@ final class DaoImpl {
                                     + " is not supported by the specified queryOperation: " + queryOperation);
                         }
                     } else {
+                        // WHY isAssignableFrom(RowDataset.class): queryAllResultSets produces RowDataset instances,
+                        // so the declared element type must accept RowDataset (e.g., Dataset, RowDataset, Cloneable, Object).
                         if (firstReturnEleType == null || !firstReturnEleType.isAssignableFrom(com.landawn.abacus.util.RowDataset.class)) {
                             throw new UnsupportedOperationException("The return type: " + returnType + " of method: " + fullClassMethodName
                                     + " is not supported by the specified queryOperation: " + queryOperation);
@@ -1923,6 +1983,8 @@ final class DaoImpl {
                                 + " is not supported by the specified queryOperation: " + queryOperation);
                     }
                 } else {
+                    // WHY isAssignableFrom(RowDataset.class): streamAllResultSets yields RowDataset instances,
+                    // so the declared element type must accept RowDataset (e.g., Dataset, RowDataset, Cloneable, Object).
                     if (firstReturnEleType == null || !firstReturnEleType.isAssignableFrom(com.landawn.abacus.util.RowDataset.class)) {
                         throw new UnsupportedOperationException("The return type: " + returnType + " of method: " + fullClassMethodName
                                 + " is not supported by the specified queryOperation: " + queryOperation);
@@ -1965,6 +2027,8 @@ final class DaoImpl {
                     }
 
                     if (Dataset.class.isAssignableFrom(firstReturnEleType)) {
+                        // WHY: QueryOperation.list produces a List (not a Dataset) in Tuple2._1, and
+                        // queryAndGetOutParameters produces a RowDataset so the target type must accept RowDataset.
                         if (queryOperation == QueryOperation.list || !firstReturnEleType.isAssignableFrom(com.landawn.abacus.util.RowDataset.class)) {
                             throw new UnsupportedOperationException("The return type: " + returnType + " of method: " + fullClassMethodName
                                     + " is not supported by the specified queryOperation: " + queryOperation);
@@ -1974,6 +2038,8 @@ final class DaoImpl {
                     }
 
                     if (queryOperation == QueryOperation.query) {
+                        // WHY: Without a ResultExtractor, QueryOperation.query produces a RowDataset in Tuple2._1,
+                        // so any element type that cannot accept RowDataset (e.g., List, String) must be rejected.
                         if (!firstReturnEleType.isAssignableFrom(com.landawn.abacus.util.RowDataset.class)) {
                             throw new UnsupportedOperationException("The return type: " + returnType + " of method: " + fullClassMethodName
                                     + " is not supported by the specified queryOperation: " + queryOperation);
@@ -2371,7 +2437,9 @@ final class DaoImpl {
      * {@code targetClass} only (to the leading segment of a column label); the merge of a
      * {@code @MergedById}/{@code @MappedByKey} method applies them at every nesting level, so with
      * {@code includeNestedBeans} the field name may also name a property of a bean nested in {@code targetClass}.
-     * Nothing is checked when {@code targetClass} is not a bean class: the mapping then fails (or is ignored) as before.</p>
+     * Non-bean target types on row-mapped methods are already rejected eagerly at DAO initialization; the
+     * {@code targetClass == null || !Beans.isBeanClass(targetClass)} guard remains defensive (for example, when a
+     * DAO's {@code entityClass} is not a bean class on a {@code Dataset}-returning method).</p>
      *
      * @param prefixFieldMap the parsed, non-empty prefix-to-field-name mapping
      * @param targetClass the class the method's rows are mapped into, or {@code null} if unknown
@@ -3974,10 +4042,12 @@ final class DaoImpl {
 
     /**
      * Applies a row-count limit to a condition, returning the condition to use. A non-positive {@code count} leaves
-     * the condition unchanged, and an existing limit (standalone, inside a {@code Criteria}, or spelled out as a
-     * top-level {@code LIMIT}/{@code OFFSET}/{@code FETCH} clause in a {@code SqlExpression} literal, including one
-     * wrapped in {@code Where} or {@code Criteria.where}) is always preserved. Clauses inside subqueries, quoted
-     * literals or comments do not count.
+     * the condition unchanged, and an existing limit (standalone, inside a {@code Criteria}, spelled out as a
+     * top-level {@code LIMIT}/{@code OFFSET}/{@code FETCH} clause in a {@code SqlExpression} literal—including one
+     * wrapped in {@code Where} or {@code Criteria.where}—or detected in a pre-scanned {@code RowClauses} such as from
+     * pagination checks on a non-literal {@code Criteria}) is always preserved. Clauses inside subqueries, quoted
+     * literals, PostgreSQL {@code ::} type casts, or comments (including dialect-specific MySQL {@code #}/{@code --}
+     * and H2 {@code //}) do not count.
      * Otherwise a limit of {@code count} is added; when {@code skipLimitWithoutOrderBy} is {@code true} the limit is
      * dropped instead if the resulting condition has no {@code ORDER BY} (for dialects that cannot render a limit
      * without one).
@@ -4131,7 +4201,8 @@ final class DaoImpl {
      *
      * <p>No clauses are removed when the literal has no such clause, has an outer {@code GROUP BY} or set operation (the
      * clauses are then meaningful), or when its structure is uncertain: unbalanced parentheses, an unterminated quote or
-     * comment, or a quote whose end depends on whether backslash escapes or {@code #} comments apply.</p>
+     * comment, or a quote or comment whose boundary depends on dialect-specific syntax (backslash escapes, MySQL
+     * {@code #} comments or whitespace-sensitive {@code --} comments, or H2 {@code //} line comments).</p>
      *
      * @param expr the literal condition
      * @return {@code expr} itself if unchanged, {@code null} if nothing is left, otherwise the remaining condition
@@ -4432,7 +4503,9 @@ final class DaoImpl {
             return true;
         }
         if (previousWord == null) {
-            return ",=<>!+-*/%|&^~".indexOf(sql.charAt(lastTokenEnd - 1)) < 0;
+            // WHY ':': PostgreSQL type casts (e.g. "x::offset + 1", "x::limit", "x::fetch") end with ':',
+            // so a following keyword is a type name rather than a row-limiting clause.
+            return ",=<>!+-*/%|&^~:".indexOf(sql.charAt(lastTokenEnd - 1)) < 0;
         }
         return !expectsOperand(previousWord);
     }
@@ -6260,6 +6333,8 @@ final class DaoImpl {
                 final String mapped = columns.get(name);
                 final String column = mapped != null ? mapped : SqlIdentifierUtil.isSimpleSqlIdentifier(name) ? namingPolicy.convert(name) : null;
                 if (column != null) {
+                    // WHY: Unquoted SQL identifiers fold case (so "code" and "CODE" target the same column),
+                    // whereas delimited/quoted identifiers preserve case and can name distinct columns.
                     final boolean quoted = column.length() >= 2 && ((column.charAt(0) == '"' && column.charAt(column.length() - 1) == '"')
                             || (column.charAt(0) == '`' && column.charAt(column.length() - 1) == '`')
                             || (column.charAt(0) == '[' && column.charAt(column.length() - 1) == ']'));
@@ -6369,11 +6444,13 @@ final class DaoImpl {
     }
 
     /**
-     * Returns whether {@code expr} has an {@code '='} outside quoted text, parentheses and brackets.
+     * Returns whether {@code expr} has an {@code '='} outside quoted text, parentheses and brackets, with
+     * non-whitespace characters on both sides.
      *
      * @param expr the expression to scan
      * @param backslashEscapes whether a backslash escapes the next character in a string literal
-     * @return {@code true} if such an {@code '='} occurs; {@code false} also if a quote is not closed
+     * @return {@code true} if such a non-degenerate {@code '='} occurs; {@code false} also if a quote is not closed
+     *         or either side is blank
      */
     private static boolean hasTopLevelEquals(final String expr, final boolean backslashEscapes) {
         int depth = 0;
@@ -6412,6 +6489,8 @@ final class DaoImpl {
             } else if ((ch == ')' || ch == ']') && depth > 0) {
                 depth--;
             } else if (ch == '=' && depth == 0) {
+                // WHY: Require non-whitespace text on both sides of '=' so degenerate inputs like "=", "= 1", or "a ="
+                // are not treated as valid raw SET assignments.
                 return hasNonWhitespace(expr, 0, i) && hasNonWhitespace(expr, i + 1, len);
             }
         }
@@ -6549,10 +6628,11 @@ final class DaoImpl {
     }
 
     /**
-     * Returns the class a declared type stands for: the class itself, the raw class of a parameterized type, or the (single)
-     * upper bound of a wildcard or type variable, resolved recursively; {@code null} if it has none (an unbounded or
-     * multiply-bounded wildcard/type variable resolves to {@code Object} or {@code null}). A type variable bound in
-     * {@code bindings}, at any level, stands for its binding.
+     * Returns the class a declared type stands for: the class itself, the raw class of a parameterized type, the single
+     * upper bound of a wildcard, or the first bound of a type variable (matching Java erasure even when multiply-bounded),
+     * resolved recursively; {@code null} if it has none (an unbounded wildcard or type variable resolves to {@code Object},
+     * and a multi-upper-bound wildcard resolves to {@code null}). A type variable bound in {@code bindings}, at any level,
+     * stands for its binding.
      *
      * @param type the declared type
      * @param bindings type-variable bindings accumulated across the DAO interface hierarchy
@@ -7056,6 +7136,8 @@ final class DaoImpl {
             N.checkArgument(!EntityId.class.isAssignableFrom(idClass) && (!Beans.isBeanClass(idClass) || DaoUtil.isScalarIdWithAccessors(idClass)),
                     "Id type/class cannot be EntityId/Map or Entity for single id");
         } else if (idClass != EntityId.class && idClass != Seid.class) {
+            // WHY Seid.class: Seid is the framework's concrete EntityId implementation for composite IDs and
+            // does not expose the entity's @Id fields as JavaBean properties.
             if (!Beans.isBeanClass(idClass) && !Beans.isRecordClass(idClass)) {
                 throw new IllegalArgumentException("To support composite ids, the 'ID' type must be EntityId/Entity/Record. It can't be: " + idClass);
             }
@@ -8740,24 +8822,31 @@ final class DaoImpl {
             final boolean prepareSqlIsNamed = methodName.equals("prepareNamedQuery") || methodName.equals("prepareNamedQueryForLargeResult");
             final String prepareSqlArgName = prepareSqlGate == 0 ? null : (prepareSqlIsNamed ? cs.namedSql : cs.sql);
 
-            if (effectiveDefaultHandle != null) {
-                if (metadata.defaultHandle != null) {
-                    // Result-mapping annotations only apply to proxy-executed abstract @Query SELECT methods;
-                    // rejecting them on default methods prevents silent misconfiguration.
-                    if (fetchColumn != null) {
-                        throw new IllegalArgumentException("@FetchColumnByEntityClass is not supported on default method: " + fullClassMethodName);
-                    }
-                    if (method.isAnnotationPresent(MappedByKey.class)) {
-                        throw new IllegalArgumentException("@MappedByKey is not supported on default method: " + fullClassMethodName);
-                    }
-                    if (method.isAnnotationPresent(MergedById.class)) {
-                        throw new IllegalArgumentException("@MergedById is not supported on default method: " + fullClassMethodName);
-                    }
-                    if (method.isAnnotationPresent(PrefixFieldMapping.class)) {
-                        throw new IllegalArgumentException("@PrefixFieldMapping is not supported on default method: " + fullClassMethodName);
-                    }
-                }
+            if (effectiveDefaultHandle != null || daoOperation || crudOperation || joinOperation) {
+                // WHY: Result-mapping annotations only apply to proxy-executed custom @Query SELECT methods—except
+                // @FetchColumnByEntityClass, which is also honored on abstract re-declarations of built-in
+                // Dataset-returning query(Condition) and query(Collection<String>, Condition) methods. Rejecting
+                // them on default methods and all other built-in re-declarations prevents silent misconfiguration.
+                final boolean isBuiltInDatasetQuery = effectiveDefaultHandle == null && daoOperation && methodName.equals("query")
+                        && ((paramLen == 1 && paramTypes[0].equals(Condition.class))
+                                || (paramLen == 2 && paramTypes[0].equals(Collection.class) && paramTypes[1].equals(Condition.class)));
+                final String methodKind = effectiveDefaultHandle != null ? "default" : "built-in";
 
+                if (fetchColumn != null && !isBuiltInDatasetQuery) {
+                    throw new IllegalArgumentException("@FetchColumnByEntityClass is not supported on " + methodKind + " method: " + fullClassMethodName);
+                }
+                if (method.isAnnotationPresent(MappedByKey.class)) {
+                    throw new IllegalArgumentException("@MappedByKey is not supported on " + methodKind + " method: " + fullClassMethodName);
+                }
+                if (method.isAnnotationPresent(MergedById.class)) {
+                    throw new IllegalArgumentException("@MergedById is not supported on " + methodKind + " method: " + fullClassMethodName);
+                }
+                if (method.isAnnotationPresent(PrefixFieldMapping.class)) {
+                    throw new IllegalArgumentException("@PrefixFieldMapping is not supported on " + methodKind + " method: " + fullClassMethodName);
+                }
+            }
+
+            if (effectiveDefaultHandle != null) {
                 final MethodHandle methodHandle = effectiveDefaultHandle;
 
                 call = (proxy, args) -> {
@@ -11206,7 +11295,11 @@ final class DaoImpl {
                         final boolean isPrefixRowMappedOptional = u.Optional.class.isAssignableFrom(effectiveReturnType)
                                 && !(queryOperation == QueryOperation.DEFAULT
                                         && (methodName.startsWith("queryForSingle") || methodName.startsWith("queryForUnique")));
-                        final boolean isPrefixContainer = Collection.class.isAssignableFrom(queryReturnType)
+                        // WHY: A Collection-returning method with a single-query prefix (e.g. List<Item> getItems())
+                        // or op = findFirst/findOnlyOne is dispatched as a single-row query rather than a list query;
+                        // accepting it here would pass init and crash at runtime in BiRowMapper.to(List.class, ...).
+                        final boolean isPrefixContainer = (Collection.class.isAssignableFrom(queryReturnType)
+                                && isListQuery(method, daoTypeBindings, queryReturnType, queryOperation, fullClassMethodName))
                                 || Stream.class.isAssignableFrom(effectiveReturnType) || isPrefixRowMappedOptional;
                         final boolean isDirectPrefixTarget = !isPrefixContainer && !Map.class.isAssignableFrom(effectiveReturnType)
                                 && !Nullable.class.isAssignableFrom(effectiveReturnType) && isConcretePrefixTargetBean(effectiveReturnType, entityClass);
@@ -11273,8 +11366,8 @@ final class DaoImpl {
                                 return queryFunc.apply(preparedQuery, args);
                             } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                                 // The query function can fail before it reaches the execution method that closes the query, e.g. while
-                                // building its row mapper (a @PrefixFieldMapping target that is not a bean class) or its result
-                                // collection supplier. Close the query so its statement and connection are not leaked; closing a
+                                // resolving a row mapper or result collection supplier (non-bean @PrefixFieldMapping targets are already
+                                // rejected at DAO init). Close the query so its statement and connection are not leaked; closing a
                                 // query that the execution method already closed is a no-op.
                                 preparedQuery.closeSuppressingFailure(e);
                                 throw e;
@@ -12614,19 +12707,21 @@ final class DaoImpl {
      * {@code null} key are flagged too: JSON writes map keys as quoted strings, so the parser would read that key back
      * as the String {@code "null"}, or fail to parse it as a typed key. So are maps holding a {@code java.util.Date}
      * key, whose quoted form has whole seconds only, and containers directly holding a value for which
-     * {@link #isExactlyCopiedJsonDateTime(Object)} holds (as an element, map key, map value or held value). An
-     * {@code EnumSet} or {@code EnumMap} is flagged as well: the parser cannot construct an {@code EnumSet}, and reads an
-     * {@code EnumMap} in a declared {@code Map} or untyped position back as a {@code HashMap}. Nested optionals
-     * and nullable wrappers need an explicit copy because JSON flattens them. For example, a present value
-     * holding an empty optional, a present null and an empty outer optional all serialize as null.
-     * Leaf values are not memoized. Each container's entries are inspected once per copy.</p>
+     * {@link #isExactlyCopiedJsonDateTime(Object)} holds or a {@code Dataset} (as an element, map key, map value or
+     * held value; nested {@code Dataset} instances require {@code DATASET_JSON_SER_CONFIG} so their column types survive
+     * round-tripping). An {@code EnumSet} or {@code EnumMap} is flagged as well: the parser cannot construct an
+     * {@code EnumSet}, and reads an {@code EnumMap} in a declared {@code Map} or untyped position back as a
+     * {@code HashMap}. Nested optionals and nullable wrappers need an explicit copy because JSON flattens them. For
+     * example, a present value holding an empty optional, a present null and an empty outer optional all serialize as
+     * null. Leaf values are not memoized. Each container's entries are inspected once per copy.</p>
      *
      * @param value the container or value to inspect
      * @param classified per-copy identity map of completed results and active paths
      * @return whether this container tree must be copied by {@code copyJsonContainerTree}: it contains a sorted
      *         map or set with a comparator, a plain immutable set, map or bi-map wrapper, an {@code EnumSet} or
-     *         {@code EnumMap}, a map with a {@code null} or {@code java.util.Date} key, or a {@code Timestamp},
-     *         {@code Calendar} or {@code java.time} value, or a nested optional or nullable wrapper
+     *         {@code EnumMap}, a map with a {@code null} or {@code java.util.Date} key, a {@code Dataset} element,
+     *         map key, map value or held value, a {@code Timestamp}, {@code Calendar} or {@code java.time} value, or
+     *         a nested optional or nullable wrapper
      */
     private static boolean requiresJsonContainerTreeCopy(final Object value, final Map<Object, Boolean> classified) {
         if (!(value instanceof Collection || value instanceof Map || value instanceof Object[] || isValueHolder(value))) {
@@ -12893,8 +12988,10 @@ final class DaoImpl {
      * {@code ImmutableBiMap} copies are built on insertion-ordered backing containers so that they iterate like
      * their source. A map with a {@code null} key is copied entry by entry, keeping that key {@code null}; so is a
      * map with a {@code java.util.Date} key, keeping its milliseconds. A {@code Timestamp}, {@code Calendar} or
-     * {@code java.time} value is copied exactly by {@link #copyJsonDateTime(Object)} in every position, so a container
-     * holding one is copied element by element (entry by entry). An {@code EnumSet} is cloned and an {@code EnumMap}
+     * {@code java.time} value is copied exactly by {@link #copyJsonDateTime(Object)} in every position, and a
+     * {@code Dataset} (as an element, map key, map value or held value) is copied with {@code DATASET_JSON_SER_CONFIG}
+     * so its column types survive round-tripping, so a container holding one is copied element by element (entry by
+     * entry). An {@code EnumSet} is cloned and an {@code EnumMap}
      * is copied by {@link #copyJsonEnumMap(java.util.EnumMap, com.landawn.abacus.type.Type, Map, JsonBoundTypes)} in every position.
      * A container holding a bean that is copied as its own class (see {@link #isRuntimeTypedJsonPosition}) is copied here
      * too: element by element (entry by entry) unless its beans share one class. So is a container holding, below the
@@ -12906,8 +13003,8 @@ final class DaoImpl {
      * @param sortedContainers the classification for this source container tree by
      *        {@link #requiresJsonContainerTreeCopy(Object, Map)}: a container is flagged {@code true} if it is, or holds
      *        at any depth, a sorted node, a plain immutable set/map wrapper, an {@code EnumSet} or {@code EnumMap}, a map
-     *        with a {@code null} or {@code java.util.Date} key, or a {@code Timestamp}, {@code Calendar} or
-     *        {@code java.time} value or an optional or nullable wrapper
+     *        with a {@code null} or {@code java.util.Date} key, a {@code Dataset}, a {@code Timestamp}, {@code Calendar}
+     *        or {@code java.time} value, or an optional or nullable wrapper
      * @param rootClass for the root result, the class it is rebuilt as (see {@link #jsonRootCopyClass(Object, Class)}),
      *        which also enables the common-runtime-type fallback; {@code null} for a value inside it
      * @param boundTypes what the DAO binds the type variables of the method's return type to (see
@@ -13143,7 +13240,8 @@ final class DaoImpl {
         // quoted map-key syntax would change to the String "null" (or fail to parse as a typed key), so such a map is
         // copied entry by entry, in iteration order, with the null key put back as is. A java.util.Date key, whose
         // quoted form has whole seconds only, is copied the same way (see copyJsonMapKey), and so is a map with a
-        // Timestamp, Calendar or java.time key or value (see isExactlyCopiedJsonDateTime).
+        // Timestamp, Calendar or java.time key or value (see isExactlyCopiedJsonDateTime) or a Dataset key or value
+        // (serialized with DATASET_JSON_SER_CONFIG to preserve column types).
         final boolean hasNullOrDateKey = source.keySet().stream().anyMatch(key -> key == null || isSecondPrecisionJsonDate(key));
         if (!hasNullOrDateKey && !typedByEntry
                 && source.entrySet()
@@ -13227,16 +13325,24 @@ final class DaoImpl {
      * {@link java.util.Date#clone()} instead: its quoted form has whole seconds only.</p>
      *
      * <p>A {@code Timestamp}, {@code Calendar} or {@code java.time} key is copied by {@link #copyJsonDateTime(Object)},
-     * whatever the key type.</p>
+     * whatever the key type. A {@code Dataset} key is serialized with {@code DATASET_JSON_SER_CONFIG} and deserialized
+     * as its runtime class so its column types survive round-tripping.</p>
      *
      * @param key the non-null source key
      * @param config the declared key type, without a map-value type
-     * @return the copied key: the clone of such a date key, the exact copy of such a date/time key, otherwise the key
-     *         produced by the JSON parser
+     * @return the copied key: the clone of such a date key, the exact copy of such a date/time key, the column-typed
+     *         copy of a {@code Dataset} key, otherwise the key produced by the JSON parser
      */
     private static Object copyJsonMapKey(final Object key, final com.landawn.abacus.parser.JsonDeserConfig config) {
         if (isExactlyCopiedJsonDateTime(key)) {
             return copyJsonDateTime(key);
+        }
+
+        // WHY: A Dataset map key must be serialized with DATASET_JSON_SER_CONFIG so its column types survive
+        // round-tripping; serializing it via Collections.singletonMap(...) writes it as a quoted JSON key without
+        // column-type metadata (or fails to parse back as a Dataset).
+        if (key instanceof Dataset) {
+            return jsonParser.deserialize(jsonParser.serialize(key, DATASET_JSON_SER_CONFIG), key.getClass());
         }
 
         final com.landawn.abacus.type.Type<?> keyType = config.getMapKeyType();
@@ -13344,52 +13450,33 @@ final class DaoImpl {
     }
 
     /**
-     * Copies the value held by an {@code Optional}/{@code Nullable} result for the JSON-serialized DAO cache, through
-     * {@code declaredValueType} when it is resolved, otherwise through the value's runtime class. A single held value
-     * has no untyped fallback: a raw holder declares nothing, and an {@code Object} type would read the value back as
-     * its JSON String. So a runtime container class the parser cannot construct (such as that of {@code List.of(...)})
-     * is replaced, as for a root result, by the default container of its kind (see
+     * Copies the non-null value held by an {@code Optional}/{@code Nullable} result for the JSON-serialized DAO cache,
+     * through {@code declaredValueType} when it is resolved, otherwise through the value's runtime class. Callers
+     * short-circuit {@code null} and allowlisted immutable values (including {@code Enum} constants, see
+     * {@link #isImmutableCacheValue(Object)}) earlier, and route held {@code Dataset}, {@code EnumSet},
+     * {@code EnumMap}, {@code Timestamp}, {@code Calendar}, {@code java.time}, nested holder, and other special
+     * container values through {@link #copyJsonContainerTree(Object, com.landawn.abacus.type.Type, Map, Class, JsonBoundTypes)}.
+     * A single held value has no untyped fallback: a raw holder declares nothing, and an {@code Object} type would read
+     * the value back as its JSON String. So a runtime container class the parser cannot construct (such as that of
+     * {@code List.of(...)}) is replaced, as for a root result, by the default container of its kind (see
      * {@link #jsonRootCopyClass(Object, Class)}), which an unresolved declared type accepts; so is one held where a type
      * variable bound to a parameterized collection or map type is declared (see {@link #boundRuntimeTypeOr}), if that type
-     * accepts the default container. A bean whose class the parser cannot construct (see
+     * accepts the default container. A held {@code java.util.Date} (with whole-second string form) is cloned via
+     * {@link java.util.Date#clone()}. A bean whose class the parser cannot construct (see
      * {@link #runtimeTypedJsonBeanClasses}), held where no type is resolved, is read untyped (as a {@code Map}).
      *
-     * @param value the held value; may be {@code null} (a present {@code null} of a {@code Nullable})
+     * @param value the non-null held value (neither an allowlisted immutable value nor a value routed to
+     *        {@link #copyJsonContainerTree(Object, com.landawn.abacus.type.Type, Map, Class, JsonBoundTypes)})
      * @param declaredValueType the declared value type of the holder, or {@code null} if unknown
      * @param boundTypes what the DAO binds the type variables of the method's return type to (see
      *        {@link #boundRuntimeTypeOr})
-     * @return a copy of {@code value}, or {@code null} if {@code value} is {@code null}
+     * @return a copy of {@code value}
      */
     @SuppressWarnings("unchecked")
     private static Object copyHeldValue(final Object value, final com.landawn.abacus.type.Type<?> declaredValueType, final JsonBoundTypes boundTypes) {
-        // An enum constant is its own copy, as for a root result. WHY: a constant with a body (an anonymous subclass of its
-        // enum, resolved by name) of an enum the library's class loader cannot see, held in an unresolved holder (Optional<T>
-        // of a built-in method), failed every call with "No class found by name".
-        if (value == null || value instanceof Enum) {
-            return value;
-        }
-
         // stringOf writes a java.util.Date with whole seconds only (see isSecondPrecisionJsonDate).
         if (isSecondPrecisionJsonDate(value)) {
             return ((java.util.Date) value).clone();
-        }
-
-        if (isExactlyCopiedJsonDateTime(value)) {
-            return copyJsonDateTime(value);
-        }
-
-        // An EnumSet holds only constants: its clone is a deep copy, while the parser cannot create the abstract EnumSet.
-        if (value instanceof final java.util.EnumSet<?> enumSet) {
-            return enumSet.clone();
-        }
-
-        if (value instanceof final java.util.EnumMap<?, ?> enumMap) {
-            return copyJsonEnumMap(enumMap, declaredValueType, null, boundTypes);
-        }
-
-        // Preserve Dataset column types inside Optional/Nullable holders just as for a root Dataset result.
-        if (value instanceof Dataset) {
-            return jsonParser.deserialize(jsonParser.serialize(value, DATASET_JSON_SER_CONFIG), value.getClass());
         }
 
         com.landawn.abacus.type.Type<?> resolvedType = jsonHeldValueType(value, declaredValueType, boundTypes);

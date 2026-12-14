@@ -38,8 +38,9 @@ import java.util.Map;
  *
  * <p>Per its {@code @Target}, this annotation applies only to abstract query {@link Query @Query}
  * methods whose declared return type is a {@code Map} (or a {@code Map} subtype); declaring it on an
- * {@code INSERT}/{@code UPDATE}/{@code DELETE} statement or a {@code default} method is rejected at DAO
- * initialization. See {@link #mapClass()} to control the concrete
+ * {@code INSERT}/{@code UPDATE}/{@code DELETE} statement, a {@code default} method, or a built-in DAO
+ * method re-declaration is rejected at DAO initialization with {@code IllegalArgumentException}. See
+ * {@link #mapClass()} to control the concrete
  * implementation. The method's {@code QueryOperation} must be {@code QueryOperation.DEFAULT} or {@code QueryOperation.list}; any other
  * {@code QueryOperation} fails DAO initialization with {@code IllegalArgumentException}.</p>
  *
@@ -115,8 +116,8 @@ public @interface MappedByKey {
 
     /**
      * Specifies the Map implementation class to use for the result.
-     * The class must be concrete, have a public no-argument constructor, and be assignable to the DAO
-     * method's declared return type; each of those is checked at DAO initialization time and a
+     * The class must be a {@code public} concrete class, have a {@code public} no-argument constructor, and be
+     * assignable to the DAO method's declared return type; each of those is checked at DAO initialization time and a
      * violation fails with {@code IllegalArgumentException}. For example, a method returning
      * {@code LinkedHashMap} must explicitly select {@code LinkedHashMap.class}; the default
      * {@link HashMap} is only compatible with return types that can accept a {@code HashMap}, such as

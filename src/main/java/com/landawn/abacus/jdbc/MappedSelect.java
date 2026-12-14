@@ -20,12 +20,15 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.Function;
 
+import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.SqlCommentStyle;
 import com.landawn.abacus.jdbc.dao.DaoUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.query.AbstractQueryBuilder.SP;
 import com.landawn.abacus.query.Dsl;
 import com.landawn.abacus.query.SqlBuilder;
+import com.landawn.abacus.query.SqlDialect;
+import com.landawn.abacus.util.Strings;
 
 /** Renders mapped DAO and join columns with the caller's requested labels, in encounter order. */
 final class MappedSelect {
@@ -147,10 +150,22 @@ final class MappedSelect {
 
         final SP result = finish.apply(from.apply(column(dsl, requestedNames[0], canonicalNames[0])));
         final String sql = result.query();
-        // WHY: Anchor splicing to the outer SELECT (skipping any leading WITH CTE) and scan at paren depth 0
-        // outside quotes/comments so a CTE or subquery referencing the same table/column cannot be mis-spliced.
-        final int outerSelectEnd = findOuterSelectEnd(sql);
-        final int offset = outerSelectEnd < 0 ? -1 : findOuterFromOffset(sql, outerSelectEnd, fromClause);
+        final SqlDialect.ProductInfo productInfo = dsl.sqlDialect() == null ? null : dsl.sqlDialect().productInfo();
+        final SqlScanDialect scanDialect = SqlScanDialect.of(productInfo);
+        int offset = findOuterFromOffset(sql, fromClause, scanDialect);
+        // ProductInfo has no session sql_mode. Retry the whole scan (including any CTE) for
+        // NO_BACKSLASH_ESCAPES. If both scans find a FROM, prefer the one following the actual
+        // first expression over a match inside a literal in the projection or a later predicate.
+        if (scanDialect.escapes() == StringEscapes.MYSQL && sql.indexOf('\\') >= 0) {
+            // The builder strips surrounding whitespace before appending FROM.
+            final String first = requestedNames[0].strip();
+            if (offset < 0 || !sql.startsWith(first, offset - first.length())) {
+                final int alternative = findOuterFromOffset(sql, fromClause, scanDialect.withoutBackslashEscapes());
+                if (offset < 0 || (alternative >= 0 && sql.startsWith(first, alternative - first.length()))) {
+                    offset = alternative;
+                }
+            }
+        }
         if (offset < 0) {
             throw new IllegalStateException("Cannot locate the SELECT projection in: " + sql);
         }
@@ -158,9 +173,55 @@ final class MappedSelect {
         return new SP(sql.substring(0, offset) + suffix + sql.substring(offset), result.parameters());
     }
 
-    private static int findOuterSelectEnd(final String sql) {
+    private enum DollarQuoteMode {
+        NONE,
+        UNTAGGED_ONLY,
+        FULL;
+
+        static DollarQuoteMode of(final SqlDialect.ProductInfo productInfo) {
+            // Keep $price$ and $$ available as identifiers on dialects without dollar quoting.
+            if (productInfo == null || productInfo.isPostgreSQL() || Strings.containsAnyIgnoreCase(productInfo.name(), "DuckDB", "CockroachDB")) {
+                return FULL;
+            }
+            return productInfo.isH2() || Strings.containsIgnoreCase(productInfo.name(), "Snowflake") ? UNTAGGED_ONLY : NONE;
+        }
+    }
+
+    private enum StringEscapes {
+        STANDARD, E_PREFIX, SNOWFLAKE, MYSQL
+    }
+
+    private record SqlScanDialect(SqlCommentStyle commentStyle, boolean bracketIdentifiers, DollarQuoteMode dollarQuoteMode, boolean oracleQQuotes,
+            StringEscapes escapes) {
+        static SqlScanDialect of(final SqlDialect.ProductInfo productInfo) {
+            final SqlCommentStyle commentStyle = SqlCommentStyle.of(productInfo);
+            final boolean bracketIdentifiers = productInfo != null
+                    && (productInfo.isSQLite() || productInfo.isSQLServer() || SqlIdentifierUtil.usesBracketQuotes(productInfo.name()));
+            final DollarQuoteMode dollarQuoteMode = DollarQuoteMode.of(productInfo);
+            // WHY: Oracle supports alternative quote literals q'<d>...<close-d>' and nq'<d>...<close-d>' whose inner
+            // single quotes and FROM/SELECT keywords must be skipped as one string literal rather than closing early.
+            final boolean oracleQQuotes = productInfo != null && productInfo.isOracle();
+            final StringEscapes escapes;
+            if (commentStyle == SqlCommentStyle.MYSQL) {
+                escapes = StringEscapes.MYSQL;
+            } else if (productInfo != null && Strings.containsIgnoreCase(productInfo.name(), "Snowflake")) {
+                escapes = StringEscapes.SNOWFLAKE;
+            } else if (dollarQuoteMode == DollarQuoteMode.FULL || commentStyle == SqlCommentStyle.H2) {
+                escapes = StringEscapes.E_PREFIX;
+            } else {
+                escapes = StringEscapes.STANDARD;
+            }
+            return new SqlScanDialect(commentStyle, bracketIdentifiers, dollarQuoteMode, oracleQQuotes, escapes);
+        }
+
+        SqlScanDialect withoutBackslashEscapes() {
+            return new SqlScanDialect(commentStyle, bracketIdentifiers, dollarQuoteMode, oracleQQuotes, StringEscapes.STANDARD);
+        }
+    }
+
+    private static int findOuterSelectEnd(final String sql, final SqlScanDialect dialect) {
         final int len = sql.length();
-        int i = skipWhitespaceAndComments(sql, 0, len);
+        final int i = skipWhitespaceAndComments(sql, 0, len, dialect.commentStyle());
 
         if (matchesKeyword(sql, i, "SELECT")) {
             return i + "SELECT".length();
@@ -170,74 +231,143 @@ final class MappedSelect {
             return -1;
         }
 
-        i += "WITH".length();
-        int depth = 0;
-        while (i < len) {
-            final int skipped = skipTokenOrComment(sql, i, len);
-            if (skipped > i) {
-                i = skipped;
-                continue;
-            }
-
-            final char ch = sql.charAt(i);
-            if (ch == '(') {
-                depth++;
-                i++;
-            } else if (ch == ')') {
-                if (depth > 0) {
-                    depth--;
-                }
-                i++;
-            } else if (depth == 0 && matchesKeyword(sql, i, "SELECT")) {
-                return i + "SELECT".length();
-            } else {
-                i++;
-            }
-        }
-
-        return -1;
+        final int afterWith = i + "WITH".length();
+        return scanOuter(sql, afterWith, i, afterWith, null, dialect);
     }
 
-    private static int findOuterFromOffset(final String sql, final int searchStart, final String fromClause) {
+    private static int findOuterFromOffset(final String sql, final String fromClause, final SqlScanDialect dialect) {
+        final int selectEnd = findOuterSelectEnd(sql, dialect);
+        return selectEnd < 0 ? -1 : scanOuter(sql, selectEnd, -1, -1, fromClause, dialect);
+    }
+
+    /**
+     * Scans {@code sql} from {@code start} tracking parenthesis and SQL array depths while skipping comments, quoted
+     * literals/identifiers, dialect-gated dollar-quoted strings, and Oracle alternative quote literals.
+     *
+     * <p>When {@code fromClause} is {@code null}, returns the end offset of the first top-level {@code SELECT} keyword
+     * (used to step past a leading {@code WITH} CTE). When {@code fromClause} is non-{@code null}, returns the start
+     * offset of the first top-level occurrence of {@code fromClause} honoring trailing word boundaries.</p>
+     */
+    private static int scanOuter(final String sql, final int start, final int initialPrevStart, final int initialPrevEnd, final String fromClause,
+            final SqlScanDialect dialect) {
         final int len = sql.length();
-        final int fromLength = fromClause.length();
-        final boolean endsWithWord = isWordChar(fromClause.charAt(fromLength - 1));
+        final int fromLength = fromClause == null ? 0 : fromClause.length();
+        final boolean endsWithWord = fromClause != null && isWordChar(fromClause.charAt(fromLength - 1));
+        final SqlCommentStyle commentStyle = dialect.commentStyle();
+        final boolean bracketIdentifiers = dialect.bracketIdentifiers();
+        final DollarQuoteMode dollarQuoteMode = dialect.dollarQuoteMode();
+        final boolean oracleQQuotes = dialect.oracleQQuotes();
+
+        int i = start;
         int depth = 0;
-        int i = searchStart;
+        int arrayDepth = 0;
+        int previousTokenStart = initialPrevStart;
+        int previousTokenEnd = initialPrevEnd;
 
         while (i < len) {
-            if (depth == 0 && sql.startsWith(fromClause, i)) {
+            if (fromClause != null && depth == 0 && arrayDepth == 0 && sql.startsWith(fromClause, i)) {
                 final int after = i + fromLength;
                 if (!endsWithWord || after == len || !isWordChar(sql.charAt(after))) {
                     return i;
                 }
             }
 
-            final int skipped = skipTokenOrComment(sql, i, len);
-            if (skipped > i) {
-                i = skipped;
+            final char ch = sql.charAt(i);
+            if (Character.isWhitespace(ch)) {
+                i++;
                 continue;
             }
 
-            final char ch = sql.charAt(i);
+            final int afterComment = skipComment(sql, i, len, commentStyle);
+            if (afterComment > i) {
+                i = afterComment;
+                continue;
+            }
+
             if (ch == '(') {
                 depth++;
-            } else if (ch == ')' && depth > 0) {
-                depth--;
+                previousTokenStart = i;
+                previousTokenEnd = ++i;
+            } else if (ch == ')') {
+                if (depth > 0) {
+                    depth--;
+                }
+                previousTokenStart = i;
+                previousTokenEnd = ++i;
+            } else if (ch == '[' && (arrayDepth > 0 || JdbcCodeGenerationUtil.startsArrayExpression(sql, i, previousTokenStart, previousTokenEnd,
+                    commentStyle, bracketIdentifiers))) {
+                // WHY: Distinguish SQL array constructors/subscripts (e.g. ARRAY['] FROM items'], arr[idx[1]]) from
+                // bracketed identifiers so a quoted literal or nested '[' inside an array never hides the outer clause.
+                arrayDepth++;
+                previousTokenStart = i;
+                previousTokenEnd = ++i;
+            } else if (ch == ']' && arrayDepth > 0) {
+                arrayDepth--;
+                previousTokenStart = i;
+                previousTokenEnd = ++i;
+            } else if (ch == '\'' || ch == '"' || ch == '`' || ch == '[') {
+                final int end = skipQuotedToken(sql, i, len, dialect.escapes());
+                previousTokenStart = i;
+                previousTokenEnd = end;
+                i = end;
+            } else if (oracleQQuotes && (ch == 'q' || ch == 'Q' || ch == 'n' || ch == 'N') && (i == 0 || !isWordChar(sql.charAt(i - 1)))) {
+                final int end = skipOracleQQuotedString(sql, i, len);
+                if (end > i) {
+                    previousTokenStart = i;
+                    previousTokenEnd = end;
+                    i = end;
+                } else {
+                    final int tokenStart = i;
+                    i++;
+                    while (i < len && isWordChar(sql.charAt(i))) {
+                        i++;
+                    }
+                    previousTokenStart = tokenStart;
+                    previousTokenEnd = i;
+                }
+            } else if (ch == '$' && dollarQuoteMode != DollarQuoteMode.NONE && (i == 0 || !isWordChar(sql.charAt(i - 1)))) {
+                final int end = skipDollarQuotedString(sql, i, len, dollarQuoteMode);
+                if (end > i) {
+                    previousTokenStart = i;
+                    previousTokenEnd = end;
+                    i = end;
+                } else {
+                    final int tokenStart = i;
+                    i++;
+                    while (i < len && isWordChar(sql.charAt(i))) {
+                        i++;
+                    }
+                    previousTokenStart = tokenStart;
+                    previousTokenEnd = i;
+                }
+            } else if (isWordChar(ch)) {
+                final int tokenStart = i;
+                i++;
+                while (i < len && isWordChar(sql.charAt(i))) {
+                    i++;
+                }
+                if (fromClause == null && depth == 0 && arrayDepth == 0 && (i - tokenStart) == "SELECT".length()
+                        && sql.regionMatches(true, tokenStart, "SELECT", 0, "SELECT".length())) {
+                    return i;
+                }
+                previousTokenStart = tokenStart;
+                previousTokenEnd = i;
+            } else {
+                previousTokenStart = i;
+                previousTokenEnd = ++i;
             }
-            i++;
         }
 
         return -1;
     }
 
-    private static int skipWhitespaceAndComments(final String sql, int i, final int len) {
+    private static int skipWhitespaceAndComments(final String sql, int i, final int len, final SqlCommentStyle commentStyle) {
         while (i < len) {
             if (Character.isWhitespace(sql.charAt(i))) {
                 i++;
                 continue;
             }
-            final int skipped = skipComment(sql, i, len);
+            final int skipped = skipComment(sql, i, len, commentStyle);
             if (skipped > i) {
                 i = skipped;
                 continue;
@@ -247,41 +377,86 @@ final class MappedSelect {
         return i;
     }
 
-    private static int skipTokenOrComment(final String sql, final int i, final int len) {
-        final int afterComment = skipComment(sql, i, len);
-        if (afterComment > i) {
-            return afterComment;
-        }
-
+    private static int skipQuotedToken(final String sql, final int i, final int len, final StringEscapes escapes) {
         final char ch = sql.charAt(i);
-        if (ch == '\'' || ch == '"' || ch == '`' || ch == '[') {
-            final char closing = ch == '[' ? ']' : ch;
-            int j = i + 1;
-            while (j < len) {
-                if (sql.charAt(j) == closing) {
-                    if (j + 1 < len && sql.charAt(j + 1) == closing) {
-                        j += 2;
-                        continue;
-                    }
-                    return j + 1;
-                }
-                j++;
+        final char closing = ch == '[' ? ']' : ch;
+        // SQLite can use e'path\' as a column followed by an alias. Only interpret E as a prefix on
+        // dialects with escape strings. Snowflake escapes single-quoted strings but doubles identifier quotes.
+        final boolean backslashEscapes = switch (escapes) {
+            case STANDARD -> false;
+            case MYSQL -> ch == '\'' || ch == '"';
+            case SNOWFLAKE -> ch == '\'';
+            case E_PREFIX -> ch == '\'' && i > 0 && (sql.charAt(i - 1) == 'e' || sql.charAt(i - 1) == 'E')
+                    && (i == 1 || !isWordChar(sql.charAt(i - 2)));
+        };
+        int j = i + 1;
+        while (j < len) {
+            final char c = sql.charAt(j);
+            if (backslashEscapes && c == '\\') {
+                j += 2;
+                continue;
             }
-            return len;
+            if (c == closing) {
+                if (j + 1 < len && sql.charAt(j + 1) == closing) {
+                    j += 2;
+                    continue;
+                }
+                return j + 1;
+            }
+            j++;
         }
-
-        if (ch == '$' && (i == 0 || !isWordChar(sql.charAt(i - 1)))) {
-            return skipDollarQuotedString(sql, i, len);
-        }
-
-        return i;
+        return len;
     }
 
     /**
-     * Skips a PostgreSQL dollar-quoted string literal ({@code $$...$$} or {@code $tag$...$tag$}) starting at {@code i}.
-     * Positional parameter markers such as {@code $1} do not start with a valid tag character and are left untouched.
+     * Skips an Oracle alternative quote literal ({@code q'<d>...<close-d>'} or {@code nq'<d>...<close-d>'},
+     * case-insensitive) starting at {@code i}. Paired delimiters ({@code []}, {@code ()}, {@code {}}, {@code <>}) close
+     * with their matching partner; any other single character closes with itself. Unclosed literals advance to
+     * {@code len}.
      */
-    private static int skipDollarQuotedString(final String sql, final int i, final int len) {
+    private static int skipOracleQQuotedString(final String sql, final int i, final int len) {
+        final char ch = sql.charAt(i);
+        final int quoteIndex;
+        if ((ch == 'q' || ch == 'Q') && i + 1 < len && sql.charAt(i + 1) == '\'') {
+            quoteIndex = i + 1;
+        } else if ((ch == 'n' || ch == 'N') && i + 2 < len && (sql.charAt(i + 1) == 'q' || sql.charAt(i + 1) == 'Q') && sql.charAt(i + 2) == '\'') {
+            quoteIndex = i + 2;
+        } else {
+            return i;
+        }
+
+        final int delimIndex = quoteIndex + 1;
+        if (delimIndex >= len) {
+            return len;
+        }
+
+        final char openDelim = sql.charAt(delimIndex);
+        final char closeDelim = switch (openDelim) {
+            case '[' -> ']';
+            case '(' -> ')';
+            case '{' -> '}';
+            case '<' -> '>';
+            default -> openDelim;
+        };
+
+        for (int j = delimIndex + 1; j + 1 < len; j++) {
+            if (sql.charAt(j) == closeDelim && sql.charAt(j + 1) == '\'') {
+                return j + 2;
+            }
+        }
+        return len;
+    }
+
+    /**
+     * Skips a dialect-supported dollar-quoted string literal ({@code $$...$$} or {@code $tag$...$tag$}) starting at
+     * {@code i}. Positional parameter markers such as {@code $1}, tagged delimiters when {@code mode} is
+     * {@link DollarQuoteMode#UNTAGGED_ONLY}, and all {@code $} tokens when {@code mode} is {@link DollarQuoteMode#NONE}
+     * are left untouched.
+     */
+    private static int skipDollarQuotedString(final String sql, final int i, final int len, final DollarQuoteMode mode) {
+        if (mode == DollarQuoteMode.NONE) {
+            return i;
+        }
         int j = i + 1;
         if (j >= len) {
             return i;
@@ -289,7 +464,7 @@ final class MappedSelect {
 
         final char first = sql.charAt(j);
         if (first != '$') {
-            if (!isDollarTagStart(first)) {
+            if (mode == DollarQuoteMode.UNTAGGED_ONLY || !isDollarTagStart(first)) {
                 return i;
             }
             j++;
@@ -315,14 +490,38 @@ final class MappedSelect {
         return isDollarTagStart(ch) || (ch >= '0' && ch <= '9');
     }
 
-    private static int skipComment(final String sql, final int i, final int len) {
+    private static int skipComment(final String sql, final int i, final int len, final SqlCommentStyle commentStyle) {
+        final char ch = sql.charAt(i);
+        // WHY: Honor dialect-specific comment rules (MySQL '#' excluding '#{' placeholders and whitespace-delimited
+        // '--', H2 '//', and nested vs. flat '/* ... */' block comments) so comment text never masks or fabricates
+        // outer SELECT/FROM boundaries.
+        if (ch == '#' && commentStyle == SqlCommentStyle.MYSQL && !(i + 1 < len && sql.charAt(i + 1) == '{')) {
+            int j = i + 1;
+            while (j < len && sql.charAt(j) != '\n' && sql.charAt(j) != '\r') {
+                j++;
+            }
+            return j;
+        }
+
         if (i + 1 >= len) {
             return i;
         }
 
-        final char ch = sql.charAt(i);
         final char next = sql.charAt(i + 1);
         if (ch == '-' && next == '-') {
+            if (commentStyle == SqlCommentStyle.MYSQL && i + 2 < len) {
+                final char after = sql.charAt(i + 2);
+                if (!Character.isWhitespace(after) && !Character.isISOControl(after)) {
+                    return i;
+                }
+            }
+            int j = i + 2;
+            while (j < len && sql.charAt(j) != '\n' && sql.charAt(j) != '\r') {
+                j++;
+            }
+            return j;
+        }
+        if (ch == '/' && next == '/' && commentStyle == SqlCommentStyle.H2) {
             int j = i + 2;
             while (j < len && sql.charAt(j) != '\n' && sql.charAt(j) != '\r') {
                 j++;
@@ -330,10 +529,11 @@ final class MappedSelect {
             return j;
         }
         if (ch == '/' && next == '*') {
+            final boolean nested = commentStyle.nestsBlockComments();
             int j = i + 2;
             int commentDepth = 1;
             while (j + 1 < len && commentDepth > 0) {
-                if (sql.charAt(j) == '/' && sql.charAt(j + 1) == '*') {
+                if (nested && sql.charAt(j) == '/' && sql.charAt(j + 1) == '*') {
                     commentDepth++;
                     j += 2;
                 } else if (sql.charAt(j) == '*' && sql.charAt(j + 1) == '/') {

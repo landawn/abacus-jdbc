@@ -259,6 +259,8 @@ public final class DaoUtil {
     @SuppressWarnings({ "deprecation", "unchecked" })
     static <R> Jdbc.RowMapper<R> columnMapper(final DaoBase<?, ?> dao, final String name) {
         final Class<?> entityClass = dao.targetEntityClass();
+        // WHY: a DAO double can omit targetEntityClass() or declare a non-bean scalar type (e.g. String);
+        // ParserUtil.getBeanInfo rejects non-bean classes with IllegalArgumentException.
         final PropInfo property = entityClass != null && Beans.isBeanClass(entityClass) ? selectedProperty(ParserUtil.getBeanInfo(entityClass), name) : null;
         return property == null ? ColumnOne.getObject() : ColumnOne.get((Type<R>) property.dbType);
     }
@@ -266,7 +268,10 @@ public final class DaoUtil {
     @SuppressWarnings("deprecation")
     static Jdbc.RowConsumer disposableRowConsumer(final DaoBase<?, ?> dao, final Consumer<DisposableObjArray> rowConsumer) {
         final Class<?> entityClass = dao.targetEntityClass();
-        return entityClass == null ? Jdbc.RowConsumer.forDisposableObjArray(rowConsumer) : Jdbc.RowConsumer.forDisposableObjArray(entityClass, rowConsumer);
+        // WHY: forDisposableObjArray(Class, Consumer) looks up BeanInfo on the first row and throws
+        // IllegalArgumentException for non-bean types (e.g. String); fall back when null or non-bean.
+        return entityClass != null && Beans.isBeanClass(entityClass) ? Jdbc.RowConsumer.forDisposableObjArray(entityClass, rowConsumer)
+                : Jdbc.RowConsumer.forDisposableObjArray(rowConsumer);
     }
 
     @SuppressWarnings("deprecation")
@@ -1558,6 +1563,106 @@ public final class DaoUtil {
     }
 
     /**
+     * Validates join keys for every missing association on a single entity and appends the absent
+     * property names to {@code absentPropNames} in one {@link BeanInfo} pass.
+     *
+     * @param dao the DAO defining the joins
+     * @param joinEntityPropNames the requested join properties
+     * @param entity the entity to populate; must not be {@code null}
+     * @param absentPropNames receives each property name whose value on {@code entity} is {@code null}
+     * @return {@code true} if the entity properties were inspected and {@code absentPropNames} is authoritative;
+     *         {@code false} if {@code dao} reports no entity class
+     * @throws IllegalArgumentException if a missing property requires a key that the join disallows
+     */
+    @SuppressWarnings("deprecation")
+    static boolean checkMissingJoinKeysAndCollectAbsent(final JoinEntityBase<?, ?> dao, final Collection<String> joinEntityPropNames, final Object entity,
+            final List<String> absentPropNames) {
+        final Class<?> entityClass = dao.targetEntityClass();
+        if (entityClass == null) {
+            return false;
+        }
+
+        final Map<String, JoinInfo> joins = getEntityJoinInfo(dao.targetDaoInterface(), entityClass, dao.targetTableName());
+        final BeanInfo entityInfo = ParserUtil.getBeanInfo(entityClass);
+
+        // WHY: validate missing join keys and collect absent property names in one pass instead of
+        // resolving BeanInfo and reading each property twice.
+        for (final String name : joinEntityPropNames) {
+            final PropInfo property = entityInfo.getPropInfo(name);
+            if (property == null) {
+                absentPropNames.add(name);
+                continue;
+            }
+
+            if (property.getPropValue(entity) == null) {
+                final JoinInfo join = joins.get(name);
+                if (join != null) {
+                    join.checkJoinKeys(entity);
+                }
+                absentPropNames.add(name);
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Validates join keys for every missing association across {@code entities} and appends the
+     * property names that are {@code null} on at least one entity to {@code absentPropNames} in one
+     * {@link BeanInfo} and entity pass.
+     *
+     * @param dao the DAO defining the joins
+     * @param joinEntityPropNames the requested join properties
+     * @param entities the entities to populate, already checked for null elements
+     * @param absentPropNames receives each property name that is {@code null} on at least one entity
+     * @return {@code true} if the entity properties were inspected and {@code absentPropNames} is authoritative;
+     *         {@code false} if {@code dao} reports no entity class
+     * @throws IllegalArgumentException if a missing property requires a key that the join disallows
+     */
+    @SuppressWarnings("deprecation")
+    static boolean checkMissingJoinKeysAndCollectAbsent(final JoinEntityBase<?, ?> dao, final Collection<String> joinEntityPropNames,
+            final Collection<?> entities, final List<String> absentPropNames) {
+        final Class<?> entityClass = dao.targetEntityClass();
+        if (entityClass == null) {
+            return false;
+        }
+
+        final Map<String, JoinInfo> joins = getEntityJoinInfo(dao.targetDaoInterface(), entityClass, dao.targetTableName());
+        final BeanInfo entityInfo = ParserUtil.getBeanInfo(entityClass);
+
+        // WHY: validate missing join keys and collect absent property names in a single O(K * N) scan
+        // instead of resolving BeanInfo and scanning every entity twice.
+        for (final String name : joinEntityPropNames) {
+            final PropInfo property = entityInfo.getPropInfo(name);
+            if (property == null) {
+                absentPropNames.add(name);
+                continue;
+            }
+
+            final JoinInfo join = joins.get(name);
+            boolean absent = false;
+
+            for (final Object entity : entities) {
+                if (property.getPropValue(entity) == null) {
+                    if (join != null) {
+                        join.checkJoinKeys(entity);
+                    }
+                    absent = true;
+                    if (join == null) {
+                        break;
+                    }
+                }
+            }
+
+            if (absent) {
+                absentPropNames.add(name);
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * Builds the condition matching the row an {@link EntityId} composite id identifies, comparing every DECLARED id
      * property of the entity ({@code name = ?} for each name of {@code idPropNameList}, with the id's value for it), as the
      * single-id lookups ({@code getOrNull}, {@code exists}, {@code deleteById}, {@code update(Map, id)}) bind it. An id that
@@ -1720,6 +1825,8 @@ public final class DaoUtil {
     // DAO. Overload resolution would use the static type of "this" inside a checked default method.
     @SuppressWarnings("unchecked")
     private static <V> V requireReadOps(final JoinEntityBase<?, ?> dao, final Class<? super V> checked, final Class<?> unchecked) {
+        // WHY: UncheckedJoinEntityDeleteOps does not extend UncheckedJoinEntityReadOps, so a standalone
+        // unchecked delete helper must still select the unchecked read interface (e.g. UncheckedReadOps).
         final Class<?> operations = dao instanceof UncheckedJoinEntityReadOps<?, ?> || dao instanceof UncheckedJoinEntityDeleteOps<?, ?> ? unchecked : checked;
         if (!operations.isInstance(dao)) {
             throw new UnsupportedOperationException(
@@ -2119,13 +2226,6 @@ public final class DaoUtil {
     }
 
     /**
-     * The executor that runs a task on the calling thread, at once: the one the parallel join loads use inside a transaction
-     * (see {@code JoinTasks.load}). The futures of tasks it ran are completed with
-     * {@link #complete(List, boolean)} or {@link #uncheckedComplete(List, boolean)} and {@code true}.
-     */
-    static final java.util.concurrent.Executor CALLING_THREAD = Runnable::run;
-
-    /**
      * Completes all futures in the list and propagates the first failure as an unchecked exception.
      * <p>
      * This method waits for all futures to complete and checks for failures. The wait is not cut short by an interrupt
@@ -2166,7 +2266,7 @@ public final class DaoUtil {
     /**
      * Completes all futures in the list and propagates the first failure as an unchecked exception, as
      * {@link #uncheckedComplete(List)} does, with the tasks having run on the calling thread when
-     * {@code ranOnCallingThread} is {@code true} (they were submitted to {@link #CALLING_THREAD}).
+     * {@code ranOnCallingThread} is {@code true} (for example, submitted to a direct executor such as {@code Runnable::run}).
      * <p>
      * An {@link InterruptedException} a task failed with is then taken to have been thrown on the calling thread: when it is
      * wrapped (thrown as an {@link UncheckedInterruptedException}) or suppressed on another failure, the thread's interrupt
@@ -2268,9 +2368,9 @@ public final class DaoUtil {
 
     /**
      * Completes all futures in the list and propagates the first failure, as {@link #complete(List)} does, with the tasks
-     * having run on the calling thread when {@code ranOnCallingThread} is {@code true} (they were submitted to
-     * {@link #CALLING_THREAD}): an {@link InterruptedException} a task failed with then sets the thread's interrupt status
-     * when it is wrapped or suppressed (see {@link #uncheckedComplete(List, boolean)}).
+     * having run on the calling thread when {@code ranOnCallingThread} is {@code true} (for example, submitted to a direct
+     * executor such as {@code Runnable::run}): an {@link InterruptedException} a task failed with then sets the thread's
+     * interrupt status when it is wrapped or suppressed (see {@link #uncheckedComplete(List, boolean)}).
      *
      * @param futures the list of futures to complete. Must not be {@code null}.
      * @param ranOnCallingThread whether the tasks of {@code futures} ran on the calling thread

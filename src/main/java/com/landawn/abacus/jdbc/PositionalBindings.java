@@ -59,6 +59,8 @@ final class PositionalBindings {
             // Homogeneous IN lists only need one runtime type lookup.
             final Class<?> cls = value.getClass();
             if (cls != lastClass) {
+                // WHY: Update lastClass only after runtimeParameterType succeeds so a throwing lookup
+                // never poisons the cache with cls paired against a stale lastType on subsequent add() calls.
                 lastType = JdbcUtil.runtimeParameterType(value);
                 lastClass = cls;
             }
@@ -75,7 +77,7 @@ final class PositionalBindings {
         // and PendingBindings.add so repeated positional streams are buffered and replayed consistently.
         final Object boundValue;
         final Type<Object> handler;
-        if (value != null && type != null) {
+        if (Jdbc.needsHolderUnwrap(value, type)) {
             final Jdbc.UnwrappedParameter unwrapped = Jdbc.unwrapBuiltInHolder(value, type);
             boundValue = unwrapped.value();
             handler = unwrapped.type();
@@ -98,7 +100,7 @@ final class PositionalBindings {
         if (handler == null) {
             statement.setObject(index, value);
         } else {
-            Jdbc.setTypedParameter(statement, index, handler, value);
+            Jdbc.setUnwrappedTypedParameter(statement, index, handler, value);
         }
     }
 

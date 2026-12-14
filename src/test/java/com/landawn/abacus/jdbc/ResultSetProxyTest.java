@@ -18,6 +18,7 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -27,6 +28,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Field;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
@@ -257,12 +259,13 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
     }
 
     @Test
-    void cachedMetaDataIsReusedAcrossColumnsAndClearedOnClose() throws SQLException {
+    void cachedMetaDataIsReusedAcrossColumnsAndClearedOnClose() throws Exception {
         final ResultSet raw = mock(ResultSet.class);
         final ResultSetMetaData meta = mock(ResultSetMetaData.class);
         final java.sql.Timestamp ts1 = new java.sql.Timestamp(1_000L);
         final java.sql.Timestamp ts2 = new java.sql.Timestamp(2_000L);
         when(raw.getMetaData()).thenReturn(meta);
+        when(raw.isClosed()).thenReturn(false);
         when(meta.getColumnCount()).thenReturn(2);
         when(meta.getColumnClassName(1)).thenReturn("java.sql.Timestamp");
         when(meta.getColumnClassName(2)).thenReturn("java.sql.Timestamp");
@@ -271,17 +274,96 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
         when(raw.getTimestamp(1)).thenReturn(ts1);
         when(raw.getTimestamp(2)).thenReturn(ts2);
 
+        final Field metaDataField = ResultSetProxy.class.getDeclaredField("metaData");
+        metaDataField.setAccessible(true);
+
         final ResultSetProxy wrapped = ResultSetProxy.wrap(raw);
         assertSame(ts1, wrapped.getObject(1));
         assertSame(ts2, wrapped.getObject(2));
         verify(raw, Mockito.times(1)).getMetaData();
+        assertSame(meta, metaDataField.get(wrapped));
 
         wrapped.close();
         verify(raw, Mockito.times(1)).close();
+        assertNull(metaDataField.get(wrapped), "close() must clear cached metaData");
+        // Plain proxy keeps isClosed() delegating to raw.isClosed() because closeCalled is tracked separately.
+        assertFalse(wrapped.isClosed());
 
-        // After close() clears the cached metadata reference, a direct getMetaData() still delegates to raw.
+        // After close(), calling getMetaData() or getObject(1) on a plain proxy delegates without re-caching metaData.
         assertSame(meta, wrapped.getMetaData());
         verify(raw, Mockito.times(2)).getMetaData();
+        assertNull(metaDataField.get(wrapped), "post-close getMetaData() must not re-cache metaData");
+
+        // Post-close getObject(1) calls cachedMetaData() twice (column count + Date/Timestamp disambiguation)
+        // because metaData is intentionally not re-cached after close().
+        assertSame(ts1, wrapped.getObject(1));
+        verify(raw, Mockito.times(4)).getMetaData();
+        assertNull(metaDataField.get(wrapped), "post-close getObject(1) must not re-cache metaData");
+    }
+
+    @Test
+    void getMetaDataPrimesCacheBeforeIndexAndLabelGetObjectCalls() throws Exception {
+        final ResultSet raw = mock(ResultSet.class);
+        final ResultSetMetaData meta = mock(ResultSetMetaData.class);
+        when(raw.getMetaData()).thenReturn(meta);
+        when(meta.getColumnCount()).thenReturn(1);
+        when(meta.getColumnClassName(1)).thenReturn("java.lang.String");
+        when(raw.findColumn("col")).thenReturn(1);
+        when(raw.getObject(1)).thenReturn("first", "second");
+
+        final Field metaDataField = ResultSetProxy.class.getDeclaredField("metaData");
+        metaDataField.setAccessible(true);
+
+        final ResultSetProxy wrapped = ResultSetProxy.wrap(raw);
+        assertSame(meta, wrapped.getMetaData());
+        assertSame(meta, metaDataField.get(wrapped));
+
+        assertEquals("first", wrapped.getObject(1));
+        assertEquals("second", wrapped.getObject("col"));
+        // Primed by getMetaData(), so getObject(1) and getObject("col") trigger zero extra delegate.getMetaData() calls.
+        verify(raw, Mockito.times(1)).getMetaData();
+    }
+
+    @Test
+    void closedStreamingAndCloseHandlerWrappersDoNotRecacheMetaData() throws Exception {
+        final Field metaDataField = ResultSetProxy.class.getDeclaredField("metaData");
+        metaDataField.setAccessible(true);
+
+        for (final boolean useCloseHandler : new boolean[] { false, true }) {
+            final ResultSet raw = mock(ResultSet.class);
+            final ResultSetMetaData meta = mock(ResultSetMetaData.class);
+            when(raw.getMetaData()).thenReturn(meta);
+            when(meta.getColumnCount()).thenReturn(1);
+            when(raw.getObject(1)).thenReturn("val");
+            when(raw.next()).thenReturn(false);
+
+            final ResultSetProxy wrapped = useCloseHandler ? ResultSetProxy.wrap(raw, false, () -> {
+            }) : ResultSetProxy.wrap(raw, true);
+
+            assertEquals("val", wrapped.getObject(1));
+            assertNotNull(metaDataField.get(wrapped));
+
+            wrapped.close();
+            assertTrue(wrapped.isClosed());
+            assertNull(metaDataField.get(wrapped));
+
+            assertSame(meta, wrapped.getMetaData());
+            assertNull(metaDataField.get(wrapped), "post-close getMetaData() must not re-cache on wrapper");
+
+            assertEquals("val", wrapped.getObject(1));
+            assertNull(metaDataField.get(wrapped), "post-close getObject(1) must not re-cache on wrapper");
+            verify(raw, Mockito.times(3)).getMetaData();
+        }
+    }
+
+    @Test
+    void threeArgWrapWithNullCloseHandlerDoesNotReuseCloseHandlerProxy() {
+        final ResultSet raw = mock(ResultSet.class);
+        final ResultSetProxy handlerProxy = ResultSetProxy.wrap(raw, false, () -> {
+        });
+
+        assertNotSame(handlerProxy, ResultSetProxy.wrap(handlerProxy, false, null));
+        assertNotSame(handlerProxy, ResultSetProxy.wrap(handlerProxy, true, null));
     }
 
     private interface VendorResultSet extends ResultSet {

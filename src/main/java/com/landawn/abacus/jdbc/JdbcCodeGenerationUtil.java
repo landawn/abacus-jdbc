@@ -2835,9 +2835,9 @@ public final class JdbcCodeGenerationUtil {
     }
 
     /**
-     * Replaces each comment of a type source by a space; comment markers inside the string and character literals of its
-     * annotation arguments are kept. Unlike {@link #stripJavaComments(String)}, the source may span lines: a line comment
-     * ends at its line terminator.
+     * Replaces each comment of a type source by a space; comment markers inside the string, text block, and character
+     * literals of its annotation arguments are kept. Unlike {@link #stripJavaComments(String)}, the source may span lines:
+     * a line comment ends at its line terminator.
      *
      * @param type the type source
      * @return the type source without comments, or {@code type} itself if it has none
@@ -2852,7 +2852,14 @@ public final class JdbcCodeGenerationUtil {
         for (int i = 0, len = type.length(); i < len;) {
             final char ch = type.charAt(i);
 
-            if (ch == '"' || ch == '\'') {
+            // WHY: annotation arguments in a type source may contain text blocks (Java 15+); handling """ before '"'
+            // prevents unescaped quotes inside a text block from desynchronizing string scanning and eating comment
+            // markers inside the text block or leaving trailing comments unstripped after it.
+            if (type.startsWith("\"\"\"", i)) {
+                final int end = skipJavaTextBlock(type, i);
+                sb.append(type, i, end);
+                i = end;
+            } else if (ch == '"' || ch == '\'') {
                 final int end = skipJavaLiteral(type, i);
                 sb.append(type, i, end);
                 i = end;
@@ -3367,13 +3374,16 @@ public final class JdbcCodeGenerationUtil {
                     // the keys. Keep the catalog and schema comparisons exact: H2 can distinguish case-only schema names.
                     final String requestedTable = pkTable;
                     final boolean isUnquotedTable = unquotedTable;
-                    // WHY: An unquoted table name may match a mixed-case stored table only when unquoted identifiers are
-                    // stored mixed-case (storesMixedCaseIdentifiers) OR when quoted identifiers are stored mixed-case AND
-                    // compared case-insensitively (!supportsMixedCaseQuotedIdentifiers, e.g. H2 CASE_INSENSITIVE_IDENTIFIERS=TRUE).
-                    // On databases with case-sensitive quoted identifiers (PostgreSQL, default H2), an unquoted name must not
-                    // fold onto a distinct mixed-case quoted table.
-                    final String foldedTable = optionalMetadataName(() -> (metadata.storesMixedCaseIdentifiers()
-                            || (metadata.storesMixedCaseQuotedIdentifiers() && (!isUnquotedTable || !metadata.supportsMixedCaseQuotedIdentifiers())))
+                    // WHY: Fold requestedTable case-insensitively against projected table names only when the database
+                    // compares that identifier case-insensitively while preserving mixed case: unquoted identifiers when
+                    // storesMixedCaseIdentifiers() is true, or either unquoted or quoted identifiers when quoted identifiers
+                    // are stored mixed-case but compared case-insensitively (storesMixedCaseQuotedIdentifiers() &&
+                    // !supportsMixedCaseQuotedIdentifiers(), e.g. H2 CASE_INSENSITIVE_IDENTIFIERS=TRUE). When quoted
+                    // identifiers are case-sensitive (supportsMixedCaseQuotedIdentifiers(), e.g. PostgreSQL or default H2),
+                    // a quoted table name must match exact stored case and an unquoted name must not fold onto a distinct
+                    // mixed-case quoted table.
+                    final String foldedTable = optionalMetadataName(() -> ((isUnquotedTable && metadata.storesMixedCaseIdentifiers())
+                            || (metadata.storesMixedCaseQuotedIdentifiers() && !metadata.supportsMixedCaseQuotedIdentifiers()))
                                     ? requestedTable.toUpperCase(Locale.ROOT)
                                     : null);
                     if (unqualifiedTable || foldedTable != null) {
@@ -3729,8 +3739,10 @@ public final class JdbcCodeGenerationUtil {
 
             final boolean keepSelectedColumnImport = (!qualifyColumnAnnotation && (!classNamedColumn || containsUnqualifiedAnnotation(body, "Column")))
                     || normalizedRequestedImports.contains(columnAnnotationClassName);
-            final boolean keepSelectedIdImport = emitsAnyId && ((!qualifyIdAnnotation && (!classNamedId || containsUnqualifiedAnnotation(body, "Id")))
-                    || normalizedRequestedImports.contains(idAnnotationClassName));
+            // WHY: an explicitly requested import of the selected built-in Id annotation belongs in its built-in import
+            // group even when no generated field emits @Id (for example when used in additionalClassBodySource).
+            final boolean keepSelectedIdImport = (emitsAnyId && !qualifyIdAnnotation && (!classNamedId || containsUnqualifiedAnnotation(body, "Id")))
+                    || normalizedRequestedImports.contains(idAnnotationClassName);
             final boolean keepSelectedTableImport = (!qualifyTableAnnotation && (!classNamedTable || containsUnqualifiedAnnotation(body, "Table")))
                     || normalizedRequestedImports.contains(tableAnnotationClassName);
 
@@ -4373,7 +4385,7 @@ public final class JdbcCodeGenerationUtil {
         for (final String imported : normalizedRequestedImports) {
             final int lastDot = imported.lastIndexOf('.');
 
-            if (imported.equals(className) || !simpleName.equals(imported.substring(lastDot + 1).trim())) {
+            if (!simpleName.equals(imported.substring(lastDot + 1))) {
                 continue;
             }
 
@@ -4502,7 +4514,11 @@ public final class JdbcCodeGenerationUtil {
             // The line scan also collects generic java.util imports for fields in nested types.
             final String line = Strings.strip(stripJavaComments(rawLine));
 
-            if (line.isEmpty() || !line.endsWith(";") || stripLeadingVisibilityModifier(line) < 0) {
+            // WHY: do not require a leading visibility modifier before splitting: a physical line may start with one or
+            // more package-private declarations before a visibility-modified field (e.g.
+            // "int a = 1; int b = 2; private List<String> tags;" or '"""; int a = 1; private List<String> tags;');
+            // splitting first lets the per-declaration loop skip earlier declarations without dropping later fields.
+            if (line.isEmpty() || !line.endsWith(";")) {
                 continue;
             }
 
@@ -4654,17 +4670,7 @@ public final class JdbcCodeGenerationUtil {
                         }
                     }
                 } else if (src.startsWith("\"\"\"", i)) {
-                    int end = i + 3;
-
-                    while (end < len && !src.startsWith("\"\"\"", end)) {
-                        end += src.charAt(end) == '\\' ? 2 : 1;
-                    }
-
-                    if (end >= len) {
-                        return -1; // unclosed text block
-                    }
-
-                    i = end + 3;
+                    i = skipJavaTextBlock(src, i);
                 } else if (ch == '"' || ch == '\'') {
                     int end = i + 1;
 
@@ -4772,14 +4778,18 @@ public final class JdbcCodeGenerationUtil {
     /**
      * Returns the code lines of a class body source, split at the Java line terminators ({@code \r\n}, {@code \r} or
      * {@code \n}). Text block content is not mistaken for a field declaration: of a line that begins inside a text block,
-     * only the code after the end of the statement that text block belongs to (its first {@code ;} after the closing
-     * delimiter at the brace depth the line begins at or a lower one) is returned, preceded by a space (nothing if that
-     * statement does not end on the line); the code after each later {@code ;} at a lower depth than the previous one, as
-     * well as code beginning after a {@code }} that closes an enclosing method or block (such as a nested-class field
-     * placed on the closing line of a method containing a text block), is returned as well, preceded by a space. Of a line
-     * that begins inside a block comment, only the code after the end of that comment is returned, preceded by a space in
-     * place of the comment (nothing if the comment does not end on the line). Comments that begin in code on a returned
-     * line are kept; see {@link #stripJavaComments(String)}.
+     * only the non-whitespace, non-comment code after the end of the statement that text block belongs to (its first
+     * {@code ;} after the closing delimiter at the brace depth the line begins at or a lower one) is returned, preceded by
+     * a space (nothing if that statement does not end on the line or only whitespace/comments follow); the code after each
+     * later {@code ;} at a lower depth than the previous one is returned as well when non-whitespace, non-comment code
+     * follows, preceded by a space. Likewise, code after a <code>}</code> whose resulting brace depth is at or below
+     * {@code blockCloseDepth} (covering enclosing blocks as well as sibling methods or initializer blocks at that depth) is
+     * returned, preceded by a space, only when the next non-whitespace, non-comment token starts a declaration or statement
+     * ({@code @} or a Java identifier start, skipping expression tails such as {@code [0];} or {@code + ""}), which also
+     * lowers the subsequent {@code ;} emission depth below that brace depth. Of a line that begins inside a block comment,
+     * only the code after the end of that comment is returned, preceded by a space in place of the comment (nothing if the
+     * comment does not end on the line). Comments that begin in code on a returned line are kept; see
+     * {@link #stripJavaComments(String)}.
      *
      * @param source the class body source
      * @return the selected lines, in source order
@@ -4849,7 +4859,9 @@ public final class JdbcCodeGenerationUtil {
                 } else if (ch == '"' || ch == '\'') {
                     quote = ch;
                 } else if (ch == ';' && textBlockStatementOpen && braceDepth <= statementEndDepth) {
-                    result.add(" " + line.substring(i + 1));
+                    if (skipJavaWhitespaceAndComments(line, i + 1) < len) {
+                        result.add(" " + line.substring(i + 1));
+                    }
                     statementEndDepth = braceDepth - 1;
                     addCodeAfterTextBlock = false; // a text block opened later on the line is part of the code returned
                 } else if (ch == '{') {
@@ -4857,18 +4869,24 @@ public final class JdbcCodeGenerationUtil {
                 } else if (ch == '}' && braceDepth > 0) {
                     braceDepth--;
 
-                    if (textBlockStatementOpen && braceDepth < blockCloseDepth) {
+                    if (textBlockStatementOpen && braceDepth <= blockCloseDepth) {
                         blockCloseDepth = braceDepth;
                         final int nextCode = skipJavaWhitespaceAndComments(line, i + 1);
 
-                        // A method or initializer block ends with '}' without a trailing ';': emit the code following
-                        // '}' when another member/statement begins there (skipping array/lambda/anonymous-class tails).
+                        // WHY: A method or initializer block ends with '}' without a trailing ';': emit the code following
+                        // '}' only when another declaration/statement starts there (annotation or identifier), skipping
+                        // array/operator/lambda/anonymous-class tails like "[0];" or "+ \"\";". Checking
+                        // braceDepth <= blockCloseDepth also captures declarations after sibling blocks at the same depth
+                        // (e.g. '"""; } void n() {} private List<String> tags;', '"""; } {} private List<String> tags;', or
+                        // '@Label("""\n x\n """) void m() {} private List<String> tags;'). Setting statementEndDepth to
+                        // braceDepth - 1 avoids redundant re-emission on a later ';' at the same depth because
+                        // parseAdditionalFields now splits multi-declaration lines via splitJavaFieldDeclarations.
                         if (nextCode < len) {
                             final char nextCh = line.charAt(nextCode);
 
-                            if (nextCh != ';' && nextCh != '}' && nextCh != ',' && nextCh != ')' && nextCh != '.') {
+                            if (nextCh == '@' || Character.isJavaIdentifierStart(line.codePointAt(nextCode))) {
                                 result.add(" " + line.substring(i + 1));
-                                statementEndDepth = braceDepth - 1;
+                                statementEndDepth = Math.min(statementEndDepth, braceDepth - 1);
                                 addCodeAfterTextBlock = false;
                             }
                         }
@@ -5331,8 +5349,9 @@ public final class JdbcCodeGenerationUtil {
     }
 
     /**
-     * Skips the string or character literal opening at {@code quoteIndex}. Text blocks are not recognized; a type source
-     * contains none.
+     * Skips the single-line string or character literal opening at {@code quoteIndex}. Text blocks ({@code """}) are not
+     * handled here; callers that may encounter text blocks (for example in annotation arguments) must check for
+     * {@code """} and call {@link #skipJavaTextBlock(String, int)} before calling this method.
      *
      * @param source the Java source
      * @param quoteIndex the index of the opening quote
@@ -5355,15 +5374,40 @@ public final class JdbcCodeGenerationUtil {
     }
 
     /**
-     * Tests whether {@code simpleName} names a public type declared in {@code java.lang}, without initializing it.
+     * Skips the Java text block ({@code """..."""}) opening at {@code startIndex}, honoring backslash escapes
+     * (such as {@code \"""} and {@code \\}).
      *
-     * @param simpleName a valid Java type identifier
-     * @return {@code true} if {@code java.lang.simpleName} is a public type
+     * @param source the Java source
+     * @param startIndex the index of the opening {@code """} delimiter
+     * @return the index after the closing {@code """}, or the source length if the text block is not closed
+     */
+    private static int skipJavaTextBlock(final String source, final int startIndex) {
+        final int len = source.length();
+        int end = startIndex + 3;
+
+        while (end < len && !source.startsWith("\"\"\"", end)) {
+            end += source.charAt(end) == '\\' ? 2 : 1; // an escaped character, such as \""", doesn't close it
+        }
+
+        return end < len ? end + 3 : len;
+    }
+
+    /**
+     * Tests whether {@code ch} is an ASCII uppercase letter ({@code 'A'} through {@code 'Z'}).
+     *
+     * @param ch the character to test
+     * @return {@code true} if {@code ch} is between {@code 'A'} and {@code 'Z'} inclusive
      */
     private static boolean isAsciiUpperCase(final char ch) {
         return ch >= 'A' && ch <= 'Z';
     }
 
+    /**
+     * Tests whether {@code simpleName} names a public type declared in {@code java.lang}, without initializing it.
+     *
+     * @param simpleName a valid Java type identifier
+     * @return {@code true} if {@code java.lang.simpleName} is a public type
+     */
     private static boolean isPublicJavaLangType(final String simpleName) {
         if (Strings.isEmpty(simpleName) || !isAsciiUpperCase(simpleName.charAt(0))) {
             return false;
@@ -7196,18 +7240,12 @@ public final class JdbcCodeGenerationUtil {
                 inBlockComment = true;
                 i++;
             } else if (source.startsWith("\"\"\"", i)) {
-                int end = i + 3;
-
-                while (end < len && !source.startsWith("\"\"\"", end)) {
-                    end += source.charAt(end) == '\\' ? 2 : 1; // an escaped character, such as \""", doesn't close it
-                }
-
                 if (sb == null) {
                     sb = new StringBuilder(len);
                 }
 
                 sb.append(source, copiedTo, i).append("\"\"");
-                copiedTo = Math.min(end + 3, len);
+                copiedTo = skipJavaTextBlock(source, i);
                 i = copiedTo - 1;
             } else if (ch == '"' || ch == '\'') {
                 quote = ch;
@@ -7336,13 +7374,7 @@ public final class JdbcCodeGenerationUtil {
             if (isJavaCommentStart(source, i)) {
                 i = skipJavaWhitespaceAndComments(source, i);
             } else if (source.startsWith("\"\"\"", i)) {
-                int end = i + 3;
-
-                while (end < len && !source.startsWith("\"\"\"", end)) {
-                    end += source.charAt(end) == '\\' ? 2 : 1;
-                }
-
-                i = Math.min(end + 3, len);
+                i = skipJavaTextBlock(source, i);
             } else if (ch == '"' || ch == '\'') {
                 i = skipJavaLiteral(source, i);
             } else if (ch == '@') {
@@ -8143,7 +8175,7 @@ public final class JdbcCodeGenerationUtil {
     /**
      * Validates that an annotation class configured for code generation can actually be emitted: it must be an
      * annotation interface with a canonical name, be publicly accessible (and, if in the unnamed package, be usable
-     * from the target package without colliding with {@code finalClassName}), declare a no-arg {@code String} element
+     * from the target package without its outermost enclosing type colliding with {@code finalClassName}), declare a no-arg {@code String} element
      * named {@code suppliedStringMember} when one is supplied, have no other elements without defaults, and be
      * applicable to {@code requiredTarget}.
      *
@@ -8178,16 +8210,17 @@ public final class JdbcCodeGenerationUtil {
             outermostType = enclosingType;
         }
 
-        // WHY: a type in the unnamed package cannot be referenced from a named package (JLS 7.5), and in the unnamed
-        // package a generated class sharing the simple name of the annotation (or its outermost enclosing type) shadows
-        // or collides with the emitted annotation reference (JLS 6.3).
+        // WHY: a type in the unnamed package cannot be referenced from a named package (JLS 7.5), and custom
+        // annotations are always emitted by canonical name (starting with outermostType), so in the unnamed package
+        // a generated class only collides when its name equals outermostType's simple name (which is annotationClass
+        // itself for top-level annotations) (JLS 6.3).
         if (annotationClass.getPackageName().isEmpty()) {
             if (Strings.isNotEmpty(packageName)) {
                 throw new IllegalArgumentException(configName + " annotation in the unnamed package can't be referenced from generated source in package '"
                         + packageName + "': " + annotationClass.getCanonicalName());
             }
 
-            if (finalClassName.equals(annotationClass.getSimpleName()) || finalClassName.equals(outermostType.getSimpleName())) {
+            if (finalClassName.equals(outermostType.getSimpleName())) {
                 throw new IllegalArgumentException("Generated class name '" + finalClassName + "' collides with " + configName + " annotation '"
                         + annotationClass.getCanonicalName() + "' in the unnamed package. Configure EntityCodeConfig.className with a different name");
             }
@@ -8717,9 +8750,10 @@ public final class JdbcCodeGenerationUtil {
          * rejects a class name that obscures their leading package segment (for example {@code com}). Do not request two
          * imports with the same simple name (for example both {@code com.landawn.abacus.annotation.Table} and
          * {@code jakarta.persistence.Table}): the generator does not reconcile them, and the generated source would not
-         * compile. The imports are emitted as supplied and compared as javac reads them: identifier-ignorable characters
-         * (such as a zero-width space) are no part of their names, so {@code com.acme.String} spelled with one imports a
-         * type named {@code String} all the same.
+         * compile. {@code null}, blank, and identifier-ignorable-only entries are ignored; remaining entries are trimmed,
+         * deduplicated by their normalized import target (including against built-in, auto-imported, and Lombok imports),
+         * and compared as javac reads them: identifier-ignorable characters (such as a zero-width space) are no part of
+         * their names, so {@code com.acme.String} spelled with one imports a type named {@code String} all the same.
          * Example: {@code Arrays.asList("java.time.LocalDate", "com.example.MyType")}
          */
         private List<String> classNamesToImport;
@@ -8729,6 +8763,9 @@ public final class JdbcCodeGenerationUtil {
          * Default is {@link com.landawn.abacus.annotation.Table}.
          * It can be set to {@code jakarta.persistence.Table}, {@code javax.persistence.Table}, or a publicly accessible custom
          * type-targeted annotation whose only required argument is {@code String name()}.
+         * Custom annotations declared in the unnamed package cannot be referenced when generating into a named package or
+         * when the generated class name (configured via {@link #className} or derived from the entity/table name) collides
+         * with the annotation's outermost enclosing type name.
          */
         private Class<? extends Annotation> tableAnnotationClass;
 
@@ -8737,6 +8774,9 @@ public final class JdbcCodeGenerationUtil {
          * Default is {@link com.landawn.abacus.annotation.Column}.
          * It can be set to {@code jakarta.persistence.Column}, {@code javax.persistence.Column}, or a publicly accessible custom
          * field-targeted annotation whose only required argument is {@code String name()}.
+         * Custom annotations declared in the unnamed package cannot be referenced when generating into a named package or
+         * when the generated class name (configured via {@link #className} or derived from the entity/table name) collides
+         * with the annotation's outermost enclosing type name.
          */
         private Class<? extends Annotation> columnAnnotationClass;
 
@@ -8745,6 +8785,9 @@ public final class JdbcCodeGenerationUtil {
          * Default is {@link com.landawn.abacus.annotation.Id}.
          * It can be set to {@code jakarta.persistence.Id}, {@code javax.persistence.Id}, or a publicly accessible custom
          * field-targeted marker annotation with no required arguments.
+         * Custom annotations declared in the unnamed package cannot be referenced when generating into a named package or
+         * when the generated class name (configured via {@link #className} or derived from the entity/table name) collides
+         * with the annotation's outermost enclosing type name.
          */
         private Class<? extends Annotation> idAnnotationClass;
 

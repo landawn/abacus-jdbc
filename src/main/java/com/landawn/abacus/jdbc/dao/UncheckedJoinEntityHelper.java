@@ -38,9 +38,14 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  *
  * <p><b>Spring Connection Acquisition Failures:</b> Under Spring-managed data sources, a
  * {@code CannotGetJdbcConnectionException} whose cause is a {@link SQLException} is translated to
- * {@link UncheckedSQLException} by unchecked join operations (except when opening a transaction
- * for sequential multi-property deletes or when the cause is not a {@link SQLException}, in which
- * case the Spring exception propagates directly).</p>
+ * {@link UncheckedSQLException} by unchecked join operations, except when a registered checked child
+ * DAO executes a sequential join read or delete, when opening a transaction for sequential
+ * multi-property or multi-entity (including single-property) deletes, or when the cause is not a
+ * {@link SQLException}, in which cases the Spring exception propagates directly. Outside an active
+ * transaction, unchecked {@link java.util.concurrent.Executor} and {@code inParallel = true} delete
+ * overloads translate SQL-caused Spring acquisition failures regardless of which DAO runs their tasks;
+ * non-{@link SQLException} causes and the in-transaction sequential fallback follow the sequential
+ * rules above.</p>
  *
  * @param <T> the entity type that this helper manages
  * @param <TD> the companion {@link UncheckedDao} type that owns this helper

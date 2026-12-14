@@ -297,9 +297,9 @@ public enum QueryOperation {
      *
      * <p>A DAO method may expose that count as {@code int}/{@code Integer},
      * {@code long}/{@code Long}, {@code boolean}/{@code Boolean} ({@code true} when the count is
-     * positive), or {@code void}. Note: {@code INSERT} statements are
+     * positive), or {@code void}/{@code Void}. Note: {@code INSERT} statements are
      * always dispatched to the dedicated insert path, which returns the generated key(s) (or
-     * {@code void}), not an affected-row count — this operation does not apply to them.</p>
+     * {@code void}/{@code Void}), not an affected-row count — this operation does not apply to them.</p>
      *
      * <p>A {@code @Query} method that declares this operation on a plain {@code SELECT} fails DAO creation with
      * {@code UnsupportedOperationException}. A {@code SELECT} that may write data (a data-modifying CTE, a data-change
@@ -327,9 +327,9 @@ public enum QueryOperation {
      * <p>Use this operation when the number of affected rows might exceed the range of {@code int}.
      * This is particularly relevant for bulk operations on large tables. A DAO method may return
      * {@code long}/{@code Long}, {@code int}/{@code Integer} (with an exact-range check),
-     * {@code boolean}/{@code Boolean} ({@code true} when the count is positive), or {@code void}.
+     * {@code boolean}/{@code Boolean} ({@code true} when the count is positive), or {@code void}/{@code Void}.
      * Note: {@code INSERT} statements are always dispatched to the dedicated insert path, which
-     * returns the generated key(s) (or {@code void}), not an affected-row count &mdash; this operation
+     * returns the generated key(s) (or {@code void}/{@code Void}), not an affected-row count &mdash; this operation
      * does not apply to them. As with {@link #update}, declaring it on a plain {@code SELECT} fails DAO
      * creation.</p>
      *
@@ -351,9 +351,9 @@ public enum QueryOperation {
      * and, for some single-result conventions, the method name. A {@code SELECT} can therefore become
      * a list, dataset, stream, existence check, first/unique-row lookup, or scalar lookup. An
      * {@code UPDATE}/{@code DELETE} (or other non-{@code SELECT}, non-{@code INSERT} statement) becomes an
-     * update operation only when the method returns {@code int}, {@code long}, {@code boolean} or one of their
-     * wrappers, or {@code void} ({@code long}/{@code Long} selects {@link #largeUpdate}); any other return type,
-     * {@code Void} included,
+     * update operation only when the method returns {@code int}, {@code long}, {@code boolean}, {@code void},
+     * or one of their wrappers ({@code Integer}, {@code Long}, {@code Boolean}, {@code Void};
+     * {@code long}/{@code Long} selects {@link #largeUpdate}); any other return type
      * fails DAO creation with {@link UnsupportedOperationException}. An {@code INSERT} is dispatched to
      * the dedicated generated-key path. A stored procedure call ({@code procedure = true}) is executed as an
      * update for those update-count return types and as a query otherwise.</p>

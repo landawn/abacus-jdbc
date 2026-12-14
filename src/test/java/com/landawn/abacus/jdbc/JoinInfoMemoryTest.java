@@ -148,8 +148,8 @@ class JoinInfoMemoryTest {
     static final CountDownLatch RACE_BUILDING = new CountDownLatch(1);
     static final CountDownLatch RACE_REGISTERED = new CountDownLatch(1);
 
-    // Its many-to-many link class, RaceUserRoleLink, holds a lookup building this join metadata until the test has
-    // registered the same key for a DAO.
+    // Its many-to-many link class, RaceUserRoleLink, holds the first lookup while building join metadata until
+    // the test submits a concurrent lookup so both threads race to publish and share one metadata instance.
     public static final class RaceUser {
         private long userId;
 
@@ -529,7 +529,7 @@ final class ReentrantUserRoleLink {
     }
 }
 
-// Signals that a lookup is building the join metadata, then holds it until the test has registered the key for a DAO.
+// Signals that the first lookup is building join metadata, then holds it until the test submits a concurrent lookup.
 final class RaceUserRoleLink {
     static {
         JoinInfoMemoryTest.RACE_BUILDING.countDown();

@@ -166,6 +166,12 @@ final class ResultSetProxy implements ResultSet {
     private boolean closed;
 
     /**
+     * Whether {@link #close()} has been invoked on this proxy (kept separate from {@link #closed} so plain proxies
+     * still delegate {@link #isClosed()} to {@code delegate.isClosed()}). Prevents re-caching {@link #metaData} after close.
+     */
+    private boolean closeCalled;
+
+    /**
      * Constructs a new ResultSetProxy wrapping the specified ResultSet.
      * The proxy will enhance the performance of {@code getObject()} calls through caching
      * while transparently delegating all other operations to the underlying ResultSet.
@@ -337,6 +343,7 @@ final class ResultSetProxy implements ResultSet {
      */
     @Override
     public void close() throws SQLException {
+        closeCalled = true;
         columnGetters = null;
         columnGettersByLabel = null;
         metaData = null;
@@ -933,8 +940,12 @@ final class ResultSetProxy implements ResultSet {
      */
     @Override
     public ResultSetMetaData getMetaData() throws SQLException {
+        // WHY: Always delegate to delegate.getMetaData() to preserve driver side effects, closed-state errors, and
+        // per-call semantics, while opportunistically priming metaData so later getObject(...) calls skip a redundant
+        // metadata round-trip. Guard with !closeCalled (which covers plain, readToEndOnClose, and closeHandler
+        // wrappers alike) so post-close calls never re-cache a closed ResultSetMetaData.
         final ResultSetMetaData result = delegate.getMetaData();
-        if (result != null && metaData == null && !closed) {
+        if (result != null && metaData == null && !closeCalled) {
             metaData = result;
         }
         return result;
@@ -945,7 +956,9 @@ final class ResultSetProxy implements ResultSet {
 
         if (result == null) {
             result = delegate.getMetaData();
-            if (result != null && !closed) {
+            // WHY: Guard with !closeCalled so post-close lookups on plain, readToEndOnClose, or closeHandler
+            // wrappers never re-populate metaData after close() cleared it.
+            if (result != null && !closeCalled) {
                 metaData = result;
             }
         }

@@ -37,9 +37,9 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * <p>Only {@code NonUpdateDao} and {@code ReadOnlyDao} subtypes and their {@code Unchecked} variants
  * support DAO caches. Use {@link Cache} to configure the shared pool and {@link RefreshCache} to
  * invalidate reads affected by a write. Writes never use a cached result: type-level
- * {@code @CacheResult} skips write methods and {@code refresh}/{@code batchRefresh}, whereas an
- * explicit method-level {@code @CacheResult(enabled = true)} on a write method or on
- * {@code refresh}/{@code batchRefresh} fails DAO creation with {@link UnsupportedOperationException}.
+ * {@code @CacheResult} skips write methods and built-in {@code CrudReadOps}/{@code UncheckedCrudReadOps} {@code refresh}/{@code batchRefresh},
+ * whereas an explicit method-level {@code @CacheResult(enabled = true)} on a write method or on built-in
+ * {@code CrudReadOps}/{@code UncheckedCrudReadOps} {@code refresh}/{@code batchRefresh} fails DAO creation with {@link UnsupportedOperationException}.
  * For a custom {@link Query}, the execution operation determines whether the method writes. A SELECT
  * named {@code executeLookup} or {@code updateCount} can still be cached.</p>
  *
@@ -72,7 +72,9 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * serialize as the same JSON number. Keys also distinguish an empty {@code Nullable} from a present
  * {@code null}, including inside nested optionals. The JSON path skips unsupported temporal values, excessively deep
  * or large containers, and bean arguments whose complex or temporal properties may lose information.
- * It also skips application-defined conditions and raw subqueries with bound parameters. A raw
+ * It also skips conditions binding a collection, map or entity ID as a single operand because rendering
+ * and binding can encounter the elements in different orders. An {@code IN} list of scalar operands
+ * remains eligible. Other exclusions include application-defined conditions and raw subqueries with bound parameters. A raw
  * subquery renders only the SQL template, so distinct bindings can produce identical text.
  * Kryo key serialization limits nesting to 64 levels so recursive containers cannot exhaust the stack
  * through repeated serialization. When a serializer reports a failure, the proxy logs a warning and
@@ -128,7 +130,7 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * <h2>Validation at DAO creation</h2>
  * <p>An unsupported DAO rejects any type-level {@code @CacheResult}, even when disabled.
  * Enabling caching on a method of such a DAO, declaring explicit method-level
- * {@code @CacheResult(enabled = true)} on a write method or {@code refresh}/{@code batchRefresh},
+ * {@code @CacheResult(enabled = true)} on a write method or built-in {@code CrudReadOps}/{@code UncheckedCrudReadOps} {@code refresh}/{@code batchRefresh},
  * or enabling caching for a return type of {@code void}, {@code Void},
  * {@link com.landawn.abacus.jdbc.AbstractQuery}, {@code Iterator}, {@code Seq},
  * {@link java.util.stream.BaseStream} or an Abacus stream fails with {@link UnsupportedOperationException}.
@@ -332,12 +334,15 @@ public @interface CacheResult {
      *   <li>{@link CacheSerialization#JSON} - Uses JSON round trips to create copies</li>
      * </ul>
      *
-     * <p>With {@link CacheSerialization#KRYO} or {@link CacheSerialization#JSON}, collections, maps and
-     * populated optional/nullable wrappers are copied even when they implement
-     * {@link com.landawn.abacus.util.Immutable}. Other top-level {@code Immutable} values are stored and returned
-     * as-is; their contents must be deeply immutable to avoid sharing mutable state. Values without this
-     * marker pass through the selected serializer even if their Java types are immutable, except that
-     * {@link CacheSerialization#JSON} shares {@code java.time} values and enum constants as-is. Selecting
+     * <p>With {@link CacheSerialization#KRYO} or {@link CacheSerialization#JSON}, copying is bypassed only for values
+     * on an explicit deeply-immutable allowlist: {@code null}, {@code String}, boxed primitives, exact
+     * {@link java.math.BigInteger}, exact {@link java.math.BigDecimal}, {@link java.util.UUID}, {@code Enum} constants,
+     * primitive optional wrappers, empty {@code Optional}/{@code Nullable} wrappers, and present-{@code null}
+     * {@code Nullable} wrappers. All other values—including types implementing {@link com.landawn.abacus.util.Immutable}
+     * (such as {@code ImmutableList}, {@code ImmutableEntry}, or user-defined {@code Immutable} types), which may hold
+     * mutable elements or state—are copied through the selected serializer, except that {@link CacheSerialization#JSON}
+     * additionally shares {@code java.time} values and top-level {@code Optional}/{@code Nullable} wrappers holding an
+     * allowlisted value as-is. Selecting
      * {@link CacheSerialization#KRYO} requires an available Kryo parser whenever copying is needed; this is
      * not checked at DAO creation, so missing dependencies or parser initialization failures surface at
      * invocation time with {@code UnsupportedOperationException}, whose message quotes the failure and states

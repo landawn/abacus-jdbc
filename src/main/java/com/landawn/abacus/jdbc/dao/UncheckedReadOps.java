@@ -117,7 +117,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
      * @see <a href="Dao.html#count(com.landawn.abacus.query.condition.Condition)">Example for Dao.count</a>
      */
     @Override
-    int count(final Condition cond) throws IllegalArgumentException, UncheckedSQLException;
+    int count(final Condition cond) throws IllegalArgumentException, UncheckedSQLException, ArithmeticException;
 
     /**
      * Finds the first record that matches the specified condition.

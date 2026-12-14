@@ -17,6 +17,7 @@ package com.landawn.abacus.jdbc;
 
 import static com.landawn.abacus.query.Dsl.PSC;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -28,10 +29,12 @@ import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.annotation.Column;
 import com.landawn.abacus.parser.ParserUtil;
-import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.query.AbstractQueryBuilder.SP;
+import com.landawn.abacus.query.Dsl;
 import com.landawn.abacus.query.SqlBuilder;
+import com.landawn.abacus.query.SqlDialect;
+import com.landawn.abacus.util.ImmutableList;
 
 @Tag("base-test")
 class MappedSelectTest {
@@ -116,6 +119,18 @@ class MappedSelectTest {
         final SP rawBeforeMismatch = MappedSelect.build(PSC, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
                 SqlBuilder::build);
         assertEquals("SELECT COUNT(*), " + expectedCol1 + " FROM items", rawBeforeMismatch.query());
+
+        // Duplicate canonical column before mismatch enters withAliases() and falls back to mixed().
+        final String expectedIdCol = stripSelectFrom(MappedSelect.column(PSC, ITEM_BEAN, "id").from("items", SampleItem.class).build().query(),
+                " FROM items");
+        final SP duplicateBeforeMismatch = MappedSelect.build(PSC, ITEM_BEAN, List.of("id", "id", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                SqlBuilder::build);
+        assertEquals("SELECT " + expectedIdCol + ", " + expectedIdCol + ", " + expectedCol1 + " FROM items", duplicateBeforeMismatch.query());
+
+        // Unmapped raw expression after mismatch enters withAliases() and falls back to mixed().
+        final SP unmappedAfterMismatch = MappedSelect.build(PSC, ITEM_BEAN, List.of("OWNERCODE", "COUNT(*)"), sb -> sb.from("items", SampleItem.class),
+                SqlBuilder::build);
+        assertEquals("SELECT " + expectedCol1 + ", COUNT(*) FROM items", unmappedAfterMismatch.query());
     }
 
     @Test
@@ -205,6 +220,370 @@ class MappedSelectTest {
         final IllegalStateException missingOuterFrom = assertThrows(IllegalStateException.class, () -> MappedSelect.build(PSC, ITEM_BEAN,
                 List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class), sb -> new SP("SELECT 1", ImmutableList.empty())));
         assertTrue(missingOuterFrom.getMessage().contains("Cannot locate the SELECT projection"), missingOuterFrom.getMessage());
+    }
+
+    @Test
+    void mixedHandlesSqlArrayExpressionsWithoutConfusingThemForBracketedIdentifiers() {
+        final Dsl pgDsl = dslFor("PostgreSQL", "16");
+        final String expectedCol1 = stripSelectFrom(MappedSelect.column(pgDsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                " FROM items");
+
+        for (final String arrayExpr : List.of("ARRAY['] FROM items'] AS a", "ARRAY[ARRAY[1]] AS b", "ARRAY[']'] AS c", "arr[idx[1]] AS d")) {
+            final SP pgResult = MappedSelect.build(pgDsl, ITEM_BEAN, List.of(arrayExpr, "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                    SqlBuilder::build);
+            assertEquals("SELECT " + arrayExpr + ", " + expectedCol1 + " FROM items", pgResult.query(), arrayExpr);
+
+            final SP defaultResult = MappedSelect.build(PSC, ITEM_BEAN, List.of(arrayExpr, "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                    SqlBuilder::build);
+            assertEquals("SELECT " + arrayExpr + ", " + expectedCol1 + " FROM items", defaultResult.query(), arrayExpr);
+        }
+
+        // Array constructor inside a leading WITH CTE containing ']' and SELECT must not break outer SELECT anchoring.
+        final String cteWithArray = "WITH c AS (SELECT ARRAY['] SELECT'] AS s FROM items) ";
+        final SP cteResult = MappedSelect.build(pgDsl, ITEM_BEAN, List.of("ARRAY['] FROM items'] AS a", "OWNERCODE"),
+                sb -> sb.from("items", SampleItem.class), sb -> {
+                    final SP inner = sb.build();
+                    return new SP(cteWithArray + inner.query(), ImmutableList.empty());
+                });
+        assertEquals(cteWithArray + "SELECT ARRAY['] FROM items'] AS a, " + expectedCol1 + " FROM items", cteResult.query());
+    }
+
+    @Test
+    void mixedTreatsSQLiteBracketsAfterArrayAsAnAlias() {
+        assertMixedExpression(dslFor("SQLite", "3"), "1 + array [item's total]");
+    }
+
+    @Test
+    void mixedTreatsSQLiteSingleQuotedAliasAfterEAsAnIdentifier() {
+        final Dsl sqlite = dslFor("SQLite", "3");
+        assertMixedExpression(sqlite, "1 + e'path\\'");
+        assertMixedWithPredicate(sqlite, "1 + E'path\\'", "1 + E'path\\'");
+    }
+
+    @Test
+    void mixedSupportsMySqlProjectionsWithAndWithoutBackslashEscapes() {
+        for (final Dsl dsl : List.of(dslFor("MySQL", "8"), dslFor("MariaDB", "11"))) {
+            for (final String expression : List.of("'C:\\' AS path", "\"C:\\\" AS path", "'it\\'s FROM items' AS note", "\"it\\\"s FROM items\" AS note")) {
+                assertMixedExpression(dsl, expression);
+            }
+
+            final String path = "'C:\\' AS path";
+            assertMixedWithPredicate(dsl, path, path);
+            assertMixedWithPredicate(dsl, "  " + path + "  ", path);
+            assertMixedWithPredicate(dsl, "\"C:\\\" AS path  ", "\"C:\\\" AS path");
+            assertMixedWithPredicate(dsl, "  'it\\'s FROM items' AS note ", "'it\\'s FROM items' AS note");
+
+            final String mapped = stripSelectFrom(MappedSelect.column(dsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                    " FROM items");
+            final String cte = "WITH paths AS (SELECT 'C:\\' AS path) ";
+            final SP withCte = MappedSelect.build(dsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                    sb -> new SP(cte + sb.build().query() + " WHERE id = ?", ImmutableList.of(1L)));
+            assertEquals(cte + "SELECT COUNT(*), " + mapped + " FROM items WHERE id = ?", withCte.query());
+            assertEquals(List.of(1L), withCte.parameters());
+        }
+    }
+
+    @Test
+    void mixedRespectsDialectSpecificCommentsAndEscapes() {
+        // Flat block comments on MySQL, Oracle, and SQLite end at the first '*/' even when '/*' appears inside.
+        for (final Dsl flatDsl : List.of(dslFor("MySQL", "8"), dslFor("Oracle", "19"), dslFor("SQLite", "3"))) {
+            final String expectedCol1 = stripSelectFrom(MappedSelect.column(flatDsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                    " FROM items");
+            final String flatCommentExpr = "/* /x/* */ id";
+            final SP result = MappedSelect.build(flatDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class), sb -> {
+                final SP inner = sb.build();
+                return new SP(inner.query().replace("COUNT(*)", flatCommentExpr), ImmutableList.empty());
+            });
+            assertEquals("SELECT " + flatCommentExpr + ", " + expectedCol1 + " FROM items", result.query());
+        }
+
+        // Nested block comments on PostgreSQL, H2, and SQL Server keep outer comment open after inner '*/' so
+        // 'FROM items' (and CTE ') SELECT') between the two closing '*/' markers remain commented out.
+        for (final Dsl nestedDsl : List.of(dslFor("PostgreSQL", "16"), dslFor("H2", "2"), dslFor("Microsoft SQL Server", "16"))) {
+            final String expectedCol1 = stripSelectFrom(MappedSelect.column(nestedDsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                    " FROM items");
+            final String nestedCommentExpr = "/* outer /* inner */ FROM items */ id";
+            final SP result = MappedSelect.build(nestedDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class), sb -> {
+                final SP inner = sb.build();
+                return new SP(inner.query().replace("COUNT(*)", nestedCommentExpr), ImmutableList.empty());
+            });
+            assertEquals("SELECT " + nestedCommentExpr + ", " + expectedCol1 + " FROM items", result.query());
+
+            final String nestedCtePrefix = "WITH c AS (/* outer /* inner */ ) SELECT */ SELECT 1 FROM items) ";
+            final SP cteResult = MappedSelect.build(nestedDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class), sb -> {
+                final SP inner = sb.build();
+                return new SP(nestedCtePrefix + inner.query().replace("COUNT(*)", nestedCommentExpr), ImmutableList.empty());
+            });
+            assertEquals(nestedCtePrefix + "SELECT " + nestedCommentExpr + ", " + expectedCol1 + " FROM items", cteResult.query());
+        }
+
+        // H2 '//' line comments hide 'FROM items' and leading '//' comments before SELECT.
+        final Dsl h2Dsl = dslFor("H2", "2");
+        final String h2Col1 = stripSelectFrom(MappedSelect.column(h2Dsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                " FROM items");
+        final String h2Expr = "1 // FROM items\n AS v";
+        final SP h2Result = MappedSelect.build(h2Dsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class), sb -> {
+            final SP inner = sb.build();
+            return new SP("// SELECT\n" + inner.query().replace("COUNT(*)", h2Expr), ImmutableList.empty());
+        });
+        assertEquals("// SELECT\nSELECT " + h2Expr + ", " + h2Col1 + " FROM items", h2Result.query());
+
+        // MySQL & MariaDB: '#' line comments (excluding '#{param}'), whitespace-delimited '--' comments, '--1' subtraction,
+        // flat block comments, and '\'' / '\"' backslash escapes.
+        for (final Dsl mysqlFamilyDsl : List.of(dslFor("MySQL", "8"), dslFor("MariaDB", "11"))) {
+            final String mysqlCol1 = stripSelectFrom(
+                    MappedSelect.column(mysqlFamilyDsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(), " FROM items");
+
+            for (final String expr : List.of("1 # FROM items\n AS v", "1 -- FROM items\n AS v", "1--1 AS v", "/* /x/* */ id")) {
+                final SP res = MappedSelect.build(mysqlFamilyDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                        sb -> {
+                            final SP inner = sb.build();
+                            return new SP(inner.query().replace("COUNT(*)", expr), ImmutableList.empty());
+                        });
+                assertEquals("SELECT " + expr + ", " + mysqlCol1 + " FROM items", res.query(), expr);
+            }
+
+            final String mysqlPlaceholderExpr = "#{param} AS v";
+            final SP mysqlPlaceholderResult = MappedSelect.build(mysqlFamilyDsl, ITEM_BEAN, List.of(mysqlPlaceholderExpr, "OWNERCODE"),
+                    sb -> sb.from("items", SampleItem.class), SqlBuilder::build);
+            assertEquals("SELECT " + mysqlPlaceholderExpr + ", " + mysqlCol1 + " FROM items", mysqlPlaceholderResult.query());
+
+            for (final String mysqlEscapeExpr : List.of("'it\\'s FROM items' AS note", "\"it\\\"s FROM items\" AS note", "`col\\` AS note")) {
+                final SP result = MappedSelect.build(mysqlFamilyDsl, ITEM_BEAN, List.of(mysqlEscapeExpr, "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                        SqlBuilder::build);
+                assertEquals("SELECT " + mysqlEscapeExpr + ", " + mysqlCol1 + " FROM items", result.query(), mysqlEscapeExpr);
+            }
+        }
+
+        // PostgreSQL E'...' / e'...' backslash escapes.
+        final Dsl pgDsl = dslFor("PostgreSQL", "16");
+        final String pgCol1 = stripSelectFrom(MappedSelect.column(pgDsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                " FROM items");
+        for (final String pgEscapeExpr : List.of("E'it\\'s FROM items' AS note", "e'it\\'s FROM items' AS note", "'trailing\\' AS note")) {
+            final SP result = MappedSelect.build(pgDsl, ITEM_BEAN, List.of(pgEscapeExpr, "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                    SqlBuilder::build);
+            assertEquals("SELECT " + pgEscapeExpr + ", " + pgCol1 + " FROM items", result.query(), pgEscapeExpr);
+        }
+    }
+
+    @Test
+    void mixedHandlesQuotedLiteralsIdentifiersCommentsAndWordBoundaryChecks() {
+        final String expectedCol1 = stripSelectFrom(MappedSelect.column(PSC, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                " FROM items");
+
+        // Doubled quote delimiters in single-quoted, double-quoted, and backtick-quoted tokens.
+        for (final String quotedExpr : List.of("'a '' FROM items' AS s", "\"a \"\" FROM items\" AS d", "`a `` FROM items` AS b")) {
+            final SP result = MappedSelect.build(PSC, ITEM_BEAN, List.of(quotedExpr, "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                    SqlBuilder::build);
+            assertEquals("SELECT " + quotedExpr + ", " + expectedCol1 + " FROM items", result.query(), quotedExpr);
+        }
+
+        // Bracket-quoted identifiers on SQL Server and SAP ASE ("Adaptive Server Enterprise"), including forms preceded
+        // by ARRAY or an expression token where non-bracket dialects would treat '[' as an array opener.
+        for (final Dsl bracketDsl : List.of(dslFor("Microsoft SQL Server", "16"), dslFor("Adaptive Server Enterprise", "16"))) {
+            final String bracketCol1 = stripSelectFrom(
+                    MappedSelect.column(bracketDsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(), " FROM items");
+            for (final String bracketExpr : List.of("[a ]] FROM items] AS b", "ARRAY [a ' FROM items]", "col [a [b FROM items]")) {
+                final SP bracketResult = MappedSelect.build(bracketDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                        sb -> {
+                            final SP inner = sb.build();
+                            return new SP(inner.query().replace("COUNT(*)", bracketExpr), ImmutableList.empty());
+                        });
+                assertEquals("SELECT " + bracketExpr + ", " + bracketCol1 + " FROM items", bracketResult.query(), bracketExpr);
+            }
+        }
+        // Discriminating check: on PostgreSQL (bracketIdentifiers == false), "ARRAY [a ' FROM items]" enters array mode
+        // and the unclosed single quote consumes the real FROM clause.
+        final Dsl pgBracketCheckDsl = dslFor("PostgreSQL", "16");
+        assertThrows(IllegalStateException.class, () -> MappedSelect.build(pgBracketCheckDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"),
+                sb -> sb.from("items", SampleItem.class), sb -> new SP(sb.build().query().replace("COUNT(*)", "ARRAY [a ' FROM items]"), ImmutableList.empty())));
+
+        // '--' and '/* */' comments in leading position, inside CTEs, and in column 0.
+        final String leadingAndCte = "/* lead SELECT */ -- line SELECT\nWITH c AS (/* SELECT */ SELECT 1 -- SELECT\n FROM items) ";
+        final String col0WithComments = "1 /* FROM items */ -- FROM items\n AS v";
+        final SP commentResult = MappedSelect.build(PSC, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class), sb -> {
+            final SP inner = sb.build();
+            return new SP(leadingAndCte + inner.query().replace("COUNT(*)", col0WithComments), ImmutableList.empty());
+        });
+        assertEquals(leadingAndCte + "SELECT " + col0WithComments + ", " + expectedCol1 + " FROM items", commentResult.query());
+
+        // Word-boundary check (endsWithWord): ' FROM items_archive' at depth 0 must not match ' FROM items'.
+        final SP wordBoundaryResult = MappedSelect.build(PSC, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class), sb -> {
+            final SP inner = sb.build();
+            return new SP(inner.query().replace("COUNT(*)", "x FROM items_archive, y"), ImmutableList.empty());
+        });
+        assertEquals("SELECT x FROM items_archive, y, " + expectedCol1 + " FROM items", wordBoundaryResult.query());
+    }
+
+    @Test
+    void mixedHandlesCteDialectCommentsEscapesAndEofEdgeCases() {
+        // MySQL & MariaDB CTE containing '#' comment, '-- ' comment, and backslash-escaped quotes hiding ') SELECT'.
+        for (final Dsl mysqlFamilyDsl : List.of(dslFor("MySQL", "8"), dslFor("MariaDB", "11"))) {
+            final String col1 = stripSelectFrom(MappedSelect.column(mysqlFamilyDsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                    " FROM items");
+            final String ctePrefix = "WITH c AS (SELECT 'it\\'s ) SELECT', \"it\\\"s ) SELECT\" # ) SELECT\n -- ) SELECT\n FROM items) ";
+            final SP result = MappedSelect.build(mysqlFamilyDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class), sb -> {
+                final SP inner = sb.build();
+                return new SP(ctePrefix + inner.query(), ImmutableList.empty());
+            });
+            assertEquals(ctePrefix + "SELECT COUNT(*), " + col1 + " FROM items", result.query());
+        }
+
+        // H2 CTE containing '//' line comment and untagged '$$' literal hiding ') SELECT'.
+        final Dsl h2Dsl = dslFor("H2", "2");
+        final String h2Col1 = stripSelectFrom(MappedSelect.column(h2Dsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                " FROM items");
+        final String h2Cte = "WITH c AS (SELECT $$ ) SELECT $$ // ) SELECT\n FROM items) ";
+        final SP h2CteResult = MappedSelect.build(h2Dsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class), sb -> {
+            final SP inner = sb.build();
+            return new SP(h2Cte + inner.query(), ImmutableList.empty());
+        });
+        assertEquals(h2Cte + "SELECT COUNT(*), " + h2Col1 + " FROM items", h2CteResult.query());
+
+        // PostgreSQL CTE containing E'...' backslash-escaped quote hiding ') SELECT'.
+        final Dsl pgDsl = dslFor("PostgreSQL", "16");
+        final String pgCol1 = stripSelectFrom(MappedSelect.column(pgDsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                " FROM items");
+        final String pgCte = "WITH c AS (SELECT E'it\\'s ) SELECT' FROM items) ";
+        final SP pgCteResult = MappedSelect.build(pgDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class), sb -> {
+            final SP inner = sb.build();
+            return new SP(pgCte + inner.query(), ImmutableList.empty());
+        });
+        assertEquals(pgCte + "SELECT COUNT(*), " + pgCol1 + " FROM items", pgCteResult.query());
+
+        // EOF edge cases must fail cleanly with IllegalStateException (never StringIndexOutOfBoundsException).
+        final Dsl mysqlDsl = dslFor("MySQL", "8");
+        final Dsl oracleDsl = dslFor("Oracle", "19");
+        for (final String eofSql : List.of("SELECT E'abc\\", "SELECT /* unclosed", "WITH c AS (SELECT 1) /* unclosed", "SELECT 1 --",
+                "WITH c AS (SELECT 1) --")) {
+            assertThrows(IllegalStateException.class, () -> MappedSelect.build(PSC, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"),
+                    sb -> sb.from("items", SampleItem.class), sb -> new SP(eofSql, ImmutableList.empty())), eofSql);
+        }
+        for (final String pgEofSql : List.of("SELECT E'abc\\", "SELECT /* outer /* inner */", "SELECT $")) {
+            assertThrows(IllegalStateException.class, () -> MappedSelect.build(pgDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"),
+                    sb -> sb.from("items", SampleItem.class), sb -> new SP(pgEofSql, ImmutableList.empty())), pgEofSql);
+        }
+        for (final String mysqlEofSql : List.of("SELECT 1 --", "WITH c AS (SELECT 1) --", "SELECT 1 #")) {
+            assertThrows(IllegalStateException.class, () -> MappedSelect.build(mysqlDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"),
+                    sb -> sb.from("items", SampleItem.class), sb -> new SP(mysqlEofSql, ImmutableList.empty())), mysqlEofSql);
+        }
+        for (final String oracleEofSql : List.of("SELECT q'", "SELECT q'[abc", "SELECT nq'{abc")) {
+            assertThrows(IllegalStateException.class, () -> MappedSelect.build(oracleDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"),
+                    sb -> sb.from("items", SampleItem.class), sb -> new SP(oracleEofSql, ImmutableList.empty())), oracleEofSql);
+        }
+    }
+
+    @Test
+    void mixedPreservesSnowflakeStringsAndQuotedIdentifiers() {
+        final Dsl snowflake = dslFor("Snowflake", "9");
+        assertMixedExpression(snowflake, "$$ FROM items $$ AS x");
+        assertMixedExpression(snowflake, "'it\\'s FROM items' AS note");
+
+        // The DSL validates aliases separately. Supply the already-delimited identifier in the finished SQL.
+        final String expression = "id AS \"path\\\"";
+        final SP result = MappedSelect.build(snowflake, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                sb -> new SP(sb.build().query().replace("COUNT(*)", expression), ImmutableList.empty()));
+        final String mapped = stripSelectFrom(MappedSelect.column(snowflake, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                " FROM items");
+        assertEquals("SELECT " + expression + ", " + mapped + " FROM items", result.query());
+    }
+
+    @Test
+    void mixedPreservesDuckDbAndCockroachDbDollarQuotedLiterals() {
+        for (final Dsl dsl : List.of(dslFor("DuckDB", "1"), dslFor("CockroachDB", "25"))) {
+            assertMixedExpression(dsl, "$$ FROM items $$ AS x");
+            assertMixedExpression(dsl, "$tag$ FROM items $tag$ AS x");
+        }
+    }
+
+    @Test
+    void mixedGatesDollarQuotesByDialect() {
+        // Dialects without dollar quoting must leave $price$ and $$ identifiers alone.
+        for (final Dsl nonDollarDsl : List.of(dslFor("MySQL", "8"), dslFor("MariaDB", "11"), dslFor("Oracle", "19"),
+                dslFor("Microsoft SQL Server", "16"), dslFor("Adaptive Server Enterprise", "16"), dslFor("SQLite", "3"), dslFor("DB2", "11"))) {
+            final String expectedCol1 = stripSelectFrom(
+                    MappedSelect.column(nonDollarDsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(), " FROM items");
+            for (final String dollarIdentExpr : List.of("$price$ AS p", "$$ AS d")) {
+                final SP result = MappedSelect.build(nonDollarDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                        sb -> new SP(sb.build().query().replace("COUNT(*)", dollarIdentExpr), ImmutableList.empty()));
+                assertEquals("SELECT " + dollarIdentExpr + ", " + expectedCol1 + " FROM items", result.query(), dollarIdentExpr);
+            }
+
+            final String cteWithDollarIdent = "WITH c AS (SELECT $price$, $$ FROM items) ";
+            final SP cteResult = MappedSelect.build(nonDollarDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                    sb -> new SP(cteWithDollarIdent + sb.build().query(), ImmutableList.empty()));
+            assertEquals(cteWithDollarIdent + "SELECT COUNT(*), " + expectedCol1 + " FROM items", cteResult.query());
+        }
+
+        // H2 supports untagged $$...$$ dollar quotes but treats tagged $tag$ as an unquoted identifier.
+        final Dsl h2Dsl = dslFor("H2", "2");
+        final String h2Col1 = stripSelectFrom(MappedSelect.column(h2Dsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                " FROM items");
+        final String h2TaggedIdent = "$tag$ AS t";
+        final SP h2TaggedResult = MappedSelect.build(h2Dsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                sb -> new SP(sb.build().query().replace("COUNT(*)", h2TaggedIdent), ImmutableList.empty()));
+        assertEquals("SELECT " + h2TaggedIdent + ", " + h2Col1 + " FROM items", h2TaggedResult.query());
+
+        final String h2UntaggedQuote = "$$ FROM items $$ AS note";
+        final SP h2UntaggedResult = MappedSelect.build(h2Dsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                sb -> new SP(sb.build().query().replace("COUNT(*)", h2UntaggedQuote), ImmutableList.empty()));
+        assertEquals("SELECT " + h2UntaggedQuote + ", " + h2Col1 + " FROM items", h2UntaggedResult.query());
+
+        // Discriminating check: PostgreSQL still parses $price$ as an unclosed tagged dollar-quoted string.
+        final Dsl pgDsl = dslFor("PostgreSQL", "16");
+        assertThrows(IllegalStateException.class, () -> MappedSelect.build(pgDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"),
+                sb -> sb.from("items", SampleItem.class), sb -> new SP(sb.build().query().replace("COUNT(*)", "$price$ AS p"), ImmutableList.empty())));
+    }
+
+    @Test
+    void mixedHandlesOracleAlternativeQuoteLiterals() {
+        final Dsl oracleDsl = dslFor("Oracle", "19");
+        final String oracleCol1 = stripSelectFrom(MappedSelect.column(oracleDsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                " FROM items");
+
+        for (final String qExpr : List.of("q'[it's FROM items]' AS note", "Q'(it's FROM items)' AS note", "nq'{it's FROM items}' AS note",
+                "NQ'<it's FROM items>' AS note", "q'!it's FROM items!' AS note", "q'[a]b FROM items]' AS note", "q AS a", "nq AS b", "col_q'a' AS c",
+                "fn_nq'a' AS d")) {
+            final SP result = MappedSelect.build(oracleDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                    sb -> new SP(sb.build().query().replace("COUNT(*)", qExpr), ImmutableList.empty()));
+            assertEquals("SELECT " + qExpr + ", " + oracleCol1 + " FROM items", result.query(), qExpr);
+        }
+
+        // CTE on Oracle containing q'[...]' and nq'{...}' hiding ') SELECT'.
+        final String oracleCte = "WITH c AS (SELECT q'[it's ) SELECT]' AS a, nq'{) SELECT}' AS b FROM items) ";
+        final String oracleCol0 = "Q'(it's FROM items)' AS note";
+        final SP cteResult = MappedSelect.build(oracleDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                sb -> new SP(oracleCte + sb.build().query().replace("COUNT(*)", oracleCol0), ImmutableList.empty()));
+        assertEquals(oracleCte + "SELECT " + oracleCol0 + ", " + oracleCol1 + " FROM items", cteResult.query());
+
+        // Discriminating check: non-Oracle dialects do not treat q'[...]' as an alternative quote literal.
+        final Dsl pgDsl = dslFor("PostgreSQL", "16");
+        final String pgCol1 = stripSelectFrom(MappedSelect.column(pgDsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                " FROM items");
+        final String oracleLiteral = "q'[it's FROM items]' AS note";
+        final SP pgResult = MappedSelect.build(pgDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                sb -> new SP(sb.build().query().replace("COUNT(*)", oracleLiteral), ImmutableList.empty()));
+        assertNotEquals("SELECT " + oracleLiteral + ", " + pgCol1 + " FROM items", pgResult.query());
+    }
+
+    private static void assertMixedWithPredicate(final Dsl dsl, final String expression, final String rendered) {
+        final String mapped = stripSelectFrom(MappedSelect.column(dsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                " FROM items");
+        final String predicate = " WHERE note = ' FROM items '";
+        final SP result = MappedSelect.build(dsl, ITEM_BEAN, List.of(expression, "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                sb -> new SP(sb.build().query() + predicate, ImmutableList.empty()));
+        assertEquals("SELECT " + rendered + ", " + mapped + " FROM items" + predicate, result.query());
+    }
+
+    private static void assertMixedExpression(final Dsl dsl, final String expression) {
+        final String mapped = stripSelectFrom(MappedSelect.column(dsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(),
+                " FROM items");
+        final SP result = MappedSelect.build(dsl, ITEM_BEAN, List.of(expression, "OWNERCODE"), sb -> sb.from("items", SampleItem.class), SqlBuilder::build);
+        assertEquals("SELECT " + expression + ", " + mapped + " FROM items", result.query(), dsl.sqlDialect().productInfo().name());
+    }
+
+    private static Dsl dslFor(final String productName, final String version) {
+        return Dsl.forDialect(PSC.sqlDialect().toBuilder().productInfo(SqlDialect.ProductInfo.of(productName, version)).build());
     }
 
     private static String stripSelectFrom(final String sql, final String fromClause) {

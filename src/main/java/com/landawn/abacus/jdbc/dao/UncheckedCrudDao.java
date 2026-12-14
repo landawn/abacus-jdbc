@@ -100,7 +100,7 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
      * @throws UncheckedSQLException if a SQL error occurs during lookup, writing or transaction management. Spring
      *         acquisition failures during insertion or when opening a transaction propagate as
      *         {@code CannotGetJdbcConnectionException}.
-     * @throws DuplicateResultException if more than one row matches
+     * @throws DuplicateResultException if more than one row matches or is affected by the update
      * @throws IllegalStateException if the DAO cannot participate in the current Spring transaction
      * @throws UnsupportedOperationException if insertion requires an unimplemented ID generator or the matched bean is immutable
      */
@@ -127,7 +127,7 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
      * @throws UncheckedSQLException if a SQL error occurs during lookup, writing or transaction management. Spring
      *         acquisition failures during insertion or when opening a transaction propagate as
      *         {@code CannotGetJdbcConnectionException}.
-     * @throws DuplicateResultException if more than one row matches
+     * @throws DuplicateResultException if more than one row matches or is affected by the update
      * @throws IllegalStateException if the DAO cannot participate in the current Spring transaction
      * @throws UnsupportedOperationException if insertion requires an unimplemented ID generator or the matched bean is immutable
      * @see Filters

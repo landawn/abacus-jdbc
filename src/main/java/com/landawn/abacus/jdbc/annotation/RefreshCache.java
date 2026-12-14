@@ -75,7 +75,8 @@ import com.landawn.abacus.annotation.Beta;
  * {@link CacheResult @CacheResult} and {@link PerfLog @PerfLog}; if that one is disabled, the method does not
  * invalidate the cache.</p>
  *
- * <p><strong>Note:</strong> Marked {@link Beta} along with {@link Cache} and {@link CacheResult}.</p>
+ * <p><strong>Note:</strong> Marked {@link Beta} along with {@link Cache}, {@link CacheResult}, and
+ * {@link CacheSerialization}.</p>
  *
  * <p><strong>Init-time validation:</strong> if cache invalidation is enabled for at least one
  * eligible DAO method, caching must also be enabled for at least one eligible method through
@@ -111,6 +112,7 @@ import com.landawn.abacus.annotation.Beta;
  *
  * @see Cache
  * @see CacheResult
+ * @see CacheSerialization
  */
 @Documented
 @Beta

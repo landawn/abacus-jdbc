@@ -19,14 +19,18 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 
 import com.landawn.abacus.exception.DuplicateResultException;
@@ -124,6 +128,10 @@ final class BatchUpsert<T> {
             return !modified;
         }
 
+        void markConsumed() {
+            modified = true;
+        }
+
         @Override
         public T set(final int index, final T element) {
             modified = true;
@@ -143,6 +151,18 @@ final class BatchUpsert<T> {
         }
 
         @Override
+        public void addFirst(final T element) {
+            modified = true;
+            super.addFirst(element);
+        }
+
+        @Override
+        public void addLast(final T element) {
+            modified = true;
+            super.addLast(element);
+        }
+
+        @Override
         public boolean addAll(final Collection<? extends T> c) {
             modified = true;
             return super.addAll(c);
@@ -155,9 +175,96 @@ final class BatchUpsert<T> {
         }
 
         @Override
+        public T remove(final int index) {
+            modified = true;
+            return super.remove(index);
+        }
+
+        @Override
+        public boolean remove(final Object o) {
+            modified = true;
+            return super.remove(o);
+        }
+
+        @Override
+        public T removeFirst() {
+            modified = true;
+            return super.removeFirst();
+        }
+
+        @Override
+        public T removeLast() {
+            modified = true;
+            return super.removeLast();
+        }
+
+        @Override
+        protected void removeRange(final int fromIndex, final int toIndex) {
+            modified = true;
+            super.removeRange(fromIndex, toIndex);
+        }
+
+        @Override
+        public boolean removeAll(final Collection<?> c) {
+            modified = true;
+            return super.removeAll(c);
+        }
+
+        @Override
+        public boolean retainAll(final Collection<?> c) {
+            modified = true;
+            return super.retainAll(c);
+        }
+
+        @Override
+        public boolean removeIf(final Predicate<? super T> filter) {
+            modified = true;
+            return super.removeIf(filter);
+        }
+
+        @Override
+        public void clear() {
+            modified = true;
+            super.clear();
+        }
+
+        @Override
         public void replaceAll(final UnaryOperator<T> operator) {
             modified = true;
             super.replaceAll(operator);
+        }
+
+        @Override
+        public void sort(final Comparator<? super T> c) {
+            modified = true;
+            super.sort(c);
+        }
+
+        @Override
+        public Iterator<T> iterator() {
+            final Iterator<T> delegate = super.iterator();
+            return new Iterator<>() {
+                @Override
+                public boolean hasNext() {
+                    return delegate.hasNext();
+                }
+
+                @Override
+                public T next() {
+                    return delegate.next();
+                }
+
+                @Override
+                public void remove() {
+                    modified = true;
+                    delegate.remove();
+                }
+
+                @Override
+                public void forEachRemaining(final Consumer<? super T> action) {
+                    delegate.forEachRemaining(action);
+                }
+            };
         }
 
         @Override
@@ -179,6 +286,23 @@ final class BatchUpsert<T> {
         }
     }
 
+    private static <T> ArrayList<T> copyAndValidateToArrayList(final Collection<? extends T> entities) {
+        final ArrayList<T> list = new ArrayList<>(entities.size());
+        boolean first = true;
+
+        for (final T entity : entities) {
+            if (entity == null) {
+                throw new IllegalArgumentException(
+                        first ? "The first element in the specified collection 'entities' cannot be null" : "An element of 'entities' cannot be null");
+            }
+
+            first = false;
+            list.add(entity);
+        }
+
+        return list;
+    }
+
     @SuppressWarnings("deprecation")
     static <T> List<T> execute(final CrudDao<T, ?, ?> dao, final Collection<? extends T> entities, final Collection<String> matchPropNames, final int batchSize)
             throws SQLException {
@@ -191,13 +315,17 @@ final class BatchUpsert<T> {
             first = null;
         } else if (entities instanceof final ValidatedBatchList<?> validated && validated.isUnmodified()) {
             // WHY: CrudDao.batchUpsert(Collection, int) already snapshotted and null-checked this
-            // non-List collection in one pass; reuse it directly to avoid a second copy and scan.
+            // non-List collection in one pass; reuse it directly to avoid a second copy and scan,
+            // and mark it consumed so a retained reference can never skip validation on a later call.
+            validated.markConsumed();
             @SuppressWarnings("unchecked")
             final List<T> reused = (List<T>) validated;
             input = reused;
             first = reused.getFirst();
         } else {
-            final ValidatedBatchList<T> copied = ValidatedBatchList.copyAndValidate(entities);
+            // WHY: copy into a plain ArrayList so ValidatedBatchList is restricted strictly to the
+            // internal hand-off from CrudDao.batchUpsert(Collection, int) and never leaks to callers.
+            final ArrayList<T> copied = copyAndValidateToArrayList(entities);
             input = copied;
             first = copied.isEmpty() ? null : copied.getFirst();
         }
@@ -485,7 +613,9 @@ final class BatchUpsert<T> {
     private List<T> write(final List<T> input, final Matches<T> matches) throws SQLException {
         if (matches.storedRows == 0) {
             dao.batchInsert(input, batchSize);
-            return input;
+            // WHY: never return the internal ValidatedBatchList subclass to callers; copying it into
+            // a plain ArrayList also prevents aliasing with any reference retained by an override.
+            return input instanceof ValidatedBatchList ? new ArrayList<>(input) : input;
         }
 
         final List<T> paired = matches.paired;

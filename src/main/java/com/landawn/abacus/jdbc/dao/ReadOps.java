@@ -140,7 +140,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
      * @throws ArithmeticException if the matching row count exceeds the range of an {@code int}
      */
-    int count(final Condition cond) throws IllegalArgumentException, UncheckedSQLException, SQLException;
+    int count(final Condition cond) throws IllegalArgumentException, UncheckedSQLException, SQLException, ArithmeticException;
 
     /**
      * Finds the first record that matches the specified condition.

@@ -10,6 +10,7 @@ import java.io.Closeable;
 import java.io.StringReader;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedList;
 import java.util.List;
@@ -59,5 +60,30 @@ class JdbcFieldParameterSetterTest {
         final List<String> names = Arrays.asList("content", null);
         assertThrows(IllegalArgumentException.class, () -> Jdbc.BiParametersSetter.forArray(names, Payload.class));
         assertThrows(IllegalArgumentException.class, () -> Jdbc.BiParametersSetter.forList(names, Payload.class));
+    }
+
+    @Test
+    void mutatingFieldNameListAfterCreationDoesNotAffectSetters() throws SQLException {
+        final List<String> arrayFields = new ArrayList<>(List.of("content", "stream"));
+        final Jdbc.BiParametersSetter<PreparedStatement, Object[]> arraySetter = Jdbc.BiParametersSetter.forArray(arrayFields, Payload.class);
+        arrayFields.set(0, "nonExistent");
+        arrayFields.add("extra");
+
+        final List<String> listFields = new ArrayList<>(List.of("content", "stream"));
+        final Jdbc.BiParametersSetter<PreparedStatement, List<Object>> listSetter = Jdbc.BiParametersSetter.forList(listFields, Payload.class);
+        listFields.clear();
+
+        final ByteArrayInputStream bytes = new ByteArrayInputStream(new byte[] { 1, 2 });
+        final StringReader text = new StringReader("abc");
+
+        final PreparedStatement psArray = mock(PreparedStatement.class);
+        arraySetter.accept(psArray, new Object[] { bytes, text });
+        verify(psArray).setBinaryStream(1, bytes);
+        verify(psArray).setCharacterStream(2, text);
+
+        final PreparedStatement psList = mock(PreparedStatement.class);
+        listSetter.accept(psList, List.of("hello", text));
+        verify(psList).setObject(1, "hello");
+        verify(psList).setCharacterStream(2, text);
     }
 }

@@ -343,6 +343,29 @@ class JoinInfoTextKeyTest extends TestBase {
     }
 
     @Test
+    void charSequenceEnumLinksUseTheTargetCollationForBatchDeduplication() throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE code_link (target_key BIGINT, enum_code VARCHAR(12))");
+            statement.execute("INSERT INTO code_link VALUES (1, 'ABC'), (1, 'abc'), (2, 'abc')");
+            statement.execute("CREATE TABLE text_enum (code VARCHAR_IGNORECASE(12) PRIMARY KEY)");
+            statement.execute("INSERT INTO text_enum VALUES ('ABC')");
+        }
+        final OwnerDao dao = JdbcUtil.createDao(OwnerDao.class, ds);
+        final Owner first = owner("first");
+        first.setId(1L);
+        final Owner second = owner("second");
+        second.setId(2L);
+
+        dao.loadJoinEntities(first, "viaEnum");
+        final List<EnumItem> single = first.getViaEnum();
+        assertEquals(1, single.size());
+        assertEquals(TextCode.ABC, single.getFirst().getCode());
+        dao.loadJoinEntities(List.of(first, second), "viaEnum");
+        assertEquals(single, first.getViaEnum());
+        assertEquals(single, second.getViaEnum());
+    }
+
+    @Test
     void columnSpellingsAreQualifiedEvenWhenTheJunctionUsesTheSameName() throws SQLException {
         final OwnerDao dao = JdbcUtil.createDao(OwnerDao.class, ds);
         final Owner first = owner("abc");
@@ -623,6 +646,34 @@ class JoinInfoTextKeyTest extends TestBase {
         private List<Letter> viaLetter;
         @JoinedBy("id=TextCodeLink.ownerId, TextCodeLink.letter=boxedLetter")
         private List<Letter> viaBoxedLetter;
+        @JoinedBy("id=TextCodeLink.ownerId, TextCodeLink.enumCode=code")
+        private List<EnumItem> viaEnum;
+    }
+
+    public enum TextCode implements CharSequence {
+        ABC;
+
+        @Override
+        public int length() {
+            return name().length();
+        }
+
+        @Override
+        public char charAt(final int index) {
+            return name().charAt(index);
+        }
+
+        @Override
+        public CharSequence subSequence(final int start, final int end) {
+            return name().subSequence(start, end);
+        }
+    }
+
+    @Data
+    @Table("text_enum")
+    public static class EnumItem {
+        @Id
+        private TextCode code;
     }
 
     @Data
@@ -660,4 +711,5 @@ class TextCodeLink {
     private Long ownerId;
     private String ownerCode;
     private Character letter;
+    private JoinInfoTextKeyTest.TextCode enumCode;
 }

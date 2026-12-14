@@ -44,9 +44,9 @@ import com.landawn.abacus.jdbc.annotation.NonDBOperation;
  * <p><b>Streams and Connection Holding:</b> Join-loading {@code stream(...)} methods are lazily
  * evaluated and keep the parent query cursor's connection open while per-batch join queries execute.
  * Outside a transaction, ensure the connection pool can supply at least two concurrent connections
- * (or more if parallel join loading is enabled); inside a transaction, the JDBC driver must support
- * issuing nested join queries on the same connection while the outer {@code ResultSet} is open.
- * Always close the returned stream (for example, via {@code try-with-resources}).</p>
+ * (and additional capacity when multiple parent streams run concurrently); inside a transaction,
+ * the JDBC driver must support issuing nested join queries on the same connection while the outer
+ * {@code ResultSet} is open. Always close the returned stream (for example, via {@code try-with-resources}).</p>
  *
  * <p><b>Parallel Loading Thread Safety:</b> Do not mutate the target entity instances or the input
  * collection concurrently while parallel join loads are in flight. Parallel joins wait for started
@@ -56,11 +56,23 @@ import com.landawn.abacus.jdbc.annotation.NonDBOperation;
  * waiting indefinitely.</p>
  *
  * <p><b>Spring Connection Acquisition Failures:</b> Under Spring-managed data sources, connection
- * acquisition failures may throw Spring's {@code CannotGetJdbcConnectionException}. Checked join
- * operations propagate it directly (as do unchecked operations when the failure has no
- * {@link java.sql.SQLException} cause or occurs while starting a transaction); unchecked join
- * read/delete operations unwrap {@link java.sql.SQLException}-caused acquisition failures into
- * {@link com.landawn.abacus.exception.UncheckedSQLException}.</p>
+ * acquisition failures may throw Spring's {@code CannotGetJdbcConnectionException}. Checked
+ * sequential join operations propagate it directly (except when a registered unchecked child DAO
+ * executes a sequential join query on a checked parent, in which case an
+ * {@link java.sql.SQLException}-caused acquisition failure is translated to
+ * {@link com.landawn.abacus.exception.UncheckedSQLException}), whereas checked {@link Executor} and
+ * {@code inParallel = true} overloads unwrap an {@link java.sql.SQLException}-caused
+ * {@code CannotGetJdbcConnectionException} into its {@link java.sql.SQLException} cause (while
+ * propagating one with a non-{@code SQLException} cause unconverted); however, {@link Executor} and
+ * {@code inParallel = true} deletes inside an active transaction take the sequential fallback and
+ * follow the sequential rules. Unchecked join read/delete operations translate
+ * {@link java.sql.SQLException}-caused acquisition failures into
+ * {@link com.landawn.abacus.exception.UncheckedSQLException}, except when a registered checked child
+ * DAO executes a sequential join read or delete, when opening a transaction for sequential
+ * multi-property or multi-entity (including single-property) deletes, or when the cause is not an
+ * {@link java.sql.SQLException} (in all of which cases {@code CannotGetJdbcConnectionException}
+ * propagates directly, including for unchecked {@link Executor} and {@code inParallel = true} deletes
+ * taking the in-transaction sequential fallback).</p>
  *
  * @param <T> the entity type managed by this DAO
  * @param <TD> the self-referencing DAO type

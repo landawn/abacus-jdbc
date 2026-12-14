@@ -83,7 +83,8 @@ import com.landawn.abacus.util.Strings;
  *
  * <p><b>&#9888; Warning:</b> Lease timestamps are computed from each participating JVM's wall clock
  * and bound as {@link Timestamp}s, which the driver converts in the JVM's default time zone, while the
- * lock table's {@code TIMESTAMP} columns hold no time zone on most databases. Hosts using the same lock
+ * lock table's date/time columns ({@code TIMESTAMP}, {@code DATETIME2}, {@code DATETIME(3)}, or {@code DATETIME},
+ * selected by database dialect) hold no time zone on most databases. Hosts using the same lock
  * table must keep their clocks synchronized and use the same default time zone; significant skew, or a
  * different zone, can make one host consider another host's actively refreshed lease expired.</p>
  *
@@ -335,9 +336,14 @@ public final class DBLock implements AutoCloseable {
         if (Strings.containsIgnoreCase(productName, "SQL Server")) {
             return "DATETIME2";
         }
-        // WHY: On MySQL/MariaDB, TIMESTAMP has the Y2038 limit and second-only default precision, and on SAP ASE
-        // TIMESTAMP is also a binary rowversion; DATETIME(3) provides millisecond precision matching java.sql.Timestamp.
-        if (Strings.containsAnyIgnoreCase(productName, "MySQL", "MariaDB", "Adaptive Server Enterprise", "SAP ASE") || "ASE".equalsIgnoreCase(productName)) {
+        // WHY: On SAP ASE, TIMESTAMP is a binary rowversion (not a date/time) and SAP ASE rejects precision
+        // specifiers such as DATETIME(3), so use plain DATETIME.
+        if (Strings.containsAnyIgnoreCase(productName, "Adaptive Server Enterprise", "SAP ASE") || "ASE".equalsIgnoreCase(productName)) {
+            return "DATETIME";
+        }
+        // WHY: On MySQL/MariaDB, TIMESTAMP has the Y2038 limit and second-only default precision;
+        // DATETIME(3) provides millisecond precision matching java.sql.Timestamp without the 2038 cutoff.
+        if (Strings.containsAnyIgnoreCase(productName, "MySQL", "MariaDB")) {
             return "DATETIME(3)";
         }
         return "TIMESTAMP";

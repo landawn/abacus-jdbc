@@ -1727,9 +1727,9 @@ public class DBLockTest extends TestBase {
         assertEquals("DATETIME2", DBLock.datetimeColumnType("sql server"));
         assertEquals("DATETIME(3)", DBLock.datetimeColumnType("MySQL"));
         assertEquals("DATETIME(3)", DBLock.datetimeColumnType("MariaDB"));
-        assertEquals("DATETIME(3)", DBLock.datetimeColumnType("Adaptive Server Enterprise"));
-        assertEquals("DATETIME(3)", DBLock.datetimeColumnType("SAP ASE"));
-        assertEquals("DATETIME(3)", DBLock.datetimeColumnType("ASE"));
+        assertEquals("DATETIME", DBLock.datetimeColumnType("Adaptive Server Enterprise"));
+        assertEquals("DATETIME", DBLock.datetimeColumnType("SAP ASE"));
+        assertEquals("DATETIME", DBLock.datetimeColumnType("ASE"));
         assertEquals("TIMESTAMP", DBLock.datetimeColumnType("PostgreSQL"));
         assertEquals("TIMESTAMP", DBLock.datetimeColumnType("H2"));
         assertEquals("TIMESTAMP", DBLock.datetimeColumnType("Oracle"));

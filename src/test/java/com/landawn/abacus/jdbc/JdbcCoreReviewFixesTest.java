@@ -18,12 +18,22 @@ package com.landawn.abacus.jdbc;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -32,7 +42,9 @@ import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.UndeclaredThrowableException;
 import java.math.BigDecimal;
 import java.sql.CallableStatement;
 import java.sql.Date;
@@ -52,11 +64,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.springframework.context.ApplicationContext;
 
 import com.landawn.abacus.exception.UncheckedInterruptedException;
@@ -71,9 +85,15 @@ import com.landawn.abacus.jdbc.Jdbc.ResultExtractor;
 import com.landawn.abacus.jdbc.Jdbc.RowExtractor;
 import com.landawn.abacus.jdbc.Jdbc.RowMapper;
 import com.landawn.abacus.jdbc.Jdbc.UnwrappedParameter;
+import com.landawn.abacus.jdbc.dao.DaoUtil;
+import com.landawn.abacus.parser.ParserFactory;
+import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.ImmutableList;
@@ -143,6 +163,14 @@ class JdbcCoreReviewFixesTest {
     }
 
     public static final class SpringInterruptedByQualifierHandler implements Handler<Object> {
+    }
+
+    private static final AtomicBoolean NULL_TCCL_PROBE_INITIALIZED = new AtomicBoolean();
+
+    public static final class NullTcclNonDriverProbe {
+        static {
+            NULL_TCCL_PROBE_INITIALIZED.set(true);
+        }
     }
 
     private Type<Object> fieldType(final String fieldName) throws ReflectiveOperationException {
@@ -224,27 +252,166 @@ class JdbcCoreReviewFixesTest {
         final CallableStatement cs = mock(CallableStatement.class);
         final Type<LocalDate> localDateType = Type.of(LocalDate.class);
 
-        final IllegalArgumentException maxError = assertThrows(IllegalArgumentException.class,
-                () -> Jdbc.setTypedParameter(ps, 1, localDateType, LocalDate.MAX));
-        assertTrue(maxError.getMessage().contains("LocalDate is outside the range of java.sql.Date"), maxError.getMessage());
+        // Out-of-range LocalDate values bypass LocalDateType's lossy java.sql.Date fallback and call setObject directly.
+        Jdbc.setTypedParameter(ps, 1, localDateType, LocalDate.MAX);
+        verify(ps).setObject(1, LocalDate.MAX);
 
-        final IllegalArgumentException minError = assertThrows(IllegalArgumentException.class,
-                () -> Jdbc.setTypedParameter(cs, "d", localDateType, LocalDate.MIN));
-        assertTrue(minError.getMessage().contains("LocalDate is outside the range of java.sql.Date"), minError.getMessage());
+        Jdbc.setTypedParameter(cs, "d", localDateType, LocalDate.MIN);
+        verify(cs).setObject("d", LocalDate.MIN);
 
-        final IllegalArgumentException wrappedError = assertThrows(IllegalArgumentException.class,
-                () -> Jdbc.setTypedParameter(ps, 1, fieldType("jdkOptionalLocalDate"), Optional.of(LocalDate.MAX)));
-        assertTrue(wrappedError.getMessage().contains("LocalDate is outside the range of java.sql.Date"), wrappedError.getMessage());
+        Jdbc.setTypedParameter(ps, 3, fieldType("jdkOptionalLocalDate"), Optional.of(LocalDate.MAX));
+        verify(ps).setObject(3, LocalDate.MAX);
 
-        verifyNoInteractions(ps, cs);
+        // When the driver rejects an extreme LocalDate in setObject, propagate the SQLException instead of retrying setDate.
+        final SQLException psDriverFailure = new SQLException("unsupported LocalDate");
+        doThrow(psDriverFailure).when(ps).setObject(4, LocalDate.MAX);
+        assertSame(psDriverFailure, assertThrows(SQLException.class, () -> Jdbc.setTypedParameter(ps, 4, localDateType, LocalDate.MAX)));
+
+        final SQLException csDriverFailure = new SQLException("unsupported LocalDate by name");
+        doThrow(csDriverFailure).when(cs).setObject("dFail", LocalDate.MIN);
+        assertSame(csDriverFailure, assertThrows(SQLException.class, () -> Jdbc.setTypedParameter(cs, "dFail", localDateType, LocalDate.MIN)));
+
+        verify(ps, never()).setDate(anyInt(), any(Date.class));
+        verify(cs, never()).setDate(anyString(), any(Date.class));
 
         final LocalDate ordinary = LocalDate.of(2026, 6, 15);
-        Jdbc.setTypedParameter(ps, 1, localDateType, ordinary);
-        verify(ps).setObject(1, ordinary);
+        Jdbc.setTypedParameter(ps, 5, localDateType, ordinary);
+        verify(ps).setObject(5, ordinary);
 
         final LocalDate extremeRepresentableBce = LocalDate.of(-290_000_000, 1, 1);
         Jdbc.setTypedParameter(ps, 2, localDateType, extremeRepresentableBce);
         verify(ps).setObject(2, extremeRepresentableBce);
+    }
+
+    @Test
+    void setTypedParameterAndUnwrapBuiltInHolderHandleNullType() throws Exception {
+        final UnwrappedParameter unwrappedNonNull = Jdbc.unwrapBuiltInHolder("raw", null);
+        assertEquals("raw", unwrappedNonNull.value());
+        assertNull(unwrappedNonNull.type());
+
+        final UnwrappedParameter unwrappedNull = Jdbc.unwrapBuiltInHolder(null, null);
+        assertNull(unwrappedNull.value());
+        assertNull(unwrappedNull.type());
+
+        final Optional<String> opt = Optional.of("wrapped");
+        final UnwrappedParameter unwrappedOpt = Jdbc.unwrapBuiltInHolder(opt, null);
+        assertSame(opt, unwrappedOpt.value());
+        assertNull(unwrappedOpt.type());
+
+        assertFalse(Jdbc.needsHolderUnwrap("raw", null));
+        assertFalse(Jdbc.needsHolderUnwrap(null, null));
+        assertFalse(Jdbc.needsHolderUnwrap("raw", N.typeOf(String.class)));
+        assertTrue(Jdbc.needsHolderUnwrap(opt, fieldType("jdkOptionalString")));
+        assertTrue(Jdbc.needsHolderUnwrap(new ByteArrayInputStream(new byte[0]), N.typeOf(Object.class)));
+        assertTrue(Jdbc.needsHolderUnwrap(new StringReader("x"), N.typeOf(Object.class)));
+
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        Jdbc.setTypedParameter(ps, 1, (Type<Object>) null, "value");
+        Jdbc.setTypedParameter(ps, 2, (Type<Object>) null, null);
+        Jdbc.setUnwrappedTypedParameter(ps, 3, null, "direct");
+        verify(ps).setObject(1, "value");
+        verify(ps).setObject(2, null);
+        verify(ps).setObject(3, "direct");
+
+        final CallableStatement cs = mock(CallableStatement.class);
+        Jdbc.setTypedParameter(cs, "p1", (Type<Object>) null, "value");
+        Jdbc.setTypedParameter(cs, "p2", (Type<Object>) null, null);
+        Jdbc.setUnwrappedTypedParameter(cs, "p3", null, "direct");
+        verify(cs).setObject("p1", "value");
+        verify(cs).setObject("p2", null);
+        verify(cs).setObject("p3", "direct");
+    }
+
+    @Test
+    void eagerStatelessRowExtractorForTypeValidatesArguments() throws SQLException {
+        final RowExtractor extractor = RowExtractor.forType(ParentBean.class, List.of("c.id", "c.name"), Map.of("c", "child"));
+
+        assertThrows(IllegalArgumentException.class, () -> extractor.accept(null, new Object[2]));
+
+        final ResultSet rs = mock(ResultSet.class);
+        assertThrows(IllegalArgumentException.class, () -> extractor.accept(rs, null));
+        final IllegalArgumentException undersized = assertThrows(IllegalArgumentException.class, () -> extractor.accept(rs, new Object[1]));
+        assertTrue(undersized.getMessage().contains("output array length"), undersized.getMessage());
+        verifyNoInteractions(rs);
+
+        when(rs.getObject(1)).thenReturn("12");
+        when(rs.getString(2)).thenReturn("alice");
+        final Object[] row = new Object[] { null, null, "keep" };
+        extractor.accept(rs, row);
+        assertArrayEquals(new Object[] { 12L, "alice", "keep" }, row);
+    }
+
+    @Test
+    void restoreInterruptIfInterruptedHandlesWrapperChainsDepthLimitCyclesAndNonInterrupts() {
+        try {
+            Thread.interrupted();
+
+            // Direct InterruptedException and UncheckedInterruptedException
+            JdbcFailures.restoreInterruptIfInterrupted(new InterruptedException("direct"));
+            assertTrue(Thread.interrupted());
+
+            JdbcFailures.restoreInterruptIfInterrupted(new UncheckedInterruptedException(new InterruptedException("unchecked")));
+            assertTrue(Thread.interrupted());
+
+            // Single InvocationTargetException and UndeclaredThrowableException
+            JdbcFailures.restoreInterruptIfInterrupted(new InvocationTargetException(new InterruptedException("ite")));
+            assertTrue(Thread.interrupted());
+
+            JdbcFailures.restoreInterruptIfInterrupted(new UndeclaredThrowableException(new InterruptedException("ute")));
+            assertTrue(Thread.interrupted());
+
+            // Nested alternating InvocationTargetException / UndeclaredThrowableException chains
+            final Throwable nestedChecked = new UndeclaredThrowableException(
+                    new InvocationTargetException(new UndeclaredThrowableException(new InterruptedException("nested"))));
+            JdbcFailures.restoreInterruptIfInterrupted(nestedChecked);
+            assertTrue(Thread.interrupted());
+
+            final Throwable nestedUnchecked = new InvocationTargetException(
+                    new UndeclaredThrowableException(new UncheckedInterruptedException(new InterruptedException("nested-unchecked"))));
+            JdbcFailures.restoreInterruptIfInterrupted(nestedUnchecked);
+            assertTrue(Thread.interrupted());
+
+            // Depth limit: 15 wrappers deep still finds the interruption at depth 15; 16 wrappers stops at the depth cap.
+            Throwable depth15 = new InterruptedException("depth-15");
+            for (int i = 0; i < 15; i++) {
+                depth15 = new InvocationTargetException(depth15);
+            }
+            JdbcFailures.restoreInterruptIfInterrupted(depth15);
+            assertTrue(Thread.interrupted());
+
+            Throwable depth16 = new InterruptedException("depth-16");
+            for (int i = 0; i < 16; i++) {
+                depth16 = new InvocationTargetException(depth16);
+            }
+            JdbcFailures.restoreInterruptIfInterrupted(depth16);
+            assertFalse(Thread.interrupted());
+
+            // Cyclic InvocationTargetException target must terminate cleanly without hanging.
+            final InvocationTargetException cyclic = new InvocationTargetException(null) {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public Throwable getTargetException() {
+                    return this;
+                }
+            };
+            JdbcFailures.restoreInterruptIfInterrupted(cyclic);
+            assertFalse(Thread.interrupted());
+
+            // Null failure and null targets leave interrupt flag false.
+            JdbcFailures.restoreInterruptIfInterrupted(null);
+            JdbcFailures.restoreInterruptIfInterrupted(new InvocationTargetException(null));
+            JdbcFailures.restoreInterruptIfInterrupted(new UndeclaredThrowableException(null));
+            assertFalse(Thread.interrupted());
+
+            // Non-interrupted wrappers leave interrupt flag false.
+            JdbcFailures.restoreInterruptIfInterrupted(new InvocationTargetException(new SQLException("sql")));
+            JdbcFailures.restoreInterruptIfInterrupted(new UndeclaredThrowableException(new IllegalStateException("other")));
+            JdbcFailures.restoreInterruptIfInterrupted(new RuntimeException(new InterruptedException("not-unwrapped")));
+            assertFalse(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     @Test
@@ -576,5 +743,232 @@ class JdbcCoreReviewFixesTest {
         assertNull(cache.get("Dao.find#USERS#d2#[2]", null, null, sig));
         assertEquals("o1", cache.get("Dao.find#orders#d1#[1]", null, null, sig));
         assertEquals(1, backing.size());
+    }
+
+    @Test
+    void createCacheKeyInJsonModeNormalizesEntityIdConditionsMapsArraysHoldersAndBackfill() {
+        try (MockedStatic<ParserFactory> pf = mockStatic(ParserFactory.class, CALLS_REAL_METHODS)) {
+            pf.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+
+            final java.util.function.Function<Object, String> jsonKey = arg -> JdbcUtil.createCacheKey("items", "ItemDao.find", "dao1",
+                    new Object[] { arg }, JdbcUtil.logger);
+
+            // (a) EntityId with distinct entityName values (and unnamed EntityId) holding Condition and TypedParameter.
+            final String userCondKey = jsonKey.apply(EntityId.of("User", "k", Filters.eq("a", 1)));
+            final String orderCondKey = jsonKey.apply(EntityId.of("Order", "k", Filters.eq("a", 1)));
+            final String unnamedCondKey = jsonKey.apply(EntityId.of("k", Filters.eq("a", 1)));
+            final String userOtherCondKey = jsonKey.apply(EntityId.of("User", "k", Filters.eq("a", 2)));
+            assertNotNull(userCondKey);
+            assertNotNull(orderCondKey);
+            assertNotNull(unnamedCondKey);
+            assertNotNull(userOtherCondKey);
+            assertNotEquals(userCondKey, orderCondKey);
+            assertNotEquals(userCondKey, unnamedCondKey);
+            assertNotEquals(orderCondKey, unnamedCondKey);
+            assertNotEquals(userCondKey, userOtherCondKey);
+            assertEquals(userCondKey, jsonKey.apply(EntityId.of("User", "k", Filters.eq("a", 1))));
+            assertEquals(unnamedCondKey, jsonKey.apply(EntityId.of("k", Filters.eq("a", 1))));
+
+            final Object typedLong1 = DaoUtil.TypedParameter.of(1L, ParserUtil.getBeanInfo(ChildBean.class).getPropInfo("id"));
+            final Object typedLong2 = DaoUtil.TypedParameter.of(2L, ParserUtil.getBeanInfo(ChildBean.class).getPropInfo("id"));
+            final Object typedStr1 = DaoUtil.TypedParameter.of("1", ParserUtil.getBeanInfo(ChildBean.class).getPropInfo("name"));
+            assertInstanceOf(DaoUtil.TypedParameter.class, typedLong1);
+            assertInstanceOf(DaoUtil.TypedParameter.class, typedLong2);
+            assertInstanceOf(DaoUtil.TypedParameter.class, typedStr1);
+
+            final String userTypedKey = jsonKey.apply(EntityId.of("User", "k", typedLong1));
+            final String orderTypedKey = jsonKey.apply(EntityId.of("Order", "k", typedLong1));
+            final String unnamedTypedKey = jsonKey.apply(EntityId.of("k", typedLong1));
+            final String userTypedDiffValKey = jsonKey.apply(EntityId.of("User", "k", typedLong2));
+            final String userTypedDiffTypeKey = jsonKey.apply(EntityId.of("User", "k", typedStr1));
+            assertNotNull(userTypedKey);
+            assertNotNull(orderTypedKey);
+            assertNotNull(unnamedTypedKey);
+            assertNotNull(userTypedDiffValKey);
+            assertNotNull(userTypedDiffTypeKey);
+            assertNotEquals(userTypedKey, orderTypedKey);
+            assertNotEquals(userTypedKey, unnamedTypedKey);
+            assertNotEquals(orderTypedKey, unnamedTypedKey);
+            assertNotEquals(userTypedKey, userTypedDiffValKey);
+            assertNotEquals(userTypedKey, userTypedDiffTypeKey);
+            assertEquals(userTypedKey, jsonKey.apply(EntityId.of("User", "k", typedLong1)));
+
+            // (b) Map with distinct Condition keys having identical toString(): eq("id", 1) vs eq("id", 1L).
+            final Condition eqInt = Filters.eq("id", 1);
+            final Condition eqLong = Filters.eq("id", 1L);
+            assertEquals(eqInt.toString(), eqLong.toString());
+            assertNotEquals(eqInt, eqLong);
+
+            final Map<Object, Object> mapA = new LinkedHashMap<>();
+            mapA.put(eqInt, "int-entry");
+            mapA.put(eqLong, "long-entry");
+            final Map<Object, Object> mapB = new LinkedHashMap<>();
+            mapB.put(eqInt, "int-entry-modified");
+            mapB.put(eqLong, "long-entry");
+            final String mapAKey = jsonKey.apply(mapA);
+            final String mapBKey = jsonKey.apply(mapB);
+            assertNotNull(mapAKey);
+            assertNotNull(mapBKey);
+            assertNotEquals(mapAKey, mapBKey, "normalized Map entry pairs must not overwrite distinct Condition keys with equal toString()");
+            assertEquals(mapAKey, jsonKey.apply(mapA));
+
+            final String intOnlyKey = jsonKey.apply(Map.of(eqInt, "v"));
+            final String longOnlyKey = jsonKey.apply(Map.of(eqLong, "v"));
+            assertNotNull(intOnlyKey);
+            assertNotNull(longOnlyKey);
+            assertNotEquals(intOnlyKey, longOnlyKey);
+
+            // (c) Typed Condition[] arrays must normalize into Object[] without throwing ArrayStoreException.
+            final Condition[] condArr1 = new Condition[] { Filters.eq("a", 1), Filters.eq("b", 2) };
+            final Condition[] condArr2 = new Condition[] { Filters.eq("a", 1), Filters.eq("b", 3) };
+            final Condition[] condArrNullFirst = new Condition[] { null, Filters.eq("b", 2) };
+            final Object[] objArrSame = new Object[] { Filters.eq("a", 1), Filters.eq("b", 2) };
+            final String condArr1Key = jsonKey.apply(condArr1);
+            final String condArr2Key = jsonKey.apply(condArr2);
+            final String condArrNullFirstKey = jsonKey.apply(condArrNullFirst);
+            final String objArrSameKey = jsonKey.apply(objArrSame);
+            assertNotNull(condArr1Key);
+            assertNotNull(condArr2Key);
+            assertNotNull(condArrNullFirstKey);
+            assertNotNull(objArrSameKey);
+            assertNotEquals(condArr1Key, condArr2Key);
+            assertNotEquals(condArr1Key, condArrNullFirstKey);
+            assertNotEquals(condArr1Key, objArrSameKey);
+            assertEquals(condArr1Key, jsonKey.apply(new Condition[] { Filters.eq("a", 1), Filters.eq("b", 2) }));
+
+            // (d) u.Optional and u.Nullable (and java.util.Optional) holding Condition.
+            final String uOpt1Key = jsonKey.apply(u.Optional.of(Filters.eq("a", 1)));
+            final String uOpt2Key = jsonKey.apply(u.Optional.of(Filters.eq("a", 2)));
+            final String uOptEmptyKey = jsonKey.apply(u.Optional.empty());
+            final String nullable1Key = jsonKey.apply(u.Nullable.of(Filters.eq("a", 1)));
+            final String nullable2Key = jsonKey.apply(u.Nullable.of(Filters.eq("a", 2)));
+            final String nullablePresentNullKey = jsonKey.apply(u.Nullable.of(null));
+            final String nullableEmptyKey = jsonKey.apply(u.Nullable.empty());
+            final String jdkOpt1Key = jsonKey.apply(Optional.of(Filters.eq("a", 1)));
+            assertNotNull(uOpt1Key);
+            assertNotNull(uOpt2Key);
+            assertNotNull(uOptEmptyKey);
+            assertNotNull(nullable1Key);
+            assertNotNull(nullable2Key);
+            assertNotNull(nullablePresentNullKey);
+            assertNotNull(nullableEmptyKey);
+            assertNotNull(jdkOpt1Key);
+            assertNotEquals(uOpt1Key, uOpt2Key);
+            assertNotEquals(uOpt1Key, uOptEmptyKey);
+            assertNotEquals(nullable1Key, nullable2Key);
+            assertNotEquals(nullable1Key, nullablePresentNullKey);
+            assertNotEquals(nullablePresentNullKey, nullableEmptyKey);
+            assertNotEquals(uOpt1Key, nullable1Key);
+            assertNotEquals(uOpt1Key, jdkOpt1Key);
+            assertEquals(uOpt1Key, jsonKey.apply(u.Optional.of(Filters.eq("a", 1))));
+            assertEquals(nullable1Key, jsonKey.apply(u.Nullable.of(Filters.eq("a", 1))));
+
+            // (e) Multi-element Collection, Map, and EntityId where element 0 is unchanged and a later element triggers backfill.
+            final String listAKey = jsonKey.apply(List.of("keep0", 42, Filters.eq("a", 1)));
+            final String listBKey = jsonKey.apply(List.of("diff0", 42, Filters.eq("a", 1)));
+            final String listCKey = jsonKey.apply(List.of("keep0", 99, Filters.eq("a", 1)));
+            final String listDKey = jsonKey.apply(List.of("keep0", 42, Filters.eq("a", 2)));
+            assertNotNull(listAKey);
+            assertNotNull(listBKey);
+            assertNotNull(listCKey);
+            assertNotNull(listDKey);
+            assertNotEquals(listAKey, listBKey);
+            assertNotEquals(listAKey, listCKey);
+            assertNotEquals(listAKey, listDKey);
+            assertEquals(listAKey, jsonKey.apply(List.of("keep0", 42, Filters.eq("a", 1))));
+
+            final Map<Object, Object> backfillMap1 = new LinkedHashMap<>();
+            backfillMap1.put("k0", "v0");
+            backfillMap1.put("k1", 10);
+            backfillMap1.put("k2", Filters.eq("x", 1));
+            final Map<Object, Object> backfillMap2 = new LinkedHashMap<>();
+            backfillMap2.put("k0", "v0-changed");
+            backfillMap2.put("k1", 10);
+            backfillMap2.put("k2", Filters.eq("x", 1));
+            final Map<Object, Object> backfillMap3 = new LinkedHashMap<>();
+            backfillMap3.put("k0", "v0");
+            backfillMap3.put("k1", 20);
+            backfillMap3.put("k2", Filters.eq("x", 1));
+            final Map<Object, Object> backfillMap4 = new LinkedHashMap<>();
+            backfillMap4.put("k0", "v0");
+            backfillMap4.put("k1", 10);
+            backfillMap4.put("k2", Filters.eq("x", 2));
+            final String bm1Key = jsonKey.apply(backfillMap1);
+            final String bm2Key = jsonKey.apply(backfillMap2);
+            final String bm3Key = jsonKey.apply(backfillMap3);
+            final String bm4Key = jsonKey.apply(backfillMap4);
+            assertNotNull(bm1Key);
+            assertNotNull(bm2Key);
+            assertNotNull(bm3Key);
+            assertNotNull(bm4Key);
+            assertNotEquals(bm1Key, bm2Key);
+            assertNotEquals(bm1Key, bm3Key);
+            assertNotEquals(bm1Key, bm4Key);
+            assertEquals(bm1Key, jsonKey.apply(backfillMap1));
+
+            final String eidBackfill1 = jsonKey.apply(EntityId.of("User", "k0", "v0", "k1", Filters.eq("x", 1)));
+            final String eidBackfill2 = jsonKey.apply(EntityId.of("User", "k0", "v0-diff", "k1", Filters.eq("x", 1)));
+            final String eidBackfillOrder = jsonKey.apply(EntityId.of("Order", "k0", "v0", "k1", Filters.eq("x", 1)));
+            assertNotNull(eidBackfill1);
+            assertNotNull(eidBackfill2);
+            assertNotNull(eidBackfillOrder);
+            assertNotEquals(eidBackfill1, eidBackfill2);
+            assertNotEquals(eidBackfill1, eidBackfillOrder);
+        }
+    }
+
+    @Test
+    void loadDriverClassWithoutInitHandlesNullContextClassLoaderAndBootstrapFallback() {
+        final String probeName = JdbcCoreReviewFixesTest.class.getName() + "$NullTcclNonDriverProbe";
+        assertFalse(NULL_TCCL_PROBE_INITIALIZED.get());
+
+        // Exercise private 1-arg loadDriverClassWithoutInit via createConnection when TCCL is null.
+        final Thread current = Thread.currentThread();
+        final ClassLoader originalTccl = current.getContextClassLoader();
+        try {
+            current.setContextClassLoader(null);
+            final ClassCastException cce = assertThrows(ClassCastException.class,
+                    () -> JdbcUtil.createConnection(probeName, "jdbc:h2:mem:ignored", "sa", ""));
+            assertTrue(cce.getMessage().contains("NullTcclNonDriverProbe"), cce.getMessage());
+            assertFalse(NULL_TCCL_PROBE_INITIALIZED.get(), "non-Driver probe must not be initialized when TCCL is null");
+
+            final IllegalArgumentException missingViaTccl = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcUtil.createConnection("com.example.nonexistent.MissingDriver", "jdbc:h2:mem:ignored", "sa", ""));
+            assertInstanceOf(ClassNotFoundException.class, missingViaTccl.getCause());
+        } finally {
+            current.setContextClassLoader(originalTccl);
+        }
+
+        // Exercise package-private 3-arg helper directly: (null, non-null fallback).
+        final Class<?> loadedViaFallback = JdbcUtil.loadDriverClassWithoutInit(probeName, null, JdbcUtil.class.getClassLoader());
+        assertEquals(probeName, loadedViaFallback.getName());
+        assertFalse(NULL_TCCL_PROBE_INITIALIZED.get(), "loadDriverClassWithoutInit must not run <clinit>");
+
+        // Exercise (null, null) bootstrap class loader path.
+        assertSame(String.class, JdbcUtil.loadDriverClassWithoutInit("java.lang.String", null, null));
+        final IllegalArgumentException missingBootstrap = assertThrows(IllegalArgumentException.class,
+                () -> JdbcUtil.loadDriverClassWithoutInit("com.example.nonexistent.BootstrapMissingDriver", null, null));
+        assertInstanceOf(ClassNotFoundException.class, missingBootstrap.getCause());
+
+        // Exercise non-null contextLoader miss falling back to fallbackLoader.
+        final ClassLoader bootstrapOnlyLoader = new ClassLoader(null) {
+        };
+        assertSame(loadedViaFallback, JdbcUtil.loadDriverClassWithoutInit(probeName, bootstrapOnlyLoader, JdbcUtil.class.getClassLoader()));
+        assertFalse(NULL_TCCL_PROBE_INITIALIZED.get());
+
+        final IllegalArgumentException missingBoth = assertThrows(IllegalArgumentException.class,
+                () -> JdbcUtil.loadDriverClassWithoutInit("com.example.nonexistent.MissingInBoth", bootstrapOnlyLoader, JdbcUtil.class.getClassLoader()));
+        assertInstanceOf(ClassNotFoundException.class, missingBoth.getCause());
+    }
+
+    @Test
+    void getColumnLabelsReturnsEmptyListWhenMetaDataIsNull() throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.getMetaData()).thenReturn(null);
+
+        final List<String> labels = JdbcUtil.getColumnLabels(rs);
+        assertNotNull(labels);
+        assertTrue(labels.isEmpty());
+        verify(rs).getMetaData();
     }
 }

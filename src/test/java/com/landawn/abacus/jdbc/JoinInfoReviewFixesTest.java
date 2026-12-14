@@ -50,6 +50,7 @@ import com.landawn.abacus.annotation.JoinedBy;
 import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.jdbc.annotation.DaoConfig;
 import com.landawn.abacus.jdbc.dao.Dao;
+import com.landawn.abacus.jdbc.dao.DaoUtil;
 import com.landawn.abacus.jdbc.dao.JoinEntityHelper;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.function.BiFunction;
@@ -360,6 +361,78 @@ public class JoinInfoReviewFixesTest extends TestBase {
     interface M2mLongOwnerDao extends Dao<M2mLongOwner, M2mLongOwnerDao> {
     }
 
+    @Table("m2m_sb_owner")
+    public static class M2mStringBuilderOwner {
+        @Id
+        private Long id;
+        @JoinedBy({ "id = JoinInfoReviewFixesTest$M2mStringBuilderLink.ownerId", "JoinInfoReviewFixesTest$M2mStringBuilderLink.targetCode = code" })
+        private List<M2mStringBuilderTarget> targets;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public List<M2mStringBuilderTarget> getTargets() {
+            return targets;
+        }
+
+        public void setTargets(final List<M2mStringBuilderTarget> targets) {
+            this.targets = targets;
+        }
+    }
+
+    @Table("m2m_sb_link")
+    public static class M2mStringBuilderLink {
+        private Long ownerId;
+        private StringBuilder targetCode;
+
+        public Long getOwnerId() {
+            return ownerId;
+        }
+
+        public void setOwnerId(final Long ownerId) {
+            this.ownerId = ownerId;
+        }
+
+        public StringBuilder getTargetCode() {
+            return targetCode;
+        }
+
+        public void setTargetCode(final StringBuilder targetCode) {
+            this.targetCode = targetCode;
+        }
+    }
+
+    @Table("m2m_sb_target")
+    public static class M2mStringBuilderTarget {
+        @Id
+        private StringBuilder code;
+        private String label;
+
+        public StringBuilder getCode() {
+            return code;
+        }
+
+        public void setCode(final StringBuilder code) {
+            this.code = code;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    interface M2mStringBuilderOwnerDao extends Dao<M2mStringBuilderOwner, M2mStringBuilderOwnerDao> {
+    }
+
     // --- Direct join whitespace & constructor-guard entities ---
 
     @Table("ws_child")
@@ -455,6 +528,39 @@ public class JoinInfoReviewFixesTest extends TestBase {
         }
     }
 
+    @SuppressWarnings("rawtypes")
+    public static class RawCollectionJoinOwner {
+        private Long id;
+        @JoinedBy("id = ownerId")
+        private Collection rawCollection;
+        @JoinedBy("id = ownerId")
+        private List rawList;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public Collection getRawCollection() {
+            return rawCollection;
+        }
+
+        public void setRawCollection(final Collection rawCollection) {
+            this.rawCollection = rawCollection;
+        }
+
+        public List getRawList() {
+            return rawList;
+        }
+
+        public void setRawList(final List rawList) {
+            this.rawList = rawList;
+        }
+    }
+
     public static class NonBeanMapValueOwner {
         private Long id;
         @JoinedBy("id = ownerId")
@@ -479,7 +585,7 @@ public class JoinInfoReviewFixesTest extends TestBase {
 
     public static class MultiDotDirectJoinOwner {
         private Long id;
-        @JoinedBy("a.b.id = DirectWhitespaceChild.ownerId")
+        @JoinedBy("MultiDotDirectJoinOwner..id = DirectWhitespaceChild.ownerId")
         private List<DirectWhitespaceChild> children;
 
         public Long getId() {
@@ -496,6 +602,160 @@ public class JoinInfoReviewFixesTest extends TestBase {
 
         public void setChildren(final List<DirectWhitespaceChild> children) {
             this.children = children;
+        }
+    }
+
+    @Table("m2m_ws_owner")
+    public static class M2mWhitespaceOwner {
+        @Id
+        private Long id;
+        @JoinedBy({ " id = JoinInfoReviewFixesTest$M2mLongLink . ownerId ", " JoinInfoReviewFixesTest$M2mLongLink . targetId = id " })
+        private List<M2mLongTarget> targets;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public List<M2mLongTarget> getTargets() {
+            return targets;
+        }
+
+        public void setTargets(final List<M2mLongTarget> targets) {
+            this.targets = targets;
+        }
+    }
+
+    @Table("m2m_md_owner")
+    public static class M2mMultiDotOwner {
+        @Id
+        private Long id;
+        @JoinedBy({ "id = JoinInfoReviewFixesTest$M2mLongLink..ownerId", "JoinInfoReviewFixesTest$M2mLongLink.targetId = id" })
+        private List<M2mLongTarget> targets;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public List<M2mLongTarget> getTargets() {
+            return targets;
+        }
+
+        public void setTargets(final List<M2mLongTarget> targets) {
+            this.targets = targets;
+        }
+    }
+
+    @Table("\"m2m_del = ?)\"")
+    public static class M2mQuotedDeleteTarget {
+        @Id
+        private Long id;
+        private String label;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    @Table("m2m_qdel_owner")
+    public static class M2mQuotedDeleteOwner {
+        @Id
+        private Long id;
+        @JoinedBy({ "id = JoinInfoReviewFixesTest$M2mLongLink.ownerId", "JoinInfoReviewFixesTest$M2mLongLink.targetId = id" })
+        private List<M2mQuotedDeleteTarget> targets;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public List<M2mQuotedDeleteTarget> getTargets() {
+            return targets;
+        }
+
+        public void setTargets(final List<M2mQuotedDeleteTarget> targets) {
+            this.targets = targets;
+        }
+    }
+
+    @Table("ws_child")
+    public static class CountingMapChild {
+        static final AtomicInteger CONSTRUCTED = new AtomicInteger();
+
+        private Long ownerId;
+        private String label;
+
+        public CountingMapChild() {
+            CONSTRUCTED.incrementAndGet();
+        }
+
+        public Long getOwnerId() {
+            return ownerId;
+        }
+
+        public void setOwnerId(final Long ownerId) {
+            this.ownerId = ownerId;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    @Table("ws_owner")
+    public static class CountingMapOwner {
+        @Id
+        private long id;
+        @JoinedBy("id = ownerId")
+        private Map<Long, CountingMapChild> childByOwner;
+
+        public CountingMapOwner() {
+        }
+
+        public CountingMapOwner(final long id) {
+            this.id = id;
+        }
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public Map<Long, CountingMapChild> getChildByOwner() {
+            return childByOwner;
+        }
+
+        public void setChildByOwner(final Map<Long, CountingMapChild> childByOwner) {
+            this.childByOwner = childByOwner;
         }
     }
 
@@ -623,17 +883,22 @@ public class JoinInfoReviewFixesTest extends TestBase {
         final JoinInfo decimalJoin = JoinInfo.getPropJoinInfo(M2mDecimalOwnerDao.class, M2mDecimalOwner.class, "m2m_dec_owner", "targets");
         final JoinInfo binaryJoin = JoinInfo.getPropJoinInfo(M2mBinaryOwnerDao.class, M2mBinaryOwner.class, "m2m_bin_owner", "targets");
         final JoinInfo temporalJoin = JoinInfo.getPropJoinInfo(M2mTemporalOwnerDao.class, M2mTemporalOwner.class, "m2m_ts_owner", "targets");
+        final JoinInfo stringBuilderJoin = JoinInfo.getPropJoinInfo(M2mStringBuilderOwnerDao.class, M2mStringBuilderOwner.class, "m2m_sb_owner", "targets");
         final JoinInfo longJoin = JoinInfo.getPropJoinInfo(M2mLongOwnerDao.class, M2mLongOwner.class, "m2m_long_owner", "targets");
 
         final String decimalSql = decimalJoin.batchSelectSqlPlan(PSC)._1.apply(null, 2);
         final String binarySql = binaryJoin.batchSelectSqlPlan(PSC)._1.apply(null, 2);
         final String temporalSql = temporalJoin.batchSelectSqlPlan(PSC)._1.apply(null, 2);
+        final String stringBuilderSql = stringBuilderJoin.batchSelectSqlPlan(PSC)._1.apply(null, 2);
         final String longSql = longJoin.batchSelectSqlPlan(PSC)._1.apply(null, 2);
 
         assertTrue(decimalSql.contains("join_links_keys"), decimalSql);
         assertTrue(decimalSql.contains(" AS target_key"), decimalSql);
         assertTrue(binarySql.contains("join_links_keys"), binarySql);
         assertTrue(temporalSql.contains("join_links_keys"), temporalSql);
+        assertTrue(DaoUtil.mayHaveKeyAliases(StringBuilder.class));
+        assertTrue(stringBuilderSql.contains("join_links_keys"), stringBuilderSql);
+        assertTrue(stringBuilderSql.contains(" AS target_key"), stringBuilderSql);
         assertFalse(longSql.contains("join_links_keys"), longSql);
 
         // Also verify the M2M batch delete SQL template splice produces a valid IN (...) clause.
@@ -694,8 +959,32 @@ public class JoinInfoReviewFixesTest extends TestBase {
     @Test
     public void testConstructorGuardsRawMapAndDirectJoinWhitespaceAroundDot() {
         assertThrows(IllegalArgumentException.class, () -> new JoinInfo(RawMapJoinOwner.class, "raw_owner", "rawChildren", false));
+        final IllegalArgumentException rawCollectionEx = assertThrows(IllegalArgumentException.class,
+                () -> new JoinInfo(RawCollectionJoinOwner.class, "raw_coll_owner", "rawCollection", false));
+        assertTrue(rawCollectionEx.getMessage().contains("not an entity type"), rawCollectionEx.getMessage());
+        final IllegalArgumentException rawListEx = assertThrows(IllegalArgumentException.class,
+                () -> new JoinInfo(RawCollectionJoinOwner.class, "raw_coll_owner", "rawList", false));
+        assertTrue(rawListEx.getMessage().contains("not an entity type"), rawListEx.getMessage());
         assertThrows(IllegalArgumentException.class, () -> new JoinInfo(NonBeanMapValueOwner.class, "non_bean_owner", "labels", false));
-        assertThrows(IllegalArgumentException.class, () -> new JoinInfo(MultiDotDirectJoinOwner.class, "multi_dot_owner", "children", false));
+        final IllegalArgumentException multiDotDirectEx = assertThrows(IllegalArgumentException.class,
+                () -> new JoinInfo(MultiDotDirectJoinOwner.class, "multi_dot_owner", "children", false));
+        assertTrue(multiDotDirectEx.getMessage().contains("MultiDotDirectJoinOwner..id"), multiDotDirectEx.getMessage());
+
+        // Many-to-many whitespace around '.' is normalized, while multi-dot tokens are rejected.
+        final JoinInfo m2mWhitespaceJoin = new JoinInfo(M2mWhitespaceOwner.class, "m2m_ws_owner", "targets", false);
+        assertEquals(List.of("id"), m2mWhitespaceJoin.sourcePropNames());
+        final String m2mWsSql = m2mWhitespaceJoin.selectSqlPlan(PSC)._1.apply(null);
+        assertTrue(m2mWsSql.contains("m2m_long_link") && m2mWsSql.contains("m2m_long_target"), m2mWsSql);
+        assertThrows(IllegalArgumentException.class, () -> new JoinInfo(M2mMultiDotOwner.class, "m2m_md_owner", "targets", false));
+
+        // Many-to-many batchDeleteSqlPlan anchors on the final " = ?)" so quoted identifiers containing " = ?)" stay intact,
+        // and batchSize == 1 returns the single-entity delete SQL unchanged.
+        final JoinInfo quotedDelJoin = new JoinInfo(M2mQuotedDeleteOwner.class, "m2m_qdel_owner", "targets", false);
+        final String singleDelSql = quotedDelJoin.deleteSqlPlan(PSC)._1;
+        assertEquals(singleDelSql, quotedDelJoin.batchDeleteSqlPlan(PSC)._1.apply(1));
+        final String batchDelSql = quotedDelJoin.batchDeleteSqlPlan(PSC)._1.apply(2);
+        assertTrue(batchDelSql.contains("\"m2m_del = ?)\""), batchDelSql);
+        assertTrue(batchDelSql.endsWith("IN (?, ?))"), batchDelSql);
 
         final JoinInfo childrenJoin = new JoinInfo(DirectWhitespaceOwner.class, "ws_owner", "children", false);
         assertEquals(List.of("id"), childrenJoin.sourcePropNames());
@@ -724,14 +1013,19 @@ public class JoinInfoReviewFixesTest extends TestBase {
         final List<Integer> fetchSizes = Collections.synchronizedList(new ArrayList<>());
         final DataSource trackedDs = trackingDataSource(rawDs, nextCalls, fetchSizes);
 
-        // 5 matching rows: must throw after reading at most 2 rows and hint fetch size 2.
-        final DirectWhitespaceOwner ownerMany = new DirectWhitespaceOwner(1L);
-        try (PreparedQuery query = JdbcUtil.prepareQuery(trackedDs, sql)) {
-            query.setParameters(ownerMany, plan._2);
-            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> mapJoin.loadSingle(ownerMany, query));
+        // 5 matching rows: must throw after reading at most 2 rows, hint fetch size 2, and NOT map row 2.
+        final JoinInfo countingMapJoin = new JoinInfo(CountingMapOwner.class, "ws_owner", "childByOwner", false);
+        final Tuple2<Function<Collection<String>, String>, Jdbc.BiParametersSetter<PreparedStatement, Object>> countingPlan = countingMapJoin
+                .selectSqlPlan(PSC);
+        CountingMapChild.CONSTRUCTED.set(0);
+        final CountingMapOwner countingOwnerMany = new CountingMapOwner(1L);
+        try (PreparedQuery query = JdbcUtil.prepareQuery(trackedDs, countingPlan._1.apply(null))) {
+            query.setParameters(countingOwnerMany, countingPlan._2);
+            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> countingMapJoin.loadSingle(countingOwnerMany, query));
             assertTrue(ex.getMessage().contains("childByOwner"), ex.getMessage());
         }
         assertEquals(2, nextCalls.get(), "loadAtMostTwoRows must stop after reading the 2nd row");
+        assertEquals(1, CountingMapChild.CONSTRUCTED.get(), "loadAtMostTwoRows must not map row 2 when rejecting duplicates");
         assertTrue(fetchSizes.contains(2), "Expected fetch size hint 2, got: " + fetchSizes);
 
         // 1 matching row: succeeds and populates 1-entry map.

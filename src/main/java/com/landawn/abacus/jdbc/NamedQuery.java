@@ -397,12 +397,24 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
         PendingBindings<Integer> pending = null;
         for (int i = 0; i < names.length; i++) {
             final String name = names[i];
-            final Object value = args[indexes[i]];
-            final Type<Object> type = JdbcUtil.runtimeParameterType(value);
+            final Object rawValue = args[indexes[i]];
+            final Type<Object> rawType = JdbcUtil.runtimeParameterType(rawValue);
+            final Object value;
+            final Type<Object> type;
+            // WHY: Hoist holder unwrapping outside the occurrence loop so repeated placeholders for the same
+            // argument unwrap once and common scalars allocate zero UnwrappedParameter instances.
+            if (Jdbc.needsHolderUnwrap(rawValue, rawType)) {
+                final Jdbc.UnwrappedParameter unwrapped = Jdbc.unwrapBuiltInHolder(rawValue, rawType);
+                value = unwrapped.value();
+                type = unwrapped.type();
+            } else {
+                value = rawValue;
+                type = rawType;
+            }
             final boolean hasMoreNames = i + 1 < names.length;
             for (int position = firstParameterIndex(name); position != 0;) {
                 final int nextPosition = nextParameterIndex(name, position);
-                pending = setParameter(position, value, type, hasMoreNames || nextPosition != 0, pending);
+                pending = setUnwrappedParameter(position, value, type, hasMoreNames || nextPosition != 0, pending);
                 position = nextPosition;
             }
         }
@@ -413,7 +425,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
     private PendingBindings<Integer> setParameter(final int index, final Object value, final Type<Object> type, final boolean mayAliasLater,
             final PendingBindings<Integer> pending) throws SQLException {
-        if (value != null && type != null) {
+        if (Jdbc.needsHolderUnwrap(value, type)) {
             // WHY: Unwrap built-in holders (Optional, u.Optional, Nullable, Holder) before stream detection so
             // holder-wrapped InputStream/Reader values are buffered and aliased identically to unwrapped streams.
             final Jdbc.UnwrappedParameter unwrapped = Jdbc.unwrapBuiltInHolder(value, type);
@@ -442,7 +454,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
         if (type == null) {
             stmt.setObject(index, value);
         } else {
-            Jdbc.setTypedParameter(stmt, index, type, value);
+            Jdbc.setUnwrappedTypedParameter(stmt, index, type, value);
         }
     }
 
@@ -1093,6 +1105,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
             throw e;
         }
 
+        // WHY: Keep bindLong outside the try/catch so only conversion failures close the query, whereas
+        // driver SQLExceptions leave the query open (matching the value == null branch and all other setXxx setters).
         return bindLong(parameterName, firstIndex, longValue);
     }
 
@@ -2790,7 +2804,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @param value the object containing the parameter value, or {@code null} to set SQL {@code NULL}
      * @return this NamedQuery instance for method chaining
      * @throws IllegalArgumentException if the parameter name is absent (closing the query) or a built-in
-     *         conversion to {@link Timestamp} or {@link java.sql.Date} would overflow
+     *         conversion to {@link Timestamp} would overflow
      * @throws IllegalStateException if this query is closed and a repeated non-null stream or reader needs buffering
      * @throws SQLException if a repeated stream or reader cannot be buffered, or binding the {@code value} at a position mapped to
      *         {@code parameterName} fails, for example because the statement is closed or the {@code value} cannot be converted to a SQL type
@@ -3019,7 +3033,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @param type the Type handler to use for setting the parameter. Must not be {@code null}.
      * @return this NamedQuery instance for method chaining
      * @throws IllegalArgumentException if the name is absent or {@code type} is {@code null} (both close the query),
-     *         or a built-in conversion to {@link Timestamp} or {@link java.sql.Date} would overflow
+     *         or a built-in conversion to {@link Timestamp} would overflow
      * @throws IllegalStateException if this query is closed and a repeated non-null stream or reader needs buffering
      * @throws SQLException if a repeated stream or reader handled by a built-in stream type cannot be buffered, or if {@code type} throws
      *         {@code SQLException} while binding the {@code value} at a position mapped to {@code parameterName}, for example because the
@@ -3034,12 +3048,20 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
     @SuppressWarnings("unchecked")
     private <T> NamedQuery bindObject(final String parameterName, final int firstIndex, final T value, final Type<T> type) throws SQLException {
-        final Jdbc.UnwrappedParameter unwrapped = value == null ? null : Jdbc.unwrapBuiltInHolder(value, type);
-        final Object effectiveValue = unwrapped == null ? null : unwrapped.value();
-        final Type<Object> effectiveType = unwrapped == null ? (Type<Object>) type : unwrapped.type();
+        final Object effectiveValue;
+        final Type<Object> effectiveType;
+
+        if (Jdbc.needsHolderUnwrap(value, type)) {
+            final Jdbc.UnwrappedParameter unwrapped = Jdbc.unwrapBuiltInHolder(value, type);
+            effectiveValue = unwrapped.value();
+            effectiveType = unwrapped.type();
+        } else {
+            effectiveValue = value;
+            effectiveType = (Type<Object>) type;
+        }
 
         if (nextParameterIndex(parameterName, firstIndex) == 0) {
-            Jdbc.setTypedParameter(stmt, firstIndex, effectiveType, effectiveValue);
+            Jdbc.setUnwrappedTypedParameter(stmt, firstIndex, effectiveType, effectiveValue);
             return this;
         }
 
@@ -3056,7 +3078,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
         }
 
         for (int index = firstIndex; index != 0; index = nextParameterIndex(parameterName, index)) {
-            Jdbc.setTypedParameter(stmt, index, effectiveType, effectiveValue);
+            Jdbc.setUnwrappedTypedParameter(stmt, index, effectiveType, effectiveValue);
         }
 
         return this;
@@ -3425,7 +3447,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                 final Object effectiveValue;
                 final Type<Object> effectiveType;
 
-                if (propValue != null && rawDbType != null) {
+                if (Jdbc.needsHolderUnwrap(propValue, rawDbType)) {
                     // WHY: Unwrap built-in holders before stream detection so holder-wrapped InputStream/Reader
                     // values are deduplicated in boundStreamNames and buffered across repeated/aliased bindings.
                     final Jdbc.UnwrappedParameter unwrapped = Jdbc.unwrapBuiltInHolder(propValue, rawDbType);
@@ -3566,16 +3588,19 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         the first row is none of a bean, {@code Map}, {@code Collection}, reference array or
      *         {@code EntityId}, while the SQL does not have exactly one parameter placeholder; if the class of the first row, or, when the first
      *         row is {@code null}, of any later non-null row (each bound through {@link #setParameters(Object)}), looks like a bean but has
-     *         invalid property metadata; or if a bean row
+     *         invalid property metadata; if a bean row
      *         lacks a property (or nested property path) matching one of the named parameters, other than the reserved {@code now},
-     *         {@code sysTime} and {@code sysDate} names
+     *         {@code sysTime} and {@code sysDate} names; or a built-in conversion to {@link Timestamp} would overflow
      * @throws SQLException if buffering a repeated stream or reader, clearing or binding parameters on the underlying
      *         {@code PreparedStatement}, or adding a row to its batch, fails
      * @throws ClassCastException if the first row is a map, collection, reference array, or {@code EntityId},
      *         and a later non-null row is not of the same kind; or if the first row is a bean and a later
      *         non-null row is not an instance of the classes that declare the properties read from the first row
      *         (for example, a map, an array, or an unrelated bean with the same property names; a row of another
-     *         subclass of those declaring classes is accepted)
+     *         subclass of those declaring classes is accepted — except when the SQL reads no bean properties,
+     *         i.e., it has zero placeholders or only reserved {@code now}/{@code sysTime}/{@code sysDate}
+     *         placeholders without matching bean properties, in which case later non-null rows must be instances
+     *         of the first row's runtime class)
      * @see #setParameters(Object)
      * @see #addBatch()
      */
@@ -3666,16 +3691,19 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         the first row is none of a bean, {@code Map}, {@code Collection}, reference array or
      *         {@code EntityId}, while the SQL does not have exactly one parameter placeholder; if the class of the first row, or, when the first
      *         row is {@code null}, of any later non-null row (each bound through {@link #setParameters(Object)}), looks like a bean but has
-     *         invalid property metadata; or if a bean row
+     *         invalid property metadata; if a bean row
      *         lacks a property (or nested property path) matching one of the named parameters, other than the reserved {@code now},
-     *         {@code sysTime} and {@code sysDate} names
+     *         {@code sysTime} and {@code sysDate} names; or a built-in conversion to {@link Timestamp} would overflow
      * @throws SQLException if buffering a repeated stream or reader, clearing or binding parameters on the underlying
      *         {@code PreparedStatement}, or adding a row to its batch, fails
      * @throws ClassCastException if the first row is a map, collection, reference array, or {@code EntityId},
      *         and a later non-null row is not of the same kind; or if the first row is a bean and a later
      *         non-null row is not an instance of the classes that declare the properties read from the first row
      *         (for example, a map, an array, or an unrelated bean with the same property names; a row of another
-     *         subclass of those declaring classes is accepted)
+     *         subclass of those declaring classes is accepted — except when the SQL reads no bean properties,
+     *         i.e., it has zero placeholders or only reserved {@code now}/{@code sysTime}/{@code sysDate}
+     *         placeholders without matching bean properties, in which case later non-null rows must be instances
+     *         of the first row's runtime class)
      * @see #setParameters(Object)
      * @see #addBatchParameters(Collection)
      * @see #addBatch()

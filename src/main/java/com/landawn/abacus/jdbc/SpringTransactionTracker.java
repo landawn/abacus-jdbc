@@ -491,6 +491,8 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
             return null;
         }
 
+        // WHY status.hasTransaction() before status.getTransaction(): DefaultTransactionStatus.getTransaction()
+        // throws IllegalStateException("No transaction active") when its transaction object is null.
         return transaction instanceof final DefaultTransactionStatus status && status.hasTransaction()
                 && status.getTransaction() instanceof final JdbcTransactionObjectSupport tx && tx.hasConnectionHolder() ? tx.getConnectionHolder() : null;
     }

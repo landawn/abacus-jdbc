@@ -63,15 +63,15 @@ import com.landawn.abacus.util.RegExUtil;
  * DAO entity, judged from the parameter's declared type, uses the generated-key path regardless of {@link #op()}
  * and, when inserting into the DAO's own table, returns and writes back the entity's id. An entity used as parameters
  * for another destination retains its original ID; that destination's key is converted to the declared return type.
- * Such a non-batch INSERT method may return {@code void}, the DAO ID type (or a
+ * Such a non-batch INSERT method may return {@code void}, {@code Void}, the DAO ID type (or a
  * supertype capable of holding that ID), or {@link com.landawn.abacus.util.u.Optional Optional&lt;ID&gt;}; a
  * return type narrower than the DAO ID type is rejected during DAO creation because a generated ID could not be
- * returned safely. Such a batch INSERT may return {@code void} or {@code List<ID>}; raw lists and incompatible
+ * returned safely. Such a batch INSERT may return {@code void}, {@code Void}, or {@code List<ID>}; raw lists and incompatible
  * element types are rejected. The ID type is the one declared by a {@code CrudDao}; for a DAO that declares none
  * it is the entity's id property type ({@link com.landawn.abacus.util.EntityId EntityId} for a composite id).
  * An INSERT whose statement argument cannot be the DAO entity (e.g. scalar arguments for the entity's table or an audit
  * table) keeps any return type and returns the generated key converted to it (a batch
- * INSERT returns the keys as a {@code List}); when it returns {@code void}, no generated keys are requested.
+ * INSERT returns the keys as a {@code List}); when it returns {@code void} or {@code Void}, no generated keys are requested.
  * The proxy resolves the INSERT destination after substituting fragments, using the connection's namespace
  * and identifier case rules. For the DAO's own table it requests the ID columns by name even with scalar arguments.
  * For another destination whose key is returned, a single primary-key column is selected only if JDBC reports it as
@@ -91,7 +91,7 @@ import com.landawn.abacus.util.RegExUtil;
  * columns when automatic selection is unsuitable. Other-table keys are read independently of the DAO's ID type or
  * custom ID extractor, and converted to the declared return type (the element type for {@code Optional} or {@code List});
  * unset-key checks likewise use that returned value. Inserts into the DAO's own table retain its ID extraction.
- * On a DAO whose entity class has no id property, every INSERT method must return {@code void}. Each of
+ * On a DAO whose entity class has no id property, every INSERT method must return {@code void} or {@code Void}. Each of
  * those return-type rules is enforced at DAO creation and a violation fails with
  * {@code UnsupportedOperationException}.</p>
  *
@@ -446,7 +446,9 @@ public @interface Query {
      * <pre>{@code
      * // Stored procedure call with an output parameter (positional binding to match the '?' placeholders).
      * // Registered OUT parameters are surfaced through Jdbc.OutParamResult with
-     * // op = QueryOperation.executeAndGetOutParameters (they are not returned as the method result directly).
+     * // op = QueryOperation.executeAndGetOutParameters (or op = QueryOperation.DEFAULT, which infers
+     * // executeAndGetOutParameters when the declared return type is Jdbc.OutParamResult; OUT parameters
+     * // are not returned as the method result directly).
      * @Query(value = "{call calculate_bonus(?, ?, ?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
      * @OutParameter(position = 3, sqlType = Types.DECIMAL)  // bonus (OUT)
      * Jdbc.OutParamResult calculateBonus(long employeeId, int performanceScore) throws SQLException;
@@ -523,9 +525,9 @@ public @interface Query {
      *
      * <p>Return type requirements:</p>
      * <ul>
-     *   <li>Batch INSERT: {@code void}, or {@code List<ID>} to receive the generated keys</li>
+     *   <li>Batch INSERT: {@code void}/{@code Void}, or {@code List<ID>} to receive the generated keys</li>
      *   <li>Batch UPDATE/DELETE: {@code int}/{@code Integer}, {@code long}/{@code Long},
-     *       {@code boolean}/{@code Boolean} or {@code void} — positive affected-row counts are summed
+     *       {@code boolean}/{@code Boolean} or {@code void}/{@code Void} — positive affected-row counts are summed
      *       across all batch rows (a per-row {@code int[]} result is not supported). JDBC sentinel
      *       values such as {@link java.sql.Statement#SUCCESS_NO_INFO} do not contribute to the sum;
      *       a boolean result reports whether that sum is positive, so it can be {@code false} even when
@@ -556,8 +558,8 @@ public @interface Query {
      *   <li>No other statement parameters are supported; {@link SqlFragment} and {@link SqlFragmentList}
      *       parameters may additionally supply SQL text shared by the batch</li>
      *   <li>A {@code null} or empty batch {@code Collection} executes no statement: a batch INSERT
-     *       returns an empty list and a batch UPDATE/DELETE reports {@code 0} ({@code false} for a
-     *       boolean return type)</li>
+     *       returns {@code null} for {@code Void} or an empty list otherwise, and a batch UPDATE/DELETE reports
+     *       {@code 0} ({@code false} for a boolean return type, {@code null} for {@code Void})</li>
      * </ul>
      *
      * <p>A batch method whose statement parameters do not have that exact shape, or that carries a

@@ -212,7 +212,7 @@ final class SpringTransactionOwners {
             }
 
             boolean matchesReservation(final RollbackActionLog.SavepointReservation reservation) {
-                return reservationRef != null && reservationRef.refersTo(reservation);
+                return reservation != null && reservationRef != null && reservationRef.refersTo(reservation);
             }
         }
 
@@ -272,6 +272,11 @@ final class SpringTransactionOwners {
 
         synchronized void confirmUnsynchronizedPendingReservation(final RollbackActionLog.SavepointReservation reservation, final Object scope) {
             if (synchronization() != null || completed || deciding || uncertain) {
+                return;
+            }
+
+            if (reservation == null) {
+                addUnsynchronizedNestedScope(scope);
                 return;
             }
 
@@ -391,7 +396,9 @@ final class SpringTransactionOwners {
         // so a participant with no earlier writes still records the boundary before its first nested insert.
         void forEachParticipantLog(final boolean createIfAbsent, final Consumer<RollbackActionLog> action) {
             final SqlTransaction.CreatedBy registry = participantRegistry;
-            if (registry != null && synchronization == null) {
+            // WHY synchronization() == null instead of synchronization == null: after clearSynchronization() + GC,
+            // the WeakReference field remains non-null while synchronization() returns null.
+            if (registry != null && synchronization() == null) {
                 registry.forEachParticipantLog(this, createIfAbsent, action);
             }
         }
