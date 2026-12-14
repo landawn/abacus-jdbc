@@ -194,9 +194,10 @@ class DataTransferUtilTest extends DataTransferUtilTestSupport {
         final com.landawn.abacus.exception.UncheckedIOException wrapped = new com.landawn.abacus.exception.UncheckedIOException(writeFailure);
         final IllegalStateException cleanupFailure = new IllegalStateException("buffer release failed");
         final LinkageError cleanupError = new LinkageError("buffer release failed badly");
+        wrapped.addSuppressed(writeFailure); // A second flush may report the original failure again.
         wrapped.addSuppressed(cleanupFailure);
         wrapped.addSuppressed(cleanupError);
-        assertEquals(Arrays.asList(suppressedOnCause, cleanupFailure, cleanupError), Arrays.asList(wrapped.getSuppressed()));
+        assertEquals(Arrays.asList(suppressedOnCause, writeFailure, cleanupFailure, cleanupError), Arrays.asList(wrapped.getSuppressed()));
 
         final boolean[] failed = { false };
         final Writer failingOnceWriter = new Writer() {

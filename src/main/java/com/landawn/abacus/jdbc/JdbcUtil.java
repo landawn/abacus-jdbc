@@ -1446,22 +1446,24 @@ public final class JdbcUtil {
      * Releases a connection obtained through Spring's {@code DataSourceUtils} for a transaction participating in a
      * Spring-managed transaction, regardless of whether Spring participation is disabled on the current thread at release
      * time: closing it instead would close the Spring transaction's connection. Spring's {@code DataSourceUtils} logs every
-     * close failure; only if its classes fail to link is the connection closed through {@link #closeQuietly(Connection)},
-     * which rethrows an {@link Error} from the close.
+     * close failure. If its classes fail to link, a direct close follows {@link #closeQuietly(Connection)} semantics,
+     * except that a logging failure is returned separately so transaction completion can preserve its primary failure.
      *
      * @param conn The connection to release; ignored if {@code null}.
      * @param ds The data source the connection was obtained from.
+     * @return any failure of the fallback close warning logger, or {@code null}
      */
-    static void releaseSpringManagedConnection(final Connection conn, final javax.sql.DataSource ds) {
+    static Throwable releaseSpringManagedConnection(final Connection conn, final javax.sql.DataSource ds) {
         if (conn == null) {
-            return;
+            return null;
         }
 
         try {
             org.springframework.jdbc.datasource.DataSourceUtils.releaseConnection(conn, ds);
+            return null;
         } catch (final LinkageError e) {
             // As in releaseConnection: a Spring class that fails to link. Spring support stays on.
-            JdbcUtil.closeQuietly(conn);
+            return closeConnectionCapturingLogFailure(conn);
         }
     }
 
@@ -1588,7 +1590,10 @@ public final class JdbcUtil {
                     // Not releaseConnection: that re-reads the thread's Spring setting at close time and, inside a
                     // runIgnoringSpringTransaction scope, closed the Spring transaction's connection mid-transaction.
                     if (getDirectSpringResource(ds) == directResource && (target == ds || getDirectSpringResource(target) == targetResource)) {
-                        releaseSpringManagedConnection(conn, ds);
+                        final Throwable diagnostic = releaseSpringManagedConnection(conn, ds);
+                        if (diagnostic != null) {
+                            throw JdbcFailures.rethrow(diagnostic);
+                        }
                     } else {
                         // DataSourceUtils would close the outer connection while REQUIRES_NEW/NOT_SUPPORTED has
                         // another holder (or none) bound. Release only the captured direct holder's request.
@@ -2364,17 +2369,41 @@ public final class JdbcUtil {
 
         if (conn != null) {
             try {
-                conn.close();
+                error = withSuppressed(error, closeConnectionCapturingLogFailure(conn));
             } catch (final Error e) {
                 error = collectCloseFailure(error, e);
-            } catch (final Throwable e) { //NOSONAR
-                restoreInterruptIfInterrupted(e);
-                logSafely(() -> logger.warn(e, "Failed to close Connection"));
             }
         }
 
         if (error != null) {
-            throw (Error) error;
+            throw JdbcFailures.rethrow(error);
+        }
+    }
+
+    /**
+     * Closes as in {@link #closeQuietly(Connection)}. A driver Error propagates, while a failure of
+     * the warning logger is returned with the otherwise unreported close exception attached.
+     */
+    static Throwable closeConnectionCapturingLogFailure(final Connection conn) {
+        try {
+            conn.close();
+        } catch (final Error e) {
+            throw e;
+        } catch (final Throwable e) { //NOSONAR - includes undeclared driver failures
+            restoreInterruptIfInterrupted(e);
+            return logCleanupFailure(e, () -> logger.warn(e, "Failed to close Connection"));
+        }
+        return null;
+    }
+
+    /** A recoverable cleanup failure normally appears only in the log. Keep it reachable if the appender fails. */
+    static Throwable logCleanupFailure(final Throwable failure, final Runnable warning) {
+        try {
+            logSafely(warning);
+            return null;
+        } catch (final Throwable diagnostic) { //NOSONAR - preserve the transaction outcome
+            JdbcFailures.addSuppressed(diagnostic, failure);
+            return diagnostic;
         }
     }
 

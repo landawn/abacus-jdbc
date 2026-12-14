@@ -4514,11 +4514,10 @@ public final class JdbcCodeGenerationUtil {
             // The line scan also collects generic java.util imports for fields in nested types.
             final String line = Strings.strip(stripJavaComments(rawLine));
 
-            // WHY: do not require a leading visibility modifier before splitting: a physical line may start with one or
-            // more package-private declarations before a visibility-modified field (e.g.
-            // "int a = 1; int b = 2; private List<String> tags;" or '"""; int a = 1; private List<String> tags;');
-            // splitting first lets the per-declaration loop skip earlier declarations without dropping later fields.
-            if (line.isEmpty() || !line.endsWith(";")) {
+            // Avoid allocating a list of declarations for ordinary statements. Search the entire line
+            // because a package-private declaration can precede a visible field on the same line.
+            // The per-declaration check below still rejects matches in literals and identifiers.
+            if (!line.endsWith(";") || (!line.contains("private") && !line.contains("protected") && !line.contains("public"))) {
                 continue;
             }
 

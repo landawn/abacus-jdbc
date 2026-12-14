@@ -117,6 +117,18 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
     }
 
     @Test
+    void wrapperChecks_unknownAndNullTypes_onlyUnwrapDelegatesNull() throws SQLException {
+        final SQLException invalid = new SQLException("missing interface");
+        when(delegate.unwrap(null)).thenThrow(invalid);
+
+        assertFalse(proxy.isWrapperFor(null));
+        assertFalse(proxy.isWrapperFor(Statement.class));
+        assertSame(invalid, assertThrows(SQLException.class, () -> proxy.unwrap(null)));
+        verify(delegate, Mockito.never()).isWrapperFor(null);
+        verify(delegate).isWrapperFor(Statement.class);
+    }
+
+    @Test
     void testWrapperChecksDelegateForVendorInterface() throws SQLException {
         final ResultSet delegate = Mockito.mock(ResultSet.class);
         final VendorResultSet vendorResultSet = Mockito.mock(VendorResultSet.class);

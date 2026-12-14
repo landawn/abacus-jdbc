@@ -18,8 +18,10 @@ import java.sql.Date;
 import java.sql.SQLException;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -32,13 +34,18 @@ import java.util.TreeMap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
+import com.landawn.abacus.query.QueryUtil;
 import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.ImmutableNavigableMap;
+import com.landawn.abacus.util.ImmutableNavigableSet;
+import com.landawn.abacus.util.ImmutableSet;
 import com.landawn.abacus.util.ImmutableSortedMap;
+import com.landawn.abacus.util.ImmutableSortedSet;
 import com.landawn.abacus.util.IntFunctions;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 import com.landawn.abacus.util.Throwables;
@@ -47,11 +54,60 @@ import com.landawn.abacus.util.Tuple.Tuple3;
 
 class JdbcRowMappingTest extends JdbcTestSupport {
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void biRowMapper_resolvesNestedPathsSuppliedByColumnMetadata(final boolean withPrefixes) throws SQLException {
+        final List<String> labels = List.of("DISPLAY", "obsolete");
+        final Map<String, String> prefixes = withPrefixes ? Map.of("u", "user") : Map.of();
+        when(mockResultSet.getString(1)).thenReturn("Ada");
+
+        try (var metadata = Mockito.mockStatic(QueryUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            metadata.when(() -> QueryUtil.columnToPropNameMap(NestedEntity.class))
+                    .thenReturn(ImmutableMap.of("display", "user.name", "obsolete", "user.missing"));
+
+            final Jdbc.BiRowMapper<NestedEntity> mapper = Jdbc.BiRowMapper.to(NestedEntity.class, prefixes, true);
+            assertEquals("Ada", mapper.apply(mockResultSet, labels).getUser().getName());
+            verify(mockResultSet, never()).getObject(2);
+            final Jdbc.BiRowMapper<NestedEntity> strict = Jdbc.BiRowMapper.to(NestedEntity.class, prefixes, false);
+            assertThrows(IllegalArgumentException.class, () -> strict.apply(mockResultSet, labels));
+        }
+    }
+
     @Test
     void primitiveScalarTargetsAcceptBoxedGetterValues() throws SQLException {
         when(mockResultSet.getInt(1)).thenReturn(17);
         final Jdbc.BiRowMapper<Integer> mapper = Jdbc.BiRowMapper.builder().getInt("id").to(int.class);
         assertEquals(17, mapper.apply(mockResultSet, List.of("id")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(classes = { ImmutableList.class, ImmutableSet.class, ImmutableSortedSet.class, ImmutableNavigableSet.class })
+    void finishingAnIncompatibleCollectionBufferCopiesItsContents(final Class<?> target) {
+        final ArrayDeque<Integer> buffer = new ArrayDeque<>(List.of(3, 1, 3));
+
+        final Collection<?> result = Jdbc.finishCollectionRow(target, buffer);
+        buffer.clear();
+
+        assertInstanceOf(target, result);
+        assertEquals(target == ImmutableList.class ? List.of(3, 1, 3) : Set.of(1, 3), result);
+        if (target == ImmutableSortedSet.class || target == ImmutableNavigableSet.class) {
+            assertEquals(List.of(1, 3), List.copyOf(result));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(classes = { ImmutableSortedMap.class, ImmutableNavigableMap.class })
+    void finishingAnUnsortedMapBufferCopiesAndOrdersItsEntries(final Class<?> target) {
+        final Map<String, Integer> buffer = new LinkedHashMap<>();
+        buffer.put("b", 2);
+        buffer.put("a", 1);
+
+        final Map<?, ?> result = Jdbc.finishMapRow(target, buffer);
+        buffer.clear();
+
+        assertInstanceOf(target, result);
+        assertEquals(Map.of("a", 1, "b", 2), result);
+        assertEquals(List.of("a", "b"), List.copyOf(result.keySet()));
     }
 
     @ParameterizedTest
@@ -803,6 +859,26 @@ class JdbcRowMappingTest extends JdbcTestSupport {
         final NestedEntity result = mapper.apply(mockResultSet, Arrays.asList("u.id"));
 
         assertEquals(9L, result.getUser().getId());
+    }
+
+    @Test
+    void prefixMapper_reusesLabelsAcrossCursorsAndRejectsScalarTargets() throws SQLException {
+        final Map<String, String> prefixes = Map.of("u", "user");
+        assertThrows(IllegalArgumentException.class, () -> Jdbc.BiRowMapper.to(String.class, prefixes));
+        final var mapper = Jdbc.BiRowMapper.to(NestedEntity.class, prefixes);
+        final Jdbc.RowExtractor extractor = Jdbc.RowExtractor.forType(NestedEntity.class, prefixes);
+        final var next = Mockito.mock(java.sql.ResultSet.class);
+        when(mockResultSet.getObject(1)).thenReturn("7");
+        when(next.getObject(1)).thenReturn("8");
+        when(next.getMetaData()).thenReturn(mockResultSetMetaData);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("u.id");
+
+        assertEquals(7L, mapper.apply(mockResultSet, List.of("u.id")).getUser().getId());
+        assertEquals(8L, mapper.apply(next, List.of("u.id")).getUser().getId());
+        final Object[] output = new Object[1];
+        extractor.accept(next, output);
+        assertEquals(8L, output[0]);
     }
 
     @Test

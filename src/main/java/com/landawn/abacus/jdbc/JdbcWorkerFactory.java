@@ -27,6 +27,8 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 
 import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.IOUtil;
@@ -149,10 +151,8 @@ final class JdbcWorkerFactory implements ThreadFactory {
             rejectionHandler.rejectedExecution(task, this);
         }
 
-        // Scaling hint only. A queue transfer and the corresponding counter update are separate
-        // operations, so a concurrent submission can briefly over- or underestimate worker demand.
         int submittedTaskCount() {
-            return nonQueuedTasks.get() + getQueue().size();
+            return ((ElasticTaskQueue) getQueue()).submittedTaskCount(this);
         }
 
         @Override
@@ -212,7 +212,20 @@ final class JdbcWorkerFactory implements ThreadFactory {
 
     static class ElasticTaskQueue extends LinkedBlockingQueue<Runnable> {
         private static final long serialVersionUID = 1L;
+        // A task moving from the queue to a worker must never be absent from both counts.
+        // Only hold this lock for transfers and snapshots, never while waiting for work or calling pool methods.
+        private final ReentrantLock handoff = new ReentrantLock();
+        private final Condition workAvailable = handoff.newCondition();
         private volatile ElasticThreadPoolExecutor pool;
+
+        private int submittedTaskCount(final ElasticThreadPoolExecutor executor) {
+            handoff.lock();
+            try {
+                return executor.nonQueuedTasks.get() + super.size();
+            } finally {
+                handoff.unlock();
+            }
+        }
 
         void bind(final ElasticThreadPoolExecutor executor) {
             pool = executor;
@@ -223,43 +236,87 @@ final class JdbcWorkerFactory implements ThreadFactory {
         }
 
         private boolean enqueue(final Runnable task) {
-            if (!super.offer(task)) {
+            handoff.lock();
+            try {
+                if (!super.offer(task)) {
+                    return false;
+                }
+                final var frame = ElasticThreadPoolExecutor.EXECUTE_FRAME.get();
+                if (frame != null && frame.pool == pool && frame.command == task && !frame.queued && !frame.rejected) {
+                    frame.queued = true;
+                    frame.pool.nonQueuedTasks.decrementAndGet();
+                }
+                workAvailable.signal();
+                return true;
+            } finally {
+                handoff.unlock();
+            }
+        }
+
+        // Direct queue insertions bypass execute(), but must still wake waiting consumers.
+        @Override
+        public void put(final Runnable task) throws InterruptedException {
+            super.put(task);
+            signalWorker();
+        }
+
+        @Override
+        public boolean offer(final Runnable task, final long timeout, final TimeUnit unit) throws InterruptedException {
+            if (!super.offer(task, timeout, unit)) {
                 return false;
             }
-            final var frame = ElasticThreadPoolExecutor.EXECUTE_FRAME.get();
-            if (frame != null && frame.pool == pool && frame.command == task && !frame.queued && !frame.rejected) {
-                frame.queued = true;
-                frame.pool.nonQueuedTasks.decrementAndGet();
-            }
+            signalWorker();
             return true;
+        }
+
+        private void signalWorker() {
+            handoff.lock();
+            try {
+                workAvailable.signal();
+            } finally {
+                handoff.unlock();
+            }
         }
 
         // ThreadPoolExecutor acquires queued work via take or timed poll, depending on worker timeout.
         @Override
         public Runnable take() throws InterruptedException {
-            final Runnable task = super.take();
-            final ElasticThreadPoolExecutor executor = pool;
-            if (executor != null) {
-                executor.nonQueuedTasks.incrementAndGet();
-            }
-            return task;
+            return awaitTask(false, 0);
         }
 
         @Override
         public Runnable poll(final long timeout, final TimeUnit unit) throws InterruptedException {
-            final Runnable task = super.poll(timeout, unit);
-            final ElasticThreadPoolExecutor executor = pool;
-            if (task != null && executor != null) {
-                executor.nonQueuedTasks.incrementAndGet();
+            return awaitTask(true, unit.toNanos(timeout));
+        }
+
+        private Runnable awaitTask(final boolean timed, long remainingNanos) throws InterruptedException {
+            handoff.lockInterruptibly();
+            try {
+                Runnable task;
+                while ((task = super.poll()) == null) {
+                    if (!timed) {
+                        workAvailable.await();
+                    } else if (remainingNanos <= 0) {
+                        return null;
+                    } else {
+                        remainingNanos = workAvailable.awaitNanos(remainingNanos);
+                    }
+                }
+                final ElasticThreadPoolExecutor executor = pool;
+                if (executor != null) {
+                    executor.nonQueuedTasks.incrementAndGet();
+                }
+                return task;
+            } finally {
+                handoff.unlock();
             }
-            return task;
         }
 
         @Override
         public boolean offer(final Runnable task) {
             final ElasticThreadPoolExecutor executor = pool;
             if (executor == null) {
-                return super.offer(task);
+                return enqueue(task);
             }
             final int currentPoolSize = executor.getPoolSize();
             if (executor.submittedTaskCount() <= currentPoolSize) {

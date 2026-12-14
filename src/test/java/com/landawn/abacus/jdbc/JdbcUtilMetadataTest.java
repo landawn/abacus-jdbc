@@ -12,6 +12,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -30,12 +31,29 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Answers;
 
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.query.SqlDialect.ProductInfo;
 
 class JdbcUtilMetadataTest extends JdbcUtilTestSupport {
+
+    @ParameterizedTest
+    @ValueSource(ints = { 942, 208, 1146 })
+    void missingTable_vendorCodesDoNotRequireAnEnglishDriverMessage(final int vendorCode) {
+        assertTrue(JdbcUtil.isTableNotExistsException(new SQLException(null, "42000", vendorCode)));
+    }
+
+    @Test
+    void missingTable_onlyRecognizesMessagesOnDatabaseFailures() {
+        assertFalse(JdbcUtil.isTableNotExistsException(new IllegalArgumentException("table not found")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new SQLException()));
+        assertTrue(JdbcUtil.isTableNotExistsException(new SQLException("Table 'Orders' doesn't exist")));
+        assertTrue(JdbcUtil.isTableNotExistsException(new SQLException("Object not found: Orders", "42501")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new SQLException("Object not found: Orders, permission denied", "42501")));
+    }
 
     @ParameterizedTest
     @ValueSource(strings = { "USER", "user" })
@@ -84,6 +102,53 @@ class JdbcUtilMetadataTest extends JdbcUtilTestSupport {
 
         verify(mockResultSet).close();
         verify(mockConnection, never()).prepareStatement(anyString());
+    }
+
+    @Test
+    void columnLookup_keepsOnlyTheFirstMatchingTableAndSchemaSpelling() throws SQLException {
+        when(mockDatabaseMetaData.getColumns(null, "sales", "items", null)).thenReturn(mockResultSet);
+        when(mockResultSet.next()).thenReturn(true, true, true, true, false);
+        when(mockResultSet.getString("TABLE_NAME")).thenReturn("Items", "ITEMS", "Items", "Items");
+        when(mockResultSet.getString("TABLE_SCHEM")).thenReturn("Sales", "Sales", "SALES", "Sales");
+        when(mockResultSet.getString("COLUMN_NAME")).thenReturn("id", "name");
+
+        assertEquals(List.of("id", "name"), JdbcUtil.getColumnNames(mockConnection, "sales.items"));
+        verify(mockResultSet, times(2)).getString("COLUMN_NAME");
+        verify(mockResultSet).close();
+        verify(mockConnection, never()).prepareStatement(anyString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void columnLookup_keepsTheFirstFailureWhenClosingMetadataRows(final boolean readFails) throws SQLException {
+        final SQLException readFailure = new SQLException("metadata read");
+        final SQLException closeFailure = new SQLException("metadata close");
+        when(mockDatabaseMetaData.getColumns(null, "sales", "items", null)).thenReturn(mockResultSet);
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getString("TABLE_NAME")).thenReturn("items");
+        when(mockResultSet.getString("TABLE_SCHEM")).thenReturn("sales");
+        if (readFails) {
+            when(mockResultSet.getString("COLUMN_NAME")).thenThrow(readFailure);
+        } else {
+            when(mockResultSet.getString("COLUMN_NAME")).thenReturn("id");
+        }
+        doThrow(closeFailure).when(mockResultSet).close();
+
+        final SQLException thrown = assertThrows(SQLException.class, () -> JdbcUtil.getColumnNames(mockConnection, "sales.items"));
+        assertSame(readFails ? readFailure : closeFailure, thrown);
+        assertEquals(readFails ? List.of(closeFailure) : List.of(), List.of(thrown.getSuppressed()));
+        verify(mockResultSet).getString("COLUMN_NAME");
+        verify(mockResultSet).close();
+        verify(mockConnection, never()).prepareStatement(anyString());
+    }
+
+    @Test
+    void getColumnIndex_skipsColumnsWithNeitherALabelNorAName() throws SQLException {
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnName(2)).thenReturn("CODE");
+
+        assertEquals(2, JdbcUtil.getColumnIndex(mockResultSetMetaData, "code"));
+        assertEquals(-1, JdbcUtil.getColumnIndex(mockResultSetMetaData, "absent"));
     }
 
     @Test
@@ -559,6 +624,141 @@ class JdbcUtilMetadataTest extends JdbcUtilTestSupport {
         verify(mockPreparedStatement).close();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "books.app.order-items", "archived-books.app.items", "books.old-app.items" })
+    void tableExists_avoidsUnquotedProbesForComplexTableSchemaOrCatalogNames(final String table) throws SQLException {
+        when(mockDatabaseMetaData.getIdentifierQuoteString()).thenReturn(" ");
+        try (var policy = mockStatic(SqlIdentifierUtil.class, Answers.CALLS_REAL_METHODS)) {
+            policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+            assertFalse(JdbcUtil.tableExists(mockConnection, table));
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcUtil.toQualifiedSqlIdentifier(mockConnection, table, "tableName"));
+            assertTrue(failure.getMessage().contains(table));
+            verify(mockConnection, never()).prepareStatement(anyString());
+        }
+    }
+
+    @Test
+    void tableExists_quotesEveryCaseFoldedPartOfTheProbe() throws SQLException {
+        when(mockDatabaseMetaData.storesUpperCaseIdentifiers()).thenReturn(true);
+        when(mockDatabaseMetaData.getIdentifierQuoteString()).thenReturn("\"");
+        try (var policy = mockStatic(SqlIdentifierUtil.class, Answers.CALLS_REAL_METHODS)) {
+            policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+            assertTrue(JdbcUtil.tableExists(mockConnection, "books.app.items"));
+            verify(mockDatabaseMetaData).getTables("BOOKS", "APP", "ITEMS", null);
+            verify(mockConnection).prepareStatement("SELECT 1 FROM \"BOOKS\".\"APP\".\"ITEMS\" WHERE 1 > 2");
+            verify(mockPreparedStatement).close();
+        }
+    }
+
+    @Test
+    void dropTableIfExists_missingQuotedTableDoesNotRetryWithInvalidBareName() throws SQLException {
+        when(mockDatabaseMetaData.getIdentifierQuoteString()).thenReturn("\"");
+        when(mockDatabaseMetaData.getTables(null, "app", "order-items", null)).thenReturn(mockResultSet);
+        when(mockResultSet.next()).thenReturn(true);
+        when(mockPreparedStatement.execute()).thenThrow(new SQLException("table not found", "42S02"));
+
+        try (var policy = mockStatic(SqlIdentifierUtil.class, Answers.CALLS_REAL_METHODS)) {
+            policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+            assertFalse(JdbcUtil.dropTableIfExists(mockConnection, "app.order-items"));
+            verify(mockConnection).prepareStatement("DROP TABLE \"app\".\"order-items\"");
+            verify(mockConnection, times(1)).prepareStatement(anyString());
+            verify(mockPreparedStatement).close();
+        }
+    }
+
+    private enum DropResult {
+        SUCCESS, CONCURRENT_DROP, PERMISSION_DENIED, DRIVER_ERROR
+    }
+
+    @ParameterizedTest
+    @EnumSource(DropResult.class)
+    void dropTableIfExists_bareRetryOnANonAbortingDriverKeepsTheConnectionUsable(final DropResult outcome) throws SQLException {
+        final PreparedStatement retry = mock(PreparedStatement.class);
+        final SQLException denied = new SQLException("permission denied", "42501");
+        final LinkageError driverFailure = new LinkageError("driver stopped");
+        when(mockDatabaseMetaData.getIdentifierQuoteString()).thenReturn("\"");
+        when(mockDatabaseMetaData.getTables(null, "app", "users", null)).thenReturn(mockResultSet);
+        when(mockResultSet.next()).thenReturn(true);
+        when(mockPreparedStatement.execute()).thenThrow(new SQLException("quoted table missing", "42S02"));
+        when(mockConnection.prepareStatement("DROP TABLE app.users")).thenReturn(retry);
+
+        try (var policy = mockStatic(SqlIdentifierUtil.class, Answers.CALLS_REAL_METHODS)) {
+            policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+            switch (outcome) {
+                case SUCCESS -> assertTrue(JdbcUtil.dropTableIfExists(mockConnection, "app.users"));
+                case CONCURRENT_DROP -> {
+                    when(retry.execute()).thenThrow(new SQLException("table missing", "42S02"));
+                    assertFalse(JdbcUtil.dropTableIfExists(mockConnection, "app.users"));
+                }
+                case PERMISSION_DENIED -> {
+                    when(retry.execute()).thenThrow(denied);
+                    assertSame(denied, assertThrows(UncheckedSQLException.class, () -> JdbcUtil.dropTableIfExists(mockConnection, "app.users")).getCause());
+                }
+                case DRIVER_ERROR -> {
+                    when(retry.execute()).thenThrow(driverFailure);
+                    assertSame(driverFailure, assertThrows(LinkageError.class, () -> JdbcUtil.dropTableIfExists(mockConnection, "app.users")));
+                }
+            }
+        }
+        verify(mockConnection).prepareStatement("DROP TABLE \"app\".\"users\"");
+        verify(mockPreparedStatement).close();
+        verify(retry).execute();
+        verify(retry).close();
+        verify(mockConnection, never()).setSavepoint();
+        verify(mockConnection, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void dropTableIfExists_doesNotRetryExplicitDelimitersOrRepeatTheSameStatement(final boolean delimited) throws SQLException {
+        when(mockDatabaseMetaData.getIdentifierQuoteString()).thenReturn(delimited ? "\"" : " ");
+        when(mockDatabaseMetaData.getTables(null, "app", "users", null)).thenReturn(mockResultSet);
+        when(mockResultSet.next()).thenReturn(true);
+        when(mockResultSet.getString("TABLE_NAME")).thenReturn("users");
+        when(mockPreparedStatement.execute()).thenThrow(new SQLException("table missing", "42S02"));
+        try (var policy = mockStatic(SqlIdentifierUtil.class, Answers.CALLS_REAL_METHODS)) {
+            policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+            assertFalse(JdbcUtil.dropTableIfExists(mockConnection, delimited ? "app.\"users\"" : "app.users"));
+        }
+        verify(mockConnection).prepareStatement(delimited ? "DROP TABLE \"app\".\"users\"" : "DROP TABLE app.users");
+        verify(mockConnection).prepareStatement(anyString());
+        verify(mockPreparedStatement).close();
+    }
+
+    @Test
+    void dropTableIfExists_skipsBareRetryWhenTheRecheckConfirmsTheTableDisappeared() throws SQLException {
+        when(mockDatabaseMetaData.getIdentifierQuoteString()).thenReturn("\"");
+        when(mockDatabaseMetaData.getTables(null, "app", "users", null)).thenReturn(mockResultSet);
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockPreparedStatement.execute()).thenThrow(new SQLException("table missing", "42S02"));
+
+        try (var policy = mockStatic(SqlIdentifierUtil.class, Answers.CALLS_REAL_METHODS)) {
+            policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+            assertFalse(JdbcUtil.dropTableIfExists(mockConnection, "app.users"));
+        }
+        verify(mockConnection).prepareStatement("DROP TABLE \"app\".\"users\"");
+        verify(mockConnection, never()).prepareStatement("DROP TABLE app.users");
+        verify(mockConnection, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void tableChanges_withoutSavepointsDoNotTranslateDriverErrorsOrRollbackCallerWork(final boolean create) throws SQLException {
+        final LinkageError failure = new LinkageError("driver error");
+        if (create) {
+            when(mockPreparedStatement.execute()).thenThrow(new SQLException("table missing", "42S02")).thenThrow(failure);
+            assertSame(failure, assertThrows(LinkageError.class, () -> JdbcUtil.createTableIfNotExists(mockConnection, "users", "CREATE TABLE users(id INT)")));
+        } else {
+            when(mockPreparedStatement.execute()).thenReturn(false).thenThrow(failure);
+            assertSame(failure, assertThrows(LinkageError.class, () -> JdbcUtil.dropTableIfExists(mockConnection, "users")));
+        }
+        verify(mockConnection, never()).setSavepoint();
+        verify(mockConnection, never()).rollback();
+        verify(mockConnection, never()).close();
+        verify(mockPreparedStatement, times(2)).close();
+    }
+
     @Test
     void dropTableIfExists_permissionDenied_preservesFailure() throws SQLException {
         final ResultSet tables = mock(ResultSet.class);
@@ -850,7 +1050,18 @@ class JdbcUtilMetadataTest extends JdbcUtilTestSupport {
         verify(mockConnection).releaseSavepoint(savepoint);
     }
 
-    private java.sql.Savepoint failingPostgreSqlSearchPath(final SQLException queryFailure) throws SQLException {
+    @Test
+    void searchPathDriverRuntimeFailureRemainsPrimaryAfterSavepointRollbackFails() throws SQLException {
+        final IllegalStateException failure = new IllegalStateException("search path driver failure");
+        final SQLException rollback = new SQLException("savepoint rollback failed");
+        final java.sql.Savepoint savepoint = failingPostgreSqlSearchPath(failure);
+        doThrow(rollback).when(mockConnection).rollback(savepoint);
+
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> JdbcUtil.getColumnNames(mockConnection, "\"Some Table\"")));
+        assertTrue(Arrays.asList(failure.getSuppressed()).contains(rollback));
+    }
+
+    private java.sql.Savepoint failingPostgreSqlSearchPath(final Exception queryFailure) throws SQLException {
         when(mockConnection.getSchema()).thenReturn("current");
         when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
         when(mockConnection.getAutoCommit()).thenReturn(false);
@@ -862,11 +1073,157 @@ class JdbcUtilMetadataTest extends JdbcUtilTestSupport {
         return savepoint;
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void h2StoredSpelling_withoutACatalogOnlyAcceptsTheRequestedSchema(final boolean present) throws SQLException {
+        when(mockConnection.getCatalog()).thenReturn("");
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("H2");
+        when(mockDatabaseMetaData.supportsSchemasInTableDefinitions()).thenReturn(true);
+        when(mockDatabaseMetaData.storesMixedCaseQuotedIdentifiers()).thenReturn(true);
+        when(mockDatabaseMetaData.getTables(null, "sales", null, null)).thenReturn(mockResultSet);
+        when(mockResultSet.next()).thenReturn(true, present, false);
+        when(mockResultSet.getString("TABLE_NAME")).thenReturn("Events");
+        when(mockResultSet.getString("TABLE_SCHEM")).thenReturn("billing", "sales");
+
+        assertEquals(present, JdbcUtil.tableExists(mockConnection, "\"sales\".\"events\""));
+        verify(mockResultSet, never()).getString("TABLE_CAT");
+        verify(mockResultSet).close();
+        verify(mockConnection, never()).prepareStatement(anyString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "%", "_" })
+    void tableExists_rechecksLiteralWildcardsEvenWhenTheDriverIgnoresEscapes(final String wildcard) throws SQLException {
+        final String pattern = "a" + wildcard + "b";
+        final String escaped = "a!" + wildcard + "b";
+        when(mockDatabaseMetaData.getSearchStringEscape()).thenReturn("!");
+        when(mockDatabaseMetaData.getTables(null, escaped, escaped, null)).thenReturn(mockResultSet);
+        when(mockResultSet.next()).thenReturn(true, true, true, false);
+        when(mockResultSet.getString("TABLE_NAME")).thenReturn("a1b", pattern, pattern);
+        when(mockResultSet.getString("TABLE_SCHEM")).thenReturn("a1b", pattern);
+
+        assertTrue(JdbcUtil.tableExists(mockConnection, "\"" + pattern + "\".\"" + pattern + "\""));
+        verify(mockResultSet, times(3)).next();
+        verify(mockResultSet).close();
+        verify(mockConnection, never()).prepareStatement(anyString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void h2StoredSpelling_filtersOutSimilarTablesAndWrongNamespaces(final boolean columns) throws SQLException {
+        when(mockConnection.getCatalog()).thenReturn("reports");
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("H2");
+        when(mockDatabaseMetaData.supportsSchemasInTableDefinitions()).thenReturn(true);
+        when(mockDatabaseMetaData.storesMixedCaseQuotedIdentifiers()).thenReturn(true);
+        when(mockDatabaseMetaData.getTables("reports", "sales", null, null)).thenReturn(mockResultSet);
+        when(mockResultSet.next()).thenReturn(true, true, true, true, true, false);
+        when(mockResultSet.getString("TABLE_NAME")).thenReturn(null, "Other", "Events", "Events", "Events");
+        when(mockResultSet.getString("TABLE_SCHEM")).thenReturn("elsewhere", "sales", "sales");
+        when(mockResultSet.getString("TABLE_CAT")).thenReturn("other", "reports");
+        final String name = "\"sales\".\"events\"";
+        if (columns) {
+            final ResultSet matches = mock(ResultSet.class);
+            when(mockDatabaseMetaData.getColumns("reports", "sales", "Events", null)).thenReturn(matches);
+            when(matches.next()).thenReturn(true, true, true, true, true, false);
+            when(matches.getString("TABLE_NAME")).thenReturn("events", "Events");
+            when(matches.getString("TABLE_SCHEM")).thenReturn("sales", "other", "sales");
+            when(matches.getString("TABLE_CAT")).thenReturn("reports", "reports", "other", "reports");
+            when(matches.getString("COLUMN_NAME")).thenReturn("id", "description");
+            assertEquals(List.of("id", "description"), JdbcUtil.getColumnNames(mockConnection, name));
+            verify(matches).close();
+        } else {
+            assertTrue(JdbcUtil.tableExists(mockConnection, name));
+        }
+        verify(mockResultSet).close();
+        verify(mockConnection, never()).prepareStatement(anyString());
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false, feature", "false, unsupported", "false, failure", "true, feature", "true, unsupported", "true, failure" })
+    void identifierCaseCapabilities_ignoreOnlyUnsupportedFeatures(final boolean quoted, final String kind) throws SQLException {
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("H2");
+        when(mockDatabaseMetaData.supportsSchemasInTableDefinitions()).thenReturn(true);
+        final Throwable failure = switch (kind) {
+            case "feature" -> new java.sql.SQLFeatureNotSupportedException();
+            case "unsupported" -> new UnsupportedOperationException();
+            case "failure" -> new SQLException("metadata unavailable", "08006");
+            default -> throw new AssertionError(kind);
+        };
+        if (quoted) {
+            when(mockDatabaseMetaData.storesMixedCaseQuotedIdentifiers()).thenThrow(failure);
+        } else {
+            when(mockDatabaseMetaData.supportsMixedCaseIdentifiers()).thenThrow(failure);
+        }
+        final String name = quoted ? "\"sales\".\"events\"" : "\"sales\".events";
+        if ("failure".equals(kind)) {
+            assertSame(failure, assertThrows(UncheckedSQLException.class, () -> JdbcUtil.tableExists(mockConnection, name)).getCause());
+        } else {
+            assertFalse(JdbcUtil.tableExists(mockConnection, name));
+        }
+        verify(mockConnection, never()).prepareStatement(anyString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void h2SchemaSearchPath_usesTheSessionOrderAndClosesTheSessionCursor(final boolean hasPath) throws SQLException {
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("H2");
+        when(mockConnection.getSchema()).thenReturn("PUBLIC");
+        when(mockConnection.createStatement()).thenReturn(mockStatement);
+        when(mockStatement.executeQuery("SELECT STATE_COMMAND FROM INFORMATION_SCHEMA.SESSION_STATE WHERE STATE_KEY = 'SCHEMA_SEARCH_PATH'"))
+                .thenReturn(mockResultSet);
+        when(mockResultSet.next()).thenReturn(hasPath);
+        when(mockResultSet.getString(1)).thenReturn("SET SCHEMA_SEARCH_PATH PUBLIC, \"Other Schema\", ARCHIVE");
+        final ResultSet table = mock(ResultSet.class);
+        when(mockDatabaseMetaData.getTables(null, "Other Schema", "My Table", null)).thenReturn(table);
+        when(table.next()).thenReturn(true, false);
+        when(table.getString("TABLE_NAME")).thenReturn("My Table");
+        when(table.getString("TABLE_SCHEM")).thenReturn("Other Schema");
+
+        assertEquals(hasPath, JdbcUtil.tableExists(mockConnection, "\"My Table\""));
+
+        verify(mockDatabaseMetaData).getTables(null, "PUBLIC", "My Table", null);
+        verify(mockDatabaseMetaData, times(hasPath ? 1 : 0)).getTables(null, "Other Schema", "My Table", null);
+        verify(mockDatabaseMetaData, never()).getTables(null, "ARCHIVE", "My Table", null);
+        verify(mockResultSet).close();
+        verify(mockStatement).close();
+        verify(mockConnection, never()).prepareStatement(anyString());
+    }
+
+    @Test
+    void catalogOnlyDriver_resolvesTwoPartNamesWithoutUsingTheCurrentSchema() throws SQLException {
+        when(mockDatabaseMetaData.supportsCatalogsInTableDefinitions()).thenReturn(true);
+        when(mockDatabaseMetaData.getColumns("archive", null, "items", null)).thenReturn(mockResultSet);
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getString("TABLE_CAT")).thenReturn("archive");
+        when(mockResultSet.getString("TABLE_NAME")).thenReturn("items");
+        when(mockResultSet.getString("COLUMN_NAME")).thenReturn("id");
+
+        assertEquals(List.of("id"), JdbcUtil.getColumnNames(mockConnection, "archive.items"));
+
+        verify(mockConnection, never()).getSchema();
+        verify(mockConnection, never()).getCatalog();
+        verify(mockResultSet).close();
+    }
+
+    @Test
+    void metadataPatterns_escapeTheEscapeCharacterBeforeAnySqlWildcard() throws SQLException {
+        when(mockDatabaseMetaData.getSearchStringEscape()).thenReturn("!");
+        assertEquals("a!!b!_!%", JdbcUtil.escapeMetadataPattern(mockDatabaseMetaData, "a!b_%"));
+        assertEquals("!!!!", JdbcUtil.escapeMetadataPattern(mockDatabaseMetaData, "!!"));
+    }
+
+    @Test
+    void malformedH2UnicodeEscapes_remainLiteralAndDoNotHideTheNextValidEscape() {
+        assertEquals("a\\zzzzb\\+FFFFFFcA", JdbcUtil.decodeH2UnicodeEscapes("a\\zzzzb\\+FFFFFFc\\0041"));
+    }
+
     @Test
     void parseH2SchemaSearchPathReadsQuotedAndUnquotedNames() {
         assertEquals(List.of("PUBLIC", "OTHER", "My \"x\" Schema"),
                 JdbcUtil.parseH2SchemaSearchPath("SET SCHEMA_SEARCH_PATH \"PUBLIC\", \"OTHER\", \"My \"\"x\"\" Schema\""));
         assertEquals(List.of("PUBLIC", "OTHER"), JdbcUtil.parseH2SchemaSearchPath("SET SCHEMA_SEARCH_PATH public, other"));
+        assertEquals(List.of("USERS", "U"), JdbcUtil.parseH2SchemaSearchPath("set schema_search_path users \t, u"));
+        assertEquals(List.of("U&X", "Partial"), JdbcUtil.parseH2SchemaSearchPath("SET SCHEMA_SEARCH_PATH U&x, \"Partial"));
         assertEquals(List.of(), JdbcUtil.parseH2SchemaSearchPath(null));
         assertEquals(List.of(), JdbcUtil.parseH2SchemaSearchPath("SET SCHEMA PUBLIC"));
     }

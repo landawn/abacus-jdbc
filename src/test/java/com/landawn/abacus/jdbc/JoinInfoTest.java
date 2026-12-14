@@ -107,6 +107,8 @@ public class JoinInfoTest extends TestBase {
         private List<TemporalChild> regionChildren;
         @JoinedBy("eventTime=JoinInfoTest$TemporalLink.eventTime, JoinInfoTest$TemporalLink.tenantId=tenantId")
         private List<TemporalChild> linkedChildren;
+        @JoinedBy("tenantId=JoinInfoTest$TemporalLink.targetKey, JoinInfoTest$TemporalLink.eventTime=eventTime")
+        private List<TemporalChild> keyedChildren;
     }
 
     @lombok.Data
@@ -119,10 +121,32 @@ public class JoinInfoTest extends TestBase {
     @lombok.Data
     public static class TemporalLink {
         private Instant eventTime;
+        private long targetKey;
         private long tenantId;
     }
 
     interface TemporalDao extends Dao<TemporalOwner, TemporalDao> {
+    }
+
+    @Test
+    void batchJoinSeparatesTheTargetAliasFromAnOwnerColumnNamedTargetKey() throws SQLException {
+        final JoinInfo join = JoinInfo.getPropJoinInfo(TemporalDao.class, TemporalOwner.class, "temporal_owner", "keyedChildren");
+        final var plan = join.batchSelectSqlPlan(PSC);
+        final String sql = plan._1.apply(null, 2);
+        assertTrue(sql.contains("join_links_keys.target_key"), sql);
+        assertTrue(sql.contains("temporal_child.event_time AS item_key"), sql);
+        assertTrue(sql.contains("temporal_link.target_key IN (?, ?)"), sql);
+        assertTrue(sql.endsWith(" ON temporal_child.event_time = join_links_keys.item_key"), sql);
+
+        final var first = new TemporalOwner();
+        first.setTenantId(23);
+        final var second = new TemporalOwner();
+        second.setTenantId(37);
+        final PreparedStatement statement = Mockito.mock(PreparedStatement.class);
+        plan._2.accept(statement, List.of(first, second));
+        Mockito.verify(statement).setLong(1, 23L);
+        Mockito.verify(statement).setLong(2, 37L);
+        Mockito.verifyNoMoreInteractions(statement);
     }
 
     @ParameterizedTest
@@ -2288,6 +2312,24 @@ public class JoinInfoTest extends TestBase {
         m.setAccessible(true);
         final int idx = (int) m.invoke(null, List.of("alpha", "beta", "gamma"), "SELECT");
         assertEquals(-1, idx);
+    }
+
+    @Test
+    void nextNonBlankToken_joinsSpacedIdentifiersAndPreservesTrailingDot() throws ReflectiveOperationException {
+        final var method = JoinInfo.class.getDeclaredMethod("nextNonBlankToken", List.class, int.class);
+        method.setAccessible(true);
+
+        assertEquals("catalog.schema.table", method.invoke(null, List.of("FROM", " ", "catalog", ".", " ", "schema", " ", ".", "table", " ", "t"), 0));
+        assertEquals("schema.", method.invoke(null, List.of("FROM", "schema", ".", " "), 0));
+    }
+
+    @Test
+    void lastIdentifier_preservesReferenceWithoutAnIdentifier() throws ReflectiveOperationException {
+        final var method = JoinInfo.class.getDeclaredMethod("lastIdentifier", String.class);
+        method.setAccessible(true);
+
+        assertEquals(" . ", method.invoke(null, " . "));
+        assertEquals("orders", method.invoke(null, "catalog . orders  "));
     }
 
     @Test

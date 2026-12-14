@@ -137,6 +137,12 @@ class NamedQueryTemporalBindingTest extends NamedQueryBindingTestSupport {
     }
 
     @Test
+    void setTime_nullUtilDate_bindsSqlNull() throws SQLException {
+        assertSame(namedQuery, namedQuery.setTime("param1", (java.util.Date) null));
+        verify(mockPreparedStatement).setTime(1, null);
+    }
+
+    @Test
     void testSetTimeLocalTime_Null() throws SQLException {
         namedQuery.setTime("param1", (LocalTime) null);
         verify(mockPreparedStatement).setTime(1, null);

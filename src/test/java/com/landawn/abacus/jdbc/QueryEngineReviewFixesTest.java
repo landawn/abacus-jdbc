@@ -1900,7 +1900,7 @@ class QueryEngineReviewFixesTest extends TestBase {
         final List<Object> rows = Arrays.asList("a", null, "b", 42);
 
         try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :x"));
-                MockedStatic<Type> types = Mockito.mockStatic(Type.class, Mockito.CALLS_REAL_METHODS)) {
+             MockedStatic<Type> types = Mockito.mockStatic(Type.class, Mockito.CALLS_REAL_METHODS)) {
             nq.addBatchParameters(rows.iterator());
 
             // String type cached across the interleaved null; Integer triggers a fresh lookup.

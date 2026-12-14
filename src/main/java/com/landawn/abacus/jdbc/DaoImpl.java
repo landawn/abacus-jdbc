@@ -4347,9 +4347,9 @@ final class DaoImpl {
                 if (commentDepth > 0) {
                     return RowClauses.NONE;
                 }
-                if (nested && sql.charAt(start + 2) != '+' && sql.charAt(start + 2) != '!') {
-                    // The SQL builder only skips up to the first closing delimiter. Mask a complete nested
-                    // comment before rendering, retaining token boundaries and the scanner's original offsets.
+                if (nested) {
+                    // The builder stops at the first closing delimiter, even for /*+ and /*! comments. Mask the
+                    // whole block at its original offsets. Flat dialects such as MySQL never set nested.
                     if (normalized == null) {
                         normalized = sql.toCharArray();
                     }
@@ -14162,6 +14162,7 @@ final class DaoImpl {
         private final long setViewOffset;
         private final long listRootOffset;
         private final long listModCountOffset;
+        private final long inverseOffset;
 
         private ContainerCopyLayout(final Class<?> type) {
             this.type = type;
@@ -14170,6 +14171,7 @@ final class DaoImpl {
             long setView = -1;
             long listRoot = -1;
             long listModCount = -1;
+            long inverse = -1;
             for (Class<?> declaring = type; declaring != Object.class; declaring = declaring.getSuperclass()) {
                 // "Is this a JDK class?" is the question: every adapted view lives in java.util, so key off the
                 // module name rather than relying on the bootstrap loader being represented as null.
@@ -14195,8 +14197,11 @@ final class DaoImpl {
 
                     // JDK view caches are derived from their backing container. BiMap's inverse participates in
                     // the graph, but its key/value/entry-set caches can be rebuilt lazily; suppliers are policies.
-                    if (java.lang.reflect.Modifier.isTransient(modifiers)
-                            && (jdkType || declaring == com.landawn.abacus.util.BiMap.class && !field.getName().equals("invertedView"))) {
+                    if (declaring == com.landawn.abacus.util.BiMap.class && field.getName().equals("invertedView")) {
+                        inverse = offset;
+                        continue;
+                    }
+                    if (java.lang.reflect.Modifier.isTransient(modifiers) && (jdkType || declaring == com.landawn.abacus.util.BiMap.class)) {
                         continue;
                     }
                     final boolean shared = jdkType && java.util.Comparator.class.isAssignableFrom(field.getType())
@@ -14209,20 +14214,36 @@ final class DaoImpl {
             setViewOffset = setView;
             listRootOffset = listRoot;
             listModCountOffset = listModCount;
+            inverseOffset = inverse;
         }
 
         @SuppressWarnings("unchecked")
         private Object copy(final com.esotericsoftware.kryo.Kryo kryo, final Object original) {
+            final Object inverse = inverseOffset < 0 ? null : unsafe.getObjectVolatile(original, inverseOffset);
             final Object copy;
+            final Object inverseCopy;
             try {
                 copy = unsafe.allocateInstance(type);
+                inverseCopy = inverse == null ? null : unsafe.allocateInstance(type);
             } catch (final InstantiationException e) {
                 throw new com.esotericsoftware.kryo.KryoException("Cannot allocate cache container: " + type.getName(), e);
             }
             // Reference the final runtime type before descending so all cycles and aliases point to this copy.
             kryo.reference(copy);
+            if (inverse != null) {
+                // An entry may lead back to the inverse before Kryo has registered either backing map.
+                // Reserve both views now and populate the second only after both maps are available.
+                kryo.getOriginalToCopyMap().put(inverse, inverseCopy);
+                unsafe.putObject(copy, inverseOffset, inverseCopy);
+                unsafe.putObject(inverseCopy, inverseOffset, copy);
+            }
             for (final CopiedContainerField field : fields) {
                 field.copy(kryo, original, copy);
+            }
+            if (inverse != null) {
+                for (final CopiedContainerField field : fields) {
+                    field.copy(kryo, inverse, inverseCopy);
+                }
             }
             if (setViewOffset >= 0) {
                 // SetFromMap's transient key view is required state, unlike an optional unmodifiable-map cache.
@@ -14250,11 +14271,18 @@ final class DaoImpl {
      * @param shared whether the field is a comparator or BiMap factory to retain by reference
      */
     private record CopiedContainerField(long offset, Class<?> type, boolean shared) {
+        @SuppressWarnings("unchecked")
         private void copy(final com.esotericsoftware.kryo.Kryo kryo, final Object source, final Object target) {
             final sun.misc.Unsafe unsafe = ContainerCopyLayout.unsafe;
             if (!type.isPrimitive()) {
                 final Object value = unsafe.getObject(source, offset);
-                unsafe.putObject(target, offset, shared ? value : kryo.copy(value));
+                final Object copied = shared ? value : kryo.copy(value);
+                if (value != null && type == Map.class && source instanceof com.landawn.abacus.util.BiMap) {
+                    // BiMap and its inverse share the same two maps in opposite roles. Kryo's MapSerializer
+                    // copies entries before registering the map, so a nested copy can consume its pending reference.
+                    kryo.getOriginalToCopyMap().put(value, copied);
+                }
+                unsafe.putObject(target, offset, copied);
             } else if (type == boolean.class) {
                 unsafe.putBoolean(target, offset, unsafe.getBoolean(source, offset));
             } else if (type == byte.class) {

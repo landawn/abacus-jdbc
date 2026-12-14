@@ -149,6 +149,11 @@ class DaoCacheRoutingTest extends TestBase {
         assertEquals(miss, lookup);
         assertEquals(miss.hashCode(), lookup.hashCode());
         assertEquals(miss, lookup.weakCopy());
+        assertEquals(miss, miss.weakCopy());
+        assertTrue(miss.equals(miss));
+        assertNotEquals(miss, first);
+        final var unbound = new DaoImpl.JoinEntityDaoCacheKey(Value.class, null, false);
+        assertEquals(unbound, unbound.weakCopy());
         assertNotEquals(miss, new DaoImpl.JoinEntityDaoCacheKey(Value.class, second, false));
         assertNotEquals(miss, new DaoImpl.JoinEntityDaoCacheKey(Value.class, first, true));
         assertNotEquals(miss, new DaoImpl.JoinEntityDaoCacheKey(Value.class, null, false));
@@ -167,6 +172,7 @@ class DaoCacheRoutingTest extends TestBase {
         }
 
         assertTrue(retired.refersTo(null), "A cached miss must not keep a discarded entity class loader reachable");
+        assertNotEquals(misses.getFirst(), misses.getLast(), "Cleared weak targets must not compare equal merely because both have become null");
         java.lang.ref.Reference.reachabilityFence(misses);
         java.lang.ref.Reference.reachabilityFence(live);
     }
@@ -176,7 +182,11 @@ class DaoCacheRoutingTest extends TestBase {
         final ClassLoader loader = new ClassLoader(DaoCacheRoutingTest.class.getClassLoader()) {
         };
         final Class<?> target = Proxy.newProxyInstance(loader, new Class<?>[] { Runnable.class }, (proxy, method, args) -> null).getClass();
-        misses.add(new DaoImpl.JoinEntityDaoCacheKey(target, source, false).weakCopy());
+        final var lookup = new DaoImpl.JoinEntityDaoCacheKey(target, source, false);
+        misses.add(lookup.weakCopy());
+        misses.add(lookup.weakCopy());
+        assertEquals(misses.getFirst(), misses.getLast());
+        java.lang.ref.Reference.reachabilityFence(lookup);
         return new WeakReference<>(loader);
     }
 

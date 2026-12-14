@@ -33,6 +33,7 @@ import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -40,6 +41,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Field;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
@@ -59,6 +62,7 @@ import javax.sql.DataSource;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
@@ -589,17 +593,17 @@ public class DBLockTest extends TestBase {
         assertEquals(1, failures.get());
     }
 
-    @Test
-    void failureOfBothRefreshLogsDoesNotCancelLaterRefreshes() throws Exception {
+    @ParameterizedTest
+    @CsvSource({ "Refreshed DB locks, 1", "DB lock, 2" })
+    void failedRefreshLoggingDoesNotCancelLaterRefreshes(final String message, final int expectedFailures) throws Exception {
         final LockFixture fixture = newLockFixture(0, 1);
         final AtomicInteger failures = new AtomicInteger();
         try (DBLock lock = fixture.lock) {
             assertNotNull(lock.tryLock("logging", 0));
             clearInvocations(fixture.preparedStatement);
-            // Fail the summary and the warning that reports the summary failure. An escaping exception
-            // would terminate scheduleWithFixedDelay before the next refresh.
-            FailingLogAppender.withLoggerFailingOn(DBLock.class, "DB lock", failures, lock::refreshLocks);
-            assertEquals(2, failures.get());
+            // Fail the summary alone or both the summary and its warning. A leaked failure would cancel later refreshes.
+            FailingLogAppender.withLoggerFailingOn(DBLock.class, message, failures, lock::refreshLocks);
+            assertEquals(expectedFailures, failures.get());
             lock.refreshLocks();
             verify(fixture.preparedStatement, times(2)).executeUpdate();
             assertTrue(targetCodePool(lock).containsKey("logging"));
@@ -708,14 +712,26 @@ public class DBLockTest extends TestBase {
         verify(fixture.scheduledFuture).cancel(true);
     }
 
-    @Test
-    void abandonedRefreshTaskCancelsItselfWithoutTouchingTheDatabase() throws Exception {
-        final LockFixture fixture = newLockFixture(0, 1);
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void refreshTaskWithAClosedOrReclaimedOwnerCancelsItselfWithoutDatabaseAccess(final boolean reclaimed) throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1, 1, 1);
         assertNotNull(fixture.lock.tryLock("abandoned", 0));
-        clearInvocations(fixture.dataSource);
 
         final DBLock.RefreshTask task = new DBLock.RefreshTask(fixture.lock);
-        task.clear(); // Model reclamation without depending on a GC or a scheduled delay.
+        clearInvocations(fixture.preparedStatement);
+        task.run();
+        verify(fixture.preparedStatement).executeUpdate();
+
+        if (reclaimed) {
+            task.clear(); // Model reclamation without depending on a GC or a scheduled delay.
+        } else {
+            fixture.lock.close();
+        }
+        clearInvocations(fixture.dataSource);
+
+        // The scheduler can start a run before its future is published to the task.
+        assertDoesNotThrow(task::run);
         final ScheduledFuture<?> scheduled = task.schedule();
         try {
             task.run();
@@ -964,19 +980,21 @@ public class DBLockTest extends TestBase {
     // TX-6: close() releases the held locks one by one on one shared connection. When no connection can be obtained, the
     // remaining locks are not attempted (an unavailable pool must cost one acquisition timeout, not one per held lock: the
     // "Stopped releasing DB locks during close" path), the instance is closed anyway and the rows stay until their leases expire.
-    @Test
-    public void testClose_StopsReleasingLocksWhenNoConnectionCanBeObtained() throws Exception {
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 2 })
+    public void testClose_StopsReleasingLocksWhenNoConnectionCanBeObtained(final int heldLocks) throws Exception {
         final LockFixture fixture = newLockFixture(0, 1, 0, 1);
-        assertNotNull(fixture.lock.tryLock("close-a", 60_000L, 50L));
-        assertNotNull(fixture.lock.tryLock("close-b", 60_000L, 50L));
-        assertEquals(2, targetCodePool(fixture.lock).size());
+        for (int i = 0; i < heldLocks; i++) {
+            assertNotNull(fixture.lock.tryLock("close-" + i, 60_000L, 50L));
+        }
+        assertEquals(heldLocks, targetCodePool(fixture.lock).size());
 
         clearInvocations(fixture.dataSource, fixture.connection, fixture.preparedStatement);
         when(fixture.dataSource.getConnection()).thenThrow(new java.sql.SQLException("pool exhausted"));
 
         assertDoesNotThrow(fixture.lock::close);
 
-        // One acquisition attempt, for the first lock; the second lock was skipped rather than retried.
+        // A failed acquisition ends the release loop even when another lock is still held.
         verify(fixture.dataSource, times(1)).getConnection();
         verify(fixture.connection, never()).prepareStatement(anyString());
         verify(fixture.preparedStatement, never()).executeUpdate();
@@ -1453,6 +1471,30 @@ public class DBLockTest extends TestBase {
         assertTrue(acquired.isEmpty());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void closeDuringRefreshBindingPreventsExecutionButStillReportsDriverErrors(final boolean driverFails) throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1);
+        assertNotNull(fixture.lock.tryLock("closing", 0));
+        final LinkageError failure = new LinkageError("binding failed");
+        clearInvocations(fixture.preparedStatement, fixture.connection);
+        org.mockito.Mockito.doAnswer(call -> {
+            setField(fixture.lock, "isClosed", true);
+            if (driverFails) {
+                throw failure;
+            }
+            return null;
+        }).when(fixture.preparedStatement).setString(3, "closing");
+
+        final var events = captureDBLockLogEvents(fixture.lock::refreshLocks);
+
+        verify(fixture.preparedStatement).setString(3, "closing");
+        verify(fixture.preparedStatement, never()).executeUpdate();
+        verify(fixture.connection).close();
+        assertEquals(driverFails, events.stream().anyMatch(event -> event.getThrown() == failure && event.getLevel() == org.apache.logging.log4j.Level.ERROR));
+        assertEquals(driverFails, events.stream().anyMatch(event -> event.getMessage().getFormattedMessage().startsWith("Refreshed DB locks")));
+    }
+
     @Test
     void refreshRechecksOwnershipWhileReusingTheStatement() throws Exception {
         final LockFixture fixture = newLockFixture(0, 1, 0, 1);
@@ -1742,6 +1784,8 @@ public class DBLockTest extends TestBase {
         when(sqlServerMeta.getDatabaseProductName()).thenReturn("Microsoft SQL Server");
         assertEquals("DATETIME2", DBLock.datetimeColumnType(sqlServerConn));
 
+        assertEquals("TIMESTAMP", DBLock.datetimeColumnType(mock(Connection.class)));
+
         final Connection failingConn = mock(Connection.class);
         when(failingConn.getMetaData()).thenThrow(new SQLException("metadata unavailable"));
         assertEquals("TIMESTAMP", DBLock.datetimeColumnType(failingConn));
@@ -1786,6 +1830,17 @@ public class DBLockTest extends TestBase {
             assertTrue(ddl.contains("expiry_time " + expectedDateType + " NOT NULL"), ddl);
             assertTrue(ddl.contains("update_time " + expectedDateType + " NOT NULL"), ddl);
             assertTrue(ddl.contains("create_time " + expectedDateType + " NOT NULL"), ddl);
+        }
+    }
+
+    @Test
+    void boundHostName_keepsADeterministicSuffixWhenTheDigestIsUnavailable() {
+        final String host = "worker-".repeat(12);
+        try (var digests = mockStatic(MessageDigest.class)) {
+            digests.when(() -> MessageDigest.getInstance("SHA-256")).thenThrow(new NoSuchAlgorithmException("unavailable"));
+            final String bounded = DBLock.boundHostName(host);
+            assertEquals(host.substring(0, 55) + "-" + String.format(java.util.Locale.ROOT, "%08x", host.hashCode()), bounded);
+            assertEquals(64, bounded.length());
         }
     }
 

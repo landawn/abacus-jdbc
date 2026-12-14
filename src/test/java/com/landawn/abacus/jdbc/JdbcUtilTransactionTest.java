@@ -18,6 +18,7 @@ import static org.mockito.Mockito.when;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.concurrent.Executor;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -27,6 +28,122 @@ import org.junit.jupiter.params.provider.ValueSource;
 import com.landawn.abacus.exception.UncheckedSQLException;
 
 class JdbcUtilTransactionTest extends JdbcUtilTestSupport {
+
+    @Test
+    void callAsync_rejectsTransactionConnectionBeforeSubmittingTheTask() throws SQLException {
+        when(mockConnection.getAutoCommit()).thenReturn(true);
+        final Executor executor = mock(Executor.class);
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(mockDataSource, IsolationLevel.READ_COMMITTED);
+        try {
+            final PreparedQuery query = JdbcUtil.prepareQuery(mockDataSource, "SELECT id FROM account");
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> query.callAsync(q -> q.queryForInt(), executor));
+
+            assertTrue(failure.getMessage().contains(transaction.id()));
+            verifyNoInteractions(executor);
+            verify(mockPreparedStatement).close();
+            verify(mockConnection, never()).close();
+            assertTrue(transaction.isActive());
+        } finally {
+            transaction.rollbackIfNotCommitted();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void stream_rechecksTransactionWhenConsumptionStarts(final boolean commitBeforeRead) throws SQLException {
+        when(mockConnection.getAutoCommit()).thenReturn(true);
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getInt(1)).thenReturn(12);
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(mockDataSource, IsolationLevel.READ_COMMITTED);
+        try (var rows = JdbcUtil.prepareQuery(mockDataSource, "SELECT id FROM account").stream(rs -> rs.getInt(1))) {
+            verify(mockPreparedStatement, never()).executeQuery();
+            if (commitBeforeRead) {
+                transaction.commit();
+                final IllegalStateException failure = assertThrows(IllegalStateException.class, rows::toList);
+                assertTrue(failure.getMessage().contains("completed"));
+                verify(mockPreparedStatement, never()).executeQuery();
+            } else {
+                assertEquals(List.of(12), rows.toList());
+                verify(mockResultSet).close();
+                verify(mockConnection, never()).close();
+            }
+        } finally {
+            transaction.rollbackIfNotCommitted();
+        }
+        verify(mockPreparedStatement).close();
+        verify(mockConnection).close();
+    }
+
+    @Test
+    void tableExists_dataSourceProbe_releasesTheBorrowedConnection() throws SQLException {
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
+        when(mockConnection.getAutoCommit()).thenReturn(true);
+
+        assertTrue(JdbcUtil.tableExists(mockDataSource, "present_tbl"));
+
+        verify(mockDataSource).getConnection();
+        verify(mockPreparedStatement).close();
+        verify(mockConnection).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void dataSourceOperations_insideTransaction_shareOneConnectionAndLeaveTheDecisionToTheCaller(final boolean large) throws SQLException {
+        final String select = "SELECT id FROM account WHERE id = ?";
+        final String update = "UPDATE account SET score = ?";
+        final String insert = "INSERT INTO account(id) VALUES (?)";
+        final PreparedStatement updateStatement = mock(PreparedStatement.class);
+        final PreparedStatement batchStatement = mock(PreparedStatement.class);
+        when(mockConnection.getAutoCommit()).thenReturn(true);
+        when(mockConnection.prepareStatement(update)).thenReturn(updateStatement);
+        when(mockConnection.prepareStatement(insert)).thenReturn(batchStatement);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("id");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn(7);
+        when(batchStatement.executeBatch()).thenReturn(new int[] { 1 });
+        when(batchStatement.executeLargeBatch()).thenReturn(new long[] { 1 });
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(mockDataSource, IsolationLevel.READ_COMMITTED);
+        try {
+            assertEquals(List.of(7), JdbcUtil.executeQuery(mockDataSource, select, 7).getColumn(0));
+            assertFalse(JdbcUtil.execute(mockDataSource, update, 5));
+            final List<Object[]> oneRow = List.<Object[]> of(new Object[] { 9 });
+            assertEquals(1L,
+                    large ? JdbcUtil.executeLargeBatchUpdate(mockDataSource, insert, oneRow) : JdbcUtil.executeBatchUpdate(mockDataSource, insert, oneRow));
+
+            verify(mockPreparedStatement).setInt(1, 7);
+            verify(updateStatement).setInt(1, 5);
+            verify(batchStatement).setInt(1, 9);
+            verify(batchStatement).addBatch();
+            verify(mockResultSet).close();
+            verify(mockPreparedStatement).close();
+            verify(updateStatement).close();
+            verify(batchStatement).close();
+            verify(mockDataSource).getConnection();
+            verify(mockConnection, never()).close();
+            verify(mockConnection, never()).commit();
+            assertTrue(transaction.isActive());
+        } finally {
+            transaction.rollbackIfNotCommitted();
+        }
+        verify(mockConnection).rollback();
+        verify(mockConnection).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void runWithTableProbeSavepoint_rechecksAutoCommitWhenTheFirstReadFails(final boolean checked) throws SQLException {
+        final java.sql.Savepoint savepoint = mock(java.sql.Savepoint.class);
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
+        when(mockConnection.getAutoCommit()).thenThrow(checked ? new SQLException("auto-commit") : new IllegalStateException("driver")).thenReturn(false);
+        when(mockConnection.setSavepoint()).thenReturn(savepoint);
+
+        assertEquals("metadata", JdbcUtil.runWithTableProbeSavepoint(mockConnection, () -> "metadata"));
+
+        verify(mockConnection, times(2)).getAutoCommit();
+        verify(mockConnection).releaseSavepoint(savepoint);
+        verify(mockConnection, never()).rollback(savepoint);
+    }
 
     @Test
     public void testTableExists_FallbackProbeSuccessInTransaction_ReleasesSavepoint() throws SQLException {

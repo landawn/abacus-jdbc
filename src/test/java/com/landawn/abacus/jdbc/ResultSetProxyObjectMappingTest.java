@@ -38,6 +38,8 @@ import java.util.HashMap;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 class ResultSetProxyObjectMappingTest extends ResultSetProxyTestSupport {
@@ -532,6 +534,64 @@ class ResultSetProxyObjectMappingTest extends ResultSetProxyTestSupport {
         java.sql.Timestamp now = new java.sql.Timestamp(System.currentTimeMillis());
         when(delegate.getObject(1)).thenReturn(new oracle.sql.TIMESTAMP(now));
         assertEquals(now, proxy.getObject("col"));
+    }
+
+    @Test
+    void getObject_oracleDateMetadata_reusesDateGetterForLabelAndIndex() throws SQLException {
+        final ResultSetMetaData meta = mock(ResultSetMetaData.class);
+        when(meta.getColumnCount()).thenReturn(1);
+        when(meta.getColumnClassName(1)).thenReturn("oracle.sql.DATE");
+        when(delegate.getMetaData()).thenReturn(meta);
+        when(delegate.findColumn("created")).thenReturn(1);
+        final Date first = Date.valueOf("2024-02-29");
+        final Date second = Date.valueOf("2024-03-01");
+        when(delegate.getObject(1)).thenReturn(first);
+        when(delegate.getDate(1)).thenReturn(second);
+
+        assertSame(first, proxy.getObject(1));
+        assertSame(second, proxy.getObject("created"));
+        verify(delegate).getObject(1);
+        verify(delegate).getDate(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "java.sql.Timestamp", "oracle.sql.TIMESTAMP", "oracle.sql.TIMESTAMPTZ", "oracle.sql.TIMESTAMPLTZ" })
+    void getObject_oracleZonedTimestamp_cachesTheTimestampGetterAcrossRows(final String declaredType) throws SQLException {
+        final ResultSetMetaData meta = mock(ResultSetMetaData.class);
+        when(meta.getColumnCount()).thenReturn(1);
+        when(meta.getColumnClassName(1)).thenReturn(declaredType);
+        when(delegate.getMetaData()).thenReturn(meta);
+        when(delegate.findColumn("created")).thenReturn(1);
+        final Object zoned = "oracle.sql.TIMESTAMPTZ".equals(declaredType) ? new oracle.sql.TIMESTAMPTZ() : new oracle.sql.TIMESTAMPLTZ();
+        when(delegate.getObject(1)).thenReturn(zoned);
+        final Timestamp first = Timestamp.valueOf("2024-02-29 08:00:00.123456789");
+        final Timestamp last = Timestamp.valueOf("2024-03-01 08:00:00.987654321");
+        when(delegate.getTimestamp(1)).thenReturn(first, null, last);
+
+        assertSame(first, proxy.getObject(1));
+        assertNull(proxy.getObject("created"));
+        assertSame(last, proxy.getObject("created"));
+        verify(delegate).getObject(1);
+        verify(delegate, times(3)).getTimestamp(1);
+        verify(meta).getColumnClassName(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 2 })
+    void getObject_labelOutsideMetadataRange_usesTheDriverIndexWithoutCorruptingTheIndexCache(final int index) throws SQLException {
+        final ResultSetMetaData meta = mock(ResultSetMetaData.class);
+        when(meta.getColumnCount()).thenReturn(1);
+        when(delegate.getMetaData()).thenReturn(meta);
+        when(delegate.getObject(1)).thenReturn("ordinary");
+        when(delegate.findColumn("extra")).thenReturn(index);
+        when(delegate.getObject(index)).thenReturn("first", "second");
+
+        assertEquals("ordinary", proxy.getObject(1));
+        assertEquals("first", proxy.getObject("extra"));
+        assertEquals("second", proxy.getObject("extra"));
+        assertEquals("ordinary", proxy.getObject(1));
+        verify(delegate).findColumn("extra");
+        verify(delegate, times(2)).getObject(index);
     }
 
     @Test

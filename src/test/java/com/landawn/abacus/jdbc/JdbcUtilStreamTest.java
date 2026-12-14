@@ -221,6 +221,37 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         assertEquals(1, list.get(1).size(), "second Dataset should have one row");
     }
 
+    @Test
+    void streamAllResultSets_biExtractor_receivesEachCursorsOwnLabelsAndClosesIt() throws SQLException {
+        final ResultSet second = mock(ResultSet.class);
+        final ResultSetMetaData secondMetadata = mock(ResultSetMetaData.class);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("id");
+        when(second.getMetaData()).thenReturn(secondMetadata);
+        when(secondMetadata.getColumnCount()).thenReturn(2);
+        when(secondMetadata.getColumnLabel(1)).thenReturn("name");
+        when(secondMetadata.getColumnLabel(2)).thenReturn("score");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getString(1)).thenReturn("17");
+        when(second.next()).thenReturn(true, false);
+        when(second.getString(1)).thenReturn("Ada");
+        when(mockStatement.getConnection()).thenReturn(mockConnection);
+        when(mockStatement.getResultSet()).thenReturn(mockResultSet, second);
+        when(mockStatement.getMoreResults()).thenReturn(true, false);
+        when(mockStatement.getUpdateCount()).thenReturn(-1);
+
+        try (Stream<String> stream = JdbcUtil.streamAllResultSets(mockStatement, (rs, labels) -> {
+            assertTrue(rs.next());
+            return String.join(",", labels) + "=" + rs.getString(1);
+        })) {
+            verify(mockStatement, never()).getResultSet();
+            assertEquals(List.of("id=17", "name,score=Ada"), stream.toList());
+        }
+        verify(mockResultSet).close();
+        verify(second).close();
+        verify(mockStatement, never()).close();
+    }
+
     // The public stream API over the deferred-advance fallback extracts every result set before advancing past it.
     @Test
     public void testStreamAllResultSets_KeepCurrentResultRejected_ExtractsEveryResultSet() throws SQLException {
@@ -696,6 +727,23 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
 
         verify(mockResultSet, never()).next();
         verify(mockResultSet, never()).getMetaData();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void successfulAdvanceSkipsExactlyTheRequestedRowsEvenWithLookahead(final boolean lookahead) throws SQLException {
+        final AtomicInteger rowNumber = new AtomicInteger();
+        when(mockResultSet.getType()).thenReturn(ResultSet.TYPE_FORWARD_ONLY);
+        when(mockResultSet.next()).thenAnswer(call -> rowNumber.incrementAndGet() <= 4);
+        final ObjIteratorEx<Integer> iterator = JdbcUtil.iterate(mockResultSet, (RowMapper<Integer>) row -> rowNumber.get(), null);
+
+        if (lookahead) {
+            assertTrue(iterator.hasNext());
+        }
+        iterator.advance(3);
+        assertEquals(4, iterator.next());
+        assertFalse(iterator.hasNext());
+        assertEquals(5, rowNumber.get());
     }
 
     @ParameterizedTest

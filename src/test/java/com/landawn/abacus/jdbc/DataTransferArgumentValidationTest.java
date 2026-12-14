@@ -201,8 +201,9 @@ public class DataTransferArgumentValidationTest extends TestBase {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("invalidBatchConfigurations")
-    void invalidBatchConfigurationIsRejected(final String name, final Executable action) {
-        assertArgument("batchSize", action);
+    void invalidBatchConfigurationIsRejected(final String name, final BatchOperation action) {
+        assertArgument("batchSize", () -> action.run(0, 0));
+        assertArgument("batchIntervalInMillis", () -> action.run(1, -1));
     }
 
     private static java.util.stream.Stream<Arguments> invalidBatchConfigurations() {
@@ -211,6 +212,7 @@ public class DataTransferArgumentValidationTest extends TestBase {
         final DataSource sourceDs = mock(DataSource.class);
         final DataSource targetDs = mock(DataSource.class);
         final PreparedStatement stmt = mock(PreparedStatement.class);
+        final PreparedStatement target = mock(PreparedStatement.class);
         final Iterator<Object> iter = Collections.emptyIterator();
         final File file = new File("unused.csv");
         final Reader reader = new java.io.StringReader("id\n");
@@ -228,21 +230,42 @@ public class DataTransferArgumentValidationTest extends TestBase {
         };
 
         return java.util.stream.Stream.of(
-                batchCase("filtered dataset with types through connection", () -> DataTransferUtil.importData(dataset, filter, conn, sql, 0, 0, Map.of())),
+                batchCase("filtered dataset with types through connection",
+                        (size, delay) -> DataTransferUtil.importData(dataset, filter, conn, sql, size, delay, Map.of())),
                 batchCase("filtered dataset with custom setter through connection",
-                        () -> DataTransferUtil.importData(dataset, filter, conn, sql, 0, 0, rowSetter)),
-                batchCase("selected filtered dataset through statement", () -> DataTransferUtil.importData(dataset, List.of("id"), filter, stmt, 0, 0)),
-                batchCase("filtered dataset with types through statement", () -> DataTransferUtil.importData(dataset, filter, stmt, 0, 0, Map.of())),
-                batchCase("filtered dataset with custom setter through statement", () -> DataTransferUtil.importData(dataset, filter, stmt, 0, 0, rowSetter)),
-                batchCase("iterator through connection", () -> DataTransferUtil.importData(iter, conn, sql, 0, 0, iterSetter)),
-                batchCase("iterator through statement", () -> DataTransferUtil.importData(iter, stmt, 0, 0, iterSetter)),
-                batchCase("CSV file through connection", () -> DataTransferUtil.importCsv(file, conn, sql, 0, 0, csvSetter)),
-                batchCase("filtered CSV file through statement", () -> DataTransferUtil.importCsv(file, csvFilter, stmt, 0, 0, csvSetter)),
-                batchCase("filtered CSV reader through statement", () -> DataTransferUtil.importCsv(reader, csvFilter, stmt, 0, 0, csvSetter)),
-                batchCase("copy through data sources", () -> DataTransferUtil.copy(sourceDs, select, 10, targetDs, sql, 0, 0, copySetter)),
-                batchCase("copy through connections", () -> DataTransferUtil.copy(conn, select, 10, conn, sql, 0, 0, copySetter)),
-                batchCase("dataset builder", () -> DataTransferUtil.importFrom(dataset).batchSize(0).to(stmt)),
-                batchCase("row builder", () -> DataTransferUtil.importFrom(iter).batchSize(0).parameterSetter(iterSetter).to(stmt)));
+                        (size, delay) -> DataTransferUtil.importData(dataset, filter, conn, sql, size, delay, rowSetter)),
+                batchCase("selected filtered dataset through statement",
+                        (size, delay) -> DataTransferUtil.importData(dataset, List.of("id"), filter, stmt, size, delay)),
+                batchCase("filtered dataset with types through statement",
+                        (size, delay) -> DataTransferUtil.importData(dataset, filter, stmt, size, delay, Map.of())),
+                batchCase("filtered dataset with custom setter through statement",
+                        (size, delay) -> DataTransferUtil.importData(dataset, filter, stmt, size, delay, rowSetter)),
+                batchCase("iterator through connection", (size, delay) -> DataTransferUtil.importData(iter, conn, sql, size, delay, iterSetter)),
+                batchCase("iterator through statement", (size, delay) -> DataTransferUtil.importData(iter, stmt, size, delay, iterSetter)),
+                batchCase("CSV file through connection", (size, delay) -> DataTransferUtil.importCsv(file, conn, sql, size, delay, csvSetter)),
+                batchCase("filtered CSV file through statement", (size, delay) -> DataTransferUtil.importCsv(file, csvFilter, stmt, size, delay, csvSetter)),
+                batchCase("filtered CSV reader through statement",
+                        (size, delay) -> DataTransferUtil.importCsv(reader, csvFilter, stmt, size, delay, csvSetter)),
+                batchCase("copy through data sources", (size, delay) -> DataTransferUtil.copy(sourceDs, select, 10, targetDs, sql, size, delay, copySetter)),
+                batchCase("copy through connections", (size, delay) -> DataTransferUtil.copy(conn, select, 10, conn, sql, size, delay, copySetter)),
+                batchCase("copy through statements", (size, delay) -> DataTransferUtil.copy(stmt, target, size, delay, copySetter)));
+    }
+
+    @Test
+    void buildersRejectZeroBatchSizeBeforeAccessingResources() {
+        final Dataset dataset = Dataset.rows(List.of("id"), new Object[0][]);
+        final Connection conn = mock(Connection.class);
+        final DataSource source = mock(DataSource.class);
+        final DataSource target = mock(DataSource.class);
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final Iterator<?> rows = mock(Iterator.class);
+
+        assertArgument("batchSize", () -> DataTransferUtil.importFrom(dataset).batchSize(0).to(stmt));
+        assertArgument("batchSize", () -> DataTransferUtil.importFrom(rows).batchSize(0).parameterSetter((query, row) -> query.setObject(1, row)).to(stmt));
+        assertArgument("batchSize", () -> DataTransferUtil.copyTable(source, "users").columns(List.of()).batchSize(0).to(target, "archive"));
+        assertArgument("batchSize", () -> DataTransferUtil.copyTable(conn, "users").columns(null).batchSize(0).to(conn, "archive"));
+
+        verifyNoInteractions(conn, source, target, stmt, rows);
     }
 
     @Test
@@ -296,7 +319,12 @@ public class DataTransferArgumentValidationTest extends TestBase {
         assertEquals(failure, thrown.getCause());
     }
 
-    private static Arguments batchCase(final String name, final Executable action) {
+    @FunctionalInterface
+    private interface BatchOperation {
+        void run(int size, long interval) throws SQLException;
+    }
+
+    private static Arguments batchCase(final String name, final BatchOperation action) {
         return Arguments.of(name, action);
     }
 

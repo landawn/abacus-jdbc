@@ -681,8 +681,8 @@ class CallableQueryMySqlStreamingTest {
                     assertEquals(List.of(2, 2, 2), res._1);
                 }
                 case 1 -> {
-                    final com.landawn.abacus.util.Tuple.Tuple3<Integer, Integer, Jdbc.OutParamResult> res = query.query2ResultSetsAndGetOutParameters(
-                            (rs, labels) -> {
+                    final com.landawn.abacus.util.Tuple.Tuple3<Integer, Integer, Jdbc.OutParamResult> res = query
+                            .query2ResultSetsAndGetOutParameters((rs, labels) -> {
                                 assertEquals(ResultSet.FETCH_FORWARD, fixture.fetchDirection);
                                 return read(rs, true);
                             }, (rs, labels) -> {
@@ -693,8 +693,8 @@ class CallableQueryMySqlStreamingTest {
                     assertEquals(Integer.valueOf(2), res._2);
                 }
                 default -> {
-                    final com.landawn.abacus.util.Tuple.Tuple4<Integer, Integer, Integer, Jdbc.OutParamResult> res = query.query3ResultSetsAndGetOutParameters(
-                            (rs, labels) -> {
+                    final com.landawn.abacus.util.Tuple.Tuple4<Integer, Integer, Integer, Jdbc.OutParamResult> res = query
+                            .query3ResultSetsAndGetOutParameters((rs, labels) -> {
                                 assertEquals(ResultSet.FETCH_FORWARD, fixture.fetchDirection);
                                 return read(rs, true);
                             }, (rs, labels) -> {
@@ -789,8 +789,8 @@ class CallableQueryMySqlStreamingTest {
                 verify(rs2).close();
             }
             default -> {
-                final com.landawn.abacus.util.Tuple.Tuple4<Integer, Integer, Integer, Jdbc.OutParamResult> result = query.query3ResultSetsAndGetOutParameters(
-                        (rs, labels) -> read(rs, true), (rs, labels) -> read(rs, true), (rs, labels) -> read(rs, true));
+                final com.landawn.abacus.util.Tuple.Tuple4<Integer, Integer, Integer, Jdbc.OutParamResult> result = query
+                        .query3ResultSetsAndGetOutParameters((rs, labels) -> read(rs, true), (rs, labels) -> read(rs, true), (rs, labels) -> read(rs, true));
                 assertEquals(Integer.valueOf(1), result._1);
                 assertEquals(Integer.valueOf(1), result._2);
                 assertEquals(Integer.valueOf(1), result._3);

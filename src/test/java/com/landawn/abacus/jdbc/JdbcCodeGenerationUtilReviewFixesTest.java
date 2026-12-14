@@ -36,6 +36,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.EntityCodeConfig;
 import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.EntityCodeConfig.FieldMapping;
+import com.landawn.abacus.util.Tuple;
 
 /**
  * Targeted regression tests for verified Stage 1 fixes in {@link JdbcCodeGenerationUtil}.
@@ -783,9 +784,8 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
                 .fieldTypeConverter((table, field, col, type) -> "status".equals(field) ? "@Label(\"\"\"\n \"/* \n \"\"\") String /* note */" : type)
                 .build();
         assertTrue(assertThrows(IllegalArgumentException.class,
-                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, blockCommentInTextBlock))
-                .getMessage()
-                .contains("shadows java.lang.String"));
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, blockCommentInTextBlock)).getMessage()
+                        .contains("shadows java.lang.String"));
 
         // Unescaped '"' + "//" on the closing text-block line must not eat the closing delimiter or the field type "String".
         final EntityCodeConfig lineCommentInTextBlock = EntityCodeConfig.builder()
@@ -793,9 +793,8 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
                 .fieldTypeConverter((table, field, col, type) -> "status".equals(field) ? "@Label(\"\"\"\n \"// \"\"\") String" : type)
                 .build();
         assertTrue(assertThrows(IllegalArgumentException.class,
-                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, lineCommentInTextBlock))
-                .getMessage()
-                .contains("shadows java.lang.String"));
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, lineCommentInTextBlock)).getMessage()
+                        .contains("shadows java.lang.String"));
 
         // Text block with an odd number of unescaped '"' followed by a trailing "/* epoch millis */" comment must still
         // strip the trailing comment so normalizeJavaType yields "long" and catches the Builder.wait(long) collision.
@@ -806,9 +805,8 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
                 .fieldTypeConverter((table, field, col, type) -> "wait".equals(field) ? "@Label(\"\"\"\n say \"hi\n \"\"\") /* epoch millis */ long" : type)
                 .build();
         assertTrue(assertThrows(IllegalArgumentException.class,
-                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, trailingCommentWaitCollision))
-                .getMessage()
-                .contains("Builder.wait(long)"));
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, trailingCommentWaitCollision)).getMessage()
+                        .contains("Builder.wait(long)"));
 
         // Text block with an odd number of unescaped '"' followed by a trailing "/* primitive */" comment must normalize
         // to "boolean" so a field named "Class" generates isClass() rather than colliding with Object.getClass().
@@ -830,9 +828,9 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
                     .fieldTypeConverter((table, field, col, type) -> "status".equals(field) ? escapedTripleQuoteType : type)
                     .build();
             assertTrue(assertThrows(IllegalArgumentException.class,
-                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, escapedTripleQuotes))
-                    .getMessage()
-                    .contains("shadows java.lang.String"), escapedTripleQuoteType);
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, escapedTripleQuotes)).getMessage()
+                            .contains("shadows java.lang.String"),
+                    escapedTripleQuoteType);
         }
 
         // An escaped backslash immediately before the closing delimiter (\\""") closes the text block, so the trailing
@@ -844,9 +842,8 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
                 .fieldTypeConverter((table, field, col, type) -> "wait".equals(field) ? "@Label(\"\"\"\n path\\\\\"\"\") /* epoch millis */ long" : type)
                 .build();
         assertTrue(assertThrows(IllegalArgumentException.class,
-                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, escapedBackslashBeforeClose))
-                .getMessage()
-                .contains("Builder.wait(long)"));
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, escapedBackslashBeforeClose)).getMessage()
+                        .contains("Builder.wait(long)"));
     }
 
     @Test
@@ -865,15 +862,44 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
         final String body = "static class Nested {\n"
                 + "    boolean b = (new String[] { \"\"\"\n x\n \"\"\" } /* tail */ instanceof String[]); private List<String> tags; // more\n"
                 + "    String text() { return \"\"\"\n x\n \"\"\"; } /* next */ @Deprecated void other() {} private Set<String> ids;\n"
-                + "    int count; protected Map<String, Integer> counts;\n"
-                + "    void clear() { counts.clear(); }\n"
-                + "}";
+                + "    int count; protected Map<String, Integer> counts;\n" + "    void clear() {\n        counts.clear();\n    }\n"
+                + "    String escaped = \"\"\"\n x\\\"\"\"\"; private Queue<Long> pending;\n" + "}";
         final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
                 EntityCodeConfig.builder().className("OrderHistoryInstanceOf").additionalClassBodySource(body).build());
-        for (final String name : List.of("List", "Set", "Map")) {
+        for (final String name : List.of("List", "Set", "Map", "Queue")) {
             assertTrue(code.contains("import java.util." + name + ";"), code);
         }
         assertCompiles(dir, null, "OrderHistoryInstanceOf", code);
+    }
+
+    @Test
+    void fieldScanAllowsLaterVisibilityModifiersAndSkipsOrdinaryStatements() throws Exception {
+        final var parse = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFields", List.class);
+        parse.setAccessible(true);
+        final List<String> lines = List.of("counts.clear();", "return \"private int ignored;\";", "int publicCount;", "int a; private int first;",
+                "int b; protected long second;", "int c; public String third;");
+        final List<?> fields = (List<?>) parse.invoke(null, lines);
+        assertEquals(List.of(Tuple.of("int", "first"), Tuple.of("long", "second"), Tuple.of("String", "third")), fields);
+    }
+
+    @Test
+    void textBlockClosingLineEmitsOnlyCodeAtDeclarationBoundaries() throws Exception {
+        final var lines = JdbcCodeGenerationUtil.class.getDeclaredMethod("getSourceCodeLines", String.class);
+        lines.setAccessible(true);
+        // An annotation puts the closing brace before any semicolon on this line.
+        final String method = "@Label(\"\"\"";
+        final String body = method + "\n x\n \"\"\") void text() {}";
+        // Assert the actual tails. A later closing brace or semicolon could otherwise recover
+        // a following field and hide the loss of the annotation or the identifier.
+        for (final String declaration : List.of("@Deprecated int count;", "instanceofFoo field;")) {
+            final String tail = " /* next */ " + declaration;
+            assertEquals(List.of(method, " " + tail), lines.invoke(null, body + tail));
+        }
+        for (final String comment : List.of(" // nothing follows", " /* comment */   ", " /* first */ // last")) {
+            assertEquals(List.of(method), lines.invoke(null, body + comment));
+            assertEquals(List.of("String text = \"\"\""), lines.invoke(null, "String text = \"\"\"\n x\n \"\"\";" + comment));
+        }
+        assertEquals(List.of("String text = \"\"\""), lines.invoke(null, "String text = \"\"\"\n unfinished\\"));
     }
 
     // ---- Fix 16 (Bug #7): getSourceCodeLines expression tails and declarations/sibling blocks after '}' or ';' ----
@@ -923,12 +949,11 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
         assertCompiles(dir, null, "OrderHistoryMultiDeclAfterBrace", multiDeclAfterBraceCode);
 
         // 5. Package-private declaration between text-block ';' and "private List<String> tags;".
-        final String declAfterSemicolonCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
-                EntityCodeConfig.builder()
-                        .className("OrderHistoryDeclAfterSemicolon")
-                        .additionalClassBodySource("static class Nested {\n" + "    String s = \"\"\"\n" + "        x\n"
-                                + "        \"\"\"; int a = 1; private List<String> tags;\n" + "}")
-                        .build());
+        final String declAfterSemicolonCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, EntityCodeConfig.builder()
+                .className("OrderHistoryDeclAfterSemicolon")
+                .additionalClassBodySource(
+                        "static class Nested {\n" + "    String s = \"\"\"\n" + "        x\n" + "        \"\"\"; int a = 1; private List<String> tags;\n" + "}")
+                .build());
         assertTrue(declAfterSemicolonCode.contains("import java.util.List;"), declAfterSemicolonCode);
         assertCompiles(dir, null, "OrderHistoryDeclAfterSemicolon", declAfterSemicolonCode);
 
@@ -966,8 +991,8 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
         final String annotatedMethodCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
                 EntityCodeConfig.builder()
                         .className("OrderHistoryAnnotatedMethod")
-                        .additionalClassBodySource("@interface Label { String value(); }\n" + "static class Nested {\n" + "    @Label(\"\"\"\n"
-                                + "        x\n" + "        \"\"\") void m() {} private List<String> tags;\n" + "}")
+                        .additionalClassBodySource("@interface Label { String value(); }\n" + "static class Nested {\n" + "    @Label(\"\"\"\n" + "        x\n"
+                                + "        \"\"\") void m() {} private List<String> tags;\n" + "}")
                         .build());
         assertTrue(annotatedMethodCode.contains("import java.util.List;"), annotatedMethodCode);
         assertCompiles(dir, null, "OrderHistoryAnnotatedMethod", annotatedMethodCode);
@@ -987,10 +1012,9 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
                         .classNamesToImport(List.of("com.landawn.abacus.annotation.Id", "com.acme.CustomType"))
                         .build());
         assertFalse(abacusCode.contains("    @Id\n"), abacusCode);
-        assertTrue(
-                abacusCode.startsWith("package com.example.entity;\n\n" + "import com.landawn.abacus.annotation.Column;\n"
-                        + "import com.landawn.abacus.annotation.Id;\n" + "import com.landawn.abacus.annotation.Table;\n\n" + "import com.acme.CustomType;\n\n"
-                        + "import lombok.AllArgsConstructor;\n"),
+        assertTrue(abacusCode
+                .startsWith("package com.example.entity;\n\n" + "import com.landawn.abacus.annotation.Column;\n" + "import com.landawn.abacus.annotation.Id;\n"
+                        + "import com.landawn.abacus.annotation.Table;\n\n" + "import com.acme.CustomType;\n\n" + "import lombok.AllArgsConstructor;\n"),
                 abacusCode);
         assertEquals(1, countOccurrences(abacusCode, "import com.landawn.abacus.annotation.Id;"), abacusCode);
 
@@ -1005,10 +1029,8 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
                         .classNamesToImport(List.of("jakarta.persistence.Id", "com.acme.CustomType"))
                         .build());
         assertFalse(jakartaCode.contains("    @Id\n"), jakartaCode);
-        assertTrue(
-                jakartaCode.startsWith("package com.example.entity;\n\n" + "import jakarta.persistence.Column;\n" + "import jakarta.persistence.Id;\n"
-                        + "import jakarta.persistence.Table;\n\n" + "import com.acme.CustomType;\n\n" + "import lombok.AllArgsConstructor;\n"),
-                jakartaCode);
+        assertTrue(jakartaCode.startsWith("package com.example.entity;\n\n" + "import jakarta.persistence.Column;\n" + "import jakarta.persistence.Id;\n"
+                + "import jakarta.persistence.Table;\n\n" + "import com.acme.CustomType;\n\n" + "import lombok.AllArgsConstructor;\n"), jakartaCode);
         assertEquals(1, countOccurrences(jakartaCode, "import jakarta.persistence.Id;"), jakartaCode);
 
         // Mixed families: jakarta.persistence.Id selected + requested while Table/Column stay Abacus -> placed in persistenceImports before abacusImports.
@@ -1019,10 +1041,8 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
                         .idAnnotationClass(jakarta.persistence.Id.class)
                         .classNamesToImport(List.of("jakarta.persistence.Id"))
                         .build());
-        assertTrue(
-                mixedFamilyCode.startsWith("package com.example.entity;\n\n" + "import jakarta.persistence.Id;\n\n"
-                        + "import com.landawn.abacus.annotation.Column;\n" + "import com.landawn.abacus.annotation.Table;\n\n"
-                        + "import lombok.AllArgsConstructor;\n"),
+        assertTrue(mixedFamilyCode.startsWith("package com.example.entity;\n\n" + "import jakarta.persistence.Id;\n\n"
+                + "import com.landawn.abacus.annotation.Column;\n" + "import com.landawn.abacus.annotation.Table;\n\n" + "import lombok.AllArgsConstructor;\n"),
                 mixedFamilyCode);
         assertEquals(1, countOccurrences(mixedFamilyCode, "import jakarta.persistence.Id;"), mixedFamilyCode);
     }

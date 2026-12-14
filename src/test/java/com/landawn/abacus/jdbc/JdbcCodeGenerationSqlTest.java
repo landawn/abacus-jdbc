@@ -23,8 +23,46 @@ import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.query.SqlDialect.ProductInfo;
 
 class JdbcCodeGenerationSqlTest extends JdbcCodeGenerationUtilTestSupport {
+
+    @Test
+    void generateSql_connectionOverloadsIncludeAllColumnsAndLeaveConnectionOpen() throws SQLException {
+        assertEquals("SELECT id, created_at, status FROM order_history", JdbcCodeGenerationUtil.generateSelectSql(connection, "order_history"));
+        assertEquals("INSERT INTO order_history(id, created_at, status) VALUES (?, ?, ?)",
+                JdbcCodeGenerationUtil.generateInsertSql(connection, "order_history"));
+
+        Mockito.verify(preparedStatement, Mockito.times(2)).close();
+        Mockito.verify(connection, Mockito.never()).close();
+    }
+
+    @Test
+    void generateSelectSql_escapesQuotedMetadataLabelsAndPreservesQualifiedTableParts() throws SQLException {
+        when(connection.prepareStatement("SELECT * FROM app.`order-items` WHERE 1 > 2")).thenReturn(preparedStatement);
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("created`at");
+
+        try (var policy = Mockito.mockStatic(SqlIdentifierUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+            assertEquals("SELECT `id`, `created``at`, `status` FROM app.`order-items`",
+                    JdbcCodeGenerationUtil.generateSelectSql(connection, "app.\"order-items\""));
+            assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateSelectSql(connection, "app..orders"));
+            Mockito.verify(connection).prepareStatement(ArgumentMatchers.anyString());
+            Mockito.verify(resultSet).close();
+            Mockito.verify(preparedStatement).close();
+        }
+    }
+
+    @Test
+    void renderColumnLabel_rejectsNamesThatWouldChangeWhenFoldedByTheDriver() {
+        final ProductInfo product = ProductInfo.of("H2", "2");
+        assertEquals("ORDER_ID", JdbcCodeGenerationUtil.renderColumnLabel("ORDER_ID", product, 1));
+        assertEquals("order_id", JdbcCodeGenerationUtil.renderColumnLabel("order_id", product, -1));
+        assertEquals("orderId", JdbcCodeGenerationUtil.renderColumnLabel("orderId", product, 0));
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.renderColumnLabel("orderId", product, 1));
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.renderColumnLabel("ORDER_ID", product, -1));
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.renderColumnLabel(null, product, 1));
+    }
 
     @ParameterizedTest
     @ValueSource(strings = { "--", "#", "//" })
@@ -340,10 +378,11 @@ class JdbcCodeGenerationSqlTest extends JdbcCodeGenerationUtilTestSupport {
         assertTrue(sql.startsWith("INSERT"));
     }
 
-    @Test
-    public void testGenerateNamedInsertSql_InvalidParameterName_Throws() throws SQLException {
+    @ParameterizedTest
+    @ValueSource(strings = { "123value", "$value", "user$code" })
+    public void testGenerateNamedInsertSql_InvalidParameterName_Throws(final String column) throws SQLException {
         when(resultSetMetaData.getColumnCount()).thenReturn(1);
-        when(resultSetMetaData.getColumnLabel(1)).thenReturn("123value");
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn(column);
 
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
                 () -> JdbcCodeGenerationUtil.generateNamedInsertSql(connection, "order_history"));

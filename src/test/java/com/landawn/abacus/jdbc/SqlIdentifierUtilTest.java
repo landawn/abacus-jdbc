@@ -45,6 +45,22 @@ public class SqlIdentifierUtilTest extends TestBase {
     }
 
     @Test
+    void metadataCatalog_onlyAdjustsCaseForH2WithoutUpperCaseFolding() throws SQLException {
+        DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        when(metadata.getDatabaseProductName()).thenReturn("H2");
+        when(metadata.storesUpperCaseIdentifiers()).thenReturn(false);
+        assertEquals("app", SqlIdentifierUtil.metadataCatalog(metadata, "APP", "app"));
+
+        when(metadata.storesUpperCaseIdentifiers()).thenReturn(true);
+        assertEquals("APP", SqlIdentifierUtil.metadataCatalog(metadata, "APP", "app"));
+
+        when(metadata.getDatabaseProductName()).thenReturn("PostgreSQL");
+        when(metadata.storesUpperCaseIdentifiers()).thenReturn(false);
+        assertEquals("APP", SqlIdentifierUtil.metadataCatalog(metadata, "APP", "app"));
+        verify(metadata, times(2)).storesUpperCaseIdentifiers();
+    }
+
+    @Test
     public void testQuoteString_StandardAndMySqlFallbacks() {
         assertEquals("\"", SqlIdentifierUtil.quoteString(null));
         assertEquals("\"", SqlIdentifierUtil.quoteString(POSTGRES));
@@ -101,6 +117,21 @@ public class SqlIdentifierUtilTest extends TestBase {
             assertEquals("`owner_id`", SqlIdentifierUtil.checkColumnName("owner_id", MYSQL, true));
             assertEquals("records", SqlIdentifierUtil.renderStoredIdentifier("records", null));
             assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderStoredIdentifier("order items", null));
+        }
+    }
+
+    @Test
+    void renderIdentifiers_quotingEnabled_quotesOnlyReservedOrDelimitedParts() {
+        try (var policy = mockStatic(SqlIdentifierUtil.class, Answers.CALLS_REAL_METHODS)) {
+            policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+
+            SqlIdentifierUtil.checkExplicitDelimiters("records", true);
+            assertEquals("records", SqlIdentifierUtil.renderTableName(" records ", MYSQL));
+            assertEquals("`OrDeR`", SqlIdentifierUtil.renderTableName("OrDeR", MYSQL));
+            assertEquals("archive.`OrDeR`", SqlIdentifierUtil.renderTableName("archive.OrDeR", MYSQL));
+            assertEquals("`OrDeR`", SqlIdentifierUtil.renderColumnNameWithQuote("OrDeR", "`"));
+            assertEquals("`OrDeR`", SqlIdentifierUtil.checkColumnName("OrDeR", MYSQL, false));
+            assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderStoredIdentifier("ORDER", null, 1));
         }
     }
 
@@ -206,6 +237,7 @@ public class SqlIdentifierUtilTest extends TestBase {
         // partCount smaller/larger than the actual number of parts never throws.
         assertArrayEquals(new boolean[] { true }, SqlIdentifierUtil.explicitlyDelimitedIdentifierParts("\"a\".b", 1));
         assertArrayEquals(new boolean[] { false, true, false }, SqlIdentifierUtil.explicitlyDelimitedIdentifierParts("a.\"b\"", 3));
+        assertArrayEquals(new boolean[] { true }, SqlIdentifierUtil.explicitlyDelimitedIdentifierParts("[a].b.c", 1));
         assertArrayEquals(new boolean[0], SqlIdentifierUtil.explicitlyDelimitedIdentifierParts(null, 0));
         assertThrows(NegativeArraySizeException.class, () -> SqlIdentifierUtil.explicitlyDelimitedIdentifierParts("a", -1));
     }
@@ -329,6 +361,7 @@ public class SqlIdentifierUtilTest extends TestBase {
         try (var policy = mockStatic(SqlIdentifierUtil.class, Answers.CALLS_REAL_METHODS)) {
             policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
 
+            assertEquals("[Mixed]]Case]", SqlIdentifierUtil.renderStoredIdentifier("Mixed]Case", "[", 1));
             assertEquals("COLUMN_NAME", SqlIdentifierUtil.renderStoredIdentifier("COLUMN_NAME", null, 1));
             assertEquals("column_name", SqlIdentifierUtil.renderStoredIdentifier("column_name", null, -1));
             assertEquals("MixedCase", SqlIdentifierUtil.renderStoredIdentifier("MixedCase", null, 0));

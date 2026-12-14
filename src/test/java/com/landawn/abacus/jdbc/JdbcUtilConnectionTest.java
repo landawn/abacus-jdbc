@@ -4,18 +4,28 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 
+import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.concurrent.Executors;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.MockedStatic;
+
+import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.util.ClassUtil;
 
 class JdbcUtilConnectionTest extends JdbcUtilTestSupport {
 
@@ -78,6 +88,53 @@ class JdbcUtilConnectionTest extends JdbcUtilTestSupport {
         assertResolvesToVendorDriver(m, "jdbc:postgresql://host:5432/anything", "postgresql", "org.postgresql.Driver");
 
         assertResolvesToVendorDriver(m, "jdbc:oracle:thin:@localhost:1521:db", "oracle", "oracle.jdbc.driver.OracleDriver");
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "mysql, com.mysql.cj.jdbc.Driver", "mariadb, org.mariadb.jdbc.Driver", "postgresql, org.postgresql.Driver",
+            "hsqldb, org.hsqldb.jdbc.JDBCDriver", "h2, org.h2.Driver", "oracle, oracle.jdbc.driver.OracleDriver",
+            "sqlserver, com.microsoft.sqlserver.jdbc.SQLServerDriver", "db2, com.ibm.db2.jcc.DB2Driver" })
+    void createConnection_resolvesTheVendorAndPreservesTheOriginalUrl(final String vendor, final String driverName) throws SQLException {
+        final String url = "jdbc:" + vendor.toUpperCase(java.util.Locale.ROOT) + ":test";
+        final RegistrationDriver driver = new RegistrationDriver();
+        try (MockedStatic<DriverManager> manager = mockStatic(DriverManager.class);
+             MockedStatic<ClassUtil> classes = mockStatic(ClassUtil.class, invocation -> {
+                 if (invocation.getMethod().getName().equals("forName") && driverName.equals(invocation.getArgument(0))) {
+                     return RegistrationDriver.class;
+                 }
+                 return invocation.callRealMethod();
+             })) {
+            manager.when(DriverManager::drivers).thenAnswer(invocation -> Stream.of(driver));
+            manager.when(() -> DriverManager.getConnection(url, "user", "pass")).thenReturn(mockConnection);
+            assertSame(mockConnection, JdbcUtil.createConnection(url, "user", "pass"));
+            classes.verify(() -> ClassUtil.forName(driverName));
+            manager.verify(() -> DriverManager.getConnection(url, "user", "pass"));
+        }
+    }
+
+    @Test
+    void createConnection_driverClassNameUsesAnAlreadyRegisteredInstance() throws SQLException {
+        final RegistrationDriver driver = new RegistrationDriver();
+        DriverManager.registerDriver(driver);
+        try (Connection connection = JdbcUtil.createConnection(RegistrationDriver.class.getName(), RegistrationDriver.URL, null, null)) {
+            assertNotNull(connection);
+            assertEquals(List.of(driver), registeredDrivers());
+        } finally {
+            DriverManager.deregisterDriver(driver);
+        }
+    }
+
+    @Test
+    void createConnection_driverVisibleOnlyToAChildLoader_isNotInstantiatedOrRegistered() {
+        final ClassLoader loader = new ClassLoader(getClass().getClassLoader()) {
+        };
+        final Driver driver = (Driver) Proxy.newProxyInstance(loader, new Class<?>[] { Driver.class }, (proxy, method, args) -> {
+            throw new AssertionError("invisible driver must not be used");
+        });
+        final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class,
+                () -> JdbcUtil.createConnection(driver.getClass(), "jdbc:unavailable-child-driver:test", null, null));
+        assertTrue(failure.getCause().getMessage().contains("No suitable driver"));
+        assertFalse(DriverManager.drivers().anyMatch(registered -> registered.getClass() == driver.getClass()));
     }
 
     @Test

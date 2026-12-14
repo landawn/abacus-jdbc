@@ -64,6 +64,34 @@ class WeakIdentityConcurrentMapTest {
     }
 
     @Test
+    void lookupAndStoredKeys_agreeOnIdentityUntilTheReferentIsCleared() throws ReflectiveOperationException {
+        final WeakIdentityConcurrentMap<String> map = new WeakIdentityConcurrentMap<>();
+        final Key key = new Key("same");
+        map.put(key, "v");
+        final var field = WeakIdentityConcurrentMap.class.getDeclaredField("map");
+        field.setAccessible(true);
+        final Reference<?> stored = (Reference<?>) ((Map<?, ?>) field.get(map)).keySet().iterator().next();
+
+        // ConcurrentHashMap normally compares in just one direction. Both key types must agree even after a clear.
+        final var constructor = Class.forName(WeakIdentityConcurrentMap.class.getName() + "$LookupKey").getDeclaredConstructor(Object.class);
+        constructor.setAccessible(true);
+        final Object lookup = constructor.newInstance(key);
+        final Object other = constructor.newInstance(new Key("same"));
+        assertEquals(lookup, stored);
+        assertEquals(stored, lookup);
+        assertEquals(stored.hashCode(), lookup.hashCode());
+        assertEquals(lookup, constructor.newInstance(key));
+        assertFalse(lookup.equals(other));
+        assertFalse(lookup.equals(key));
+        assertFalse(stored.equals(other));
+
+        stored.clear();
+        assertFalse(stored.equals(lookup));
+        assertFalse(lookup.equals(stored));
+        assertEquals(lookup, constructor.newInstance(key));
+    }
+
+    @Test
     void nullValueWithNonNullKeyThrowsAndWeakKeyEqualityUsesIdentityAndRefersTo() throws ReflectiveOperationException {
         final WeakIdentityConcurrentMap<String> map = new WeakIdentityConcurrentMap<>();
         final Key first = new Key("same");

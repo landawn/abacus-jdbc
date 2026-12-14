@@ -603,8 +603,7 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         }
     }
 
-    public interface RoutingUncheckedCrudRevParentDao
-            extends UncheckedCrudDao<RevParent, Long, RoutingUncheckedCrudRevParentDao>,
+    public interface RoutingUncheckedCrudRevParentDao extends UncheckedCrudDao<RevParent, Long, RoutingUncheckedCrudRevParentDao>,
             UncheckedCrudJoinEntityHelper<RevParent, Long, RoutingUncheckedCrudRevParentDao> {
         @Override
         default DataSource dataSource() {
@@ -628,8 +627,7 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         }
     }
 
-    public interface RoutingUncheckedTwinParentDao
-            extends UncheckedCrudDao<RevTwinParent, Long, RoutingUncheckedTwinParentDao>,
+    public interface RoutingUncheckedTwinParentDao extends UncheckedCrudDao<RevTwinParent, Long, RoutingUncheckedTwinParentDao>,
             UncheckedCrudJoinEntityHelper<RevTwinParent, Long, RoutingUncheckedTwinParentDao> {
         @Override
         default DataSource dataSource() {
@@ -1375,8 +1373,7 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         doReturn(RevParentDao.class).when(dao).targetDaoInterface();
         doReturn(RevParent.class).when(dao).targetEntityClass();
         doReturn("rev_parent").when(dao).targetTableName();
-        assertThrows(IllegalArgumentException.class,
-                () -> DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("ones"), List.of(valid, invalid), absent));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("ones"), List.of(valid, invalid), absent));
         absent.clear();
         assertTrue(DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("id"), List.of(valid, invalid), absent));
         assertEquals(List.of("id"), absent);
@@ -1671,35 +1668,16 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         assertSame(b, readIt.next());
         assertTrue(readOnly.isUnmodified(), "read-only iteration must not mark ValidatedBatchList modified");
 
-        final List<Consumer<BatchUpsert.ValidatedBatchList<SimpleEntity>>> mutators = List.of(
-                l -> l.remove(0),
-                l -> l.remove(a),
-                BatchUpsert.ValidatedBatchList::removeFirst,
-                BatchUpsert.ValidatedBatchList::removeLast,
-                l -> l.removeRange(0, 1),
-                l -> l.subList(0, 1).clear(),
-                l -> l.removeAll(List.of(a)),
-                l -> l.retainAll(List.of(a)),
-                l -> l.removeIf(e -> e.getId() == 1L),
-                BatchUpsert.ValidatedBatchList::clear,
-                l -> l.replaceAll(e -> c),
-                l -> l.sort(Comparator.comparing(SimpleEntity::getId)),
-                l -> l.add(1, c),
-                l -> l.addFirst(c),
-                l -> l.addLast(c),
-                l -> l.addAll(List.of(c)),
-                l -> l.addAll(1, List.of(c)),
-                l -> l.listIterator(1),
-                l -> l.reversed().set(0, c),
-                l -> l.reversed().add(c),
-                l -> l.reversed().addFirst(c),
-                l -> l.reversed().removeLast(),
-                l -> {
+        final List<Consumer<BatchUpsert.ValidatedBatchList<SimpleEntity>>> mutators = List.of(l -> l.remove(0), l -> l.remove(a),
+                BatchUpsert.ValidatedBatchList::removeFirst, BatchUpsert.ValidatedBatchList::removeLast, l -> l.removeRange(0, 1), l -> l.subList(0, 1).clear(),
+                l -> l.removeAll(List.of(a)), l -> l.retainAll(List.of(a)), l -> l.removeIf(e -> e.getId() == 1L), BatchUpsert.ValidatedBatchList::clear,
+                l -> l.replaceAll(e -> c), l -> l.sort(Comparator.comparing(SimpleEntity::getId)), l -> l.add(1, c), l -> l.addFirst(c), l -> l.addLast(c),
+                l -> l.addAll(List.of(c)), l -> l.addAll(1, List.of(c)), l -> l.listIterator(1), l -> l.reversed().set(0, c), l -> l.reversed().add(c),
+                l -> l.reversed().addFirst(c), l -> l.reversed().removeLast(), l -> {
                     final Iterator<SimpleEntity> it = l.reversed().iterator();
                     it.next();
                     it.remove();
-                },
-                l -> {
+                }, l -> {
                     final Iterator<SimpleEntity> it = l.iterator();
                     it.next();
                     it.remove();
@@ -1841,8 +1819,7 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
                 assertEquals(2, reusedResult.size());
                 assertTrue(capturedRef.get() instanceof BatchUpsert.ValidatedBatchList);
                 final BatchUpsert.ValidatedBatchList<SimpleEntity> consumed = (BatchUpsert.ValidatedBatchList<SimpleEntity>) capturedRef.get();
-                assertFalse(consumed.isUnmodified(),
-                        "ValidatedBatchList must be marked consumed so it can never be reused on a second call");
+                assertFalse(consumed.isUnmodified(), "ValidatedBatchList must be marked consumed so it can never be reused on a second call");
 
                 // Re-passing a consumed captured ValidatedBatchList mutated to hold null must trigger re-validation and throw IAE.
                 consumed.set(0, null);
@@ -2058,7 +2035,7 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         assertSame(sqlEx, wrapped.getCause());
     }
 
-    // --- 23. DaoUtil.requireReadOps (UncheckedJoinEntityDeleteOps) & collectSubmittedTaskFailure wrapped dup suppression ---
+    // --- 23. Transactional delete read capabilities and duplicate suppression for submitted tasks ---
 
     @Test
     void transactionExecutorDeletesRequireUncheckedReadsJustLikeSequentialDeletes() {
@@ -2534,8 +2511,7 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         final List<RevParent> withNull = Arrays.asList(new RevParent(1L), null);
         for (final Collection<String> emptyNames : Arrays.<Collection<String>> asList(null, List.of())) {
             for (final JoinEntityDeleteOps<RevParent, ?> dao : List.<JoinEntityDeleteOps<RevParent, ?>> of(checkedDel, uncheckedDel)) {
-                assertTrue(assertThrows(IllegalArgumentException.class, () -> dao.deleteJoinEntities(withNull, emptyNames)).getMessage()
-                        .contains("entities"));
+                assertTrue(assertThrows(IllegalArgumentException.class, () -> dao.deleteJoinEntities(withNull, emptyNames)).getMessage().contains("entities"));
                 assertTrue(assertThrows(IllegalArgumentException.class, () -> dao.deleteJoinEntities(withNull, emptyNames, Runnable::run)).getMessage()
                         .contains("entities"));
                 assertTrue(assertThrows(IllegalArgumentException.class, () -> dao.deleteJoinEntities(withNull, emptyNames, false)).getMessage()
@@ -2580,8 +2556,7 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
             final RevParent pChecked = new RevParent(1L);
             final SQLException sqlFail = new SQLException("in-tx-checked-sql");
             doThrow(sqlFail).when(checkedTxDao).loadJoinEntities(pChecked, "ones");
-            assertSame(sqlFail,
-                    assertThrows(SQLException.class, () -> checkedTxDao.loadJoinEntities(pChecked, List.of("ones", "twos"), forbiddenExecutor)));
+            assertSame(sqlFail, assertThrows(SQLException.class, () -> checkedTxDao.loadJoinEntities(pChecked, List.of("ones", "twos"), forbiddenExecutor)));
             verify(checkedTxDao, never()).loadJoinEntities(pChecked, "twos");
 
             // Checked Error carrying SQLException cause propagates as the exact Error instance (fail-fast).
@@ -2880,7 +2855,8 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         final JdbcDataSource dsB = new JdbcDataSource();
         dsB.setURL("jdbc:h2:mem:parent_factory_b_" + System.nanoTime());
 
-        try (Connection a = dsA.getConnection(); Connection b = dsB.getConnection()) {
+        try (Connection a = dsA.getConnection();
+             Connection b = dsB.getConnection()) {
             for (final Connection conn : List.of(a, b)) {
                 JdbcUtil.executeUpdate(conn, "CREATE TABLE rev_parent (id BIGINT PRIMARY KEY)");
                 JdbcUtil.executeUpdate(conn, "INSERT INTO rev_parent VALUES (" + (conn == a ? 1 : 2) + ")");
@@ -2933,8 +2909,8 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
                 JdbcUtil.executeUpdate(conn, "INSERT INTO rev_parent SELECT X FROM SYSTEM_RANGE(1, " + JdbcUtil.DEFAULT_BATCH_SIZE + ")");
                 JdbcUtil.executeUpdate(conn, "INSERT INTO rev_parent VALUES (" + (conn == connA ? lastId : lastId + 1) + ")");
                 JdbcUtil.executeUpdate(conn, "CREATE TABLE rev_child_one (parent_id BIGINT, label VARCHAR(64))");
-                JdbcUtil.executeUpdate(conn, "INSERT INTO rev_child_one SELECT X, '" + (conn == connA ? "from-A" : "from-B")
-                        + "' FROM SYSTEM_RANGE(1, " + (lastId + 1) + ")");
+                JdbcUtil.executeUpdate(conn,
+                        "INSERT INTO rev_child_one SELECT X, '" + (conn == connA ? "from-A" : "from-B") + "' FROM SYSTEM_RANGE(1, " + (lastId + 1) + ")");
             }
 
             final PagedRoutingRevParentDao dao = JdbcUtil.createDao(PagedRoutingRevParentDao.class, dsA);
@@ -2991,7 +2967,8 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
             final IllegalStateException split = new IllegalStateException("split failed");
             doThrow(split).when(broken).split(JdbcUtil.DEFAULT_BATCH_SIZE);
             doReturn(broken).when(dao).stream((Collection<String>) null, cond);
-            try (Stream<RevParent> joined = JoinTasks.streamPinned(dao, null, cond, batch -> {})) {
+            try (Stream<RevParent> joined = JoinTasks.streamPinned(dao, null, cond, batch -> {
+            })) {
                 assertSame(split, assertThrows(IllegalStateException.class, joined::toList));
             }
             verify(broken).close();
@@ -3086,8 +3063,8 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
                         }));
                         assertSame(dsA, DaoUtil.pinnedDataSource(daoBase));
                         final IllegalStateException failed = new IllegalStateException("worker failed");
-                        assertSame(failed, assertThrows(IllegalStateException.class, () -> JoinTasks.delete(dao, JoinTasks.transactionState(dao),
-                                List.of("ones"), singleWorker, prop -> {
+                        assertSame(failed, assertThrows(IllegalStateException.class,
+                                () -> JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("ones"), singleWorker, prop -> {
                                     assertSame(dsA, DaoUtil.pinnedDataSource(daoBase));
                                     throw failed;
                                 })));
@@ -3124,8 +3101,10 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
                     assertEquals(1, routeCalls.get());
                     assertEquals(0, JdbcUtil.prepareQuery(connA, "SELECT COUNT(*) FROM rev_child_one").queryForInt().orElseZero());
                     assertEquals(0, JdbcUtil.prepareQuery(connA, "SELECT COUNT(*) FROM rev_child_two").queryForInt().orElseZero());
-                    assertEquals(1, JdbcUtil.prepareQuery(connB, "SELECT COUNT(*) FROM rev_child_one").queryForInt().orElseZero(), "DB B must remain untouched");
-                    assertEquals(1, JdbcUtil.prepareQuery(connB, "SELECT COUNT(*) FROM rev_child_two").queryForInt().orElseZero(), "DB B must remain untouched");
+                    assertEquals(1, JdbcUtil.prepareQuery(connB, "SELECT COUNT(*) FROM rev_child_one").queryForInt().orElseZero(),
+                            "DB B must remain untouched");
+                    assertEquals(1, JdbcUtil.prepareQuery(connB, "SELECT COUNT(*) FROM rev_child_two").queryForInt().orElseZero(),
+                            "DB B must remain untouched");
                 }
             } finally {
                 RoutingRevParentDao.NEXT_DS.set(null);

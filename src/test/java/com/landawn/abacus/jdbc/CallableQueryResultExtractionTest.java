@@ -10,6 +10,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -24,6 +25,8 @@ import java.util.List;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 @Tag("2025")
 class CallableQueryResultExtractionTest {
@@ -97,6 +100,40 @@ class CallableQueryResultExtractionTest {
             verify(first).close();
             verify(second).close();
         }
+    }
+
+    @Test
+    void emptyResultSet_columnAccessFailsButTheCursorRemainsUsable() throws SQLException {
+        final CallableStatement statement = mock(CallableStatement.class);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        try (CallableQuery query = new CallableQuery(statement)) {
+            final String message = query.query(rs -> {
+                final SQLException failure = assertThrows(SQLException.class, () -> rs.getString(1));
+                assertFalse(rs.equals(null));
+                assertFalse(rs.next());
+                assertSame(statement, rs.getStatement());
+                return failure.getMessage();
+            });
+            assertEquals("The stored procedure did not return a ResultSet", message);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "query", "statement", "auto-close" })
+    void reusableFirstResultSet_noLongerReusable_skipsTrailingDrain(final String reason) throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final CallableStatement statement = reusableStatement(rs);
+        try (CallableQuery query = new CallableQuery(statement).closeAfterExecution(false);
+             ResultSet first = query.executeQuery()) {
+            switch (reason) {
+                case "query" -> query.close();
+                case "statement" -> when(statement.isClosed()).thenReturn(true);
+                case "auto-close" -> query.closeAfterExecution(true);
+                default -> throw new AssertionError(reason);
+            }
+        }
+        verify(rs).close();
+        verify(statement, never()).getMoreResults();
     }
 
     @Test

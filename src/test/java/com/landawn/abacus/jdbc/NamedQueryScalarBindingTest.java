@@ -557,6 +557,12 @@ class NamedQueryScalarBindingTest extends NamedQueryBindingTestSupport {
     }
 
     @Test
+    void setNString_nullCharSequence_bindsSqlNull() throws SQLException {
+        assertSame(namedQuery, namedQuery.setNString("param1", (CharSequence) null));
+        verify(mockPreparedStatement).setNString(1, null);
+    }
+
+    @Test
     void testSetNStringCharSequence() throws SQLException {
         String paramName = "param1";
         CharSequence value = new StringBuilder("unicode sequence");

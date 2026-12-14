@@ -323,8 +323,8 @@ final class BatchUpsert<T> {
             input = reused;
             first = reused.getFirst();
         } else {
-            // WHY: copy into a plain ArrayList so ValidatedBatchList is restricted strictly to the
-            // internal hand-off from CrudDao.batchUpsert(Collection, int) and never leaks to callers.
+            // The three-argument batchUpsert override can observe the hand-off list. Revalidate a
+            // modified or reused list into a plain ArrayList before passing it to batchInsert or returning it.
             final ArrayList<T> copied = copyAndValidateToArrayList(entities);
             input = copied;
             first = copied.isEmpty() ? null : copied.getFirst();

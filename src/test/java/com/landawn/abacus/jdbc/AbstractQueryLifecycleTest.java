@@ -21,6 +21,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -33,6 +34,75 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 class AbstractQueryLifecycleTest extends AbstractQueryTestSupport {
+
+    @ParameterizedTest
+    @ValueSource(ints = { 5, 10 })
+    void largeResult_cappedHintDoesNotReduceOrReapplyTheCurrentFetchSize(final int rowLimit) throws SQLException {
+        when(preparedStatement.getFetchSize()).thenReturn(10);
+        when(preparedStatement.getMaxRows()).thenReturn(rowLimit);
+
+        assertTrue(AbstractQuery.applyAutomaticFetchSize(preparedStatement, 50, true, true).isEmpty());
+        verify(preparedStatement, never()).setFetchSize(anyInt());
+    }
+
+    @Test
+    void handleSecondaryError_keepsTheFirstVmErrorWhenBothFailuresAreFatal() {
+        final OutOfMemoryError primary = new OutOfMemoryError("simulated primary");
+        final StackOverflowError secondary = new StackOverflowError("simulated cleanup");
+
+        AbstractQuery.handleSecondaryError(primary, secondary);
+
+        assertArrayEquals(new Throwable[] { secondary }, primary.getSuppressed());
+    }
+
+    @Test
+    void close_restoresReducedRowLimitBeforeLargerFetchSize() throws SQLException {
+        when(preparedStatement.getFetchSize()).thenReturn(10);
+        when(preparedStatement.getMaxRows()).thenReturn(20);
+        query.setFetchSize(2).setMaxRows(3);
+
+        query.close();
+
+        final var order = Mockito.inOrder(preparedStatement);
+        order.verify(preparedStatement).setMaxRows(20);
+        order.verify(preparedStatement).setFetchSize(10);
+        order.verify(preparedStatement).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void close_winsRaceWithAnOperationThatAlreadyCheckedTheOpenState(final boolean registerHandler) throws Exception {
+        final AtomicInteger calls = new AtomicInteger();
+        query.onClose(calls::incrementAndGet);
+        final FutureTask<Void> operation = new FutureTask<>(() -> {
+            if (registerHandler) {
+                query.onClose(calls::incrementAndGet);
+            } else {
+                query.close();
+            }
+            return null;
+        });
+
+        // Hold the query monitor until the other operation reaches its synchronized state recheck.
+        synchronized (query) {
+            final Thread worker = Thread.ofPlatform().daemon().start(operation);
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (worker.isAlive() && worker.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                Thread.yield();
+            }
+            assertEquals(Thread.State.BLOCKED, worker.getState());
+            query.close();
+        }
+
+        if (registerHandler) {
+            final ExecutionException thrown = assertThrows(ExecutionException.class, () -> operation.get(5, TimeUnit.SECONDS));
+            assertTrue(thrown.getCause() instanceof IllegalStateException);
+        } else {
+            assertNull(operation.get(5, TimeUnit.SECONDS));
+        }
+        assertEquals(1, calls.get());
+        verify(preparedStatement).close();
+    }
 
     @Test
     public void testCloseAfterExecution_ClosedQuery() throws SQLException {

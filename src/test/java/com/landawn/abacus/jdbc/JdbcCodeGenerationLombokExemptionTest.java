@@ -57,6 +57,14 @@ class JdbcCodeGenerationLombokExemptionTest extends JdbcCodeGenerationUtilTestSu
                         .build());
     }
 
+    @Test
+    void aMalformedAnnotationCannotHideALaterTolerateAnnotation() {
+        for (final String prefix : List.of("@ ", "@invalid. ", "@@")) {
+            final String body = "private String Class;\n" + prefix + "@lombok.experimental.Tolerate public Object getclass() { return null; }";
+            assertRejected(body, GET_CLASS_MESSAGE);
+        }
+    }
+
     private void assertRejected(final String body, final String expectedMessageFragment) {
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> generate(body, true), body);
         assertTrue(failure.getMessage().contains(expectedMessageFragment), failure.getMessage());
@@ -110,7 +118,7 @@ class JdbcCodeGenerationLombokExemptionTest extends JdbcCodeGenerationUtilTestSu
     // Still exempt: no parameter or a single varargs parameter (static or not, after a receiver parameter or not), and, on
     // doubt, a parameter list the check can't interpret or a @Tolerate that can't be attributed to Lombok.
     @ParameterizedTest
-    @ValueSource(strings = { "public Object GETCLASS() { return null; }", "public native Object GETCLASS( );",
+    @ValueSource(strings = { "public Object GETCLASS() { return null; }", "public native Object GETCLASS( );", "public native Object getclass  ();",
             "public static Object GetClass() { return null; }", "public native Object GETCLASS(int... a);",
             "public Object getclass(final @Deprecated String ... s) { return null; }",
             "public static <T> T GetClass(java.util.List<? extends T>... t) { return null; }", "public Object getclass(/* none */) { return null; }",
@@ -130,6 +138,21 @@ class JdbcCodeGenerationLombokExemptionTest extends JdbcCodeGenerationUtilTestSu
 
         assertTrue(generate(body, true).contains(body));
         assertTrue(generateWithMappedColumn("status", "Class", String.class, methods).contains("private String Class;"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "int value = 0", "List<String value", "OrderHistory this," })
+    void doesNotReportGetterCollisionsForAnUnresolvedParameterList(final String parameters) {
+        final String body = "public native Object getclass(" + parameters + ");\nprivate Object Class;";
+        assertTrue(generate(body, true).contains(body));
+    }
+
+    @Test
+    void recognizesIsPrefixedBooleanFieldsInAdditionalAndMappedDeclarations() {
+        final String body = "private boolean isEnabled;\npublic boolean isEnabled() { return isEnabled; }";
+        final String code = generateWithMappedColumn("status", "isActive", boolean.class, body);
+        assertTrue(code.contains(body), code);
+        assertTrue(code.contains("private boolean isActive;"), code);
     }
 
     @Test
@@ -296,7 +319,7 @@ class JdbcCodeGenerationLombokExemptionTest extends JdbcCodeGenerationUtilTestSu
             "static class OrderHistoryBuilder { int a; }\nstatic class Other { static class OrderHistoryBuilder { int b; } }\nstatic class OrderHistoryBuilder { }",
             "public static class OrderHistoryBuilder { int other; /* unclosed", "public static class OrderHistoryBuilder { @Ann( void m() { } }",
             // A field declaration that can't be parsed may declare a field of the name and another type.
-            "public static class OrderHistoryBuilder { int 1x; }" })
+            "public static class OrderHistoryBuilder { int 1x; }", "static class OrderHistoryBuilder { public <T> (T value) { } }" })
     void aBuilderClassThatCannotBeInterpretedStillExemptsTheBuilderChecks(final String builder) {
         for (final String field : List.of("private long wait;", "private Object equals;")) {
             assertTrue(generate(field + "\n" + builder, true).contains(field), builder);
@@ -329,6 +352,15 @@ class JdbcCodeGenerationLombokExemptionTest extends JdbcCodeGenerationUtilTestSu
         final String generatedEquals = generateWithMappedColumn("status", "equals", Object.class, builder);
         assertTrue(generatedEquals.contains("private Object equals;"), generatedEquals);
         assertEquals("", compile(directory, generatedEquals), fields);
+    }
+
+    @Test
+    void arrayDimensionsAfterTheBuilderFieldNameChangeItsParameterType() {
+        final String builder = "public static class OrderHistoryBuilder { Object equals[][]; }";
+        final String code = generateWithMappedColumn("status", "equals", Object.class, builder);
+        assertTrue(code.contains("private Object equals;"), code);
+        assertTrue(code.contains(builder), code);
+        assertRejected(builder.replace("[][]", "") + "\nprivate Object equals;", "Builder.equals(Object)");
     }
 
     // Each name is decided by its own builder field: a field of the colliding type next to an exempting one is still rejected.

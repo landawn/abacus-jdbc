@@ -120,10 +120,12 @@ class JdbcUtilResolutionTest {
         assertNull(JdbcUtil.getSubPropInfo(Parent.class, "children..name"));
         assertNull(JdbcUtil.getSubPropInfo(Parent.class, "children."));
         assertNull(JdbcUtil.getSubPropInfo(Parent.class, unknown));
+        assertNull(JdbcUtil.getSubPropInfo(Parent.class, "children.name.length"));
 
         final Map<?, ?> paths = nestedPropertyCache(Parent.class);
         assertSame(property, paths.get(valid));
         assertFalse(paths.containsKey(unknown));
+        assertFalse(paths.containsKey("children.name.length"));
     }
 
     public record Node(Node parent, String name) {

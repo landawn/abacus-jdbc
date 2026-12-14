@@ -756,20 +756,16 @@ public class DaoImplReviewFixesTest extends TestBase {
                     JdbcUtil.createCacheKey("rf_item", "JsonLimitCacheDao.list", "1", new Object[] { Filters.in("code", List.of("A")) }, JdbcUtil.logger),
                     JdbcUtil.createCacheKey("rf_item", "JsonLimitCacheDao.list", "1", new Object[] { Filters.in("code", List.of("B")) }, JdbcUtil.logger),
                     "In conditions with different values must produce distinct JSON cache keys");
-            assertNotEquals(
-                    JdbcUtil.createCacheKey("rf_item", "JsonLimitCacheDao.list", "1", new Object[] { List.of(c10) }, JdbcUtil.logger),
+            assertNotEquals(JdbcUtil.createCacheKey("rf_item", "JsonLimitCacheDao.list", "1", new Object[] { List.of(c10) }, JdbcUtil.logger),
                     JdbcUtil.createCacheKey("rf_item", "JsonLimitCacheDao.list", "1", new Object[] { List.of(c20) }, JdbcUtil.logger),
                     "Lists containing distinct Criteria must produce distinct JSON cache keys");
-            assertNotEquals(
-                    JdbcUtil.createCacheKey("rf_item", "JsonLimitCacheDao.list", "1", new Object[] { Map.of("k", c10) }, JdbcUtil.logger),
+            assertNotEquals(JdbcUtil.createCacheKey("rf_item", "JsonLimitCacheDao.list", "1", new Object[] { Map.of("k", c10) }, JdbcUtil.logger),
                     JdbcUtil.createCacheKey("rf_item", "JsonLimitCacheDao.list", "1", new Object[] { Map.of("k", c20) }, JdbcUtil.logger),
                     "Maps containing distinct Criteria must produce distinct JSON cache keys");
-            assertNotEquals(
-                    JdbcUtil.createCacheKey("rf_item", "JsonLimitCacheDao.list", "1", new Object[] { java.util.Optional.of(c10) }, JdbcUtil.logger),
+            assertNotEquals(JdbcUtil.createCacheKey("rf_item", "JsonLimitCacheDao.list", "1", new Object[] { java.util.Optional.of(c10) }, JdbcUtil.logger),
                     JdbcUtil.createCacheKey("rf_item", "JsonLimitCacheDao.list", "1", new Object[] { java.util.Optional.of(c20) }, JdbcUtil.logger),
                     "Optionals containing distinct Criteria must produce distinct JSON cache keys");
-            assertNotEquals(
-                    JdbcUtil.createCacheKey("rf_item", "JsonLimitCacheDao.list", "1", new Object[] { new Object[] { c10 } }, JdbcUtil.logger),
+            assertNotEquals(JdbcUtil.createCacheKey("rf_item", "JsonLimitCacheDao.list", "1", new Object[] { new Object[] { c10 } }, JdbcUtil.logger),
                     JdbcUtil.createCacheKey("rf_item", "JsonLimitCacheDao.list", "1", new Object[] { new Object[] { c20 } }, JdbcUtil.logger),
                     "Object arrays containing distinct Criteria must produce distinct JSON cache keys");
 
@@ -1250,8 +1246,7 @@ public class DaoImplReviewFixesTest extends TestBase {
         assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(BlankBindProcedureSqlDao.class, metaDs));
 
         // 2. Widened @Handler(impl = IncompatibleStringHandler.class) rejected at DAO init with IllegalArgumentException.
-        final IllegalArgumentException handlerEx = assertThrows(IllegalArgumentException.class,
-                () -> JdbcUtil.createDao(IncompatibleHandlerDao.class, metaDs));
+        final IllegalArgumentException handlerEx = assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(IncompatibleHandlerDao.class, metaDs));
         assertTrue(handlerEx.getMessage().contains("java.lang.String"), handlerEx.getMessage());
 
         // 3. Bare @Bind compiled with -parameters works for named queries & stored procedures, and rejects @Bind String now
@@ -1291,8 +1286,7 @@ public class DaoImplReviewFixesTest extends TestBase {
         final DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
         try (StandardJavaFileManager fm = compiler.getStandardFileManager(diagnostics, null, null)) {
             final List<String> options = List.of("-parameters", "-proc:none", "-classpath", System.getProperty("java.class.path"), "-d", tempDir.toString());
-            final boolean compiled = compiler
-                    .getTask(null, fm, diagnostics, options, null, fm.getJavaFileObjects(successSrc.toFile(), reservedSrc.toFile()))
+            final boolean compiled = compiler.getTask(null, fm, diagnostics, options, null, fm.getJavaFileObjects(successSrc.toFile(), reservedSrc.toFile()))
                     .call();
             assertTrue(compiled, () -> diagnostics.getDiagnostics().stream().map(Object::toString).collect(Collectors.joining("\n")));
         }
@@ -2232,6 +2226,7 @@ public class DaoImplReviewFixesTest extends TestBase {
     @CacheResult(enabled = true, serialization = CacheSerialization.JSON, filter = { "list" })
     public interface JsonLimitCacheDao extends ReadOnlyCrudDao<Item, Long, JsonLimitCacheDao> {
     }
+
     public interface GenericVoidBase<R> {
         @Query("UPDATE rf_item SET name = :name WHERE id = :id")
         R updateName(@Bind("name") String name, @Bind("id") long id) throws SQLException;

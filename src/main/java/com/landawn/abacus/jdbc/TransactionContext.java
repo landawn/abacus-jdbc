@@ -16,6 +16,7 @@ package com.landawn.abacus.jdbc;
 
 import static com.landawn.abacus.jdbc.JdbcFailures.addSuppressed;
 import static com.landawn.abacus.jdbc.JdbcFailures.withSuppressed;
+import static com.landawn.abacus.jdbc.JdbcUtil.logCleanupFailure;
 import static com.landawn.abacus.jdbc.JdbcUtil.logSafely;
 
 import java.sql.Connection;
@@ -278,10 +279,6 @@ final class TransactionContext {
 
             throw e;
         }
-    }
-
-    private void warn(final Throwable failure, final String template) {
-        logSafely(() -> logger.warn(failure, template, _timedId));
     }
 
     private static Throwable logCapturingError(final Runnable diagnostic) {
@@ -872,8 +869,8 @@ final class TransactionContext {
         }
 
         if (_status == Status.MARKED_ROLLBACK) {
-            logFailure = logCapturingError(
-                    () -> logger.warn("Transaction(id={}) will be rolled back because it is marked for rollback only", _timedId), logFailure);
+            logFailure = logCapturingError(() -> logger.warn("Transaction(id={}) will be rolled back because it is marked for rollback only", _timedId),
+                    logFailure);
 
             try {
                 // WHY merge returned logFailure: an appender Error on a clean rollback must remain suppressed under
@@ -1503,13 +1500,12 @@ final class TransactionContext {
     private Throwable complete(final Throwable primaryFailure, final Throwable logFailure) {
         ExitResult cleanup;
         try {
-            cleanup = resetAndCloseConnection();
+            cleanup = resetAndCloseConnection(primaryFailure);
         } catch (final Throwable failure) { //NOSONAR - also an undeclared checked exception from a driver or Spring
             cleanup = new ExitResult(failure, null);
         }
 
-        // Merge diagnostics chronologically before attaching them to any real cleanup failure.
-        final Throwable diagnostics = withSuppressed(logFailure, cleanup.logFailure());
+        final Throwable diagnostics = mergeCleanupFailures(primaryFailure, logFailure, cleanup.logFailure());
         if (cleanup.failure() != null) {
             final Throwable failure = withSuppressed(cleanup.failure(), diagnostics);
             if (primaryFailure == null) {
@@ -1522,6 +1518,12 @@ final class TransactionContext {
             addSuppressed(primaryFailure, diagnostics);
         }
         return null;
+    }
+
+    // An action, driver and logger can reuse the same Error. Exclude the primary at every merge,
+    // including a second cleanup diagnostic, before attaching the collected failures back to it.
+    private static Throwable mergeCleanupFailures(final Throwable primary, final Throwable first, final Throwable next) {
+        return withSuppressed(first == primary ? null : first, next == primary ? null : next);
     }
 
     /**
@@ -1548,19 +1550,21 @@ final class TransactionContext {
      * way it was acquired. After a failed rollback, state restoration is skipped to avoid implicitly committing pending work,
      * and an owned connection is aborted before it is released (released also if the abort fails), and taken from Spring if
      * Spring bound it to the thread for synchronization (see {@link JdbcUtil#detachAbortedSpringConnection}). Every step of
-     * the cleanup is attempted; the first failure (other than an {@link SQLException} of restoring a setting, which is
-     * logged) propagates once all have been, with the later ones attached to it as suppressed exceptions. A participating
-     * transaction's connection is left to Spring while Spring binds another resource to the data source, or none (see
-     * {@link JdbcUtil#releaseUnboundParticipatingConnection}). Called after commit or rollback, and by
-     * {@link JdbcUtil#beginTransaction} when opening the first scope fails.
+     * cleanup is attempted. The first cleanup failure is returned with later failures suppressed. Errors from logging
+     * recoverable reset, abort or close failures are returned separately for {@link #complete(Throwable, Throwable)}.
+     * A participating transaction's connection is left to Spring while Spring binds another resource to the data source, or none (see
+     * {@link JdbcUtil#releaseUnboundParticipatingConnection}). Completion also performs this cleanup when
+     * {@link JdbcUtil#beginTransaction} fails to open the first scope.
      *
+     * @param primaryFailure the propagating failure to exclude from suppressed chains
      * @return the cleanup failure and any logging error separately, so the caller can preserve their precedence
      */
-    private ExitResult resetAndCloseConnection() {
+    private ExitResult resetAndCloseConnection(final Throwable primaryFailure) {
         if (_springParticipating) {
             // Nothing was changed on the connection, and Spring's transaction completion resets and releases it.
             if (isParticipatedResourceBound()) {
-                JdbcUtil.releaseSpringManagedConnection(_conn, _ds);
+                final Throwable diagnostic = releaseConnection();
+                return diagnostic == null ? ExitResult.NONE : new ExitResult(null, diagnostic);
             } else {
                 // Spring binds another resource to the data source, or none: released through DataSourceUtils, the connection
                 // (not that resource's) was closed, while the transaction participated in still used it after Spring resumed it.
@@ -1570,6 +1574,8 @@ final class TransactionContext {
             return ExitResult.NONE;
         }
 
+        Throwable cleanupFailure = null;
+        Throwable logFailure = null;
         if (_status == Status.FAILED_ROLLBACK) {
             if (_closeConnection) {
                 // The connection may still hold the transaction's work. Released as it is, it went back to the pool with that
@@ -1577,19 +1583,17 @@ final class TransactionContext {
                 // the current transaction). Aborted, it is discarded instead.
                 // WHY every step is attempted, the first failure propagating with the later ones attached, as below: in a
                 // try/finally chain, a failing release skipped the detach from Spring, and replaced an Error of the abort.
-                Throwable cleanupFailure = null;
-
                 try {
-                    abortConnection();
+                    logFailure = abortConnection();
                 } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                     cleanupFailure = e;
                 }
 
                 // Also if the abort throws an Error: the connection was never closed, and kept the work and its locks.
                 try {
-                    releaseConnection();
+                    logFailure = mergeCleanupFailures(primaryFailure, logFailure, releaseConnection());
                 } catch (final Throwable e) { //NOSONAR - see above
-                    cleanupFailure = withSuppressed(cleanupFailure, e);
+                    cleanupFailure = mergeCleanupFailures(primaryFailure, cleanupFailure, e);
                 }
 
                 if (_acquiredThroughSpring) {
@@ -1599,20 +1603,13 @@ final class TransactionContext {
                     try {
                         JdbcUtil.detachAbortedSpringConnection(_conn, _ds);
                     } catch (final Throwable e) { //NOSONAR - see above
-                        cleanupFailure = withSuppressed(cleanupFailure, e);
+                        cleanupFailure = mergeCleanupFailures(primaryFailure, cleanupFailure, e);
                     }
-                }
-
-                if (cleanupFailure != null) {
-                    return new ExitResult(cleanupFailure, null);
                 }
             }
 
-            return ExitResult.NONE;
+            return cleanupFailure == null && logFailure == null ? ExitResult.NONE : new ExitResult(cleanupFailure, logFailure);
         }
-
-        Throwable cleanupFailure = null;
-        Throwable logFailure = null;
 
         // Restore both original settings even if the constructor left them unchanged: callers can modify the exposed connection.
         // Throwable: a driver or wrapper can throw a checked exception it does not declare (Kotlin, a sneaky throw); escaping at
@@ -1620,7 +1617,7 @@ final class TransactionContext {
         try {
             _conn.setAutoCommit(_originalAutoCommit);
         } catch (final SQLException e) {
-            logFailure = logResetFailure(e, () -> logger.warn(e, "Failed to reset autoCommit for transaction(id={}) to {}", _timedId, _originalAutoCommit));
+            logFailure = logCleanupFailure(e, () -> logger.warn(e, "Failed to reset autoCommit for transaction(id={}) to {}", _timedId, _originalAutoCommit));
         } catch (final Throwable e) { //NOSONAR - see above
             cleanupFailure = e;
         }
@@ -1628,30 +1625,21 @@ final class TransactionContext {
         try {
             _conn.setTransactionIsolation(_originalIsolationLevel);
         } catch (final SQLException e) {
-            logFailure = withSuppressed(logFailure, logResetFailure(e,
+            logFailure = mergeCleanupFailures(primaryFailure, logFailure, logCleanupFailure(e,
                     () -> logger.warn(e, "Failed to reset transaction isolation for transaction(id={}) to {}", _timedId, _originalIsolationLevel)));
         } catch (final Throwable e) { //NOSONAR - see above
-            cleanupFailure = withSuppressed(cleanupFailure, e);
+            cleanupFailure = mergeCleanupFailures(primaryFailure, cleanupFailure, e);
         }
 
         if (_closeConnection) {
             try {
-                releaseConnection();
+                logFailure = mergeCleanupFailures(primaryFailure, logFailure, releaseConnection());
             } catch (final Throwable e) { //NOSONAR - see above
-                cleanupFailure = withSuppressed(cleanupFailure, e);
+                cleanupFailure = mergeCleanupFailures(primaryFailure, cleanupFailure, e);
             }
         }
 
         return cleanupFailure == null && logFailure == null ? ExitResult.NONE : new ExitResult(cleanupFailure, logFailure);
-    }
-
-    private static Throwable logResetFailure(final SQLException failure, final Runnable warning) {
-        // A reset SQLException normally only appears in the log. Keep it reachable when the appender fails.
-        final Throwable logError = logCapturingError(warning);
-        if (logError != null) {
-            addSuppressed(logError, failure);
-        }
-        return logError;
     }
 
     /**
@@ -1741,27 +1729,27 @@ final class TransactionContext {
      * at completion, it made this transaction close a connection that Spring had bound to the thread when it was acquired
      * (for synchronization, in a {@code SUPPORTS} scope or while a Spring transaction runs on another data source), which
      * Spring's synchronization still used.
+     *
+     * @return any failure of the close warning logger, or {@code null}
      */
-    @SuppressWarnings("deprecation")
-    private void releaseConnection() {
-        if (_acquiredThroughSpring) {
-            JdbcUtil.releaseSpringManagedConnection(_conn, _ds);
-        } else {
-            JdbcUtil.closeQuietly(_conn);
-        }
+    private Throwable releaseConnection() {
+        return _acquiredThroughSpring ? JdbcUtil.releaseSpringManagedConnection(_conn, _ds) : JdbcUtil.closeConnectionCapturingLogFailure(_conn);
     }
 
     /**
      * Aborts the connection ({@link Connection#abort(java.util.concurrent.Executor)}), so that a pool discards it; a failure,
      * such as a driver that does not support it, is logged. That includes a {@link LinkageError}: a driver written for a JDBC
      * version before 4.1 throws {@link AbstractMethodError} (jTDS, for one).
+     *
+     * @return any failure of the abort warning logger, or {@code null}
      */
-    private void abortConnection() {
+    private Throwable abortConnection() {
         try {
             _conn.abort(Runnable::run);
+            return null;
         } catch (final Exception | LinkageError e) { // also an undeclared checked exception, which skipped the release
             JdbcFailures.restoreInterruptIfInterrupted(e);
-            warn(e, "Failed to abort the connection of transaction(id={}) after its rollback failed");
+            return logCleanupFailure(e, () -> logger.warn(e, "Failed to abort the connection of transaction(id={}) after its rollback failed", _timedId));
         }
     }
 

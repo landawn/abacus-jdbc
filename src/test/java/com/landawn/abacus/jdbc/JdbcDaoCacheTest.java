@@ -22,9 +22,11 @@ import java.util.concurrent.ScheduledFuture;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.exception.UncheckedInterruptedException;
+import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.util.ImmutableList;
@@ -117,6 +119,13 @@ class JdbcDaoCacheTest extends JdbcTestSupport {
         assertTrue(evictionTask.isCancelled());
         assertNull(hookField.get(pool));
         assertThrows(IllegalStateException.class, () -> cache.get("key", null, null, null));
+    }
+
+    @Test
+    void clear_withoutAnOverrideLeavesLegacyCacheOpen() {
+        final LegacyCache legacy = new LegacyCache();
+        legacy.clear();
+        assertFalse(legacy.closed);
     }
 
     // createDao closes a cache it created for a proxy that it then discards only if the cache is AutoCloseable: the
@@ -445,27 +454,23 @@ class JdbcDaoCacheTest extends JdbcTestSupport {
         assertNull(cache.get("entry2", null, null, methodSignature));
     }
 
-    @Test
-    public void testDaoCacheByMapUpdate_BuiltInUpdateMethod_ZeroResult() throws Exception {
-        Jdbc.DaoCacheByMap cache = new Jdbc.DaoCacheByMap();
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(ints = { 0, 1 })
+    void builtInUpdatePreservesCachedRowsOnlyForAKnownZeroCount(final Integer count) throws Exception {
+        final Method update = CrudDao.class.getMethod("update", Object.class);
+        assertTrue(JdbcUtil.BUILT_IN_DAO_UPDATE_METHODS.contains(update));
+        final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> signature = Tuple.of(update, ImmutableList.of(Object.class), int.class);
+        try (var defaultCache = new Jdbc.DefaultDaoCache(10, 0)) {
+            for (final Jdbc.DaoCache cache : List.of(Jdbc.DaoCache.createByMap(), defaultCache)) {
+                cache.put("method#users#params", "cached", null, null, signature);
+                cache.put("method#roles#params", "separate", null, null, signature);
 
-        // Get an actual method from BUILT_IN_DAO_UPDATE_METHODS
-        Method builtInUpdateMethod = JdbcUtil.BUILT_IN_DAO_UPDATE_METHODS.stream()
-                .filter(m -> m.getName().equals("update") && m.getParameterCount() == 1)
-                .findFirst()
-                .orElse(null);
+                cache.update("method#users#update", count, null, null, signature);
 
-        if (builtInUpdateMethod != null) {
-            ImmutableList<Class<?>> paramTypes = ImmutableList.empty();
-            Tuple3<Method, ImmutableList<Class<?>>, Class<?>> methodSignature = Tuple.of(builtInUpdateMethod, paramTypes, int.class);
-
-            cache.put("method#users#params", "cached", null, null, methodSignature);
-
-            // result=0 with BUILT_IN_DAO_UPDATE_METHODS method → early return, cache not cleared
-            cache.update("method#users#update", 0, null, null, methodSignature);
-
-            // Cache should NOT be cleared (early return occurred)
-            assertEquals("cached", cache.get("method#users#params", null, null, methodSignature));
+                assertEquals(Integer.valueOf(0).equals(count) ? "cached" : null, cache.get("method#users#params", null, null, signature));
+                assertEquals("separate", cache.get("method#roles#params", null, null, signature));
+            }
         }
     }
 
@@ -590,55 +595,6 @@ class JdbcDaoCacheTest extends JdbcTestSupport {
         assertNull(cache.get("entry2", null, null, methodSignature));
     }
 
-    @Test
-    public void testDefaultDaoCacheUpdate_BuiltInUpdateMethod_ZeroResult() throws Exception {
-        Jdbc.DefaultDaoCache cache = new Jdbc.DefaultDaoCache(100, 1000);
-
-        // Get an actual method from BUILT_IN_DAO_UPDATE_METHODS (update method from CrudDao)
-        Method builtInUpdateMethod = JdbcUtil.BUILT_IN_DAO_UPDATE_METHODS.stream()
-                .filter(m -> m.getName().equals("update") && m.getParameterCount() == 1)
-                .findFirst()
-                .orElse(null);
-
-        if (builtInUpdateMethod != null) {
-            ImmutableList<Class<?>> paramTypes = ImmutableList.empty();
-            // Return type is int.class
-            Tuple3<Method, ImmutableList<Class<?>>, Class<?>> methodSignature = Tuple.of(builtInUpdateMethod, paramTypes, int.class);
-
-            cache.put("method#users#params", "cached", null, null, methodSignature);
-
-            // result=0 with BUILT_IN_DAO_UPDATE_METHODS method → early return, cache not cleared
-            cache.update("method#users#update", 0, null, null, methodSignature);
-
-            // Cache should NOT be cleared (early return occurred)
-            assertEquals("cached", cache.get("method#users#params", null, null, methodSignature));
-        }
-    }
-
-    @Test
-    public void testDefaultDaoCacheUpdate_BuiltInUpdateMethod_NonZeroResult() throws Exception {
-        Jdbc.DefaultDaoCache cache = new Jdbc.DefaultDaoCache(100, 1000);
-
-        // Get an actual method from BUILT_IN_DAO_UPDATE_METHODS
-        Method builtInUpdateMethod = JdbcUtil.BUILT_IN_DAO_UPDATE_METHODS.stream()
-                .filter(m -> m.getName().equals("update") && m.getParameterCount() == 1)
-                .findFirst()
-                .orElse(null);
-
-        if (builtInUpdateMethod != null) {
-            ImmutableList<Class<?>> paramTypes = ImmutableList.empty();
-            Tuple3<Method, ImmutableList<Class<?>>, Class<?>> methodSignature = Tuple.of(builtInUpdateMethod, paramTypes, int.class);
-
-            cache.put("method#users#params", "cached", null, null, methodSignature);
-
-            // result=1 (non-zero) → does NOT early return → cache is cleared
-            cache.update("method#users#update", 1, null, null, methodSignature);
-
-            // Cache should be cleared
-            assertNull(cache.get("method#users#params", null, null, methodSignature));
-        }
-    }
-
     // Review 2026-11-02: a built-in batch method returns the sum of the positive update counts, which is 0 when the driver
     // reports Statement.SUCCESS_NO_INFO for its statements (Oracle before 12c) although rows were changed. Both built-in caches
     // took that 0 for "no row changed" and skipped the invalidation. (DaoCacheTransactionTest covers it through a CRUD DAO in an
@@ -707,15 +663,18 @@ class JdbcDaoCacheTest extends JdbcTestSupport {
     // The same skip for the built-in batch writes that return no count (batchInsert's IDs, batchSave's void, batchUpsert's
     // entities): an empty or null collection runs no SQL, also as the second argument of a named-SQL overload (after the SQL),
     // while a non-empty one still invalidates.
-    @Test
-    public void testBuiltInCachesUpdate_BuiltInBatchInsertSaveUpsertWithNoElement_DoesNotInvalidate() throws Exception {
+    @ParameterizedTest(name = "include parameter types = {0}")
+    @ValueSource(booleans = { false, true })
+    public void testBuiltInCachesUpdate_BuiltInBatchInsertSaveUpsertWithNoElement_DoesNotInvalidate(final boolean includeParameterTypes) throws Exception {
         final List<Method> batchMethods = JdbcUtil.BUILT_IN_DAO_UPDATE_METHODS.stream()
                 .filter(m -> List.of("batchInsert", "batchSave", "batchUpsert").contains(m.getName()))
                 .toList();
         assertTrue(batchMethods.stream().map(Method::getName).distinct().count() == 3, batchMethods.toString());
 
         for (final Method batchMethod : batchMethods) {
-            final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> methodSignature = Tuple.of(batchMethod, ImmutableList.empty(), batchMethod.getReturnType());
+            final ImmutableList<Class<?>> types = includeParameterTypes ? ImmutableList.copyOf(List.of(batchMethod.getParameterTypes()))
+                    : ImmutableList.empty();
+            final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> methodSignature = Tuple.of(batchMethod, types, batchMethod.getReturnType());
             final int paramCount = batchMethod.getParameterCount();
             final boolean namedSql = batchMethod.getParameterTypes()[0] == String.class;
             final Object emptyResult = batchMethod.getReturnType() == void.class ? null : List.of();
@@ -741,7 +700,9 @@ class JdbcDaoCacheTest extends JdbcTestSupport {
                     cache.update("method#users#batch", emptyResult, null, nullArgs, methodSignature);
                     assertEquals("cached", cache.get("method#users#params", null, null, methodSignature), label);
 
+                    cache.put("method#roles#params", "separate", null, null, methodSignature);
                     cache.update("method#users#batch", emptyResult, null, nonEmptyArgs, methodSignature);
+                    assertEquals("separate", cache.get("method#roles#params", null, null, methodSignature), label);
                     assertNull(cache.get("method#users#params", null, null, methodSignature), label);
                 }
             }

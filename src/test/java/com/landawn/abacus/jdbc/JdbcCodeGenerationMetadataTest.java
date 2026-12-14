@@ -282,6 +282,28 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
         verify(keys).close();
     }
 
+    @ParameterizedTest
+    @CsvSource({ "order_history, true", "other_table, false", "'', false" })
+    void compositeKeysSkipDuplicateProjectionsAndRequireConsistentOrigins(final String lastOrigin, final boolean matches) throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(resultSetMetaData.getTableName(1)).thenReturn("order_history");
+        when(resultSetMetaData.getColumnName(2)).thenReturn("id");
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("duplicate_id");
+        when(resultSetMetaData.getTableName(2)).thenReturn("order_history");
+        when(resultSetMetaData.getTableName(3)).thenReturn(lastOrigin);
+        final ResultSet keys = mock(ResultSet.class);
+        when(databaseMetaData.getPrimaryKeys(null, null, "order_history")).thenReturn(keys);
+        when(keys.next()).thenReturn(true, true, false);
+        when(keys.getString("COLUMN_NAME")).thenReturn("id", "status");
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY);
+        assertTrue(source.contains("@Id\n    @Column(name = \"id\")"), source);
+        assertTrue(source.contains("@Column(name = \"duplicate_id\")"), source);
+        assertFalse(source.contains("@Id\n    @Column(name = \"duplicate_id\")"), source);
+        assertEquals(matches, source.contains("@Id\n    @Column(name = \"status\")"), source);
+        verify(keys).close();
+    }
+
     @Test
     void missingTableOriginsStillAllowPrimaryKeysWhenTheDriverReportsNone() throws SQLException {
         setupFullGenerateEntityClassMock();

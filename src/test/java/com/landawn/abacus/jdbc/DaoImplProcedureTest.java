@@ -1,6 +1,7 @@
 package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.clearInvocations;
@@ -254,14 +255,15 @@ class DaoImplProcedureTest extends JdbcUtilTestSupport {
         verify(mockConnection).close();
     }
 
-    @Test
-    void queryMapsDatasetAndReturnsOutputs() throws SQLException {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void queryMapsDatasetAndReturnsOutputs(final boolean declareObject) throws SQLException {
         stubSingleStringResultSet();
 
-        final Tuple2<Dataset, Jdbc.OutParamResult> result = dao.datasetWithOutputs();
-
-        assertEquals(List.of("value"), result._1.columnNames());
-        assertEquals(List.of("one"), result._1.getColumn(0));
+        final Tuple2<?, Jdbc.OutParamResult> result = declareObject ? dao.objectWithOutputs() : dao.datasetWithOutputs();
+        final Dataset data = assertInstanceOf(Dataset.class, result._1);
+        assertEquals(List.of("value"), data.columnNames());
+        assertEquals(List.of("one"), data.getColumn(0));
         assertEquals(11, (Integer) result._2.getOutParamValue(1));
         verify(mockResultSet).close();
         verify(mockCallableStatement).close();
@@ -330,6 +332,10 @@ class DaoImplProcedureTest extends JdbcUtilTestSupport {
         @Query(value = "{call sample()}", procedure = true, op = QueryOperation.query)
         @OutParameter(position = 1, sqlType = Types.INTEGER)
         Tuple2<Dataset, Jdbc.OutParamResult> datasetWithOutputs() throws SQLException;
+
+        @Query(value = "{call sample()}", procedure = true, op = QueryOperation.query)
+        @OutParameter(position = 1, sqlType = Types.INTEGER)
+        Tuple2<Object, Jdbc.OutParamResult> objectWithOutputs() throws SQLException;
 
         @Query(value = "{call sample()}", procedure = true, op = QueryOperation.list)
         @OutParameter(position = 1, sqlType = Types.INTEGER)

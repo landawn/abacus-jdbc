@@ -2,8 +2,11 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -15,9 +18,12 @@ import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.sql.DataSource;
 
@@ -34,14 +40,18 @@ import org.mockito.ArgumentMatchers;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.JoinedBy;
+import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.dao.Dao;
 import com.landawn.abacus.jdbc.dao.JoinEntityHelper;
+import com.landawn.abacus.jdbc.dao.ReadOnlyDao;
+import com.landawn.abacus.jdbc.dao.ReadOnlyJoinEntityHelper;
 
 import lombok.Data;
 
 class DaoImplJoinRoutingTest extends TestBase {
     private static final ThreadLocal<DataSource> ROUTED_SOURCE = new ThreadLocal<>();
     private static final ThreadLocal<DataSource> CHILD_SOURCE = new ThreadLocal<>();
+    private static final ThreadLocal<Runnable> DURING_CHILD_ROUTE = new ThreadLocal<>();
     private static final ThreadLocal<Integer> CHILD_PREPARATIONS = ThreadLocal.withInitial(() -> 0);
     private static final ThreadLocal<Map<DataSource, PreparedQuery>> QUERIES = ThreadLocal.withInitial(IdentityHashMap::new);
 
@@ -98,6 +108,109 @@ class DaoImplJoinRoutingTest extends TestBase {
         }
     }
 
+    @Test
+    void redeclaredJoinMethods_shareBuiltInOperationsWithErasedParentMethods() throws SQLException {
+        final DataSource source = dataSource();
+        final PreparedQuery query = mock(PreparedQuery.class, RETURNS_SELF);
+        final Parent parent = new Parent();
+        parent.setId(7);
+        final Child child = new Child();
+        child.setParentId(7);
+        when(query.list(Child.class)).thenReturn(List.of(child), List.of());
+        when(query.update()).thenReturn(1, 0);
+        QUERIES.get().put(source, query);
+
+        try {
+            JdbcUtil.createDao(ChildDao.class, source);
+            final RedeclaredParentDao dao = JdbcUtil.createDao(RedeclaredParentDao.class, source);
+            final JoinEntityHelper<Parent, RedeclaredParentDao> inherited = dao;
+
+            dao.loadJoinEntities(parent, "children", null);
+            assertEquals(List.of(child), parent.getChildren());
+            assertEquals(1, inherited.deleteJoinEntities(parent, "children"));
+            inherited.loadJoinEntities(parent, "children", null);
+            assertEquals(List.of(), parent.getChildren());
+            assertEquals(0, dao.deleteJoinEntities(parent, "children"));
+            verify(query, times(2)).list(Child.class);
+            verify(query, times(2)).update();
+        } finally {
+            QUERIES.remove();
+        }
+    }
+
+    @Test
+    void loadJoinEntities_textAliasesUseTheRoutedDaoForSubsetAndIndividualChecks() throws SQLException {
+        final DataSource construction = dataSource();
+        final DataSource routed = dataSource();
+        final PreparedQuery query = mock(PreparedQuery.class, RETURNS_SELF);
+        final Parent exact = new Parent();
+        exact.setCode("known");
+        final Parent alias = new Parent();
+        alias.setCode("alias");
+        final Parent absent = new Parent();
+        absent.setCode("absent");
+        final Child match = new Child();
+        match.setCode("known");
+        final Map<Object, List<Object>> groups = new HashMap<>();
+        groups.put("known", List.of(match));
+        when(query.query(ArgumentMatchers.<Jdbc.BiResultExtractor<Map<Object, List<Object>>>> any())).thenReturn(groups);
+        when(query.exists()).thenReturn(true);
+        when(query.list(Child.class)).thenReturn(List.of(match), List.of());
+        QUERIES.get().put(routed, query);
+        ROUTED_SOURCE.set(routed);
+
+        try {
+            JdbcUtil.createDao(ChildDao.class, routed);
+            final ParentDao dao = JdbcUtil.createDao(ParentDao.class, construction);
+
+            dao.loadJoinEntities(List.of(exact, alias, absent), "byCode", List.of("code"));
+
+            assertEquals(List.of(match), exact.getByCode());
+            assertEquals(List.of(match), alias.getByCode());
+            assertEquals(List.of(), absent.getByCode());
+            verify(query).exists();
+            verify(query, times(2)).list(Child.class);
+        } finally {
+            ROUTED_SOURCE.remove();
+            QUERIES.remove();
+        }
+    }
+
+    @Test
+    void createDao_overlappingJoinRegistrationsCloseOnlyTheDiscardedCache() throws SQLException {
+        final DataSource source = dataSource();
+        final Jdbc.DefaultDaoCache discarded = mock(Jdbc.DefaultDaoCache.class);
+        final Jdbc.DefaultDaoCache retained = mock(Jdbc.DefaultDaoCache.class);
+        final AtomicReference<CachedParentDao> registered = new AtomicReference<>();
+
+        try (var caches = mockStatic(Jdbc.DaoCache.class)) {
+            // Complete the second creation between the first lookup and its attempt to register the proxy.
+            caches.when(() -> Jdbc.DaoCache.create(JdbcUtil.DEFAULT_CACHE_CAPACITY, JdbcUtil.DEFAULT_CACHE_EVICT_DELAY)).thenAnswer(invocation -> {
+                registered.set(JdbcUtil.createDao(CachedParentDao.class, source));
+                return discarded;
+            }).thenReturn(retained);
+
+            final CachedParentDao dao = JdbcUtil.createDao(CachedParentDao.class, source);
+
+            assertSame(registered.get(), dao);
+            assertSame(dao, JdbcUtil.createDao(CachedParentDao.class, source));
+            assertSame(source, dao.dataSource());
+            verify(discarded).close();
+            verify(retained, never()).close();
+        }
+    }
+
+    @Test
+    void emptyJoinBatches_validateThePropertyWithoutResolvingARoute() throws SQLException {
+        final ParentDao dao = JdbcUtil.createDao(ParentDao.class, dataSource());
+        final List<Parent> empty = List.of();
+
+        dao.loadJoinEntities(empty, "children", null);
+        assertEquals(0, dao.deleteJoinEntities(empty, "children"));
+        assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntities(empty, "missing", null));
+        assertThrows(IllegalArgumentException.class, () -> dao.deleteJoinEntities(empty, "missing"));
+    }
+
     @ParameterizedTest(name = "target initially matches={0}")
     @ValueSource(booleans = { false, true })
     void loadJoinEntities_targetRouteChanges_rechecksWhetherRegisteredTargetMatches(final boolean initiallyMatches) throws SQLException {
@@ -132,8 +245,9 @@ class DaoImplJoinRoutingTest extends TestBase {
         }
     }
 
-    @Test
-    void loadJoinEntities_routedTargetNeverMatches_warnsOnceAndKeepsRechecking() throws SQLException {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void loadJoinEntities_warnsOncePerRegistrationVersionAndRechecksRoutes(final boolean registerDuringLookup) throws SQLException {
         final DataSource source = dataSource();
         final DataSource otherSource = dataSource();
         final PreparedQuery sourceQuery = mock(PreparedQuery.class, RETURNS_SELF);
@@ -164,13 +278,17 @@ class DaoImplJoinRoutingTest extends TestBase {
             final Parent parent = new Parent();
             parent.setId(1);
 
+            if (registerDuringLookup) {
+                // Register another DAO between reading the version and completing the first unsuccessful scan.
+                DURING_CHILD_ROUTE.set(() -> JdbcUtil.createDao(ChildDao.class, otherSource));
+            }
             for (int i = 0; i < 3; i++) {
                 parentDao.loadJoinEntities(parent, "children", null);
             }
 
             assertEquals(0, CHILD_PREPARATIONS.get());
-            assertEquals(List.of(Level.WARN, Level.DEBUG, Level.DEBUG), events.stream().map(LogEvent::getLevel).toList(),
-                    "A miss that must be rechecked is still warned about only once");
+            assertEquals(List.of(Level.WARN, registerDuringLookup ? Level.WARN : Level.DEBUG, Level.DEBUG), events.stream().map(LogEvent::getLevel).toList(),
+                    "A miss from a stale scan must not suppress the first warning in the new registry");
 
             // The warning entry must not turn into a cached miss: the routed target is selected once it matches.
             CHILD_SOURCE.set(source);
@@ -180,6 +298,7 @@ class DaoImplJoinRoutingTest extends TestBase {
             logger.removeAppender(appender);
             logger.setLevel(previousLevel);
             appender.stop();
+            DURING_CHILD_ROUTE.remove();
             ROUTED_SOURCE.remove();
             CHILD_SOURCE.remove();
             CHILD_PREPARATIONS.remove();
@@ -240,6 +359,21 @@ class DaoImplJoinRoutingTest extends TestBase {
         return source;
     }
 
+    interface CachedParentDao extends ReadOnlyDao<Parent, CachedParentDao>, ReadOnlyJoinEntityHelper<Parent, CachedParentDao> {
+        @CacheResult(enabled = true)
+        default String findCode() {
+            return "cached";
+        }
+    }
+
+    interface RedeclaredParentDao extends Dao<Parent, RedeclaredParentDao>, JoinEntityHelper<Parent, RedeclaredParentDao> {
+        @Override
+        void loadJoinEntities(Parent parent, String property, Collection<String> selection) throws SQLException;
+
+        @Override
+        int deleteJoinEntities(Parent parent, String property) throws SQLException;
+    }
+
     interface ParentDao extends Dao<Parent, ParentDao>, JoinEntityHelper<Parent, ParentDao> {
         @Override
         default DataSource dataSource() {
@@ -255,6 +389,11 @@ class DaoImplJoinRoutingTest extends TestBase {
     interface RoutedChildDao extends Dao<Child, RoutedChildDao> {
         @Override
         default DataSource dataSource() {
+            final Runnable onRoute = DURING_CHILD_ROUTE.get();
+            if (onRoute != null) {
+                DURING_CHILD_ROUTE.remove();
+                onRoute.run();
+            }
             return CHILD_SOURCE.get();
         }
 
@@ -275,6 +414,9 @@ class DaoImplJoinRoutingTest extends TestBase {
     @Data
     public static class Parent {
         private long id;
+        private String code;
+        @JoinedBy("code")
+        private List<Child> byCode;
         @JoinedBy("id=parentId")
         private List<Child> children;
         @JoinedBy("id=parentId")
@@ -284,6 +426,7 @@ class DaoImplJoinRoutingTest extends TestBase {
     @Data
     public static class Child {
         private long parentId;
+        private String code;
     }
 
     @Data

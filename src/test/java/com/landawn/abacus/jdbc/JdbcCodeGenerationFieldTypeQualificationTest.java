@@ -21,6 +21,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -148,6 +150,14 @@ class JdbcCodeGenerationFieldTypeQualificationTest extends JdbcCodeGenerationUti
         assertFalse(code.contains("java.lang.String"), code);
     }
 
+    @Test
+    void unrecognizedQuotedTypes_keepTheConverterOutputVerbatim() {
+        for (final String type : List.of("String \"left\\\".right\"", "String 'a'", "java.util.Map<String, \"unfinished>")) {
+            final String code = generate(converting(SHADOW, Map.of("id", type)));
+            assertTrue(code.contains("private " + type + " id;"), code);
+        }
+    }
+
     // A malformed annotation is not understood: the type is emitted as the converter returned it.
     @Test
     void aTypeTheScanDoesNotUnderstandIsLeftUnchanged() {
@@ -271,6 +281,38 @@ class JdbcCodeGenerationFieldTypeQualificationTest extends JdbcCodeGenerationUti
         final Class<?> cls = compileAndLoad(directory, "com/landawn/abacus/jdbc/OrderHistory", code, stringSource);
         assertEquals(String.class, cls.getDeclaredField("id").getType());
         assertEquals("s", cls.getDeclaredField("status").getAnnotatedType().getAnnotation(TypeUseOnly.class).value());
+    }
+
+    @Test
+    void deniedContextClassLoaderLeavesTheAnnotationBeforeTheQualifiedType() throws Exception {
+        final EntityCodeConfig config = converting(SHADOW, Map.of("id", "@" + Q + ".TypeUseOnly String"));
+        try (var executor = Executors.newSingleThreadExecutor(task -> new Thread(task) {
+            @Override
+            public ClassLoader getContextClassLoader() {
+                throw new SecurityException("context class loader is unavailable");
+            }
+        })) {
+            final String source = executor.submit(() -> generate(config)).get(10, TimeUnit.SECONDS);
+            assertTrue(source.contains("private @" + Q + ".TypeUseOnly java.lang.String id;"), source);
+        }
+    }
+
+    @Target({ ElementType.PARAMETER, ElementType.TYPE_USE })
+    public @interface ParameterOrType {
+    }
+
+    @Test
+    void nullContextLoaderUsesTheGeneratorsLoaderToResolveMultipleTypeAnnotations() throws Exception {
+        final Thread current = Thread.currentThread();
+        final ClassLoader original = current.getContextClassLoader();
+        final String annotations = "@" + Q + ".ParameterOrType @" + Q + ".TypeUseOnly";
+        try {
+            current.setContextClassLoader(null);
+            final String source = generate(converting(SHADOW, Map.of("status", annotations + " String")));
+            assertTrue(source.contains("private java.lang." + annotations + " String status;"), source);
+        } finally {
+            current.setContextClassLoader(original);
+        }
     }
 
     // Not resolvable: a class that is not on the class path, a simple name that is not imported (it may be a type of the
@@ -414,6 +456,8 @@ class JdbcCodeGenerationFieldTypeQualificationTest extends JdbcCodeGenerationUti
                 "@java.lang.annotation.Target(" + typeUse + ") @Target(" + typeUse + ") @interface A { }",
                 "@java.lang.annotation.Target(" + typeUse + ") @SuppressWarnings(\"x\" @interface A { }",
                 "@java.lang.annotation.Target(" + typeUse + ") sealed @interface A { }",
+                "@java.lang.annotation.Target(value = {" + typeUse + "}, extra = true) @interface A { }",
+                "@java.lang.annotation.Target({" + typeUse + ") @interface A { }", "@java.lang.annotation.Target(" + typeUse + ") @ @interface A { }",
                 "@java.lang.annotation.Target(" + typeUse + ") @interface A { }\nstatic class A { }",
                 "static class Outer { @java.lang.annotation.Target(" + typeUse + ") @interface A { } }")) {
             final String code = generate(builder(SHADOW + declaration).classNamesToImport(imports)
@@ -561,6 +605,19 @@ class JdbcCodeGenerationFieldTypeQualificationTest extends JdbcCodeGenerationUti
         final Class<?> cls = compileAndLoad(directory, "user", code, ANNOTATION_SOURCE[0], ANNOTATION_SOURCE[1], "org/acme/user.java",
                 "package org.acme;\n\npublic class user {\n    public class Inner {\n    }\n}\n");
         assertEquals("org.acme.user$Inner", cls.getDeclaredField("inner").getType().getName());
+    }
+
+    @Test
+    void incompleteQualifiedTypesCannotHideAConflictingPackageName() {
+        for (final String type : List.of("user.", "user.@", "user.@@Bad String", "user. @Marker", "user. /* unknown */ 123")) {
+            final EntityCodeConfig config = EntityCodeConfig.builder()
+                    .className("user")
+                    .fieldTypeConverter((entity, field, column, original) -> "id".equals(field) ? type : original)
+                    .build();
+
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> generate(config), type);
+            assertTrue(failure.getMessage().contains("Generated class name 'user' obscures the package"), failure::getMessage);
+        }
     }
 
     @Test

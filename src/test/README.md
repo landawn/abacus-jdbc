@@ -31,6 +31,20 @@ pools based on host resources and exhausting Windows' available committed memory
 while the suite or IDE is also running. They apply to the child probes,
 independently of the suite JVM's settings.
 
+## Running the suite in Eclipse
+
+For an existing workspace, let active tests finish, refresh `abacus-jdbc`
+(**F5**), choose **Maven > Update Project** (**Alt+F5**), then **Project > Clean**
+for this project only. Wait for the build to finish before running
+`AbacusJdbcTestSuite` with **Run As > JUnit Test**.
+
+Eclipse (m2e) builds into `.eclipse-build/` and command-line Maven uses
+`target/`. The two compilers can give anonymous classes different names and
+constructors. If an older JUnit launch explicitly lists `target/classes` or
+`target/test-classes`, restore its default classpath. For custom launches,
+keep the Surefire `--add-opens` and `--add-exports` options from `pom.xml`
+so Kryo can copy cached values.
+
 ## Ownership and grouping
 
 Keep tests beside the production package and name each class for its production

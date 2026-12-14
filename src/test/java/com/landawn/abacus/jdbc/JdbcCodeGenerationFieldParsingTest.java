@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.util.Tuple.Tuple2;
 
@@ -32,7 +33,10 @@ class JdbcCodeGenerationFieldParsingTest extends JdbcCodeGenerationUtilTestSuppo
 
     private static Stream<Arguments> constructorExclusionCases() {
         return Stream.of(Arguments.of("\n \n", true), Arguments.of(";", true), Arguments.of("int unfinished", false),
-                Arguments.of("private final String x;", false),
+                Arguments.of("private final String x;", false), Arguments.of("private static final int numbers @Label(\"x\\\"=y\") [] = { 1, 2 };", true),
+                Arguments.of("private String name @Label(\"first\\\"=last\") [], other;", false), Arguments.of("String value = \"unfinished", false),
+                Arguments.of("char ch = 'x\r\nprivate int count;", false),
+                Arguments.of("@Label(value = \"a\\\"=b\", names = { \"a\", \"b\" }) private String key, value;", false),
                 // Comments are ignored, also when they span lines or hold an '@' (a javadoc tag); they used to reject the body.
                 Arguments.of("private static final long version = 1L; /* note */", true),
                 Arguments.of("/** Version. @since 1 */\nprivate static final long version = 1L;", true),
@@ -125,6 +129,32 @@ class JdbcCodeGenerationFieldParsingTest extends JdbcCodeGenerationUtilTestSuppo
         assertEquals("/* ; */ b = 'c'", declarations.get(1));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "new @Size (1 + (2 * 3)) Pair<String, Integer>()", "new @p . Mark(value = 4) @Other(true) Pair<String, Integer>()",
+            "new Outer <Long> . Inner<String, Integer>()", "new <Long> Outer.Inner<String, Integer>()",
+            "new   @p.Mark(7)   Outer . @q.Tag Inner<String, Integer>()", "new <Long>   @p.Mark Outer . Inner<String, Integer>()",
+            "value instanceof @p.Mark (count = 1) Pair<String, Integer>", "Outer.Inner<String, Integer> @Marker [] :: new" })
+    void isGenericTypeArgumentStart_skipsNestedAnnotationsAndEnclosingTypeArguments(final String declaration) throws Exception {
+        assertTrue(invokeGenericTypePredicate(declaration, declaration.lastIndexOf('<')), declaration);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "a < b > @", "a < b > @pkg.", "a < b > @pkg.7 [] ::new", "a < b > @A(\"unfinished) [] ::new", "a < b > @A(/* unfinished) [] ::new",
+            "T> . Inner<Integer, Long>()", "a) Pair<Integer, Long>()" })
+    void isGenericTypeArgumentStart_malformedTypeContextsDoNotBecomeMethodReferences(final String declaration) throws Exception {
+        assertFalse(invokeGenericTypePredicate(declaration, declaration.indexOf('<')), declaration);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "@", "@@Tag int number", "@broken. String.", "@Ann(\"unfinished) int count", "@Ann(/* unfinished) int count", "int bad[4]",
+            "int bad @Label(\"a\\\"=b\") [4]", "int unmatched]", "int a, String b", "private transient field", "protected abstract int count()" })
+    void additionalBodyParser_skipsUnrecognizableMembersWithoutReturningPartialFields(final String source) throws Exception {
+        final Method parser = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalBodyFieldMember", String.class);
+        parser.setAccessible(true);
+
+        assertEquals(List.of(), parser.invoke(null, source), source);
+    }
+
     @Test
     void isGenericTypeArgumentStart_rejectsMissingOrInvalidTypeNames() throws Exception {
         assertFalse(invokeGenericTypePredicate("<", 0));
@@ -155,6 +185,10 @@ class JdbcCodeGenerationFieldParsingTest extends JdbcCodeGenerationUtilTestSuppo
 
     private static Stream<Arguments> instanceCreationDeclarations() {
         return Stream.of(Arguments.of("private Map<String, Integer> m = new @NonNull HashMap<String, Integer>(), n = null", List.of("m", "n")),
+                Arguments.of("String a = \"\"\"\n  @Example(value = 1), text\n  \"\"\", b = null", List.of("a", "b")),
+                Arguments.of("String a = /* @Note(value = 2) */ \"text\", b = \"done\"", List.of("a", "b")),
+                Arguments.of("String a @Tag(\"a\\\"b\") [] = new String[0], b @Tag(\"c\") []", List.of("a", "b")),
+                Arguments.of("@Label(value = \"a\\\"=b\", aliases = {\"x,y\", \"z\"}) String first = \"a\", second", List.of("first", "second")),
                 Arguments.of("private Map<String, Integer> m = new java.util.@Size(max = 3) HashMap<String, Integer>(), n", List.of("m", "n")),
                 Arguments.of("private Map<String, Integer> m = new @a.b.NonNull @Size(max = 3)HashMap<String, Integer>()", List.of("m")),
                 Arguments.of("private Gen g = new <String, Integer>Gen(), h = null", List.of("g", "h")),

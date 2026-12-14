@@ -10,8 +10,13 @@ import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.GregorianCalendar;
 import java.util.List;
 import java.util.Optional;
 
@@ -36,6 +41,25 @@ class JdbcTemporalBindingRegressionTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void customTemporalTypesKeepControlOfOutOfRangeValues() throws Exception {
+        final Type<Object> custom = mock(Type.class);
+        final CallableStatement statement = mock(CallableStatement.class);
+        final GregorianCalendar calendar = new GregorianCalendar();
+        calendar.setTimeInMillis(Long.MIN_VALUE);
+        final XMLGregorianCalendar xml = DatatypeFactory.newInstance().newXMLGregorianCalendar("999999999-01-01T00:00:00Z");
+
+        for (final Object value : List.of(LocalDate.MAX, LocalDateTime.MAX, OffsetDateTime.MAX, LocalDateTime.MAX.atZone(ZoneOffset.UTC), calendar, xml)) {
+            Jdbc.setTypedParameter(statement, 1, custom, value);
+            Jdbc.setTypedParameter(statement, "value", custom, value);
+
+            verify(custom).set(statement, 1, value);
+            verify(custom).set(statement, "value", value);
+        }
+        verifyNoInteractions(statement);
+    }
+
+    @Test
     void wrappedTemporalBindingsRespectTimestampLimits() throws Exception {
         final CallableStatement statement = mock(CallableStatement.class);
         final Object nested = Holder.of(u.Nullable.of(u.Optional.of(Instant.MAX)));
@@ -47,6 +71,18 @@ class JdbcTemporalBindingRegressionTest {
         assertThrows(SQLFeatureNotSupportedException.class, () -> Jdbc.setTypedParameter(statement, 1, type("local"), Optional.of(LocalDateTime.MAX)));
         Jdbc.setTypedParameter(statement, "local", type("local"), Optional.of(LocalDateTime.MAX));
         verify(statement).setObject("local", LocalDateTime.MAX);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "2024-02-29T12:34:56.789Z", "12:34:56Z", "290000000-01-01T00:00:00Z" })
+    void setTypedParameter_bindsRepresentableXmlDateOrTime(final String lexicalValue) throws Exception {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final XMLGregorianCalendar value = DatatypeFactory.newInstance().newXMLGregorianCalendar(lexicalValue);
+        final Timestamp expected = new Timestamp(value.toGregorianCalendar().getTimeInMillis());
+
+        Jdbc.setTypedParameter(statement, 1, Type.of(XMLGregorianCalendar.class), value);
+
+        verify(statement).setTimestamp(1, expected);
     }
 
     @Test

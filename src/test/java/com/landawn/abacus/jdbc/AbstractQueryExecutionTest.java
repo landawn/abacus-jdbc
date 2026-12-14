@@ -19,10 +19,34 @@ import java.util.function.Predicate;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 class AbstractQueryExecutionTest extends AbstractQueryTestSupport {
+
+    @ParameterizedTest
+    @CsvSource({ "false,,", "false,-1,", "false,8,8", "true,,", "true,-1,", "true,8,8" })
+    void insert_nullAndDefaultKeysAreAbsentAndOnlyNonNullKeysAreTested(final boolean labeled, final Long key, final Long expected) throws SQLException {
+        final ResultSet keys = Mockito.mock(ResultSet.class);
+        final ResultSetMetaData metadata = Mockito.mock(ResultSetMetaData.class);
+        when(preparedStatement.getGeneratedKeys()).thenReturn(keys);
+        when(keys.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("id");
+        when(keys.next()).thenReturn(true, false);
+        when(keys.getObject(1)).thenReturn(key);
+        final Predicate<Object> isDefault = id -> id.equals(-1L);
+
+        final var result = labeled ? query.insert((row, labels) -> {
+            assertEquals(List.of("id"), labels);
+            return (Long) row.getObject(1);
+        }, isDefault) : query.insert(row -> (Long) row.getObject(1), isDefault);
+
+        assertEquals(expected, result.orElse(null));
+        verify(keys).close();
+        verify(preparedStatement).close();
+    }
 
     // addBatch() must close the statement when the addBatchAction throws, otherwise a
     // fluent chain that fails mid-way (e.g. query.setX(...).addBatch()) leaks the statement

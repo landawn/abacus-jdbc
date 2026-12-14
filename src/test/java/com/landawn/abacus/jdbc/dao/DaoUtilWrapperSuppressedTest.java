@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
@@ -32,6 +34,25 @@ class DaoUtilWrapperSuppressedTest extends TestBase {
     private static final int UNCHECKED_COMPLETE = 1;
     private static final int COMPLETE_SUM = 2;
     private static final int UNCHECKED_COMPLETE_SUM = 3;
+
+    @Test
+    void carrierWithoutACauseRemainsTheReportedFailure() {
+        final InvocationTargetException carrier = new InvocationTargetException(null);
+        assertSame(carrier, DaoUtil.unwrapCarrier(carrier));
+    }
+
+    @Test
+    void unwrappingStopsAtSelfReferencesAndCycles() {
+        final InvocationTargetException first = mock(InvocationTargetException.class);
+        final InvocationTargetException second = mock(InvocationTargetException.class);
+        when(first.getCause()).thenReturn(first);
+        assertSame(first, DaoUtil.unwrapCarrier(first));
+
+        when(first.getCause()).thenReturn(second);
+        when(second.getCause()).thenReturn(first);
+        final Throwable result = DaoUtil.unwrapCarrier(first);
+        assertTrue(result == first || result == second);
+    }
 
     @Test
     void submittedTaskErrorCannotDisplaceAWrappedVmError() {

@@ -61,6 +61,66 @@ public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupp
         assertFalse(header.contains("import com.landawn.abacus.annotation.ReadOnly;"), source);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "Table", "Column", "Id" })
+    void entityNameQualifiesOnlyTheMatchingPersistenceAnnotation(final String name) throws SQLException {
+        setupFullGenerateEntityClassMock();
+        final var config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className(name)
+                .tableAnnotationClass(jakarta.persistence.Table.class)
+                .columnAnnotationClass(jakarta.persistence.Column.class)
+                .idAnnotationClass(jakarta.persistence.Id.class)
+                .idFields(List.of("id"))
+                .build();
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+        assertTrue(source.contains("public class " + name + " {"), source);
+        for (final String annotation : List.of("Table", "Column", "Id")) {
+            final String qualified = "jakarta.persistence." + annotation;
+            assertEquals(!annotation.equals(name), source.contains("import " + qualified + ";"), source);
+            assertTrue(source.contains("@" + (annotation.equals(name) ? qualified : annotation) + (annotation.equals("Id") ? "\n" : "(name = ")), source);
+        }
+    }
+
+    @Test
+    void memberTypesShadowFieldAnnotationsButLeaveTheTableAnnotationInScope() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        final var config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .idFields(List.of("id"))
+                .readOnlyFields(List.of("status"))
+                .nonUpdatableFields(List.of("created_at"))
+                .additionalClassBodySource(
+                        "static class Id {}\nstatic class Table {}\nstatic class Column {}\n" + "static class ReadOnly {}\nstatic class NonUpdatable {}")
+                .build();
+        final String source = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+        assertTrue(source.contains("@Table(name = \"order_history\")"), source);
+        assertTrue(source.contains("import com.landawn.abacus.annotation.Table;"), source);
+        for (final String annotation : List.of("Id", "Column", "ReadOnly", "NonUpdatable")) {
+            assertTrue(source.contains("@com.landawn.abacus.annotation." + annotation), source);
+            assertFalse(source.contains("import com.landawn.abacus.annotation." + annotation + ";"), source);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "com.acme", "jakarta.persistence", "javax.persistence" })
+    void customImportsShadowGeneratedAnnotationsButCompetingBuiltInsAreFiltered(final String requested) throws SQLException {
+        setupFullGenerateEntityClassMock();
+        final var config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .idFields(List.of("id"))
+                .classNamesToImport(List.of(requested + ".Table", requested + ".Id", requested + ".Column"))
+                .additionalClassBodySource("@Table(name = \"extra\") static class Extra { @Id @Column(name = \"pk\") long key; }")
+                .build();
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+        final boolean custom = "com.acme".equals(requested);
+        for (final String annotation : List.of("Table", "Column", "Id")) {
+            final String qualified = "com.landawn.abacus.annotation." + annotation;
+            assertEquals(custom, source.contains("import " + requested + "." + annotation + ";"), source);
+            assertEquals(custom, source.contains("@" + qualified), source);
+            assertEquals(!custom, source.contains("import " + qualified + ";"), source);
+        }
+    }
+
     @Test
     void additionalFieldsCannotRedeclareGeneratedFields() throws SQLException {
         setupFullGenerateEntityClassMock();
@@ -124,6 +184,24 @@ public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupp
 
         assertTrue(failure.getMessage().contains("tableAnnotationClass"), failure.getMessage());
         assertTrue(failure.getMessage().contains(annotation.getCanonicalName()), failure.getMessage());
+    }
+
+    @Test
+    void rejectsLocalAnnotationImplementationsWithoutACanonicalName() {
+        abstract class LocalTable implements Annotation {
+        }
+        final var config = JdbcCodeGenerationUtil.EntityCodeConfig.builder().tableAnnotationClass(LocalTable.class).build();
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config));
+        assertTrue(failure.getMessage().contains("tableAnnotationClass annotation must have a canonical name"), failure.getMessage());
+    }
+
+    @Test
+    void malformedQualifiedEntityNameReportsAnInvalidJavaClassNameBeforeReadingMetadata() {
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClass("[unclosed", resultSet, null));
+        assertTrue(failure.getMessage().contains("is not a valid Java type name"), failure.getMessage());
+        Mockito.verifyNoInteractions(resultSet);
     }
 
     // The annotation-interface check applies to the column and id annotation classes too, not only to the table one.

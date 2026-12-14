@@ -20,10 +20,12 @@ import java.io.StringReader;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Predicate;
@@ -32,6 +34,8 @@ import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.type.Type;
@@ -42,6 +46,56 @@ import com.landawn.abacus.util.RowDataset;
 import com.landawn.abacus.util.Throwables;
 
 class DataTransferImportTest extends DataTransferUtilTestSupport {
+
+    @Test
+    void importDataset_validatesEveryColumnTypeBeforeBindingTheFirstRow() throws SQLException {
+        final Dataset rows = Dataset.rows(List.of("id", "label"), new Object[][] { { 2, "two" } });
+        final Map<String, Type<?>> types = new LinkedHashMap<>();
+        types.put("id", Type.of(Integer.class));
+        types.put("label", null);
+
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.importData(rows, mockPreparedStatement, types));
+        assertTrue(failure.getMessage().contains("label"));
+        verifyNoInteractions(mockPreparedStatement);
+
+        types.put("label", Type.of(String.class));
+        when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1 });
+        assertEquals(1, DataTransferUtil.importData(rows, mockPreparedStatement, types));
+        verify(mockPreparedStatement).setInt(1, 2);
+        verify(mockPreparedStatement).setString(2, "two");
+        verify(mockPreparedStatement, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void datasetBuilder_reordersColumnsAndReleasesOnlyBorrowedConnections(final boolean borrow) throws SQLException {
+        final Dataset rows = Dataset.rows(List.of("id", "label"), new Object[][] { { 2, "two" } });
+        final String sql = "INSERT INTO items(label, id) VALUES (?, ?)";
+        when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1 });
+        final var builder = DataTransferUtil.importFrom(rows).columns(List.of("label", "id")).batchSize(1).batchInterval(Duration.ZERO);
+
+        assertEquals(1, borrow ? builder.to(mockDataSource, sql) : builder.to(mockConnection, sql));
+        verify(mockPreparedStatement).setString(1, "two");
+        verify(mockPreparedStatement).setInt(2, 2);
+        verify(mockPreparedStatement).close();
+        verify(mockConnection, times(borrow ? 1 : 0)).close();
+    }
+
+    @Test
+    void rowBuilder_skipsRejectedRowsBeforeInvokingTheParameterSetter() throws SQLException {
+        when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1, 1 });
+        final var builder = DataTransferUtil.importFrom(List.of(1, 2, 3, 4).iterator());
+        assertThrows(IllegalArgumentException.class, () -> builder.filter(null));
+
+        assertEquals(2L,
+                builder.filter(value -> value % 2 == 0).batchSize(2).parameterSetter((query, value) -> query.setInt(1, value)).to(mockPreparedStatement));
+        verify(mockPreparedStatement).setInt(1, 2);
+        verify(mockPreparedStatement).setInt(1, 4);
+        verify(mockPreparedStatement, times(2)).setInt(eq(1), anyInt());
+        verify(mockPreparedStatement).executeBatch();
+        verify(mockPreparedStatement, never()).close();
+    }
 
     @Test
     public void testSelectedColumnsAreValidatedBeforeLaterImportArguments() {

@@ -110,6 +110,13 @@ import com.landawn.abacus.util.u;
 @Tag("base-test")
 class JdbcCoreReviewFixesTest {
 
+    @Test
+    void featureDetectionDoesNotTreatArbitraryDriverFailuresAsUnsupportedOperations() {
+        assertFalse(JdbcFailures.isFeatureNotSupported(new IllegalStateException("unsupported")));
+        assertFalse(JdbcFailures.isFeatureNotSupported(new SQLException("syntax error", "42000")));
+        assertTrue(JdbcFailures.isFeatureNotSupported(new SQLException("optional feature", "0A001")));
+    }
+
     @SuppressWarnings("unused")
     private Optional<String> jdkOptionalString;
     @SuppressWarnings("unused")
@@ -755,7 +762,8 @@ class JdbcCoreReviewFixesTest {
         try (MockedStatic<ParserFactory> pf = mockStatic(ParserFactory.class, CALLS_REAL_METHODS)) {
             pf.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
             final var logger = mock(com.landawn.abacus.logging.Logger.class);
-            final java.util.function.Function<Object, String> key = arg -> JdbcUtil.createCacheKey("items", "ItemDao.find", "dao1", new Object[] { arg }, logger);
+            final java.util.function.Function<Object, String> key = arg -> JdbcUtil.createCacheKey("items", "ItemDao.find", "dao1", new Object[] { arg },
+                    logger);
             final List<String> props = List.of("a", "b");
             final String rows = key.apply(Filters.in(props, List.of(List.of(1, 2), List.of(3, 4))));
             assertNotNull(rows);
@@ -788,8 +796,8 @@ class JdbcCoreReviewFixesTest {
         try (MockedStatic<ParserFactory> pf = mockStatic(ParserFactory.class, CALLS_REAL_METHODS)) {
             pf.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
 
-            final java.util.function.Function<Object, String> jsonKey = arg -> JdbcUtil.createCacheKey("items", "ItemDao.find", "dao1",
-                    new Object[] { arg }, JdbcUtil.logger);
+            final java.util.function.Function<Object, String> jsonKey = arg -> JdbcUtil.createCacheKey("items", "ItemDao.find", "dao1", new Object[] { arg },
+                    JdbcUtil.logger);
 
             // (a) EntityId with distinct entityName values (and unnamed EntityId) holding Condition and TypedParameter.
             final String userCondKey = jsonKey.apply(EntityId.of("User", "k", Filters.eq("a", 1)));
@@ -915,43 +923,43 @@ class JdbcCoreReviewFixesTest {
             assertNotEquals(listAKey, listDKey);
             assertEquals(listAKey, jsonKey.apply(List.of("keep0", 42, Filters.eq("a", 1))));
 
-            final Map<Object, Object> backfillMap1 = new LinkedHashMap<>();
-            backfillMap1.put("k0", "v0");
-            backfillMap1.put("k1", 10);
-            backfillMap1.put("k2", Filters.eq("x", 1));
-            final Map<Object, Object> backfillMap2 = new LinkedHashMap<>();
-            backfillMap2.put("k0", "v0-changed");
-            backfillMap2.put("k1", 10);
-            backfillMap2.put("k2", Filters.eq("x", 1));
-            final Map<Object, Object> backfillMap3 = new LinkedHashMap<>();
-            backfillMap3.put("k0", "v0");
-            backfillMap3.put("k1", 20);
-            backfillMap3.put("k2", Filters.eq("x", 1));
-            final Map<Object, Object> backfillMap4 = new LinkedHashMap<>();
-            backfillMap4.put("k0", "v0");
-            backfillMap4.put("k1", 10);
-            backfillMap4.put("k2", Filters.eq("x", 2));
-            final String bm1Key = jsonKey.apply(backfillMap1);
-            final String bm2Key = jsonKey.apply(backfillMap2);
-            final String bm3Key = jsonKey.apply(backfillMap3);
-            final String bm4Key = jsonKey.apply(backfillMap4);
-            assertNotNull(bm1Key);
-            assertNotNull(bm2Key);
-            assertNotNull(bm3Key);
-            assertNotNull(bm4Key);
-            assertNotEquals(bm1Key, bm2Key);
-            assertNotEquals(bm1Key, bm3Key);
-            assertNotEquals(bm1Key, bm4Key);
-            assertEquals(bm1Key, jsonKey.apply(backfillMap1));
+            final Map<Object, Object> snapshot1 = new LinkedHashMap<>();
+            snapshot1.put("k0", "v0");
+            snapshot1.put("k1", 10);
+            snapshot1.put("k2", Filters.eq("x", 1));
+            final Map<Object, Object> snapshot2 = new LinkedHashMap<>();
+            snapshot2.put("k0", "v0-changed");
+            snapshot2.put("k1", 10);
+            snapshot2.put("k2", Filters.eq("x", 1));
+            final Map<Object, Object> snapshot3 = new LinkedHashMap<>();
+            snapshot3.put("k0", "v0");
+            snapshot3.put("k1", 20);
+            snapshot3.put("k2", Filters.eq("x", 1));
+            final Map<Object, Object> snapshot4 = new LinkedHashMap<>();
+            snapshot4.put("k0", "v0");
+            snapshot4.put("k1", 10);
+            snapshot4.put("k2", Filters.eq("x", 2));
+            final String snapshotKey1 = jsonKey.apply(snapshot1);
+            final String snapshotKey2 = jsonKey.apply(snapshot2);
+            final String snapshotKey3 = jsonKey.apply(snapshot3);
+            final String snapshotKey4 = jsonKey.apply(snapshot4);
+            assertNotNull(snapshotKey1);
+            assertNotNull(snapshotKey2);
+            assertNotNull(snapshotKey3);
+            assertNotNull(snapshotKey4);
+            assertNotEquals(snapshotKey1, snapshotKey2);
+            assertNotEquals(snapshotKey1, snapshotKey3);
+            assertNotEquals(snapshotKey1, snapshotKey4);
+            assertEquals(snapshotKey1, jsonKey.apply(snapshot1));
 
-            final String eidBackfill1 = jsonKey.apply(EntityId.of("User", "k0", "v0", "k1", Filters.eq("x", 1)));
-            final String eidBackfill2 = jsonKey.apply(EntityId.of("User", "k0", "v0-diff", "k1", Filters.eq("x", 1)));
-            final String eidBackfillOrder = jsonKey.apply(EntityId.of("Order", "k0", "v0", "k1", Filters.eq("x", 1)));
-            assertNotNull(eidBackfill1);
-            assertNotNull(eidBackfill2);
-            assertNotNull(eidBackfillOrder);
-            assertNotEquals(eidBackfill1, eidBackfill2);
-            assertNotEquals(eidBackfill1, eidBackfillOrder);
+            final String entityKey1 = jsonKey.apply(EntityId.of("User", "k0", "v0", "k1", Filters.eq("x", 1)));
+            final String entityKey2 = jsonKey.apply(EntityId.of("User", "k0", "v0-diff", "k1", Filters.eq("x", 1)));
+            final String entityKeyOrder = jsonKey.apply(EntityId.of("Order", "k0", "v0", "k1", Filters.eq("x", 1)));
+            assertNotNull(entityKey1);
+            assertNotNull(entityKey2);
+            assertNotNull(entityKeyOrder);
+            assertNotEquals(entityKey1, entityKey2);
+            assertNotEquals(entityKey1, entityKeyOrder);
         }
     }
 
@@ -965,8 +973,7 @@ class JdbcCoreReviewFixesTest {
         final ClassLoader originalTccl = current.getContextClassLoader();
         try {
             current.setContextClassLoader(null);
-            final ClassCastException cce = assertThrows(ClassCastException.class,
-                    () -> JdbcUtil.createConnection(probeName, "jdbc:h2:mem:ignored", "sa", ""));
+            final ClassCastException cce = assertThrows(ClassCastException.class, () -> JdbcUtil.createConnection(probeName, "jdbc:h2:mem:ignored", "sa", ""));
             assertTrue(cce.getMessage().contains("NullTcclNonDriverProbe"), cce.getMessage());
             assertFalse(NULL_TCCL_PROBE_INITIALIZED.get(), "non-Driver probe must not be initialized when TCCL is null");
 
@@ -1010,8 +1017,7 @@ class JdbcCoreReviewFixesTest {
         verify(rs).getMetaData();
         assertEquals(0, JdbcUtil.getColumnCount(rs));
         assertEquals(-1, JdbcUtil.getColumnIndex(rs, "id"));
-        assertTrue(assertThrows(SQLException.class, () -> JdbcUtil.extractResultSetToDataset(rs, 0, 1, null, null, false))
-                .getMessage().contains("metadata"));
+        assertTrue(assertThrows(SQLException.class, () -> JdbcUtil.extractResultSetToDataset(rs, 0, 1, null, null, false)).getMessage().contains("metadata"));
         verify(rs, never()).next();
     }
 

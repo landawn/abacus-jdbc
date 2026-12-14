@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -39,6 +40,51 @@ import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.TypeFactory;
 
 class AbstractQueryParameterBindingTest extends AbstractQueryTestSupport {
+
+    @Test
+    void setParametersFrom_emptyArraysAtLastIndex_doNotBindOrOverflow() throws SQLException {
+        try (TestQuery q = query) {
+            assertSame(q, q.setParametersFrom(Integer.MAX_VALUE, new long[0]));
+            assertSame(q, q.setParametersFrom(Integer.MAX_VALUE, new String[0]));
+            verify(preparedStatement, never()).setLong(anyInt(), anyLong());
+            verify(preparedStatement, never()).setString(anyInt(), org.mockito.ArgumentMatchers.any());
+        }
+    }
+
+    @Test
+    void setObject_untypedNull_preservesTheParameterIndex() throws SQLException {
+        try (TestQuery q = query) {
+            assertSame(q, q.setObject(3, null));
+            verify(preparedStatement).setObject(3, null);
+        }
+    }
+
+    @Test
+    void setObjectForIndices_null_preservesOrderAndRepeatedIndices() throws SQLException {
+        try (TestQuery q = query) {
+            assertSame(q, q.setObjectForIndices(null, 3, 1, 3));
+            final var order = inOrder(preparedStatement);
+            order.verify(preparedStatement).setObject(3, null);
+            order.verify(preparedStatement).setObject(1, null);
+            order.verify(preparedStatement).setObject(3, null);
+        }
+    }
+
+    @Test
+    void dateAndTimeForIndices_utilDateOverloads_preserveJdbcValuesAndNulls() throws SQLException {
+        final java.util.Date date = java.sql.Date.valueOf("2024-02-29");
+        final java.util.Date time = java.sql.Time.valueOf("09:08:07");
+        try (TestQuery q = query) {
+            assertSame(q, q.setDateForIndices(date, 2, 4).setTimeForIndices(time, 3, 5));
+            assertSame(q, q.setDateForIndices((java.util.Date) null, 6).setTimeForIndices((java.util.Date) null, 7));
+            verify(preparedStatement).setDate(2, (java.sql.Date) date);
+            verify(preparedStatement).setDate(4, (java.sql.Date) date);
+            verify(preparedStatement).setTime(3, (java.sql.Time) time);
+            verify(preparedStatement).setTime(5, (java.sql.Time) time);
+            verify(preparedStatement).setDate(6, null);
+            verify(preparedStatement).setTime(7, null);
+        }
+    }
 
     // Tests for setBoolean with defaultValueForNull
     @Test

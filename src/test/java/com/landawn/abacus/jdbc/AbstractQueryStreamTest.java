@@ -30,6 +30,36 @@ import com.landawn.abacus.util.stream.Stream;
 
 class AbstractQueryStreamTest extends AbstractQueryTestSupport {
 
+    @Test
+    void stream_closesStatementOwnedResultUsingItsHandler() throws SQLException {
+        final ResultSet delegate = Mockito.mock(ResultSet.class);
+        final ResultSetProxy proxy = ResultSetProxy.wrap(delegate, false, delegate::close);
+        when(preparedStatement.executeQuery()).thenReturn(proxy);
+        when(delegate.next()).thenReturn(true, false);
+        when(delegate.getString(1)).thenReturn("first");
+
+        assertEquals(List.of("first"), query.stream(rs -> rs.getString(1)).toList());
+        assertTrue(proxy.isClosed());
+        verify(delegate).close();
+        verify(preparedStatement).close();
+    }
+
+    @Test
+    void stream_propagatesStatementErrorReportedByResultCloseHandler() throws SQLException {
+        final ResultSet delegate = Mockito.mock(ResultSet.class);
+        final SQLException failure = new SQLException("failure after last row");
+        final ResultSetProxy proxy = ResultSetProxy.wrap(delegate, false, () -> {
+            throw failure;
+        });
+        when(preparedStatement.executeQuery()).thenReturn(proxy);
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> query.stream(rs -> rs.getString(1)).toList());
+        assertSame(failure, thrown.getCause());
+        assertTrue(proxy.isClosed());
+        verify(delegate, never()).close();
+        verify(preparedStatement).close();
+    }
+
     // stream(RowFilter, RowMapper) creates stream pipeline (L7375-7384)
     @Test
     public void testStream_WithRowFilter_CreatesPipeline() throws SQLException {

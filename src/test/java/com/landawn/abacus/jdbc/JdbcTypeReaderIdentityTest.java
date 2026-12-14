@@ -8,6 +8,8 @@ import static org.mockito.Mockito.when;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -47,6 +49,37 @@ class JdbcTypeReaderIdentityTest {
         final Jdbc.ColumnGetter<String> getter = Jdbc.ColumnGetter.forType(custom);
         assertNotSame(Jdbc.ColumnGetter.GET_STRING, getter);
         assertEquals("converted:value", getter.get(rs, 1));
+    }
+
+    @Test
+    void columnGetter_reusesTheReaderPublishedWhileWaitingForTheCacheLock() throws Exception {
+        final Type<String> type = new PrefixedString("shared:");
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.getString(1)).thenReturn("value");
+        final var pool = Jdbc.class.getDeclaredField("COLUMN_GETTER_POOL");
+        pool.setAccessible(true);
+
+        final var lookup = new FutureTask<>(() -> Jdbc.ColumnGetter.forType(type));
+        final Thread waiting = new Thread(lookup, "column-getter-lookup");
+        final Jdbc.ColumnGetter<String> first;
+        try {
+            // Hold the miss lock until the other caller has attempted its first lookup.
+            synchronized (pool.get(null)) {
+                waiting.start();
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (waiting.isAlive() && waiting.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    Thread.yield();
+                }
+                assertEquals(Thread.State.BLOCKED, waiting.getState());
+                first = Jdbc.ColumnGetter.forType(type);
+            }
+
+            assertSame(first, lookup.get(5, TimeUnit.SECONDS));
+            assertEquals("shared:value", first.get(rs, 1));
+        } finally {
+            lookup.cancel(true);
+            waiting.join(TimeUnit.SECONDS.toMillis(5));
+        }
     }
 
     private static final class PrefixedString extends AbstractType<String> {

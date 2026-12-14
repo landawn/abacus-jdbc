@@ -1,14 +1,20 @@
 package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.StringReader;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -17,15 +23,24 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.AdditionalAnswers;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
+import com.esotericsoftware.kryo.Kryo;
+import com.esotericsoftware.kryo.KryoSerializable;
+import com.esotericsoftware.kryo.io.Input;
+import com.esotericsoftware.kryo.io.Output;
+import com.esotericsoftware.kryo.serializers.DefaultSerializers.DateSerializer;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.JsonXmlConfig;
 import com.landawn.abacus.annotation.JsonXmlField;
@@ -35,6 +50,8 @@ import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.jdbc.dao.DaoUtil;
 import com.landawn.abacus.jdbc.dao.ReadOnlyCrudDao;
+import com.landawn.abacus.parser.KryoParser;
+import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Criteria;
@@ -42,6 +59,11 @@ import com.landawn.abacus.query.condition.Equal;
 import com.landawn.abacus.query.condition.InSubQuery;
 import com.landawn.abacus.query.condition.SubQuery;
 import com.landawn.abacus.util.EnumType;
+
+import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.description.annotation.AnnotationDescription;
+import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
+import net.bytebuddy.matcher.ElementMatchers;
 
 @Tag("2025")
 class DaoCacheBindingPrecisionTest {
@@ -124,6 +146,47 @@ class DaoCacheBindingPrecisionTest {
     public record Renamed(@JsonXmlField(name = "amount") double value) {
     }
 
+    public record RawKey(@JsonXmlField(isJsonRawValue = true) String value) {
+    }
+
+    public record DateFormattedKey(@JsonXmlField(dateFormat = "yyyy") java.util.Date value) {
+    }
+
+    public record ExplicitTypeKey(@JsonXmlField(type = "String") String value) {
+    }
+
+    @JsonXmlConfig(numberFormat = "0")
+    public record RoundedKey(double value) {
+    }
+
+    @JsonXmlConfig(dateFormat = "yyyy")
+    public record YearKey(java.util.Date value) {
+    }
+
+    @JsonXmlConfig
+    public record DefaultKey(int value) {
+    }
+
+    @JsonXmlConfig
+    public enum ConfiguredCode {
+        FIRST, SECOND
+    }
+
+    public enum PartlyMaskedCode {
+        FIRST, SECOND {
+            @Override
+            public String toString() {
+                return "FIRST";
+            }
+        }
+    }
+
+    public record ConfiguredKey(ConfiguredCode code) {
+    }
+
+    public record PartlyMaskedKey(PartlyMaskedCode code) {
+    }
+
     public static final class TransientCode {
         private transient int code;
 
@@ -164,6 +227,25 @@ class DaoCacheBindingPrecisionTest {
         assertNotNull(secondKey);
         assertNotEquals(firstKey, secondKey);
         assertEquals(firstKey, key(first));
+    }
+
+    @Test
+    void undeclaredSerializerFailure_skipsTheCacheAndPreservesWrappedInterruption() {
+        final Throwable failure = new java.lang.reflect.InvocationTargetException(new InterruptedException("serializer interrupted"));
+        try (var parser = Mockito.mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS)) {
+            parser.when(ParserFactory::isKryoParserAvailable).thenAnswer(call -> {
+                throw new Throwable("undeclared failure");
+            }).thenAnswer(call -> {
+                throw failure;
+            });
+            assertNull(key("first"));
+            assertFalse(Thread.currentThread().isInterrupted());
+            assertNull(key("second"));
+            assertTrue(Thread.interrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertNotNull(key("retry"));
     }
 
     @Test
@@ -221,24 +303,76 @@ class DaoCacheBindingPrecisionTest {
             // Simulate a resolver whose registrations cannot be enumerated. Its ordinary Kryo operations still work.
             final var resolver = Mockito.mock(com.esotericsoftware.kryo.ClassResolver.class,
                     AdditionalAnswers.delegatesTo(new com.esotericsoftware.kryo.util.DefaultClassResolver()));
-            final var kryo = new com.esotericsoftware.kryo.Kryo(resolver, null);
-            kryo.setRegistrationRequired(false);
-            final var parser = Mockito.mock(com.landawn.abacus.parser.KryoParser.class);
-            Mockito.doAnswer(call -> {
-                final com.esotericsoftware.kryo.KryoSerializable key = call.getArgument(0);
-                try (var output = new com.esotericsoftware.kryo.io.Output(128, -1)) {
-                    key.write(kryo, output);
-                    return java.util.Base64.getEncoder().encodeToString(output.toBytes());
-                } finally {
-                    kryo.reset();
-                }
-            }).when(parser).serialize(Mockito.any());
+            final KryoParser parser = parserFor(new Kryo(resolver, null));
 
             assertNull(DaoImpl.serializeCacheKey(parser, new Object[] { new TransientCode(1) }));
             final String first = DaoImpl.serializeCacheKey(parser, new Object[] { Timestamp.valueOf("2020-01-01 00:00:00.000000001") });
             assertNotNull(first);
             assertNotEquals(first, DaoImpl.serializeCacheKey(parser, new Object[] { Timestamp.valueOf("2020-01-01 00:00:00.000000002") }));
             assertNull(DaoImpl.serializeCacheKey(parser, new Object[] { Map.of("id", new TransientCode(2)) }));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "1969-12-31 23:59:59.999999999", "2024-02-29 10:12:13.000000001" })
+        void timestampAdapter_roundTripsTheFullFractionAcrossTheEpoch(final String dateTime) {
+            final Kryo kryo = new Kryo();
+            final Timestamp value = Timestamp.valueOf(dateTime);
+            assertNotNull(DaoImpl.serializeCacheKey(parserFor(kryo), new Object[] { value }));
+
+            try (Output output = new Output(32)) {
+                kryo.writeObject(output, value);
+                try (Input input = new Input(output.toBytes())) {
+                    final Timestamp copy = kryo.readObject(input, Timestamp.class);
+                    assertEquals(value, copy);
+                    assertEquals(value.getNanos(), copy.getNanos());
+                    assertNotSame(value, copy);
+                }
+            }
+        }
+
+        @Test
+        void keyAdapters_refuseToDeserializeKeysAndTheirWriteOnlyComponents() {
+            final Kryo kryo = new Kryo();
+            final KryoParser parser = parserFor(kryo);
+            assertNotNull(DaoImpl.serializeCacheKey(parser, new Object[] { "key" }));
+            final ArgumentCaptor<KryoSerializable> key = ArgumentCaptor.forClass(KryoSerializable.class);
+            Mockito.verify(parser).serialize(key.capture());
+
+            try (Input input = new Input(new byte[0])) {
+                assertThrows(UnsupportedOperationException.class, () -> key.getValue().read(kryo, input));
+                assertThrows(UnsupportedOperationException.class, () -> kryo.readObject(input, DaoUtil.TypedParameter.class));
+                assertThrows(UnsupportedOperationException.class, () -> kryo.readObject(input, RegisteredInput.class));
+                assertEquals(0, input.position());
+            }
+        }
+
+        @Test
+        void keyAdapters_preserveCustomBindingAndNullAwareDateSerializers() {
+            final Kryo kryo = new Kryo();
+            final DateSerializer dates = new DateSerializer();
+            dates.setAcceptsNull(true);
+            final var bindings = Mockito.mock(com.esotericsoftware.kryo.Serializer.class);
+            kryo.register(Timestamp.class, dates);
+            kryo.register(DaoUtil.TypedParameter.class, bindings);
+
+            assertNotNull(DaoImpl.serializeCacheKey(parserFor(kryo), new Object[] { "key" }));
+            assertSame(dates, kryo.getSerializer(Timestamp.class));
+            assertSame(bindings, kryo.getSerializer(DaoUtil.TypedParameter.class));
+        }
+
+        private static KryoParser parserFor(final Kryo kryo) {
+            kryo.setRegistrationRequired(false);
+            final KryoParser parser = Mockito.mock(KryoParser.class);
+            Mockito.doAnswer(call -> {
+                final KryoSerializable key = call.getArgument(0);
+                try (Output output = new Output(128, -1)) {
+                    key.write(kryo, output);
+                    return java.util.Base64.getEncoder().encodeToString(output.toBytes());
+                } finally {
+                    kryo.reset();
+                }
+            }).when(parser).serialize(Mockito.any());
+            return parser;
         }
 
         @ParameterizedTest
@@ -280,6 +414,144 @@ class DaoCacheBindingPrecisionTest {
         }
     }
 
+    @Test
+    void cacheKey_jsonFallbackKeepsArgumentPrecisionWithoutInspectingOpaqueConditions() throws IOException {
+        try (var parsers = Mockito.mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS)) {
+            parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+            final Timestamp first = Timestamp.valueOf("2025-02-03 04:05:06.000000001");
+            final Timestamp second = Timestamp.valueOf("2025-02-03 04:05:06.000000002");
+            verifyArgumentKeys(false, first, second);
+            assertDistinctKeys(Code.FIRST, Code.SECOND);
+            assertDistinctKeys(new java.util.Date(123), new java.util.Date(124));
+            assertDistinctKeys(Filters.join("items", Filters.on(Filters.eq("id", first))), Filters.join("items", Filters.on(Filters.eq("id", second))));
+            assertDistinctKeys(Filters.not(Filters.in("id", Filters.subQuery("orders", "id", Filters.eq("code", 1)))),
+                    Filters.not(Filters.in("id", Filters.subQuery("orders", "id", Filters.eq("code", 1L)))));
+            assertNotNull(key(Filters.in("id", new SubQuery("SELECT id FROM orders"))));
+            assertNull(key(Filters.in("id", new SubQuery("SELECT id FROM orders WHERE state = ?", List.of("new")))));
+        }
+    }
+
+    @Test
+    void cacheKey_jsonFallbackBypassesLossyNestedArgumentsAndNonFinitePredicates() {
+        try (var parsers = Mockito.mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS)) {
+            parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+            assertNull(key(Map.of("outer", Map.of("inner", new Rounded(2.5)))));
+            assertNull(key(Map.of(new HiddenCode(2), "value")));
+            assertNull(key(Filters.between("score", Double.NaN, 1.0)));
+            assertNull(key(Filters.between("score", 1.0f, Float.POSITIVE_INFINITY)));
+            assertNull(key(Filters.in(List.of("id", "score"), List.of(List.of(1, Double.NaN)))));
+            assertNull(key(Filters.in("id", List.of(new StringReader("value")))));
+            assertNotNull(key(Filters.in(List.of("id", "score"), List.of(List.of(1, 2.0)))));
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("jsonBindingPairs")
+    void jsonFallbackTracksScalarTypesAndJdbcValuesOfTypedBindings(final Object first, final Object second) {
+        final var property = ParserUtil.getBeanInfo(ArbitraryValue.class).getPropInfo("id");
+        try (var parsers = Mockito.mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS)) {
+            parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+            assertDistinctKeys(DaoUtil.TypedParameter.of(first, property), DaoUtil.TypedParameter.of(second, property));
+        }
+    }
+
+    private static Stream<Arguments> jsonBindingPairs() {
+        return Stream.of(Arguments.of((byte) 1, (short) 1), Arguments.of('x', "x"), Arguments.of(true, "true"), Arguments.of(1.5f, 1.5d),
+                Arguments.of(java.math.BigInteger.ONE, java.math.BigDecimal.ONE), Arguments.of(new UUID(0, 1), new UUID(0, 1).toString()),
+                Arguments.of(new byte[] { 1, 2 }, new byte[] { 1, 3 }), Arguments.of(new java.sql.Date(1), new java.sql.Date(2)),
+                Arguments.of(new java.sql.Time(1), new java.sql.Time(2)), Arguments.of(java.time.LocalDate.of(2025, 1, 1), java.time.LocalDate.of(2025, 1, 2)),
+                Arguments.of(null, "null"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "com.fasterxml.jackson.annotation.JsonIgnore", "com.fasterxml.jackson.annotation.JsonFormat",
+            "com.fasterxml.jackson.annotation.JsonRawValue", "com.alibaba.fastjson2.annotation.JSONField", "example.Unrelated" })
+    void jsonFallbackRecognizesOptionalMappingAnnotationsByName(final String name) throws ReflectiveOperationException {
+        // Only the runtime annotation name is part of this contract. Keep the optional libraries off the class path.
+        final var annotation = new ByteBuddy().makeAnnotation()
+                .name(name)
+                .annotateType(AnnotationDescription.Builder.ofType(Retention.class).define("value", RetentionPolicy.RUNTIME).build())
+                .make()
+                .load(getClass().getClassLoader(), ClassLoadingStrategy.Default.CHILD_FIRST)
+                .getLoaded();
+        final Class<?> bean = new ByteBuddy().subclass(Object.class)
+                .defineProperty("code", int.class)
+                .field(ElementMatchers.named("code"))
+                .annotateField(AnnotationDescription.Builder.ofType(annotation).build())
+                .make()
+                .load(annotation.getClassLoader())
+                .getLoaded();
+        final Object value = bean.getConstructor().newInstance();
+        assertTrue(ParserUtil.getBeanInfo(bean).getPropInfo("code").annotations.containsKey(annotation));
+
+        try (var parsers = Mockito.mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS)) {
+            parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+            assertEquals("example.Unrelated".equals(name), DaoImpl.cacheKeyArguments(new Object[] { value }) != null);
+        }
+    }
+
+    @Test
+    void jsonFallbackRejectsPropertiesAndFormattersThatCanHideDifferences() {
+        try (var parsers = Mockito.mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS)) {
+            parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+
+            assertDistinctKeys(new DefaultKey(1), new DefaultKey(2));
+            assertNull(key(new RawKey("1")));
+            assertNull(key(new DateFormattedKey(new java.util.Date(1))));
+            assertNull(key(new ExplicitTypeKey("1")));
+            assertNull(key(new RoundedKey(1.2)));
+            assertNull(key(new YearKey(new java.util.Date(2))));
+            assertNull(key(new ConfiguredKey(ConfiguredCode.FIRST)));
+            assertNull(key(new PartlyMaskedKey(PartlyMaskedCode.FIRST)));
+        }
+    }
+
+    @Test
+    void jsonFallbackCountsContainerAndScalarValuesAcrossAllArguments() {
+        try (var parsers = Mockito.mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS)) {
+            parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+            // The container itself uses one of the 65,536 visits.
+            final List<Integer> values = java.util.Collections.nCopies(65_535, 42);
+            final Object[] normalized = DaoImpl.cacheKeyArguments(new Object[] { values });
+            assertNotNull(normalized);
+            assertEquals(values, normalized[0]);
+            assertNull(DaoImpl.cacheKeyArguments(new Object[] { values, 1 }));
+            assertNull(DaoImpl.cacheKeyArguments(new Object[] { values, null }));
+        }
+    }
+
+    @Test
+    void jsonFallbackCountsRowValueOperandsTowardsTheNestingLimit() {
+        try (var parsers = Mockito.mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS)) {
+            parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+            Object predicate = Filters.in(List.of("tenant", "id"), List.of(List.of(1, 2)));
+            // At depth 14 the row and its values still fit within the 16-level traversal limit.
+            for (int i = 0; i < 14; i++) {
+                predicate = List.of(predicate);
+            }
+
+            assertNotNull(key(predicate));
+            assertNull(key(List.of(predicate)));
+            assertNull(key(List.of(List.of(predicate))));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(classes = { java.sql.ResultSet.class, Statement.class, Connection.class, java.sql.Blob.class, java.sql.Clob.class, java.sql.Array.class,
+            java.sql.SQLXML.class })
+    void jdbcResourcesBypassCachingWithoutDriverCalls(final Class<?> type) {
+        final Object resource = Mockito.mock(type);
+        assertNull(key(resource));
+        assertNull(key(List.of(resource)));
+        assertNull(key(Filters.eq("resource", resource)));
+        Mockito.verifyNoInteractions(resource);
+    }
+
+    @Test
+    void cacheKey_resourceInPredicateBypassesCacheWithoutReadingOrClosingIt() throws IOException {
+        verifyUnconsumedArguments();
+    }
+
     @Tag("integration")
     @Test
     void typedIdLookupsKeepDistinctRowsAndCopyTimestampNanos() throws SQLException, IOException {
@@ -295,6 +567,8 @@ class DaoCacheBindingPrecisionTest {
         final var right = Filters.eq("id", ordinal);
 
         assertDistinctKeys(name, ordinal);
+        assertDistinctKeys(Filters.eq("item", List.of(name)), Filters.eq("item", List.of(ordinal)));
+        assertDistinctKeys(Filters.eq("item", Map.of("code", name)), Filters.eq("item", Map.of("code", ordinal)));
         assertDistinctKeys(new Object[] { left }, new Object[] { right });
         assertDistinctKeys(List.of(left), List.of(right));
         assertDistinctKeys(Map.of("id", name), Map.of("id", ordinal));
@@ -321,13 +595,8 @@ class DaoCacheBindingPrecisionTest {
         assertEquals(1, bytes.read());
     }
 
-    // Also called in the no-Kryo JVM. JSON copies of bean properties have the parser's documented precision.
-    static void verifyBindingKeys(final boolean kryo) throws SQLException, IOException {
+    private static void verifyArgumentKeys(final boolean kryo, final Timestamp first, final Timestamp second) throws IOException {
         verifyUnconsumedArguments();
-        final JdbcDataSource source = new JdbcDataSource();
-        source.setURL("jdbc:h2:mem:cache_binding_precision_" + UUID.randomUUID());
-        final Timestamp first = Timestamp.valueOf("2020-01-01 12:01:01.123456789");
-        final Timestamp second = Timestamp.valueOf("2020-01-01 12:01:01.123456790");
         final var property = ParserUtil.getBeanInfo(CodeRow.class).getPropInfo("id");
 
         assertDistinctKeys(first, second);
@@ -372,6 +641,15 @@ class DaoCacheBindingPrecisionTest {
             assertNull(key(opaque));
             assertNull(key(Filters.or(Filters.eq("id", 1), opaque)));
         }
+    }
+
+    // Also called in the no-Kryo JVM. JSON copies of bean properties have the parser's documented precision.
+    static void verifyBindingKeys(final boolean kryo) throws SQLException, IOException {
+        final JdbcDataSource source = new JdbcDataSource();
+        source.setURL("jdbc:h2:mem:cache_binding_precision_" + UUID.randomUUID());
+        final Timestamp first = Timestamp.valueOf("2020-01-01 12:01:01.123456789");
+        final Timestamp second = Timestamp.valueOf("2020-01-01 12:01:01.123456790");
+        verifyArgumentKeys(kryo, first, second);
 
         try (Connection conn = source.getConnection();
              Statement statement = conn.createStatement();

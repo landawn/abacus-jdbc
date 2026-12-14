@@ -7,19 +7,26 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.List;
 
 import javax.sql.DataSource;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Answers;
 
 import com.landawn.abacus.exception.UncheckedSQLException;
 
@@ -48,6 +55,31 @@ class DataTransferTableCopySqlGenerationTest extends DataTransferUtilTestSupport
         when(targetMetaData.getIdentifierQuoteString()).thenReturn("`");
         when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
         when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void copy_usesEachDriversQuotesAndPreservesExactColumnNames(final boolean explicitColumns) throws SQLException {
+        final PreparedStatement insert = mock(PreparedStatement.class);
+        when(targetConnection.prepareStatement(anyString())).thenReturn(insert);
+        when(targetMetaData.getDatabaseProductName()).thenReturn("H2");
+        when(targetMetaData.getIdentifierQuoteString()).thenReturn("\"");
+        when(targetMetaData.storesUpperCaseIdentifiers()).thenReturn(true);
+        when(mockDatabaseMetaData.storesLowerCaseIdentifiers()).thenReturn(true);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("ordinary");
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("MixedCase");
+
+        try (var policy = mockStatic(SqlIdentifierUtil.class, Answers.CALLS_REAL_METHODS)) {
+            policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+            final List<String> columns = explicitColumns ? List.of("ordinary", "\"MixedCase\"") : List.of();
+            assertEquals(0, DataTransferUtil.copyTable(mockConnection, "app.\"source-items\"").columns(columns).to(targetConnection, "app.\"archive-items\""));
+            final String select = explicitColumns ? "ordinary, `MixedCase`" : "`ordinary`, `MixedCase`";
+            final String values = explicitColumns ? "ordinary, \"MixedCase\"" : "\"ORDINARY\", \"MixedCase\"";
+            verify(mockConnection).prepareStatement("SELECT " + select + " FROM app.`source-items`", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+            verify(targetConnection).prepareStatement("INSERT INTO app.\"archive-items\"(" + values + ") VALUES (?, ?)");
+            verify(insert).close();
+        }
     }
 
     private void assertMetadataFailure(final Executable copy) throws SQLException {

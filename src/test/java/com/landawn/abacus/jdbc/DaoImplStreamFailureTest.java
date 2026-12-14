@@ -24,7 +24,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.exception.UncheckedSQLException;
-import com.landawn.abacus.jdbc.DaoImplReadOperationsIntegrationTest.RecordDao;
+import com.landawn.abacus.jdbc.DaoImplReadOperationsTestSupport.RecordDao;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.stream.Stream;

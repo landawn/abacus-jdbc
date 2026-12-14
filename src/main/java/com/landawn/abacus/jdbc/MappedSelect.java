@@ -165,9 +165,21 @@ final class MappedSelect {
                 // renamed and aliased, so its Java name cannot identify the true projection end.
                 final String first = from.apply(column(dsl, requestedNames[0], canonicalNames[0])).build().query();
                 final int length = first.length() - SELECT_PREFIX.length() - fromLength;
-                if (length > 0 && !sql.regionMatches(offset - length, first, SELECT_PREFIX.length(), length)
-                        && sql.regionMatches(alternative - length, first, SELECT_PREFIX.length(), length)) {
+                final boolean escaped = followsProjection(sql, offset, first, length);
+                final boolean standard = followsProjection(sql, alternative, first, length);
+                if (standard && !escaped) {
                     offset = alternative;
+                } else if (standard == escaped) {
+                    // A CTE literal can even repeat the entire SELECT. The wrong mode then sees the end
+                    // of the literal as an opening quote. Never splice into a still-ambiguous statement.
+                    final boolean escapedTail = balancedMySqlTail(sql, offset, scanDialect.escapes());
+                    final boolean standardTail = balancedMySqlTail(sql, alternative, StringEscapes.STANDARD);
+                    if (escapedTail == standardTail) {
+                        throw new IllegalStateException("Ambiguous MySQL SELECT projection in: " + sql);
+                    }
+                    if (standardTail) {
+                        offset = alternative;
+                    }
                 }
             }
         }
@@ -178,10 +190,42 @@ final class MappedSelect {
         return new SP(sql.substring(0, offset) + suffix + sql.substring(offset), result.parameters());
     }
 
+    private static boolean followsProjection(final String sql, final int offset, final String first, final int length) {
+        final int start = offset - length;
+        // The builder separates the first column from SELECT or its modifiers. A suffix of another
+        // expression (for example "id" in "valid" or "t.id") cannot identify that column.
+        return length > 0 && start > 0 && Character.isWhitespace(sql.charAt(start - 1)) && sql.regionMatches(start, first, SELECT_PREFIX.length(), length);
+    }
+
+    private static boolean balancedMySqlTail(final String sql, final int start, final StringEscapes escapes) {
+        final int len = sql.length();
+        int depth = 0;
+        for (int i = start; i < len;) {
+            final char ch = sql.charAt(i);
+            if (ch == '\'' || ch == '"' || ch == '`') {
+                i = skipQuotedToken(sql, i, len, escapes);
+                if (i > len) {
+                    return false;
+                }
+            } else {
+                final int after = skipComment(sql, i, len, SqlCommentStyle.MYSQL);
+                if (after > i) {
+                    i = after;
+                    continue;
+                }
+                if (ch == '(') {
+                    depth++;
+                } else if (ch == ')' && --depth < 0) {
+                    return false;
+                }
+                i++;
+            }
+        }
+        return depth == 0;
+    }
+
     private enum DollarQuoteMode {
-        NONE,
-        UNTAGGED_ONLY,
-        FULL;
+        NONE, UNTAGGED_ONLY, FULL;
 
         static DollarQuoteMode of(final SqlDialect.ProductInfo productInfo) {
             // Keep $price$ and $$ available as identifiers on dialects without dollar quoting.
@@ -205,8 +249,8 @@ final class MappedSelect {
         static SqlScanDialect of(final SqlDialect.ProductInfo productInfo) {
             final SqlCommentStyle commentStyle = SqlCommentStyle.of(productInfo);
             final Brackets brackets = productInfo == null ? Brackets.AUTO
-                    : productInfo.isSQLite() || productInfo.isSQLServer() || SqlIdentifierUtil.usesBracketQuotes(productInfo.name())
-                            ? Brackets.IDENTIFIERS : Brackets.ARRAYS;
+                    : productInfo.isSQLite() || productInfo.isSQLServer() || SqlIdentifierUtil.usesBracketQuotes(productInfo.name()) ? Brackets.IDENTIFIERS
+                            : Brackets.ARRAYS;
             final DollarQuoteMode dollarQuoteMode = DollarQuoteMode.of(productInfo);
             // WHY: Oracle supports alternative quote literals q'<d>...<close-d>' and nq'<d>...<close-d>' whose inner
             // single quotes and FROM/SELECT keywords must be skipped as one string literal rather than closing early.
@@ -396,8 +440,7 @@ final class MappedSelect {
             case STANDARD -> false;
             case MYSQL -> ch == '\'' || ch == '"';
             case SNOWFLAKE -> ch == '\'';
-            case E_PREFIX -> ch == '\'' && i > 0 && (sql.charAt(i - 1) == 'e' || sql.charAt(i - 1) == 'E')
-                    && (i == 1 || !isWordChar(sql.charAt(i - 2)));
+            case E_PREFIX -> ch == '\'' && i > 0 && (sql.charAt(i - 1) == 'e' || sql.charAt(i - 1) == 'E') && (i == 1 || !isWordChar(sql.charAt(i - 2)));
         };
         int j = i + 1;
         while (j < len) {
@@ -415,7 +458,8 @@ final class MappedSelect {
             }
             j++;
         }
-        return len;
+        // Distinguish a missing delimiter from one at the very end when resolving conflicting MySQL scans.
+        return len + 1;
     }
 
     /**
@@ -459,9 +503,9 @@ final class MappedSelect {
 
     /**
      * Skips a dialect-supported dollar-quoted string literal ({@code $$...$$} or {@code $tag$...$tag$}) starting at
-     * {@code i}. Positional parameter markers such as {@code $1}, tagged delimiters when {@code mode} is
-     * {@link DollarQuoteMode#UNTAGGED_ONLY}, and all {@code $} tokens when {@code mode} is {@link DollarQuoteMode#NONE}
-     * are left untouched.
+     * {@code i}. Positional parameter markers such as {@code $1} and tagged delimiters when {@code mode} is
+     * {@link DollarQuoteMode#UNTAGGED_ONLY} are left untouched. The caller skips this check entirely for
+     * {@link DollarQuoteMode#NONE}.
      */
     private static int skipDollarQuotedString(final String sql, final int i, final int len, final DollarQuoteMode mode) {
         int j = i + 1;

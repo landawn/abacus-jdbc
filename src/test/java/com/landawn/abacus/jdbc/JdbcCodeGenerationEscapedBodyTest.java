@@ -124,6 +124,16 @@ class JdbcCodeGenerationEscapedBodyTest extends JdbcCodeGenerationUtilTestSuppor
         assertCompiles(directory, "OrderHistory", code);
     }
 
+    @Test
+    void aMalformedEscapeDoesNotHideTheNextDeclaration() {
+        final String body = "// incomplete \\uu00xz\nprivate int next;";
+        final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                builder("OrderHistory", body).generateCopyMethod(true).build());
+
+        assertTrue(generated.contains(body), generated);
+        assertTrue(generated.contains("copy.next = this.next;"), generated);
+    }
+
     // A declaration that is malformed once the escapes are translated is still rejected up front.
     @Test
     void aMalformedTranslatedDeclarationIsStillRejected() {

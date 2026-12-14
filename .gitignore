@@ -1,4 +1,5 @@
 /target/
+/.eclipse-build/
 /.factorypath
 /.idea/
 /nul

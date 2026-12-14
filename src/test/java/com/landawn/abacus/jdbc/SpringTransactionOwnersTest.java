@@ -14,6 +14,7 @@ import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.List;
 
 import javax.sql.DataSource;
@@ -23,6 +24,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.Logger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.ConnectionHandle;
 import org.springframework.jdbc.datasource.ConnectionHolder;
@@ -35,6 +37,179 @@ import com.landawn.abacus.TestBase;
 
 // The completion records SpringTransactionTracker reports to, and the tracker's reports.
 class SpringTransactionOwnersTest extends TestBase {
+
+    @ParameterizedTest(name = "reservation first = {0}")
+    @ValueSource(booleans = { true, false })
+    void confirmUnsynchronizedPendingReservation_keepsTheEarliestPositionAndDeduplicatesByIdentity(final boolean reservationFirst) {
+        final var owner = new SpringTransactionOwners.Owner(() -> false, "nested");
+        final Object scope = new String("same");
+        final Object sibling = new String("same");
+        final var reservation = new RollbackActionLog.SavepointReservation(scope);
+        if (reservationFirst) {
+            owner.addUnsynchronizedPendingReservation(reservation);
+        } else {
+            owner.addUnsynchronizedNestedScope(scope);
+        }
+        owner.addUnsynchronizedNestedScope(sibling);
+        owner.addUnsynchronizedNestedScope(scope);
+        owner.addUnsynchronizedPendingReservation(reservation);
+        owner.addUnsynchronizedPendingReservation(reservation);
+        owner.addUnsynchronizedNestedScope(scope);
+        assertEquals(3, owner.activeUnsynchronizedNestedEntries().size());
+
+        reservation.confirm();
+        owner.confirmUnsynchronizedPendingReservation(reservation, scope);
+        owner.confirmUnsynchronizedPendingReservation(reservation, scope);
+        final List<Object> active = owner.activeUnsynchronizedNestedEntries();
+        assertEquals(2, active.size());
+        assertSame(scope, active.getFirst());
+        assertSame(sibling, active.getLast());
+
+        owner.removeUnsynchronizedNestedScope(scope);
+        assertEquals(1, owner.activeUnsynchronizedNestedEntries().size());
+        assertSame(sibling, owner.activeUnsynchronizedNestedEntries().getFirst());
+    }
+
+    @Test
+    void removeUnsynchronizedNestedScope_removesOnlyReservationsForThatScope() {
+        final var owner = new SpringTransactionOwners.Owner(() -> false, "nested");
+        final Object first = new Object();
+        final Object second = new Object();
+        final var pending = new RollbackActionLog.SavepointReservation(first);
+        final var sibling = new RollbackActionLog.SavepointReservation(second);
+        owner.removeUnsynchronizedNestedScope(first);
+        owner.removeUnsynchronizedPendingReservation(pending);
+        owner.addUnsynchronizedPendingReservation(pending);
+        owner.addUnsynchronizedPendingReservation(sibling);
+        owner.removeUnsynchronizedNestedScope(null);
+        owner.removeUnsynchronizedPendingReservation(null);
+        assertEquals(List.of(pending, sibling), owner.activeUnsynchronizedNestedEntries());
+
+        owner.removeUnsynchronizedNestedScope(first);
+        assertEquals(List.of(sibling), owner.activeUnsynchronizedNestedEntries());
+        assertTrue(pending.isFor(first), "another owner can still use the reservation");
+        owner.removeUnsynchronizedPendingReservation(sibling);
+        assertTrue(owner.activeUnsynchronizedNestedEntries().isEmpty());
+        Reference.reachabilityFence(second);
+    }
+
+    @Test
+    void confirmUnsynchronizedPendingReservation_handlesLateRegistrationAndMissingScopes() {
+        final var owner = new SpringTransactionOwners.Owner(() -> false, "late");
+        final Object outer = new Object();
+        final Object inner = new Object();
+        final var first = new RollbackActionLog.SavepointReservation(outer);
+        final var second = new RollbackActionLog.SavepointReservation(inner);
+        owner.confirmUnsynchronizedPendingReservation(first, null);
+        assertTrue(owner.activeUnsynchronizedNestedEntries().isEmpty());
+        owner.addUnsynchronizedPendingReservation(first);
+        owner.confirmUnsynchronizedPendingReservation(first, null);
+        assertTrue(owner.activeUnsynchronizedNestedEntries().isEmpty());
+
+        owner.confirmUnsynchronizedPendingReservation(first, outer);
+        owner.confirmUnsynchronizedPendingReservation(second, inner);
+        assertEquals(List.of(outer, inner), owner.activeUnsynchronizedNestedEntries());
+        owner.removeUnsynchronizedPendingReservation(second);
+        assertEquals(List.of(outer, inner), owner.activeUnsynchronizedNestedEntries());
+    }
+
+    @Test
+    void cancelledReservations_arePrunedOnRegistrationConfirmationAndRead() {
+        final var owner = new SpringTransactionOwners.Owner(() -> false, "cancel");
+        final Object scope = new Object();
+        final var first = new RollbackActionLog.SavepointReservation(scope);
+        final var second = new RollbackActionLog.SavepointReservation(scope);
+        final var third = new RollbackActionLog.SavepointReservation(scope);
+        owner.addUnsynchronizedPendingReservation(null);
+        owner.addUnsynchronizedPendingReservation(first);
+        first.cancel();
+        owner.addUnsynchronizedPendingReservation(second);
+        owner.addUnsynchronizedPendingReservation(first);
+        assertEquals(List.of(second), owner.activeUnsynchronizedNestedEntries());
+        owner.addUnsynchronizedPendingReservation(third);
+        second.cancel();
+        owner.confirmUnsynchronizedPendingReservation(first, scope);
+        assertEquals(List.of(third, scope), owner.activeUnsynchronizedNestedEntries());
+        owner.removeUnsynchronizedNestedScope(scope);
+        assertTrue(owner.activeUnsynchronizedNestedEntries().isEmpty());
+
+        owner.addUnsynchronizedPendingReservation(third);
+        third.cancel();
+        assertTrue(owner.activeUnsynchronizedNestedEntries().isEmpty());
+        Reference.reachabilityFence(scope);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void removingACancelledReservationPreservesSiblingScopes(final boolean removeByScope) {
+        final var owner = new SpringTransactionOwners.Owner(() -> false, "siblings");
+        final Object outer = new Object();
+        final Object inner = new Object();
+        final Object sibling = new Object();
+        final var cancelled = new RollbackActionLog.SavepointReservation(inner);
+        final var pending = new RollbackActionLog.SavepointReservation(sibling);
+        owner.addUnsynchronizedNestedScope(outer);
+        owner.addUnsynchronizedPendingReservation(cancelled);
+        owner.addUnsynchronizedPendingReservation(pending);
+
+        cancelled.cancel();
+        if (removeByScope) {
+            owner.removeUnsynchronizedNestedScope(inner);
+        } else {
+            owner.removeUnsynchronizedPendingReservation(cancelled);
+        }
+        assertEquals(List.of(outer, pending), owner.activeUnsynchronizedNestedEntries());
+
+        owner.confirmUnsynchronizedPendingReservation(pending, null);
+        assertEquals(List.of(outer), owner.activeUnsynchronizedNestedEntries());
+        assertTrue(pending.isFor(sibling));
+    }
+
+    private enum OwnerState {
+        SYNCHRONIZED, DECIDING, UNCERTAIN, COMPLETED
+    }
+
+    @ParameterizedTest
+    @EnumSource(OwnerState.class)
+    void nestedRegistrations_areIgnoredAfterTheOwnerStopsTrackingLocalScopes(final OwnerState state) {
+        final var owner = new SpringTransactionOwners.Owner(() -> false, "inactive");
+        final Object scope = new Object();
+        final var pending = new RollbackActionLog.SavepointReservation(scope);
+        switch (state) {
+            case SYNCHRONIZED -> owner.attachSynchronization(scope);
+            case DECIDING -> owner.deciding();
+            case UNCERTAIN -> owner.uncertain();
+            case COMPLETED -> owner.completed();
+        }
+        owner.addUnsynchronizedNestedScope(scope);
+        owner.addUnsynchronizedPendingReservation(pending);
+        owner.confirmUnsynchronizedPendingReservation(pending, scope);
+        assertTrue(owner.activeUnsynchronizedNestedEntries().isEmpty());
+        assertTrue(pending.isFor(scope));
+    }
+
+    @Test
+    void cacheWrite_afterAnUnreportedEnd_warnsOnceAndBlocksUntilSettlement() {
+        final var owner = new SpringTransactionOwners.Owner(() -> true, null);
+        try {
+            assertNull(owner.snapshot());
+            assertFalse(owner.isBlockingUnresolved());
+            assertTrue(owner.needsWarning());
+            owner.cacheWrite(null);
+            assertFalse(owner.needsWarning());
+            assertTrue(owner.isBlockingUnresolved());
+            assertEquals("", owner.snapshot().transactionName());
+            assertEquals(List.of(""), owner.snapshot().tables());
+            assertEquals("no completion report", owner.snapshot().failure());
+            assertEquals(List.of(), SpringTransactionOwners.confirmSettled(List.of()));
+            assertTrue(owner.isBlockingUnresolved());
+            assertTrue(SpringTransactionOwners.confirmSettled(owner.id()));
+            assertFalse(owner.isBlockingUnresolved());
+            assertNull(owner.snapshot());
+        } finally {
+            owner.completed();
+        }
+    }
 
     // External review (tests): a failed commit or rollback leaves the outcome uncertain, also after Spring's cleanup has
     // finished, until a clean completion report or a confirmed settlement; a clean completion reported for the same
@@ -554,6 +729,7 @@ class SpringTransactionOwnersTest extends TestBase {
             assertEquals("java.lang.IllegalStateException: ".length() + SpringTransactionOwners.MAX_FAILURE_MESSAGE_LENGTH + 3, failure.length());
             assertFalse(failure.contains("\n"));
             assertEquals("java.lang.RuntimeException", SpringTransactionOwners.describe(new RuntimeException()));
+            assertEquals("java.lang.RuntimeException", SpringTransactionOwners.describe(new RuntimeException("")));
         } finally {
             unknown.completed();
             failed.completed();
@@ -584,6 +760,161 @@ class SpringTransactionOwnersTest extends TestBase {
         ended.set(true);
         assertTrue(owner.isDeciding());
         assertFalse(owner.isCompleted(), "no clean report");
+    }
+
+    @Test
+    void failedNestedBeginDoesNotPromoteAPendingSavepoint() {
+        final var tracker = new SpringTransactionTracker();
+        final var holder = new ConnectionHolder(mock(Connection.class), true);
+        final var transaction = transactionObject(holder);
+        final var outer = newStatus(transaction, true);
+        final var nested = new DefaultTransactionStatus("nested", transaction, false, false, true, false, false, null) {
+            @Override
+            public boolean hasSavepoint() {
+                throw new AssertionError("the begin failed, its savepoint cannot be used");
+            }
+        };
+        tracker.afterBegin(outer, null);
+        final var owner = SpringTransactionOwners.of(holder);
+
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            tracker.beforeBegin(nested);
+            final var observer = TransactionSynchronizationManager.getSynchronizations().getFirst();
+            observer.savepoint(new Object());
+            assertEquals(1, owner.activeUnsynchronizedNestedEntries().size());
+
+            tracker.afterBegin(nested, new IllegalStateException("begin failed"));
+            assertTrue(owner.activeUnsynchronizedNestedEntries().isEmpty());
+            assertFalse(owner.isDeciding());
+            observer.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK);
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+            tracker.afterRollback(outer, null);
+        }
+    }
+
+    @Test
+    void failedNestedCommitKeepsTheSynchronizedSavepointUntilRollback() {
+        final var tracker = new SpringTransactionTracker();
+        final var holder = new ConnectionHolder(mock(Connection.class), true);
+        final var transaction = transactionObject(holder);
+        final var outer = newStatus(transaction, true);
+        final Object held = new Object();
+        final var nested = new DefaultTransactionStatus("nested", transaction, false, false, true, false, false, null) {
+            @Override
+            public boolean hasSavepoint() {
+                return true;
+            }
+
+            @Override
+            protected Object getSavepoint() {
+                return held;
+            }
+        };
+        final List<String> calls = new ArrayList<>();
+        final Object source = new Object();
+
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            tracker.afterBegin(outer, null);
+            final var actions = (JdbcUtil.SpringRollbackActions) SpringTransactionOwners.of(holder).synchronization();
+            assertTrue(JdbcUtil.SpringRollbackActions.register(source, () -> calls.add("outer")));
+            tracker.beforeBegin(nested);
+            actions.savepoint(held);
+            tracker.afterBegin(nested, null);
+            assertTrue(JdbcUtil.SpringRollbackActions.register(source, () -> calls.add("inner")));
+
+            tracker.afterCommit(nested, new IllegalStateException("release failed"));
+            assertTrue(calls.isEmpty());
+            tracker.afterRollback(nested, null);
+            assertEquals(List.of("inner"), calls);
+            actions.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK);
+            assertEquals(List.of("inner", "outer"), calls);
+        } finally {
+            tracker.afterRollback(outer, null);
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    @ParameterizedTest(name = "Spring synchronization active={0}")
+    @ValueSource(booleans = { false, true })
+    void participantLogsAreVisitedOnlyWhileALocalScopeNeedsThem(final boolean synchronizedOwner) {
+        final var tracker = new SpringTransactionTracker();
+        final DataSource source = mock(DataSource.class);
+        final var holder = new ConnectionHolder(mock(Connection.class), true);
+        final var status = newStatus(transactionObject(holder), true);
+        final List<RollbackActionLog> logs = new ArrayList<>();
+
+        TransactionSynchronizationManager.bindResource(source, holder);
+        if (synchronizedOwner) {
+            TransactionSynchronizationManager.initSynchronization();
+        }
+        try {
+            tracker.afterBegin(status, null);
+            final var owner = SpringTransactionOwners.of(holder);
+            final SqlTransaction scope = JdbcUtil.beginTransaction(source);
+            try {
+                owner.forEachParticipantLog(true, logs::add);
+                assertEquals(synchronizedOwner ? 0 : 1, logs.size());
+                scope.commit();
+            } finally {
+                scope.rollbackIfNotCommitted();
+            }
+
+            logs.clear();
+            owner.forEachParticipantLog(true, logs::add);
+            assertTrue(logs.isEmpty());
+            assertNull(SqlTransaction.CreatedBy.JDBC_UTIL.current(source));
+        } finally {
+            tracker.afterRollback(status, null);
+            if (synchronizedOwner) {
+                TransactionSynchronizationManager.clearSynchronization();
+            }
+            TransactionSynchronizationManager.unbindResource(source);
+        }
+    }
+
+    @Test
+    void nestedBeginWithoutASavepointCallbackStillSeparatesParticipantActions() throws SQLException {
+        final var tracker = new SpringTransactionTracker();
+        final DataSource ds = mock(DataSource.class);
+        final var participant = suspendParticipant(ds, tracker);
+        final var owner = SpringTransactionOwners.of(participant.holder);
+        final List<String> calls = new ArrayList<>();
+        final var nested = new DefaultTransactionStatus("nested", transactionObject(participant.holder), false, false, true, false, false, null) {
+            @Override
+            public boolean hasSavepoint() {
+                return true;
+            }
+        };
+
+        TransactionSynchronizationManager.bindResource(ds, participant.holder);
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            participant.context.addRollbackAction(() -> calls.add("outer"));
+            tracker.beforeBegin(nested);
+            // A held savepoint was reported only by afterBegin, with no intervening synchronization callback.
+            tracker.afterBegin(nested, null);
+            assertEquals(List.of(nested), owner.activeUnsynchronizedNestedEntries());
+            participant.context.addRollbackAction(() -> calls.add("inner"));
+
+            tracker.afterCommit(nested, new IllegalStateException("release failed"));
+            assertEquals(List.of(nested), owner.activeUnsynchronizedNestedEntries());
+            assertTrue(calls.isEmpty());
+            tracker.afterRollback(nested, null);
+            assertEquals(List.of("inner"), calls);
+            assertTrue(owner.activeUnsynchronizedNestedEntries().isEmpty());
+            owner.forEachParticipantLog(false, log -> log.runNewestFirst(failure -> {
+                throw new AssertionError(failure);
+            }));
+            assertEquals(List.of("inner", "outer"), calls);
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+            TransactionSynchronizationManager.unbindResource(ds);
+            tracker.afterRollback(participant.status, null);
+            SqlTransaction.CreatedBy.JDBC_UTIL.replace(ds, null);
+        }
     }
 
     @Test
@@ -782,6 +1113,30 @@ class SpringTransactionOwnersTest extends TestBase {
             owner.uncertain(failure);
             assertEquals(failure.getClass().getName(), recordOf(owner.id()).failure());
             assertTrue(SpringTransactionTracker.confirmSettled(owner.id()));
+        } finally {
+            owner.completed();
+        }
+    }
+
+    @Test
+    void completionDuringFailureReportingClearsThePendingTransaction() {
+        final var owner = began(new Object(), new Object());
+        owner.cacheWrite("item");
+        owner.warnIfUnresolved();
+        assertFalse(owner.isCompleted());
+        final SQLException reported = new SQLException() {
+            @Override
+            public String getMessage() {
+                owner.completed();
+                return "the connection closed";
+            }
+        };
+
+        try {
+            owner.uncertain(reported);
+            assertTrue(owner.isCompleted());
+            assertFalse(owner.needsWarning());
+            assertFalse(SpringTransactionTracker.confirmSettled(owner.id()));
         } finally {
             owner.completed();
         }

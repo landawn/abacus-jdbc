@@ -18,6 +18,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
@@ -59,14 +61,111 @@ public class TransactionContextExactLookupTest extends TestBase {
         final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
 
         try {
-            assertNotNull(registered(ds));
-            assertSame(tran.connection(), registered(ds).connection());
+            final TransactionContext current = registered(ds);
+            assertNotNull(current);
+            assertSame(tran.connection(), current.connection());
+            assertTrue(current.toString().startsWith("TransactionContext={id="));
             assertNull(registered(dataSource()));
         } finally {
             tran.rollbackIfNotCommitted();
         }
 
         assertNull(registered(ds));
+    }
+
+    @Test
+    void outsideCallbackUnlinksARegistrationEvenWhenItHasNoOpenScope() throws SQLException {
+        final DataSource ds = dataSource();
+        try (SqlTransaction outer = JdbcUtil.beginTransaction(ds)) {
+            final TransactionContext incomplete = new TransactionContext(ds, connection(), IsolationLevel.DEFAULT, CreatedBy.JDBC_UTIL, true, false);
+            try {
+                final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> JdbcUtil.runOutsideTransaction(ds, () -> {
+                    assertNull(TransactionContext.putTransaction(incomplete));
+                    assertEquals(0, incomplete.depth());
+                }));
+
+                assertTrue(failure.getMessage().contains("JdbcUtil.runOutsideTransaction"), failure::getMessage);
+                assertSame(outer.context(), registered(ds));
+                outer.commit();
+            } finally {
+                incomplete.complete(null);
+            }
+        }
+        assertNull(registered(ds));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void outsideCallbackCleansUpAllShadowedRegistrationsAndReportsRollbackFailuresInOrder(final boolean oldestFails) throws SQLException {
+        final DataSource ds = dataSource();
+        final var middleFailure = new IllegalStateException("middle rollback");
+        final var oldestFailure = new IllegalStateException("oldest rollback");
+
+        try (SqlTransaction outer = JdbcUtil.beginTransaction(ds);
+             SqlTransaction oldest = detachedScope(ds);
+             SqlTransaction middle = detachedScope(ds);
+             SqlTransaction newest = detachedScope(ds)) {
+            Mockito.doThrow(middleFailure).when(middle.connection()).rollback();
+            if (oldestFails) {
+                Mockito.doThrow(oldestFailure).when(oldest.connection()).rollback();
+            }
+
+            final var leak = assertThrows(IllegalStateException.class, () -> JdbcUtil.runOutsideTransaction(ds, () -> {
+                assertNull(TransactionContext.putTransaction(oldest.context()));
+                assertSame(oldest.context(), TransactionContext.putTransaction(middle.context()));
+                assertSame(middle.context(), TransactionContext.putTransaction(newest.context()));
+            }));
+
+            assertTrue(leak.getMessage().contains("could not be rolled back"), leak::getMessage);
+            assertEquals(oldestFails ? List.of(middleFailure, oldestFailure) : List.of(middleFailure), List.of(leak.getSuppressed()));
+            assertEquals(SqlTransaction.Status.ROLLED_BACK, newest.status());
+            assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, middle.status());
+            assertEquals(oldestFails ? SqlTransaction.Status.FAILED_ROLLBACK : SqlTransaction.Status.ROLLED_BACK, oldest.status());
+            assertSame(outer.context(), registered(ds));
+            outer.commit();
+        }
+        assertNull(registered(ds));
+    }
+
+    private static SqlTransaction detachedScope(final DataSource ds) throws SQLException {
+        return new TransactionContext(ds, connection(), IsolationLevel.DEFAULT, CreatedBy.JDBC_UTIL, true, false).enterScope(IsolationLevel.DEFAULT);
+    }
+
+    @Test
+    void closingTheHeadSkipsARegistrationThatNeverOpenedAScope() throws SQLException {
+        final DataSource ds = dataSource();
+        try (SqlTransaction outer = JdbcUtil.beginTransaction(ds)) {
+            final TransactionContext incomplete = new TransactionContext(ds, connection(), IsolationLevel.DEFAULT, CreatedBy.JDBC_UTIL, true, false);
+            final TransactionContext head = new TransactionContext(ds, connection(), IsolationLevel.DEFAULT, CreatedBy.JDBC_UTIL, true, false);
+            try (SqlTransaction current = head.enterScope(IsolationLevel.DEFAULT)) {
+                assertSame(outer.context(), TransactionContext.putTransaction(incomplete));
+                assertSame(incomplete, TransactionContext.putTransaction(head));
+                assertSame(head, registered(ds));
+                current.commit();
+            } finally {
+                incomplete.complete(null);
+            }
+            assertSame(outer.context(), registered(ds));
+            outer.commit();
+        }
+        assertNull(registered(ds));
+    }
+
+    @Test
+    void committingAnotherContextsScopeLeavesBothTransactionsOpen() throws SQLException {
+        final DataSource a = dataSource();
+        final DataSource b = dataSource();
+        try (SqlTransaction first = JdbcUtil.beginTransaction(a);
+             SqlTransaction second = JdbcUtil.beginTransaction(b)) {
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> first.context().commit(second));
+            assertTrue(failure.getMessage().contains("scope is not open"), failure::getMessage);
+            assertSame(first.context(), registered(a));
+            assertSame(second.context(), registered(b));
+            first.commit();
+            second.commit();
+        }
+        assertNull(registered(a));
+        assertNull(registered(b));
     }
 
     @Test

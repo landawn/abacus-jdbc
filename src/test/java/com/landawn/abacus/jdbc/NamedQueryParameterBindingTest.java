@@ -1396,6 +1396,7 @@ class NamedQueryParameterBindingTest extends NamedQueryBindingTestSupport {
     @Test
     void addBatchParameters_beanRowsReadEachRepeatedNameOncePerRow() throws SQLException {
         final NamedQuery query = createQueryWithParameters(ImmutableList.of("p", "q", "p"));
+        assertEquals(List.of("p", "q", "p"), query.parameterNames());
         final CountingBean first = new CountingBean();
         final CountingBean second = new CountingBean();
         second.prefix = "r";
@@ -1506,6 +1507,32 @@ class NamedQueryParameterBindingTest extends NamedQueryBindingTestSupport {
         verify(mockPreparedStatement).setLong(3, 7L);
         verify(mockPreparedStatement).setString(4, "Main");
         verify(mockPreparedStatement, never()).close();
+    }
+
+    @Test
+    void setParameters_selectedNestedPaths_bindInRequestedOrderAndLeaveOtherNamesUntouched() throws SQLException {
+        try (NamedQuery query = new NamedQuery(mockPreparedStatement,
+                ParsedSql.parse("UPDATE users SET city = :home.city, zip = :home.zip WHERE id = :id OR city = :home.city"))) {
+            final var user = new RecordUserWithRecordAddress(7L, new RecordAddress("Paris", 75001));
+            assertSame(query, query.setParameters(user, List.of("home.zip", "home.city")));
+
+            final var order = Mockito.inOrder(mockPreparedStatement);
+            order.verify(mockPreparedStatement).setInt(2, 75001);
+            order.verify(mockPreparedStatement).setString(1, "Paris");
+            order.verify(mockPreparedStatement).setString(4, "Paris");
+            verify(mockPreparedStatement, never()).setLong(eq(3), anyLong());
+        }
+    }
+
+    @Test
+    void bindArguments_lastNameRepeated_bindsEveryOccurrenceFromTheRequestedArgument() throws SQLException {
+        try (NamedQuery query = new NamedQuery(mockPreparedStatement, ParsedSql.parse("SELECT :name, :id, :name"))) {
+            query.bindArguments(new Object[] { "Ada", 25 }, new int[] { 1, 0 }, new String[] { "id", "name" });
+
+            verify(mockPreparedStatement).setInt(2, 25);
+            verify(mockPreparedStatement).setString(1, "Ada");
+            verify(mockPreparedStatement).setString(3, "Ada");
+        }
     }
 
     // A record intermediate (a record-typed property of a bean, or a record component of a record) is read through its

@@ -23,10 +23,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.IOUtil;
@@ -62,6 +67,79 @@ class JdbcWorkerFactoryTest {
         assertEquals(expectedMaxThreads, pool.getMaximumPoolSize());
         assertTrue(pool.allowsCoreThreadTimeOut());
         assertEquals(180, pool.getKeepAliveTime(TimeUnit.SECONDS));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void submissionDuringQueueHandoff_startsAnotherWorkerForTheBlockedTask(final boolean timed) throws Exception {
+        final CountDownLatch firstRunning = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final var queue = new JdbcWorkerFactory.ElasticTaskQueue();
+        final Field lockField = queue.getClass().getDeclaredField("handoff");
+        lockField.setAccessible(true);
+        final ReentrantLock handoff = (ReentrantLock) lockField.get(queue);
+        final var pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 2, 30, TimeUnit.SECONDS, queue);
+        queue.bind(pool);
+        pool.allowCoreThreadTimeOut(timed);
+        final AtomicReference<Thread> worker = new AtomicReference<>();
+        pool.setThreadFactory(task -> {
+            final Thread thread = new Thread(task);
+            worker.compareAndSet(null, thread);
+            return thread;
+        });
+        final FutureTask<Future<Integer>> submit = new FutureTask<>(() -> pool.submit(() -> 42));
+        final Thread submitter = new Thread(submit);
+        try {
+            final FutureTask<Void> first = new FutureTask<>(() -> {
+                firstRunning.countDown();
+                awaitSignal(release);
+                return null;
+            });
+            queue.put(first);
+            // Queue the worker first on the actual transfer lock, then the submitting thread on
+            // the snapshot. Both must contend before either is allowed to proceed.
+            handoff.lock();
+            try {
+                assertTrue(pool.prestartCoreThread());
+                awaitHandoff(handoff, worker.get());
+                submitter.start();
+                awaitHandoff(handoff, submitter);
+                assertEquals(1, queue.size());
+                assertEquals(1, pool.getLargestPoolSize());
+            } finally {
+                handoff.unlock();
+            }
+            final Future<Integer> second = submit.get(5, TimeUnit.SECONDS);
+            assertTrue(firstRunning.await(5, TimeUnit.SECONDS));
+            assertEquals(2, pool.getLargestPoolSize(), "a task in transit still occupies the only worker");
+            assertEquals(42, second.get(5, TimeUnit.SECONDS));
+            assertFalse(first.isDone());
+            release.countDown();
+            first.get(5, TimeUnit.SECONDS);
+            awaitIdle(pool);
+            assertEquals(0, pool.submittedTaskCount());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            submitter.join(5_000);
+        }
+    }
+
+    private static void awaitHandoff(final ReentrantLock handoff, final Thread thread) {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!handoff.hasQueuedThread(thread)) {
+            assertTrue(thread.isAlive() && System.nanoTime() < deadline, "thread bypassed the handoff lock");
+            Thread.yield();
+        }
+    }
+
+    private static void awaitSignal(final CountDownLatch signal) {
+        try {
+            assertTrue(signal.await(10, TimeUnit.SECONDS), "timed out awaiting worker handoff");
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
     }
 
     @Test
@@ -117,9 +195,8 @@ class JdbcWorkerFactoryTest {
         }
     }
 
-    @Test
-    void elasticPoolRequiresARestartableCoreAndBalancesReturningRejectionPolicies() throws Exception {
-        final JdbcWorkerFactory.ElasticTaskQueue queue = new JdbcWorkerFactory.ElasticTaskQueue() {
+    private static JdbcWorkerFactory.ElasticTaskQueue queueRefusingForcedOffers() {
+        return new JdbcWorkerFactory.ElasticTaskQueue() {
             private static final long serialVersionUID = 1L;
 
             @Override
@@ -127,6 +204,11 @@ class JdbcWorkerFactoryTest {
                 return false; // A genuine rejection while the pool is still running.
             }
         };
+    }
+
+    @Test
+    void elasticPoolRequiresARestartableCoreAndBalancesReturningRejectionPolicies() throws Exception {
+        final var queue = queueRefusingForcedOffers();
         assertThrows(IllegalArgumentException.class, () -> new JdbcWorkerFactory.ElasticThreadPoolExecutor(0, 2, 60, TimeUnit.SECONDS, queue));
         final var pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 2, 60, TimeUnit.SECONDS, queue);
         queue.bind(pool);
@@ -154,6 +236,209 @@ class JdbcWorkerFactoryTest {
             }
         } finally {
             pool.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest(name = "rejection handler retries on backup pool={0}")
+    @ValueSource(booleans = { false, true })
+    void rejectionHandlerRequeuesTheTaskExactlyOnce(final boolean useBackup) throws Exception {
+        final var queue = queueRefusingForcedOffers();
+        final var pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, queue);
+        queue.bind(pool);
+        final var backupQueue = new JdbcWorkerFactory.ElasticTaskQueue();
+        final var backup = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, backupQueue);
+        backupQueue.bind(backup);
+        final var destination = useBackup ? backup : pool;
+        try {
+            pool.setThreadFactory(worker -> null);
+            pool.setRejectedExecutionHandler((task, executor) -> {
+                assertEquals(0, pool.submittedTaskCount());
+                assertTrue(destination.getQueue().offer(task));
+            });
+
+            final AtomicInteger calls = new AtomicInteger();
+            final Future<Integer> result = pool.submit(calls::incrementAndGet);
+            assertSame(result, destination.getQueue().peek());
+            assertEquals(1, destination.submittedTaskCount());
+            assertEquals(1, pool.submittedTaskCount() + backup.submittedTaskCount());
+
+            destination.setThreadFactory(Thread::new);
+            assertTrue(destination.prestartCoreThread());
+            assertEquals(1, result.get(5, TimeUnit.SECONDS));
+            awaitIdle(destination);
+            assertEquals(0, pool.submittedTaskCount());
+            assertEquals(0, backup.submittedTaskCount());
+            assertEquals(1, calls.get());
+        } finally {
+            pool.shutdownNow();
+            backup.shutdownNow();
+        }
+    }
+
+    @Test
+    void activeRejectionsBalanceDiscardResubmissionInlineAndDirectQueuePolicies() throws Exception {
+        final AtomicBoolean reject = new AtomicBoolean();
+        final var queue = new JdbcWorkerFactory.ElasticTaskQueue() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean offer(final Runnable task) {
+                return !reject.getAndSet(false) && super.offer(task);
+            }
+
+            @Override
+            boolean forceOffer(final Runnable task) {
+                return false;
+            }
+        };
+        final var pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, queue);
+        queue.bind(pool);
+        final CountDownLatch running = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicInteger executions = new AtomicInteger();
+        try {
+            pool.execute(() -> {
+                running.countDown();
+                awaitSignal(release);
+            });
+            assertTrue(running.await(5, TimeUnit.SECONDS));
+            pool.setRejectedExecutionHandler(new ThreadPoolExecutor.DiscardPolicy());
+            reject.set(true);
+            pool.execute(executions::incrementAndGet);
+            assertEquals(1, pool.submittedTaskCount());
+            assertTrue(queue.isEmpty());
+
+            // Reject only once. DiscardOldestPolicy resubmits synchronously after polling the head.
+            pool.execute(() -> executions.addAndGet(100));
+            pool.setRejectedExecutionHandler(new ThreadPoolExecutor.DiscardOldestPolicy());
+            reject.set(true);
+            final Future<Integer> resubmitted = pool.submit(executions::incrementAndGet);
+            assertSame(resubmitted, queue.peek());
+            assertEquals(2, pool.submittedTaskCount());
+
+            final Thread caller = Thread.currentThread();
+            pool.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+            reject.set(true);
+            pool.execute(() -> {
+                assertSame(caller, Thread.currentThread());
+                assertEquals(2, pool.submittedTaskCount());
+                pool.execute(executions::incrementAndGet);
+            });
+            assertEquals(3, pool.submittedTaskCount());
+            assertNull(currentExecuteFrame());
+
+            pool.setRejectedExecutionHandler((task, executor) -> assertTrue(executor.getQueue().offer(task)));
+            reject.set(true);
+            final Future<Integer> directlyQueued = pool.submit(executions::incrementAndGet);
+            assertEquals(4, pool.submittedTaskCount());
+            assertEquals(3, queue.size());
+            assertNull(currentExecuteFrame());
+            release.countDown();
+            assertEquals(1, resubmitted.get(5, TimeUnit.SECONDS));
+            assertEquals(3, directlyQueued.get(5, TimeUnit.SECONDS));
+            awaitIdle(pool);
+            assertEquals(0, pool.submittedTaskCount());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void unboundQueue_preservesFifoOrderWithoutWorkerAccounting() throws InterruptedException {
+        final var queue = new JdbcWorkerFactory.ElasticTaskQueue();
+        final Runnable first = new FutureTask<>(() -> 1);
+        final Runnable second = new FutureTask<>(() -> 2);
+        assertTrue(queue.offer(first));
+        assertTrue(queue.forceOffer(second));
+        assertSame(first, queue.take());
+        assertSame(second, queue.poll(0, TimeUnit.MILLISECONDS));
+        assertNull(queue.poll(0, TimeUnit.MILLISECONDS));
+    }
+
+    @Test
+    void directQueueInsertions_wakeWorkersWithAndWithoutCoreTimeout() throws Exception {
+        final var queue = new JdbcWorkerFactory.ElasticTaskQueue();
+        final var pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, queue);
+        queue.bind(pool);
+        try {
+            final Thread worker = pool.submit(Thread::currentThread).get(5, TimeUnit.SECONDS);
+            awaitWorkerState(worker, Thread.State.WAITING);
+            final FutureTask<Thread> first = new FutureTask<>(Thread::currentThread);
+            queue.put(first);
+            assertSame(worker, first.get(5, TimeUnit.SECONDS));
+
+            pool.allowCoreThreadTimeOut(true);
+            awaitWorkerState(worker, Thread.State.TIMED_WAITING);
+            final FutureTask<Thread> second = new FutureTask<>(Thread::currentThread);
+            assertTrue(queue.offer(second, 1, TimeUnit.SECONDS));
+            assertSame(worker, second.get(5, TimeUnit.SECONDS));
+            awaitIdle(pool);
+            assertEquals(0, pool.submittedTaskCount());
+        } finally {
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    private static void awaitWorkerState(final Thread worker, final Thread.State state) {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (worker.getState() != state) {
+            if (System.nanoTime() >= deadline) {
+                throw new AssertionError("Expected " + state + " but worker was " + worker.getState());
+            }
+            Thread.yield();
+        }
+    }
+
+    @Test
+    void failedWorkerRestart_removesTheForcedTaskAndRestoresSubmissionCount() throws Exception {
+        final var queue = new JdbcWorkerFactory.ElasticTaskQueue();
+        final var pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 2, 60, TimeUnit.SECONDS, queue);
+        queue.bind(pool);
+        final IllegalStateException failure = new IllegalStateException("worker creation failed");
+        final AtomicInteger calls = new AtomicInteger();
+        try {
+            pool.setThreadFactory(worker -> {
+                if (queue.isEmpty()) {
+                    return null;
+                }
+                throw failure;
+            });
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> pool.execute(calls::incrementAndGet)));
+            assertEquals(0, calls.get());
+            assertTrue(queue.isEmpty());
+            assertEquals(0, pool.submittedTaskCount());
+            assertNull(currentExecuteFrame());
+
+            pool.setThreadFactory(Thread::new);
+            assertEquals(1, pool.submit((Callable<Integer>) calls::incrementAndGet).get(10, TimeUnit.SECONDS));
+            assertEquals(1, calls.get());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void shutdownTimeout_trimsValuesClampsNegativesAndDefaultsOnMalformedInput() throws ReflectiveOperationException {
+        final Method timeout = JdbcWorkerFactory.class.getDeclaredMethod("shutdownTimeoutMillis");
+        timeout.setAccessible(true);
+        final String key = "abacus.asyncExecutor.shutdownHookTimeoutMillis";
+        final String previous = System.getProperty(key);
+        try {
+            System.setProperty(key, " 42 ");
+            assertEquals(42L, timeout.invoke(null));
+            System.setProperty(key, "-1");
+            assertEquals(0L, timeout.invoke(null));
+            System.setProperty(key, "invalid");
+            assertEquals(120_000L, timeout.invoke(null));
+        } finally {
+            if (previous == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, previous);
+            }
         }
     }
 

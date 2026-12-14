@@ -392,6 +392,18 @@
 		</plugins>
 	</build>
 	<profiles>
+		<!-- Keep Eclipse's incremental compiler and command-line Maven from overwriting each other's class files. -->
+		<profile>
+			<id>eclipse-m2e</id>
+			<activation>
+				<property>
+					<name>m2e.version</name>
+				</property>
+			</activation>
+			<build>
+				<directory>.eclipse-build</directory>
+			</build>
+		</profile>
 		<profile>
 			<id>samples</id>
 			<build>

@@ -15,6 +15,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.io.Writer;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
@@ -24,6 +26,7 @@ import java.util.List;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.exception.UncheckedInterruptedException;
@@ -31,6 +34,22 @@ import com.landawn.abacus.util.BufferedCsvWriter;
 import com.landawn.abacus.util.Objectory;
 
 class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
+
+    @Test
+    void statementExportToFile_keepsResultSetOrderAndLeavesStatementOpen(@TempDir final Path directory) throws Exception {
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("id");
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("name");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn(7);
+        when(mockResultSet.getObject(2)).thenReturn("seven");
+        final Path file = directory.resolve("selected.csv");
+
+        assertEquals(1L, DataTransferUtil.exportCsvFrom(mockPreparedStatement).columns(List.of("name", "id")).to(file.toFile()));
+        assertEquals("id,name\n7,seven", Files.readString(file).replace("\"", ""));
+        verify(mockResultSet).close();
+        verify(mockPreparedStatement, never()).close();
+    }
 
     @Test
     void automaticFetchHintsAreIndependentAndRespectTheStatementRowLimit() throws SQLException {
@@ -292,6 +311,20 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
                 () -> DataTransferUtil.exportCsv(mockResultSet, newAlwaysFailingWriter(writeFailure)));
 
         assertTrue(e.getCause() == writeFailure);
+    }
+
+    @Test
+    void exportCsv_wrapperWithoutAnExposedCauseRemainsInTheExceptionChain() throws SQLException {
+        final var wrapper = Mockito.mock(com.landawn.abacus.exception.UncheckedIOException.class);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("value");
+        when(mockResultSet.next()).thenThrow(wrapper);
+
+        final java.io.UncheckedIOException thrown = assertThrows(java.io.UncheckedIOException.class,
+                () -> DataTransferUtil.exportCsv(mockResultSet, new StringWriter()));
+
+        assertSame(wrapper, thrown.getCause().getCause());
+        verify(mockResultSet, never()).close();
     }
 
     // A failure reading the ResultSet must not be replaced by the writer failure raised while recycling the CSV writer.

@@ -2,8 +2,10 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -80,6 +82,26 @@ class DataTransferCsvImportTest extends DataTransferUtilTestSupport {
 
         assertEquals("CSV data row has more fields than the header's 1 column(s): " + record.substring(0, 256) + "...", failure.getMessage());
         verify(mockPreparedStatement, never()).addBatch();
+    }
+
+    @Test
+    void csvBuilderBindsAndBatchesOnlyAcceptedRows() throws SQLException {
+        final StringReader csv = new StringReader("id,state\n1,keep\n2,skip\n3,keep");
+        when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1, 1 });
+
+        final long count = DataTransferUtil.importCsvFrom(csv)
+                .filter(row -> "keep".equals(row[1]))
+                .parameterSetter((query, row) -> query.setString(1, row[0]))
+                .batchSize(2)
+                .to(mockPreparedStatement);
+
+        assertEquals(2, count);
+        verify(mockPreparedStatement).setString(1, "1");
+        verify(mockPreparedStatement, never()).setString(1, "2");
+        verify(mockPreparedStatement).setString(1, "3");
+        verify(mockPreparedStatement, times(2)).addBatch();
+        verify(mockPreparedStatement).executeBatch();
+        verify(mockPreparedStatement, never()).close();
     }
 
     @Test
@@ -211,6 +233,40 @@ class DataTransferCsvImportTest extends DataTransferUtilTestSupport {
         assertEquals("keep", captured[0]);
         assertEquals("K_B", captured[1]);
         assertEquals("K_C", captured[2]);
+    }
+
+    @Test
+    void readFailureAfterACompleteRow_clearsThePendingBatchAndPreservesTheCleanupFailure() throws SQLException {
+        final IOException readFailure = new IOException("disconnected input");
+        final SQLException cleanupFailure = new SQLException("clear batch");
+        final Reader input = new Reader() {
+            private final StringReader prefix = new StringReader("name\nfirst\n\"unfinished");
+
+            @Override
+            public int read(final char[] buffer, final int offset, final int length) throws IOException {
+                final int count = prefix.read(buffer, offset, length);
+                if (count < 0) {
+                    throw readFailure;
+                }
+                return count;
+            }
+
+            @Override
+            public void close() {
+                throw new AssertionError("The caller owns the reader");
+            }
+        };
+        doThrow(cleanupFailure).when(mockPreparedStatement).clearBatch();
+
+        final java.io.UncheckedIOException thrown = assertThrows(java.io.UncheckedIOException.class,
+                () -> DataTransferUtil.importCsv(input, row -> true, mockPreparedStatement, 3, 0, (query, row) -> query.setString(1, row[0])));
+
+        assertSame(readFailure, thrown.getCause());
+        assertEquals(List.of(cleanupFailure), List.of(thrown.getSuppressed()));
+        verify(mockPreparedStatement).setString(1, "first");
+        verify(mockPreparedStatement).addBatch();
+        verify(mockPreparedStatement, never()).executeBatch();
+        verify(mockPreparedStatement, never()).close();
     }
 
     // importCsv with an empty reader returns 0 without touching the statement (DataTransferUtil L1892-1893).

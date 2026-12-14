@@ -356,6 +356,61 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
         assertRejected("private String Class; public String getClass(int " + letter + ") { return null; }", "to generate getClass()");
     }
 
+    @Test
+    void validatesKeywordsAndDetectsColumnCollisionsAfterRemovingIgnorableCharacters() {
+        assertClassNameRejected("cl" + ZWSP + "ass", null, "Generated class name 'class' is not a valid Java type name");
+
+        final IllegalArgumentException keyword = assertThrows(IllegalArgumentException.class,
+                () -> generateWithMappedColumn("n" + ZWSP + "ew", String.class, ""));
+        assertTrue(keyword.getMessage().contains("column 'status' is read by javac as 'new'"), keyword.getMessage());
+
+        final IllegalArgumentException collision = assertThrows(IllegalArgumentException.class,
+                () -> generateWithMappedColumn("i" + ZWSP + "d", String.class, ""));
+        assertTrue(collision.getMessage().contains("Columns 'id' and 'status' both map to generated field 'id'"), collision.getMessage());
+    }
+
+    @Test
+    void ignoresApparentDeclarationsInCommentsAndEscapedLiteralsWhenNormalizingIdentifiers() {
+        final String body = "/* *" + ZWSP + "/ private long wait; */\nprivate char mark = '" + ZWSP + "';\n" + "private String value = \"\\\"; private long wa"
+                + ZWSP + "it;\";";
+        assertTrue(generate(body).contains(body));
+        assertRejected(body + "\nprivate long wa" + ZWSP + "it;", WAIT_MESSAGE);
+    }
+
+    @Test
+    void blankOrIgnorableImportsProduceTheSameImportsAsAnEmptyConfiguration() {
+        final EntityCodeConfig config = EntityCodeConfig.builder().classNamesToImport(List.of("  ", "\t", ZWSP, " " + ZWSP + " ")).build();
+        final String actual = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+        final String expected = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, EntityCodeConfig.builder().build());
+
+        assertEquals(expected.lines().filter(line -> line.startsWith("import ")).toList(), actual.lines().filter(line -> line.startsWith("import ")).toList());
+    }
+
+    @Test
+    void equivalentImportsWithEmbeddedCommentsKeepTheirFirstSpelling() {
+        final String first = "java.util /* ordered   type */ . SortedMap";
+        final EntityCodeConfig config = EntityCodeConfig.builder()
+                .classNamesToImport(List.of(first, "java.util /* ordered type */.SortedMap", "static\tjava.util.Map . entry", "static java.util.Map.entry"))
+                .build();
+
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+        assertEquals(List.of("import " + first + ";"), code.lines().filter(line -> line.endsWith("SortedMap;")).toList());
+        assertEquals(1, code.lines().filter(line -> line.endsWith("entry;")).count());
+    }
+
+    @Test
+    void deduplicatesImportsIgnoringWhitespaceButRetainsTheFirstSpelling() {
+        final String type = "java \t. math.  BigDecimal";
+        final String member = "static  java.util . Objects . requireNonNull";
+        final EntityCodeConfig config = EntityCodeConfig.builder()
+                .classNamesToImport(List.of(type, "java.math.BigDecimal", member, "static java.util.Objects.requireNonNull"))
+                .build();
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+        assertEquals(List.of("import " + type + ";", "import " + member + ";"),
+                code.lines().filter(line -> line.endsWith("BigDecimal;") || line.endsWith("requireNonNull;")).toList());
+    }
+
     private void assertClassNameRejected(final String className, final List<String> classNamesToImport, final String expectedMessageFragment) {
         final EntityCodeConfig config = EntityCodeConfig.builder().className(className).classNamesToImport(classNamesToImport).build();
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,

@@ -227,6 +227,17 @@ public class DaoUtilTest extends TestBase {
     }
 
     @Test
+    public void testPrepareJoinQuery_OnlyCheckedCallersUnwrapPreparationFailure() throws SQLException {
+        final TestDao dao = Mockito.mock(TestDao.class);
+        final SQLException cause = new SQLException("prepare failed");
+        final DaoUtil.StatementPreparationFailure failure = new DaoUtil.StatementPreparationFailure(cause);
+        Mockito.when(dao.prepareQuery("SELECT 1")).thenThrow(failure);
+
+        assertSame(failure, assertThrows(DaoUtil.StatementPreparationFailure.class, () -> DaoUtil.prepareJoinQuery(dao, "SELECT 1", false)));
+        assertSame(cause, assertThrows(SQLException.class, () -> DaoUtil.prepareJoinQuery(dao, "SELECT 1", true)));
+    }
+
+    @Test
     public void testUncheckedSql_TranslatesSqlAcquisitionCauseButRetainsConnectionStateFailure() {
         final SQLException sqlFailure = new SQLException("connection unavailable");
         final CannotGetJdbcConnectionException springSqlFailure = new CannotGetJdbcConnectionException("connection unavailable", sqlFailure);
@@ -966,6 +977,25 @@ public class DaoUtilTest extends TestBase {
         List<ContinuableFuture<Integer>> futures = Arrays.asList(ContinuableFuture.completed(2), ContinuableFuture.completed(4));
         int sum = DaoUtil.completeSum(futures);
         assertEquals(6, sum);
+    }
+
+    @Test
+    public void testComplete_CollectingFailuresRetainsSuccessfulUpdateCounts() {
+        final SQLException loadFailure = new SQLException("load failed");
+        final SQLException updateFailure = new SQLException("update failed");
+        final List<Exception> failures = new ArrayList<>();
+        final ContinuableFuture<Void> load = ContinuableFuture.run(() -> {
+            throw loadFailure;
+        }, Runnable::run);
+        final ContinuableFuture<Integer> update = ContinuableFuture.call(() -> {
+            throw updateFailure;
+        }, Runnable::run);
+
+        DaoUtil.complete(List.of(load), false, null, failures::add);
+        final int sum = DaoUtil.completeSum(List.of(ContinuableFuture.completed(2), update, ContinuableFuture.completed(3)), null, failures::add);
+
+        assertEquals(5, sum);
+        assertEquals(List.of(loadFailure, updateFailure), failures);
     }
 
     @Test
@@ -2285,6 +2315,39 @@ public class DaoUtilTest extends TestBase {
     }
 
     interface CustomColumnJoinDao extends Dao<CustomColumnJoinSource, CustomColumnJoinDao>, JoinEntityHelper<CustomColumnJoinSource, CustomColumnJoinDao> {
+    }
+
+    @lombok.Data
+    public static class CompParent {
+        @com.landawn.abacus.annotation.Id
+        private Long id;
+        private String tenant;
+        private String code;
+
+        @com.landawn.abacus.annotation.JoinedBy({ "tenant", "code=parentCode" })
+        private List<CompChild> children;
+    }
+
+    public record CompChild(String tenant, String parentCode) {
+    }
+
+    interface CompParentDao extends Dao<CompParent, CompParentDao>, JoinEntityHelper<CompParent, CompParentDao> {
+    }
+
+    @Test
+    void sourceSelectionAddsEachCompositeJoinKeyOnlyOnce() {
+        final CompParentDao dao = Mockito.mock(CompParentDao.class);
+        Mockito.doReturn(CompParentDao.class).when(dao).targetDaoInterface();
+        Mockito.when(dao.targetEntityClass()).thenReturn(CompParent.class);
+        Mockito.when(dao.targetTableName()).thenReturn("comp_parent");
+        final List<String> selected = List.of("id");
+        final List<String> keys = List.of("id", "tenant", "code");
+
+        assertEquals(keys, DaoUtil.includeSourceJoinPropNames(dao, selected, CompChild.class));
+        assertEquals(keys, DaoUtil.includeSourceJoinPropNames(dao, selected, List.of(CompChild.class, CompChild.class)));
+        assertEquals(keys, DaoUtil.includeAllSourceJoinPropNames(dao, selected));
+        assertEquals(List.of("id", "TENANT", "code"), DaoUtil.includeSourceJoinPropNames(dao, List.of("id", "TENANT"), CompChild.class));
+        assertSame(keys, DaoUtil.includeAllSourceJoinPropNames(dao, keys));
     }
 
     @SuppressWarnings("deprecation")

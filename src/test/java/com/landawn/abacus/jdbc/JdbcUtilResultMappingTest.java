@@ -14,11 +14,13 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -57,6 +59,21 @@ import com.landawn.abacus.util.NamingPolicy;
 
 class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
 
+    @ParameterizedTest(name = "child loader = {0}")
+    @ValueSource(booleans = { true, false })
+    void getColumnValue_opaqueDriverObjectsFromOtherLoadersRetainTheirIdentity(final boolean child) throws SQLException {
+        final ClassLoader loader = new ClassLoader(child ? JdbcUtil.class.getClassLoader() : null) {
+        };
+        final Object value = Proxy.newProxyInstance(loader, new Class<?>[] { Runnable.class }, (proxy, method, args) -> null);
+        when(mockResultSet.getObject(1)).thenReturn(value);
+        when(mockResultSet.getObject("custom")).thenReturn(value);
+
+        assertSame(value, JdbcUtil.getColumnValue(mockResultSet, 1));
+        assertSame(value, JdbcUtil.getColumnValue(mockResultSet, "custom"));
+        verify(mockResultSet).getObject(1);
+        verify(mockResultSet).getObject("custom");
+    }
+
     @Test
     public void testSkipInt() throws SQLException {
         when(mockResultSet.getRow()).thenReturn(0, 2);
@@ -94,6 +111,75 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
 
         long skipped = JdbcUtil.skip(freshRs, 2L);
         assertEquals(1, skipped);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void skip_absoluteMovesBeyondTargetBeforeFailing_rewindsAndWalksToTheRequestedRow(final boolean afterLast) throws SQLException {
+        when(mockResultSet.getType()).thenReturn(ResultSet.TYPE_SCROLL_INSENSITIVE);
+        when(mockResultSet.getRow()).thenReturn(2, afterLast ? 0 : 7, 9);
+        when(mockResultSet.absolute(5)).thenThrow(new SQLException("scroll failed after moving"));
+        when(mockResultSet.isAfterLast()).thenReturn(afterLast);
+        when(mockResultSet.last()).thenReturn(true);
+        when(mockResultSet.next()).thenReturn(true);
+
+        assertEquals(3L, JdbcUtil.skip(mockResultSet, 3));
+
+        verify(mockResultSet, times(afterLast ? 1 : 0)).last();
+        verify(mockResultSet).beforeFirst();
+        verify(mockResultSet, times(5)).next();
+        verify(mockResultSet, never()).afterLast();
+    }
+
+    @Test
+    void skip_usesForwardIterationWhenTheDriverReportsANegativeRow() throws SQLException {
+        when(mockResultSet.getRow()).thenReturn(-1);
+        when(mockResultSet.next()).thenReturn(true, true, false);
+
+        assertEquals(2, JdbcUtil.skip(mockResultSet, 5));
+        verify(mockResultSet, never()).absolute(anyInt());
+        verify(mockResultSet, times(3)).next();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void skip_afterFailedSeekDistinguishesARewindFromAnUnknownPosition(final boolean rewound) throws SQLException {
+        when(mockResultSet.getType()).thenReturn(ResultSet.TYPE_SCROLL_INSENSITIVE);
+        when(mockResultSet.getRow()).thenReturn(2, 0);
+        when(mockResultSet.absolute(5)).thenThrow(new SQLException("seek failed"));
+        when(mockResultSet.isBeforeFirst()).thenReturn(rewound);
+        when(mockResultSet.next()).thenReturn(true);
+
+        assertEquals(3, JdbcUtil.skip(mockResultSet, 3));
+        verify(mockResultSet).isBeforeFirst();
+        verify(mockResultSet, times(rewound ? 5 : 3)).next();
+    }
+
+    @Test
+    void skip_failedSeekAfterTheLastRowLeavesTheCursorOnAnExactTarget() throws SQLException {
+        when(mockResultSet.getType()).thenReturn(ResultSet.TYPE_SCROLL_INSENSITIVE);
+        when(mockResultSet.getRow()).thenReturn(2, 0, 5);
+        when(mockResultSet.absolute(5)).thenThrow(new SQLException("past end"));
+        when(mockResultSet.isAfterLast()).thenReturn(true);
+        when(mockResultSet.last()).thenReturn(true);
+
+        assertEquals(3, JdbcUtil.skip(mockResultSet, 3));
+        verify(mockResultSet).last();
+        verify(mockResultSet, never()).afterLast();
+        verify(mockResultSet, never()).next();
+    }
+
+    @Test
+    void skip_absoluteFailsPastEnd_countsOnlyRowsRemainingFromTheOriginalPosition() throws SQLException {
+        when(mockResultSet.getType()).thenReturn(ResultSet.TYPE_SCROLL_INSENSITIVE);
+        when(mockResultSet.getRow()).thenReturn(4, 0, 6);
+        when(mockResultSet.absolute(10)).thenThrow(new SQLException("past end"));
+        when(mockResultSet.isAfterLast()).thenReturn(true);
+        when(mockResultSet.last()).thenReturn(true);
+
+        assertEquals(2L, JdbcUtil.skip(mockResultSet, 6));
+        verify(mockResultSet).afterLast();
+        verify(mockResultSet, never()).next();
     }
 
     @Test
@@ -906,7 +992,7 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
         when(mockResultSet.getObject(3)).thenReturn("driver-token");
 
         final EntityId generatedId = assertInstanceOf(EntityId.class,
-                accessors._1.apply(mockResultSet, List.of("TENANT_NO", "seq_no", "driver_extra", "SeQ_No")));
+                accessors._1.apply(mockResultSet, List.of("TENANT_NO", "seq_no", "driver_extra", "SeQ_No", "driver_extra")));
 
         assertEquals(3L, (Long) generatedId.get("tenantId"));
         assertEquals(42L, (Long) generatedId.get("entityId"));
@@ -919,6 +1005,7 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
         verify(mockResultSet).getLong(2);
         verify(mockResultSet).getObject(3);
         verify(mockResultSet, never()).getLong(4);
+        verify(mockResultSet, never()).getObject(5);
     }
 
     @Test
@@ -1385,6 +1472,29 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
         assertDoesNotThrow(() -> withoutId._3.accept(null, null));
     }
 
+    @ParameterizedTest
+    @ValueSource(classes = { String.class, SubAddress.class })
+    void generatedIds_unmappedEntitiesDoNotReadTheDriverKey(final Class<?> resultType) throws SQLException {
+        final var accessors = JdbcUtil.getIdGeneratorGetterSetter(CrudDao.class, resultType, NamingPolicy.SNAKE_CASE, Long.class);
+        assertNull(accessors._1.apply(mockResultSet, List.of("GENERATED_KEY")));
+        verifyNoInteractions(mockResultSet);
+    }
+
+    @Test
+    void generatedIdSetter_matchesAnAlternateKeyBeanByPropertyAndProtectsNonIdValues() {
+        final var accessors = JdbcUtil.getIdGeneratorGetterSetter(CrudDao.class, CompositeIdEntity.class, NamingPolicy.SNAKE_CASE, RecordId.class);
+        final CompositeIdEntity target = new CompositeIdEntity();
+        target.setName("stored");
+        final ColumnMappedCompositeIdEntity source = new ColumnMappedCompositeIdEntity();
+        source.setTenantId(17L);
+        source.setEntityId(24L);
+
+        accessors._3.accept(source, target);
+        assertEquals(new RecordId(17L, 24L), accessors._2.apply(target));
+        assertEquals("stored", target.getName());
+        assertThrows(IllegalArgumentException.class, () -> accessors._3.accept(source, null));
+    }
+
     @Test
     public void testGeneratedIdGetterBuildsImmutableRecordCompositeId() {
         final var accessors = JdbcUtil.getIdGeneratorGetterSetter(CrudDao.class, CompositeIdEntity.class, com.landawn.abacus.util.NamingPolicy.SNAKE_CASE,
@@ -1394,6 +1504,22 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
         entity.setEntityId(7);
 
         assertEquals(new RecordId(3, 7), accessors._2.apply(entity));
+    }
+
+    @ParameterizedTest
+    @ValueSource(classes = { EntityId.class, RecordId.class })
+    void partialGeneratedKey_ignoresAmbiguousCaseButKeepsTheExactComponent(final Class<?> idType) throws SQLException {
+        final var accessor = JdbcUtil.getIdGeneratorGetterSetter(CrudDao.class, CaseSensitiveCompositeEntity.class, NamingPolicy.SNAKE_CASE, idType)._1;
+        final EntityId ambiguous = assertInstanceOf(EntityId.class, accessor.apply(mockResultSet, List.of("Key_No")));
+        assertEquals(0, ambiguous.size());
+        verifyNoInteractions(mockResultSet);
+
+        when(mockResultSet.getLong(2)).thenReturn(53L);
+        final EntityId partial = assertInstanceOf(EntityId.class, accessor.apply(mockResultSet, List.of("Key_No", "key_no")));
+        assertEquals(1, partial.size());
+        assertEquals(53L, (long) partial.get("entityId"));
+        verify(mockResultSet, never()).getLong(1);
+        verify(mockResultSet, never()).getObject(1);
     }
 
     @Tag("integration")
@@ -1945,13 +2071,15 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
         assertSame(other, JdbcUtil.getIdGeneratorGetterSetter(OtherDao.class, IdedEntity.class, NamingPolicy.SNAKE_CASE, Long.class));
     }
 
-    @Test
-    public void testIdExtractorRegistrationCannotRaceWithCachePublication() throws Exception {
+    @ParameterizedTest(name = "replace extractor = {0}")
+    @ValueSource(booleans = { false, true })
+    public void testIdExtractorRegistrationCannotRaceWithCachePublication(final boolean replaceExtractor) throws Exception {
         interface CacheRaceDao extends CrudDao<IdedEntity, Long, CacheRaceDao> {
         }
 
         final BiRowMapper<Long> extractorA = (rs, labels) -> 1L;
-        final BiRowMapper<Long> extractorB = (rs, labels) -> 2L;
+        final BiRowMapper<Long> extractorB = replaceExtractor ? (rs, labels) -> 2L : extractorA;
+        final var builderResult = new java.util.concurrent.atomic.AtomicReference<Object>();
         final java.util.concurrent.CountDownLatch builderPaused = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.CountDownLatch releaseBuilder = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.CountDownLatch setterDone = new java.util.concurrent.CountDownLatch(1);
@@ -1970,7 +2098,9 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
                     return invocation.callRealMethod();
                 });
 
-                assertSame(extractorA, JdbcUtil.getIdGeneratorGetterSetter(CacheRaceDao.class, IdedEntity.class, namingPolicy, Long.class)._1);
+                final var built = JdbcUtil.getIdGeneratorGetterSetter(CacheRaceDao.class, IdedEntity.class, namingPolicy, Long.class);
+                assertSame(extractorA, built._1);
+                builderResult.set(built);
             } catch (final Throwable e) {
                 failure.compareAndSet(null, e);
             }
@@ -2006,7 +2136,10 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
 
             final var accessors = JdbcUtil.getIdGeneratorGetterSetter(CacheRaceDao.class, IdedEntity.class, namingPolicy, Long.class);
             assertSame(replacement, accessors, "the earlier builder must not overwrite the registration that won the race");
-            assertEquals(2L, accessors._1.apply(mockResultSet, List.of("id")));
+            if (!replaceExtractor) {
+                assertSame(replacement, builderResult.get(), "builders using the same extractor must share the published accessors");
+            }
+            assertEquals(replaceExtractor ? 2L : 1L, accessors._1.apply(mockResultSet, List.of("id")));
         } finally {
             releaseBuilder.countDown();
             builder.join(TimeUnit.SECONDS.toMillis(5));

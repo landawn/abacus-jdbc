@@ -67,8 +67,12 @@ public class SqlTransactionTest extends TestBase {
     // These unit fixtures mock Spring's marking/release operations and have no real resource binding. Supply the active
     // owner required by a participating context; integration tests exercise registration against actual Spring managers.
     private TransactionContext participatingContext(final Connection springConnection) throws SQLException {
+        return participatingContext(springConnection, new SpringTransactionOwners.Owner(() -> false, "unit fixture"));
+    }
+
+    private TransactionContext participatingContext(final Connection springConnection, final SpringTransactionOwners.Owner owner) throws SQLException {
         try (MockedStatic<SpringTransactionOwners> owners = Mockito.mockStatic(SpringTransactionOwners.class)) {
-            owners.when(() -> SpringTransactionOwners.require(null)).thenReturn(new SpringTransactionOwners.Owner(() -> false, "unit fixture"));
+            owners.when(() -> SpringTransactionOwners.require(null)).thenReturn(owner);
             return new TransactionContext(dataSource, springConnection, IsolationLevel.DEFAULT, SqlTransaction.CreatedBy.JDBC_UTIL, true, true);
         }
     }
@@ -186,6 +190,9 @@ public class SqlTransactionTest extends TestBase {
         // The message must name the declared parameter (ds), the same way JdbcUtil.beginTransaction(ds, ...) does.
         assertTrue(
                 assertThrows(IllegalArgumentException.class, () -> new TransactionContext(null, null, null, null, true, false)).getMessage().contains("'ds'"));
+        assertTrue(assertThrows(IllegalArgumentException.class,
+                () -> new TransactionContext(null, connection, IsolationLevel.DEFAULT, SqlTransaction.CreatedBy.JDBC_UTIL, false, true)).getMessage()
+                        .contains("springParticipating"));
         assertTrue(assertThrows(IllegalArgumentException.class, () -> new TransactionContext(null, connection, IsolationLevel.NONE, null, false, false))
                 .getMessage()
                 .contains("isolationLevel"));
@@ -196,6 +203,25 @@ public class SqlTransactionTest extends TestBase {
     public void testIsolationLevel() throws SQLException {
         try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
             assertEquals(IsolationLevel.READ_COMMITTED, transaction.isolationLevel());
+        }
+    }
+
+    @Test
+    void failedScopeEntryWithUnchangedIsolationLeavesTheOuterTransactionUsable() throws SQLException {
+        try (SqlTransaction outer = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+            final IllegalStateException failure = new IllegalStateException("failed to publish nested scope");
+            final TransactionContext context = outer.context();
+            Mockito.clearInvocations(connection);
+
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> context.enterScope(IsolationLevel.DEFAULT, () -> {
+                throw failure;
+            })));
+
+            assertEquals(1, context.depth());
+            assertTrue(outer.isActive());
+            verify(connection, never()).setTransactionIsolation(Mockito.anyInt());
+            outer.commit();
+            verify(connection).commit();
         }
     }
 
@@ -383,6 +409,22 @@ public class SqlTransactionTest extends TestBase {
         assertEquals(SqlTransaction.Status.COMMITTED, transaction.status());
         verify(connection).commit();
         verify(connection).setAutoCommit(false);
+    }
+
+    @Test
+    public void testReentrantCommitFromConnectionDoesNotCommitTheScopeTwice() throws SQLException {
+        try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+            Mockito.doAnswer(invocation -> {
+                final IllegalStateException failure = assertThrows(IllegalStateException.class, transaction::commit);
+                assertTrue(failure.getMessage().contains("already ended"), failure::getMessage);
+                return null;
+            }).when(connection).commit();
+
+            transaction.commit();
+            assertEquals(SqlTransaction.Status.COMMITTED, transaction.status());
+            verify(connection).commit();
+            verify(connection, never()).rollback();
+        }
     }
 
     @Test
@@ -2573,6 +2615,98 @@ public class SqlTransactionTest extends TestBase {
         }
     }
 
+    @Test
+    void completingTheSpringOwnerRestoresTheLocalTransactionItHid() throws SQLException {
+        final var owner = new SpringTransactionOwners.Owner(() -> false, "participant");
+        try (SqlTransaction local = unregisteredScope()) {
+            TransactionContext.putTransaction(local.context());
+            try (SqlTransaction participant = participatingContext(connection, owner).enterScope(IsolationLevel.DEFAULT)) {
+                TransactionContext.putTransaction(participant.context());
+                assertSame(participant.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+                try (MockedStatic<JdbcUtil> jdbc = Mockito.mockStatic(JdbcUtil.class)) {
+                    jdbc.when(() -> JdbcUtil.boundSpringResource(dataSource)).thenReturn(new Object());
+                    assertSame(local.context(), TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+                }
+
+                owner.completed();
+                assertSame(local.context(), SqlTransaction.CreatedBy.JDBC_UTIL.current(dataSource));
+                assertThrows(IllegalStateException.class, participant::commit);
+                assertEquals(SqlTransaction.Status.FAILED_COMMIT, participant.status());
+            }
+            local.commit();
+        }
+        assertNull(TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+    }
+
+    @Test
+    void nestedCommitAfterSpringCompletionReportsTheOwnerOutcomeOnRetry() throws SQLException {
+        final var owner = new SpringTransactionOwners.Owner(() -> false, "expired");
+        final SqlTransaction outer = participatingContext(connection, owner).enterScope(IsolationLevel.DEFAULT);
+        final SqlTransaction inner = outer.context().enterScope(IsolationLevel.DEFAULT);
+        owner.completed();
+        assertThrows(IllegalStateException.class, inner::commit);
+        final IllegalStateException retry = assertThrows(IllegalStateException.class, inner::commit);
+        assertTrue(retry.getMessage().contains("participates in a Spring-managed transaction that has already completed"), retry.getMessage());
+        assertThrows(IllegalStateException.class, outer::commit);
+        verify(connection, never()).commit();
+    }
+
+    @Test
+    void participatingRollbackCallbackFailureKeepsTheRollbackOnlyDiagnostic() throws SQLException {
+        final SqlTransaction tx = participatingContext(connection).enterScope(IsolationLevel.DEFAULT);
+        final AssertionError diagnostic = new AssertionError("rollback-only log");
+        final AssertionError callback = new AssertionError("rollback action");
+        try (MockedStatic<JdbcUtil> jdbc = Mockito.mockStatic(JdbcUtil.class)) {
+            jdbc.when(() -> JdbcUtil.logSafely(ArgumentMatchers.any(Runnable.class))).thenThrow(diagnostic);
+            jdbc.when(() -> JdbcUtil.markSpringTransactionRollbackOnly(dataSource)).thenReturn(callback);
+
+            assertSame(callback, assertThrows(AssertionError.class, tx::rollbackIfNotCommitted));
+            assertEquals(List.of(diagnostic), List.of(callback.getSuppressed()));
+            assertEquals(SqlTransaction.Status.ROLLED_BACK, tx.status());
+            jdbc.verify(() -> JdbcUtil.releaseSpringManagedConnection(connection, dataSource));
+        }
+        verify(connection, never()).rollback();
+    }
+
+    @Test
+    void releaseFailureAfterSuccessfulCommitKeepsTheCommittedOutcome() throws SQLException {
+        final IllegalStateException releaseFailure = new IllegalStateException("release");
+        try (MockedStatic<JdbcUtil> jdbc = Mockito.mockStatic(JdbcUtil.class)) {
+            jdbc.when(() -> JdbcUtil.isSpringTransactionalUsed(dataSource)).thenReturn(true);
+            jdbc.when(() -> JdbcUtil.releaseSpringManagedConnection(connection, dataSource)).thenThrow(releaseFailure);
+            try (SqlTransaction transaction = unregisteredScope()) {
+                assertSame(releaseFailure, assertThrows(IllegalStateException.class, transaction::commit));
+                assertEquals(SqlTransaction.Status.COMMITTED, transaction.status());
+            }
+            jdbc.verify(() -> JdbcUtil.releaseSpringManagedConnection(connection, dataSource));
+        }
+        verify(connection).commit();
+        verify(connection, never()).rollback();
+    }
+
+    @Test
+    void failedRollbackKeepsReleaseAndDetachFailuresInCleanupOrder() throws SQLException {
+        final SQLException rollbackFailure = new SQLException("rollback");
+        final IllegalStateException releaseFailure = new IllegalStateException("release");
+        final AssertionError detachFailure = new AssertionError("detach");
+        doThrow(rollbackFailure).when(connection).rollback();
+
+        try (MockedStatic<JdbcUtil> jdbc = Mockito.mockStatic(JdbcUtil.class)) {
+            jdbc.when(() -> JdbcUtil.isSpringTransactionalUsed(dataSource)).thenReturn(true);
+            jdbc.when(() -> JdbcUtil.releaseSpringManagedConnection(connection, dataSource)).thenThrow(releaseFailure);
+            jdbc.when(() -> JdbcUtil.detachAbortedSpringConnection(connection, dataSource)).thenThrow(detachFailure);
+            try (SqlTransaction transaction = unregisteredScope()) {
+                final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, transaction::rollbackIfNotCommitted);
+                assertSame(rollbackFailure, thrown.getCause());
+                assertEquals(List.of(releaseFailure), List.of(thrown.getSuppressed()));
+                assertEquals(List.of(detachFailure), List.of(releaseFailure.getSuppressed()));
+                assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, transaction.status());
+            }
+        }
+        verify(connection).abort(ArgumentMatchers.any());
+        verify(connection, never()).setAutoCommit(true);
+    }
+
     private SqlTransaction unregisteredScope() throws SQLException {
         return new TransactionContext(dataSource, connection, IsolationLevel.DEFAULT, SqlTransaction.CreatedBy.JDBC_UTIL, true, false)
                 .enterScope(IsolationLevel.DEFAULT);
@@ -2672,6 +2806,54 @@ public class SqlTransactionTest extends TestBase {
             verify(connection).close();
         } finally {
             tran.rollbackIfNotCommitted();
+        }
+    }
+
+    @Test
+    void rollbackActionsDoNotSuppressAnErrorOnItselfOrSkipOlderActions() throws SQLException {
+        final AssertionError repeated = new AssertionError("undo failed");
+        final AssertionError other = new AssertionError("earlier undo failed");
+        final List<String> completed = new ArrayList<>();
+
+        try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource)) {
+            transaction.context().addRollbackAction(() -> completed.add("oldest"));
+            for (final AssertionError failure : List.of(other, repeated, repeated)) {
+                transaction.context().addRollbackAction(() -> {
+                    throw failure;
+                });
+            }
+
+            assertSame(repeated, assertThrows(AssertionError.class, transaction::rollback));
+            assertEquals(List.of(other), List.of(repeated.getSuppressed()));
+            assertEquals(List.of("oldest"), completed);
+            assertEquals(SqlTransaction.Status.ROLLED_BACK, transaction.status());
+        }
+        verify(connection).rollback();
+        verify(connection).close();
+    }
+
+    @Test
+    void postCommitErrors_preserveTheFirstAndSuppressOnlyDistinctLaterErrors() throws SQLException {
+        final AssertionError first = new AssertionError("first");
+        final AssertionError second = new AssertionError("second");
+        final List<String> completed = new ArrayList<>();
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource);
+        try {
+            for (final AssertionError failure : List.of(first, first, second)) {
+                JdbcUtil.runAfterCommit(dataSource, null, () -> {
+                    throw failure;
+                });
+            }
+            JdbcUtil.runAfterCommit(dataSource, null, () -> completed.add("last"));
+
+            assertSame(first, assertThrows(AssertionError.class, transaction::commit));
+            assertEquals(List.of(second), List.of(first.getSuppressed()));
+            assertEquals(List.of("last"), completed);
+            assertEquals(SqlTransaction.Status.COMMITTED, transaction.status());
+            verify(connection).commit();
+            verify(connection).close();
+        } finally {
+            transaction.rollbackIfNotCommitted();
         }
     }
 

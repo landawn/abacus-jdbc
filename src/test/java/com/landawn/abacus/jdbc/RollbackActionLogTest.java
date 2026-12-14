@@ -25,6 +25,8 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
@@ -333,6 +335,51 @@ class RollbackActionLogTest extends TestBase {
     }
 
     @Test
+    void liveSavepointStopsDeferringRollbackWhenItsNestedScopeExpires() {
+        final RollbackActionLog log = new RollbackActionLog();
+        final List<String> restored = new ArrayList<>();
+        final Object savepoint = new Object();
+        final Object status = new Object();
+        final WeakReference<Object> scope = new WeakReference<>(status);
+        log.add(() -> restored.add("outer"));
+        log.mark(savepoint).bindToScope(scope);
+        log.add(() -> restored.add("inner"));
+
+        assertTrue(log.runNewestFirstSinceKnownMark(savepoint, e -> fail(e)));
+        assertTrue(restored.isEmpty());
+
+        scope.clear();
+        assertTrue(log.runNewestFirstSinceKnownMark(savepoint, e -> fail(e)));
+        assertEquals(List.of("inner"), restored);
+        log.runNewestFirst(e -> fail(e));
+        assertEquals(List.of("inner", "outer"), restored);
+        java.lang.ref.Reference.reachabilityFence(status);
+    }
+
+    @Test
+    void transferWithoutARecipientReleasesPendingRollbackUpToThePreviousMarkOnce() {
+        final RollbackActionLog log = new RollbackActionLog();
+        final List<String> restored = new ArrayList<>();
+        final Object outer = new Object();
+        final Object inner = new Object();
+        log.add(() -> restored.add("before"));
+        log.mark(outer);
+        log.add(() -> restored.add("between"));
+        final var pending = log.mark(inner, false);
+        log.add(() -> restored.add("after"));
+
+        log.runNewestFirstSinceNewestMark(null, e -> fail(e));
+        assertEquals(List.of("after"), restored);
+        pending.transferTo(null);
+        assertTrue(pending.isObsolete());
+        log.releaseMark(inner);
+        assertEquals(List.of("after", "between"), restored);
+        assertTrue(log.runNewestFirstSinceKnownMark(outer, e -> fail(e)));
+        log.runNewestFirst(e -> fail(e));
+        assertEquals(List.of("after", "between", "before"), restored);
+    }
+
+    @Test
     void onlyUnconfirmedReservationsExpireWithTheBeginStatus() {
         final RollbackActionLog log = new RollbackActionLog();
         final Object savepoint = new Object();
@@ -348,6 +395,77 @@ class RollbackActionLogTest extends TestBase {
         assertTrue(reserved.isObsolete());
         assertFalse(confirmed.isObsolete());
         assertTrue(confirmed.isFor(savepoint));
+    }
+
+    @Test
+    void completeNestedRollback_ignoresUnrelatedAndRepeatedNotifications() {
+        final RollbackActionLog log = new RollbackActionLog();
+        final List<String> restored = new ArrayList<>();
+        final Object scope = new Object();
+        final var reservation = new RollbackActionLog.SavepointReservation(scope);
+        log.add(() -> restored.add("outer"));
+        log.completeNestedRollback(scope, e -> fail(e));
+        final var mark = log.mark(reservation);
+        log.add(() -> restored.add("inner"));
+
+        log.completeNestedRollback(scope, e -> fail(e));
+        assertFalse(mark.isFor(scope));
+        reservation.confirm();
+        log.releaseMark(null);
+        log.releaseMark(new Object());
+        log.completeNestedRollback(null, e -> fail(e));
+        log.completeNestedRollback(new Object(), e -> fail(e));
+        assertTrue(log.runNewestFirstSinceKnownMark(scope, e -> fail(e)));
+        assertTrue(restored.isEmpty());
+
+        log.completeNestedRollback(scope, e -> fail(e));
+        log.add(() -> restored.add("later"));
+        log.completeNestedRollback(scope, e -> fail(e));
+        assertTrue(mark.isObsolete());
+        assertEquals(List.of("inner"), restored);
+        log.runNewestFirst(e -> fail(e));
+        assertEquals(List.of("inner", "later", "outer"), restored);
+    }
+
+    @Test
+    void cancel_failingParticipantsAreReportedInOrderAndNeverRunAgain() {
+        final Object scope = new Object();
+        final var reservation = new RollbackActionLog.SavepointReservation(scope);
+        final IllegalStateException first = new IllegalStateException("first");
+        final IllegalArgumentException second = new IllegalArgumentException("second");
+        final AtomicInteger completed = new AtomicInteger();
+        reservation.onCancellation(() -> {
+            throw first;
+        });
+        reservation.onCancellation(completed::incrementAndGet);
+        reservation.onCancellation(() -> {
+            throw second;
+        });
+
+        assertTrue(reservation.isFor(scope));
+        assertFalse(reservation.isFor(null));
+        assertSame(first, assertThrows(IllegalStateException.class, reservation::cancel));
+        assertArrayEquals(new Throwable[] { second }, first.getSuppressed());
+        reservation.cancel();
+        reservation.confirm();
+        assertEquals(1, completed.get());
+        assertFalse(reservation.isConfirmed());
+        assertFalse(reservation.isFor(scope));
+        assertTrue(reservation.isObsolete());
+    }
+
+    @Test
+    void confirm_dropsDeferredCancellationsAndCancelInvalidatesTheConfirmedMark() {
+        final Object scope = new Object();
+        final var reservation = new RollbackActionLog.SavepointReservation(scope);
+        final var mark = new RollbackActionLog().mark(reservation);
+        reservation.onCancellation(() -> fail("confirmation should release pending callbacks"));
+        reservation.confirm();
+        assertFalse(mark.isFor(null));
+        assertTrue(mark.isFor(scope));
+        reservation.cancel();
+        assertFalse(mark.isFor(scope));
+        assertTrue(mark.isObsolete());
     }
 
     @Test
@@ -950,6 +1068,28 @@ class RollbackActionLogTest extends TestBase {
         entity.parts[0] = replacement;
         snapshot.run();
         org.junit.jupiter.api.Assertions.assertSame(replacement, entity.parts[0]);
+    }
+
+    @ParameterizedTest
+    @MethodSource("replacedIdParts")
+    void recordWrittenValues_replacingAnIdPartWithAnotherTypeProtectsTheEntireKey(final Object written, final Object replacement) {
+        final MutableKeyParts entity = new MutableKeyParts();
+        final var snapshot = RollbackActionLog.captureIdValues(List.of(entity), List.of("parts", "version"), ParserUtil.getBeanInfo(MutableKeyParts.class));
+        entity.parts = new Object[] { written };
+        entity.version = 7;
+        snapshot.recordWrittenValues();
+
+        entity.parts[0] = replacement;
+        snapshot.run();
+
+        assertSame(replacement, entity.parts[0]);
+        assertEquals(7, entity.version);
+    }
+
+    private static List<Arguments> replacedIdParts() {
+        return List.of(Arguments.of(new Date(1), 1L), Arguments.of(new StringBuilder("key"), new StringBuffer("key")),
+                Arguments.of(new StringBuffer("key"), "key"), Arguments.of(new AtomicLong(1), 1L), Arguments.of(new AtomicBoolean(true), true),
+                Arguments.of(new Integer[] { 1, 2 }, new int[] { 1, 2 }));
     }
 
     private static final class ValueAtomicInteger extends AtomicInteger {

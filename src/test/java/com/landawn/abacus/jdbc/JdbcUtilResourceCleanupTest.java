@@ -40,6 +40,46 @@ import com.landawn.abacus.exception.UncheckedSQLException;
 class JdbcUtilResourceCleanupTest extends JdbcUtilTestSupport {
 
     @Test
+    @SuppressWarnings("deprecation")
+    void close_nullIndividualResourcesAreNoOps() {
+        assertDoesNotThrow(() -> JdbcUtil.close((ResultSet) null));
+        assertDoesNotThrow(() -> JdbcUtil.close((Statement) null));
+        assertDoesNotThrow(() -> JdbcUtil.close((Connection) null));
+    }
+
+    @Test
+    void close_cursorOnlyNeverLooksUpItsOwners() throws SQLException {
+        JdbcUtil.close(mockResultSet, false, false);
+
+        verify(mockResultSet).close();
+        verify(mockResultSet, never()).getStatement();
+        verify(mockConnection, never()).close();
+    }
+
+    @Test
+    void close_noOwningStatementStillClosesTheCursor() throws SQLException {
+        when(mockResultSet.getStatement()).thenReturn(null);
+
+        JdbcUtil.close(mockResultSet, true, true);
+
+        verify(mockResultSet).getStatement();
+        verify(mockResultSet).close();
+        verify(mockConnection, never()).close();
+    }
+
+    @Test
+    void closeQuietly_lookupSucceededPropagatesCloseErrorAfterClosingBothOwners() throws SQLException {
+        final LinkageError failure = new LinkageError("result close");
+        when(mockResultSet.getStatement()).thenReturn(mockPreparedStatement);
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        doThrow(failure).when(mockResultSet).close();
+
+        assertSame(failure, assertThrows(LinkageError.class, () -> JdbcUtil.closeQuietly(mockResultSet, true, true)));
+        verify(mockPreparedStatement).close();
+        verify(mockConnection).close();
+    }
+
+    @Test
     void failingCloseDiagnosticsDoNotPreventRemainingCloses() throws SQLException {
         final ResultSet rows = mock(ResultSet.class);
         final Statement statement = mock(Statement.class);

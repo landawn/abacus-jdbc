@@ -21,6 +21,7 @@ import java.sql.Timestamp;
 import java.util.List;
 import java.util.stream.Stream;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -33,6 +34,41 @@ class JdbcUtilColumnConversionTest extends TestBase {
 
     private static final Timestamp TIMESTAMP = Timestamp.valueOf("2026-10-15 12:34:56.123456789");
     private static final Date DATE = Date.valueOf("2026-10-15");
+
+    @ParameterizedTest
+    @MethodSource("scalarValues")
+    void getColumnValue_byLabelPreservesSimpleDriverValuesWithoutConsultingMetadata(final Object value) throws SQLException {
+        final ResultSet cursor = mock(ResultSet.class);
+        when(cursor.getObject("value")).thenReturn(value);
+        assertSame(value, JdbcUtil.getColumnValue(cursor, "value"));
+        verify(cursor, never()).findColumn("value");
+        verify(cursor, never()).getMetaData();
+    }
+
+    private static Stream<Object> scalarValues() {
+        return Stream.of(null, "value", 123L, TIMESTAMP, Boolean.FALSE);
+    }
+
+    @Test
+    void getColumnValue_labelConversionCanBeDisabledForVendorDates() throws SQLException {
+        final oracle.sql.DATE raw = new oracle.sql.DATE(TIMESTAMP);
+        final ResultSet cursor = resultSet(raw, "java.sql.Timestamp");
+
+        assertSame(raw, JdbcUtil.getColumnValue(cursor, "created", false));
+        verify(cursor, never()).findColumn("created");
+        assertSame(TIMESTAMP, JdbcUtil.getColumnValue(cursor, "created", true));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Access.class)
+    void getColumnValue_resultSetProxyOwnsDateConversion(final Access access) throws SQLException {
+        final ResultSet cursor = resultSet(new oracle.sql.DATE(TIMESTAMP), "java.sql.Date");
+        try (ResultSet proxy = ResultSetProxy.wrap(cursor)) {
+            assertEquals(DATE, access.read(proxy));
+            verify(cursor, never()).getStatement();
+        }
+        verify(cursor).close();
+    }
 
     @ParameterizedTest(name = "binary LOB: {0}")
     @ValueSource(booleans = { true, false })

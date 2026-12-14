@@ -2,6 +2,7 @@ package com.landawn.abacus.jdbc.dao;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -38,6 +39,7 @@ import javax.sql.DataSource;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
@@ -177,6 +179,36 @@ class JoinEntityParallelTaskErrorTest extends TestBase {
         assertSame(interrupted, thrown);
         assertEquals(List.of(earlier), Arrays.asList(thrown.getSuppressed()));
         assertTrue(Thread.interrupted());
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false, false", "false, true", "true, false", "true, true" })
+    void transactionalJoinStopsAtTheFirstSqlFailureAndReleasesItsPinnedDataSource(final boolean unchecked, final boolean wrapped) {
+        final JoinEntityBase<Parent, ?> dao = unchecked ? mock(UncheckedParentDao.class) : mock(CheckedParentDao.class);
+        final DaoBase<?, ?> base = (DaoBase<?, ?>) dao;
+        final DataSource source = mock(DataSource.class);
+        when(base.dataSource()).thenReturn(source);
+        final SQLException failure = new SQLException("loading orders");
+        try (MockedStatic<JdbcUtil> jdbc = mockStatic(JdbcUtil.class)) {
+            jdbc.when(() -> JdbcUtil.isInTransaction(source)).thenReturn(true);
+            final Executable load = () -> JoinTasks.load(dao, List.of("orders", "addresses"), task -> {
+                throw new AssertionError("a transactional join must stay on the caller");
+            }, name -> {
+                assertEquals("orders", name);
+                assertSame(source, DaoUtil.pinnedDataSource(base));
+                if (wrapped) {
+                    throw new CompletionException(failure);
+                }
+                throw failure;
+            });
+
+            if (unchecked) {
+                assertSame(failure, assertThrows(UncheckedSQLException.class, load).getCause());
+            } else {
+                assertSame(failure, assertThrows(SQLException.class, load));
+            }
+            assertNull(DaoUtil.pinnedDataSource(base));
+        }
     }
 
     @ParameterizedTest
@@ -348,13 +380,14 @@ class JoinEntityParallelTaskErrorTest extends TestBase {
             command.run();
         };
 
-        final Error thrown = assertThrows(Error.class, () -> JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("orders", "address"), executor, name -> {
-            if ("orders".equals(name)) {
-                assertTrue(current.get().cancel(false));
-                throw first;
-            }
-            throw second;
-        }));
+        final Error thrown = assertThrows(Error.class,
+                () -> JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("orders", "address"), executor, name -> {
+                    if ("orders".equals(name)) {
+                        assertTrue(current.get().cancel(false));
+                        throw first;
+                    }
+                    throw second;
+                }));
 
         assertSame(laterVmError ? second : first, thrown);
         assertTrue(Arrays.asList(thrown.getSuppressed()).contains(laterVmError ? first : second));
@@ -416,6 +449,53 @@ class JoinEntityParallelTaskErrorTest extends TestBase {
     }
 
     @Test
+    void rejectionAfterStartingTheActionRetainsAnInterruptionWhileDrainingIt() throws Exception {
+        final var dao = mock(CheckedParentDao.class);
+        final var rejected = new RejectedExecutionException("rejected after dispatch");
+        final var entered = new CountDownLatch(1);
+        final var rejecting = new CountDownLatch(1);
+        final var release = new CountDownLatch(1);
+        final var callerThread = new AtomicReference<Thread>();
+        final var interrupted = new AtomicBoolean();
+
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            final Executor executor = command -> {
+                pool.execute(command);
+                awaitLatch(entered);
+                rejecting.countDown();
+                throw rejected;
+            };
+            final Future<Integer> caller = pool.submit(() -> {
+                callerThread.set(Thread.currentThread());
+                try {
+                    return JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("orders"), executor, name -> {
+                        entered.countDown();
+                        awaitLatch(release);
+                        return 1;
+                    });
+                } finally {
+                    interrupted.set(Thread.interrupted());
+                }
+            });
+
+            try {
+                assertTrue(rejecting.await(10, TimeUnit.SECONDS));
+                awaitWaiting(callerThread.get());
+                callerThread.get().interrupt();
+                awaitWaiting(callerThread.get());
+                assertFalse(caller.isDone());
+            } finally {
+                release.countDown();
+            }
+
+            assertSame(rejected, assertThrows(ExecutionException.class, () -> caller.get(10, TimeUnit.SECONDS)).getCause());
+            assertTrue(interrupted.get());
+            assertEquals(1, rejected.getSuppressed().length);
+            assertTrue(rejected.getSuppressed()[0] instanceof InterruptedException);
+        }
+    }
+
+    @Test
     void rejectionAfterRunningTheTaskCannotHideItsError() {
         final var dao = mock(CheckedParentDao.class);
         final var rejected = new RejectedExecutionException("failed after execution");
@@ -468,7 +548,8 @@ class JoinEntityParallelTaskErrorTest extends TestBase {
             throw new RejectedExecutionException("submission failed after enqueue");
         };
 
-        assertThrows(RejectedExecutionException.class, () -> JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("orders"), executor, name -> updates.incrementAndGet()));
+        assertThrows(RejectedExecutionException.class,
+                () -> JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("orders"), executor, name -> updates.incrementAndGet()));
         queued.getFirst().run();
         assertEquals(0, updates.get());
     }

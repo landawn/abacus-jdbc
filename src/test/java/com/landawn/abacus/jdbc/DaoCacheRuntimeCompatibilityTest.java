@@ -31,9 +31,15 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
+import javax.sql.DataSource;
+
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.Type;
@@ -41,6 +47,7 @@ import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.annotation.CacheSerialization;
 import com.landawn.abacus.jdbc.dao.DaoUtil;
 import com.landawn.abacus.jdbc.dao.NonUpdateCrudDao;
+import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.util.EnumType;
@@ -98,11 +105,7 @@ class DaoCacheRuntimeCompatibilityTest {
     void classLoaderDenyingKryoDoesNotPreventDaoClassInitialization() throws Exception {
         // ParserFactory swallows the denial; the DAO's own diagnostic probe must not fail harder than that, or every
         // DAO creation (including JSON/NONE users) would die with ExceptionInInitializerError.
-        final List<URL> urls = new ArrayList<>();
-        for (final String entry : System.getProperty("java.class.path").split(Pattern.quote(File.pathSeparator))) {
-            urls.add(Path.of(entry).toUri().toURL());
-        }
-        try (URLClassLoader loader = new URLClassLoader(urls.toArray(new URL[0]), ClassLoader.getPlatformClassLoader()) {
+        try (URLClassLoader loader = new URLClassLoader(classpathUrls(), ClassLoader.getPlatformClassLoader()) {
             @Override
             protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
                 if (name.startsWith("com.esotericsoftware.kryo.")) {
@@ -120,6 +123,88 @@ class DaoCacheRuntimeCompatibilityTest {
             assertTrue(message.contains("package denied: com.esotericsoftware.kryo."), message);
             assertFalse(message.contains("absent from the classpath"), message);
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "com.esotericsoftware.kryo., absent from the classpath", "com.esotericsoftware.minlog., one of its dependencies is missing" })
+    void missingLibrary_diagnosesTheCauseWhenCopyingAMutableValue(final String missingPackage, final String reason) throws Exception {
+        final DataSource dataSource = Mockito.mock(DataSource.class);
+        try (URLClassLoader loader = new URLClassLoader(classpathUrls(), ClassLoader.getPlatformClassLoader()) {
+            @Override
+            protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
+                if (name.startsWith(missingPackage)) {
+                    throw new ClassNotFoundException(name);
+                }
+                return super.loadClass(name, resolve);
+            }
+        }) {
+            final Class<?> probe = Class.forName(Probe.class.getName(), true, loader);
+            probe.getMethod("checkMissingLibrary", DataSource.class, String.class).invoke(null, dataSource, reason);
+        }
+        Mockito.verifyNoInteractions(dataSource);
+    }
+
+    @ParameterizedTest(name = "Kryo visible through the parent = {0}")
+    @ValueSource(booleans = { false, true })
+    void missingUnsafeHelper_doesNotDisableOrdinaryCopies(final boolean sharedKryo) throws Exception {
+        final ClassLoader application = getClass().getClassLoader();
+        try (URLClassLoader loader = new URLClassLoader(classpathUrls(), ClassLoader.getPlatformClassLoader()) {
+            @Override
+            protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
+                if (name.equals("com.esotericsoftware.kryo.unsafe.UnsafeUtil")) {
+                    throw new ClassNotFoundException(name);
+                }
+                // A shared Kryo may see its internal helper even when the application cannot.
+                if (sharedKryo && name.startsWith("com.esotericsoftware.")) {
+                    return application.loadClass(name);
+                }
+                return super.loadClass(name, resolve);
+            }
+        }) {
+            final Class<?> probe = Class.forName(Probe.class.getName(), true, loader);
+            final String diagnostic = (String) probe.getMethod("verifyAdapterWithoutUnsafe").invoke(null);
+            if (sharedKryo && com.esotericsoftware.kryo.util.Util.unsafe) {
+                assertTrue(diagnostic.contains("unavailable under the current JVM or dependency settings"), diagnostic);
+            } else if ("false".equals(System.getProperty("kryo.unsafe"))) {
+                assertTrue(diagnostic.contains("-Dkryo.unsafe=false"), diagnostic);
+            } else {
+                assertTrue(diagnostic.contains("Kryo reports Unsafe unavailable"), diagnostic);
+            }
+        }
+    }
+
+    @Test
+    void kryoDiagnostic_distinguishesALinkageFailureFromAnInitializationFailure() throws Exception {
+        final var diagnostic = DaoImpl.class.getDeclaredMethod("describeKryoUnavailability");
+        diagnostic.setAccessible(true);
+        final RuntimeException unreadable = new IllegalStateException() {
+            @Override
+            public String toString() {
+                throw new IllegalStateException("diagnostic unavailable");
+            }
+        };
+        try (var parsers = Mockito.mockStatic(ParserFactory.class)) {
+            parsers.when(ParserFactory::createKryoParser)
+                    .thenThrow(new IllegalStateException(new NoClassDefFoundError("com/esotericsoftware/kryo/io/Input")))
+                    .thenThrow(new NoClassDefFoundError("Could not initialize class com.esotericsoftware.kryo.Kryo"))
+                    .thenThrow(new ExceptionInInitializerError("module access denied"))
+                    .thenThrow(unreadable)
+                    .thenCallRealMethod();
+
+            assertTrue(diagnostic.invoke(null).toString().contains("Kryo is absent from the classpath"));
+            assertTrue(diagnostic.invoke(null).toString().contains("parser failed to initialize"));
+            assertTrue(diagnostic.invoke(null).toString().contains("module access denied"));
+            assertTrue(diagnostic.invoke(null).toString().contains("cause could not be determined"));
+            assertTrue(diagnostic.invoke(null).toString().contains("parser can be created now"));
+        }
+    }
+
+    private static URL[] classpathUrls() throws Exception {
+        final List<URL> urls = new ArrayList<>();
+        for (final String entry : System.getProperty("java.class.path").split(Pattern.quote(File.pathSeparator))) {
+            urls.add(Path.of(entry).toUri().toURL());
+        }
+        return urls.toArray(new URL[0]);
     }
 
     private void runProbe(final String mode, final String classpath) throws Exception {
@@ -214,7 +299,21 @@ class DaoCacheRuntimeCompatibilityTest {
             }
         }
 
+        public static void checkMissingLibrary(final DataSource source, final String reason) {
+            final ProbeDao dao = JdbcUtil.createDao(ProbeDao.class, source);
+            assertEquals("immutable", dao.getLabel());
+            final UnsupportedOperationException failure = assertThrows(UnsupportedOperationException.class, dao::getBean);
+            assertTrue(failure.getMessage().contains(reason), failure::getMessage);
+            assertTrue(failure.getMessage().contains("CacheSerialization.JSON"), failure::getMessage);
+            assertEquals("original", dao.getJson().get(0).getName());
+        }
+
         public interface ProbeDao extends NonUpdateCrudDao<Value, Long, ProbeDao> {
+            @CacheResult(enabled = true, serialization = CacheSerialization.KRYO)
+            default String getLabel() {
+                return "immutable";
+            }
+
             @CacheResult(enabled = true, serialization = CacheSerialization.KRYO)
             default Value getBean() {
                 return value();
@@ -489,7 +588,7 @@ class DaoCacheRuntimeCompatibilityTest {
             };
         }
 
-        private static void verifyAdapterWithoutUnsafe() throws Exception {
+        public static String verifyAdapterWithoutUnsafe() throws Exception {
             // A plain Kryo instance independently checks the adapter's lazy boundary without relying on
             // ParserFactory's registrations or changing process-global static fields.
             final com.esotericsoftware.kryo.Kryo kryo = new com.esotericsoftware.kryo.Kryo();
@@ -504,9 +603,19 @@ class DaoCacheRuntimeCompatibilityTest {
             assertEquals("original", copy.name);
             final List<?> copiedList = (List<?>) kryo.copy(wrapper.newInstance(new ArrayList<>(List.of(source))));
             assertNotSame(source, copiedList.get(0));
-            final Object adapted = wrapper.newInstance(ImmutableList.of(source));
+            final ImmutableList<Value> immutable = ImmutableList.of(source);
+            final Object adapted = wrapper.newInstance(immutable);
             final UnsupportedOperationException failure = assertThrows(UnsupportedOperationException.class, () -> kryo.copy(adapted));
             assertTrue(failure.getMessage().contains("requires sun.misc.Unsafe"));
+            // The fallback installs a copy-only serializer. It cannot silently change the wire format.
+            try (var input = new com.esotericsoftware.kryo.io.Input(new byte[0]);
+                 var output = new com.esotericsoftware.kryo.io.Output(32)) {
+                assertThrows(UnsupportedOperationException.class, () -> kryo.writeObject(output, immutable));
+                assertThrows(UnsupportedOperationException.class, () -> kryo.readObject(input, immutable.getClass()));
+                assertEquals(0, input.position());
+                assertEquals(0, output.position());
+            }
+            return failure.getMessage();
         }
     }
 

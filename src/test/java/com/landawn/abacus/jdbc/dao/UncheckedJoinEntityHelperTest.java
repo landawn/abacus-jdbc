@@ -23,6 +23,8 @@ import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -70,6 +72,32 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
         public void setAddresses(String addresses) {
             this.addresses = addresses;
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void deleteOverloads_parallelFlagSelectsTheDefaultExecutorOnlyWhenRequested(final boolean parallel) {
+        final TestUncheckedJoinDao dao = Mockito.mock(TestUncheckedJoinDao.class, Mockito.CALLS_REAL_METHODS);
+        final Executor executor = Runnable::run;
+        final TestEntity entity = new TestEntity();
+        final List<TestEntity> batch = List.of(entity);
+        final List<String> names = List.of("orders");
+        doReturn(executor).when(dao).executor();
+        doReturn(1).when(dao).deleteJoinEntities(entity, names);
+        doReturn(2).when(dao).deleteJoinEntities(batch, names);
+        doReturn(3).when(dao).deleteAllJoinEntities(entity);
+        doReturn(4).when(dao).deleteAllJoinEntities(batch);
+        doReturn(5).when(dao).deleteJoinEntities(entity, names, executor);
+        doReturn(6).when(dao).deleteJoinEntities(batch, names, executor);
+        doReturn(7).when(dao).deleteAllJoinEntities(entity, executor);
+        doReturn(8).when(dao).deleteAllJoinEntities(batch, executor);
+
+        assertEquals(parallel ? 5 : 1, dao.deleteJoinEntities(entity, names, parallel));
+        assertEquals(parallel ? 6 : 2, dao.deleteJoinEntities(batch, names, parallel));
+        assertEquals(parallel ? 7 : 3, dao.deleteAllJoinEntities(entity, parallel));
+        assertEquals(parallel ? 8 : 4, dao.deleteAllJoinEntities(batch, parallel));
+        verify(dao, Mockito.times(parallel ? 4 : 0)).executor();
     }
 
     @Test

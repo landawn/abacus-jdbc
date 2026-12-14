@@ -32,6 +32,8 @@ import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 import org.springframework.jdbc.datasource.ConnectionHolder;
 import org.springframework.jdbc.datasource.ConnectionProxy;
@@ -423,6 +425,53 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
         verify(broken.selectStmt, never()).executeQuery();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "source", "connection", "statement" })
+    void copyBuilder_usesCustomSetterAndClosesOnlyOwnedResources(final String path) throws SQLException {
+        final String select = "SELECT id FROM src";
+        final String insert = "INSERT INTO dst(id) VALUES (?)";
+        final SameConnectionFixture fixture = new SameConnectionFixture("H2");
+        final Throwables.BiConsumer<PreparedQuery, ResultSet, SQLException> setter = (query, row) -> query.setString(1, "copy-" + row.getObject(1));
+
+        final long copied = switch (path) {
+            case "source" -> DataTransferUtil.copyFrom(fixture.dataSource, select)
+                    .batchSize(1)
+                    .batchInterval(Duration.ZERO)
+                    .parameterSetter(setter)
+                    .to(fixture.dataSource, insert);
+            case "connection" -> DataTransferUtil.copyFrom(fixture.conn, select)
+                    .batchSize(1)
+                    .batchInterval(Duration.ZERO)
+                    .parameterSetter(setter)
+                    .to(fixture.conn, insert);
+            case "statement" -> DataTransferUtil.copyFrom(fixture.selectStmt)
+                    .batchSize(1)
+                    .batchInterval(Duration.ZERO)
+                    .parameterSetter(setter)
+                    .to(fixture.insertStmt);
+            default -> throw new AssertionError(path);
+        };
+
+        assertEquals(1L, copied);
+        verify(fixture.insertStmt).setString(1, "copy-value");
+        verify(fixture.insertStmt).executeBatch();
+        verify(fixture.rs).close();
+        final int owned = "statement".equals(path) ? 0 : 1;
+        verify(fixture.selectStmt, times(owned)).close();
+        verify(fixture.insertStmt, times(owned)).close();
+        if (!"source".equals(path)) {
+            verify(fixture.conn, never()).close();
+        }
+    }
+
+    @Test
+    void dataSourceCopy_defaultSetterHonorsExplicitFetchAndBatchSizes() throws SQLException {
+        final SameConnectionFixture fixture = new SameConnectionFixture("H2");
+        assertEquals(1L, DataTransferUtil.copy(fixture.dataSource, "SELECT id FROM src", 23, fixture.dataSource, "INSERT INTO dst VALUES (?)", 1));
+        fixture.verifyReadWithFetchSize(23);
+        verify(fixture.insertStmt).setString(1, "value");
+    }
+
     @Test
     void explicitCopySizesReachTheDriverUnchangedEvenWhenEqualToTheDefault() throws SQLException {
         final String selectSql = "SELECT id FROM src";
@@ -540,6 +589,19 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
         verify(mockPreparedStatement).executeBatch();
     }
 
+    @Test
+    void copyUsesStreamingWhenOnlyTheVersionIdentifiesMariaDb() throws SQLException {
+        final SameConnectionFixture source = new SameConnectionFixture("ProxySQL");
+        final SameConnectionFixture target = new SameConnectionFixture("H2");
+        when(source.conn.getMetaData().getDatabaseProductVersion()).thenReturn("5.5.5-10.11.6-MariaDB");
+
+        assertEquals(1, DataTransferUtil.copyFrom(source.conn, "SELECT id FROM src").fetchSize(123).to(target.conn, "INSERT INTO dst(id) VALUES (?)"));
+
+        verify(source.selectStmt).setFetchSize(Integer.MIN_VALUE);
+        verify(source.selectStmt, never()).setFetchSize(123);
+        verify(target.insertStmt).executeBatch();
+    }
+
     // Guard: distinct MySQL connections keep streaming the source row by row.
     @Test
     public void testCopy_DistinctMySqlConnectionsStillStreamSource() throws SQLException {
@@ -624,6 +686,17 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
         } finally {
             Thread.interrupted();
         }
+    }
+
+    @Test
+    void isSameConnection_missingOrSelfReferentialSpringTargetsStopAtTheProxy() {
+        final ConnectionProxy missing = mock(ConnectionProxy.class);
+        final ConnectionProxy self = mock(ConnectionProxy.class);
+        when(self.getTargetConnection()).thenReturn(self);
+
+        assertFalse(DataTransferUtil.isSameConnection(self, missing));
+        assertTrue(DataTransferUtil.isSameConnection(springConnectionProxy(missing), missing));
+        assertTrue(DataTransferUtil.isSameConnection(springConnectionProxy(self), self));
     }
 
     @Test

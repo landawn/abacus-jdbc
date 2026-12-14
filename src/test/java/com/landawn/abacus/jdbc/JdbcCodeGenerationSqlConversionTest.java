@@ -3,6 +3,7 @@ package com.landawn.abacus.jdbc;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.when;
@@ -19,9 +20,36 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
+import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.SqlCommentStyle;
 import com.landawn.abacus.util.function.QuadFunction;
 
 class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupport {
+
+    @ParameterizedTest
+    @ValueSource(strings = { "values_col[1 + /* ], ignored */ 2]", "values_col[1 -- ]\r\n + 1]", "values_col[fn(1, nested[2])]", "values_col[$tag$]$tag$]",
+            "values_col[\"]\"]", "values_col['a]b']", "values_col[`odd]`]", "values_col[$1]" })
+    void startsArrayExpression_ignoresDelimitersInsideSubscriptTokens(final String sql) {
+        final int bracket = sql.indexOf('[');
+        assertTrue(JdbcCodeGenerationUtil.startsArrayExpression(sql, bracket, 0, bracket, SqlCommentStyle.FLAT_BLOCKS, false));
+        assertFalse(JdbcCodeGenerationUtil.startsArrayExpression(sql, bracket, 0, bracket, SqlCommentStyle.FLAT_BLOCKS, true));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "col[", "col[1", "col[1)]", "col[fn(1]", "col[1 /* unterminated ]", "col[$tag$open]", "col[1]]", "col[1 -- ignored ]",
+            "col['open]", "col[nested[1]" })
+    void startsArrayExpression_requiresACompleteBalancedSubscript(final String sql) {
+        assertFalse(JdbcCodeGenerationUtil.startsArrayExpression(sql, 3, 0, 3, SqlCommentStyle.FLAT_BLOCKS, false));
+    }
+
+    @Test
+    void convertInsertSqlToUpdateSql_keepsCommasAndCommentsInsideSubscriptExpressions() throws SQLException {
+        when(databaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
+        final String subscript = "scores[coalesce(a, b) /* ] , */ + 1]";
+        final String sql = "INSERT INTO ratings(score, name) VALUES (" + subscript + ", ?)";
+
+        assertEquals("UPDATE ratings SET score = " + subscript + ", name = ? WHERE id = ?",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, sql, "id = ?"));
+    }
 
     @ParameterizedTest
     @ValueSource(strings = { "H2", "HSQL Database Engine", "PostgreSQL", "Microsoft SQL Server", "SQLite", "Oracle" })
@@ -85,6 +113,24 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
     }
 
     @Test
+    void conversionPreservesValidationErrorsAndAddsSqlContextToUnexpectedFailures() throws SQLException {
+        final String sql = "INSERT INTO records(score) VALUES (?)";
+        final var invalid = new IllegalArgumentException("Invalid table name");
+        final var unexpected = new IllegalStateException("Identifier rendering failed");
+
+        try (var identifiers = Mockito.mockStatic(SqlIdentifierUtil.class)) {
+            identifiers.when(() -> SqlIdentifierUtil.renderTableName(Mockito.eq("records"), Mockito.any())).thenThrow(invalid, unexpected);
+
+            assertSame(invalid, assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, sql)));
+            final var wrapped = assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, sql));
+            assertSame(unexpected, wrapped.getCause());
+            assertTrue(wrapped.getMessage().contains(sql));
+        }
+
+        assertEquals("UPDATE records SET score = ?", JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, sql));
+    }
+
+    @Test
     void bracketedAliasWithAnApostropheIsNotAnArraySubscript() throws SQLException {
         final String value = "(SELECT n [customer's number] FROM numbers)";
         assertEquals("UPDATE records SET score = " + value + ", id = 1",
@@ -92,7 +138,8 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "items[length($q$),]$q$)]", "items[length('a''b')]", "items[$1]", "items[$1 + $2]", "items[index$tag$]" })
+    @ValueSource(strings = { "items[length($q$),]$q$)]", "items[length('a''b')]", "items[$1]", "items[$1 + $2]", "items[index$tag$]", "matrix[1][2]",
+            "\"items\"[coalesce(i, 3)]", "(ARRAY[2, 4])[1]", "items[length($_x_2$),]$_x_2$)]", "items[i_$part$2]", "items[i$$part$2]" })
     void conversionPreservesQuotedAndParameterizedArraySubscripts(final String expression) throws SQLException {
         final DataSource dataSource = dataSourceReporting("PostgreSQL");
 
@@ -101,7 +148,16 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "INSERT", "INSERT INTO", "INSERT INTO(records) VALUES (1)", "INSERT (id) VALUES (1)" })
+    @ValueSource(strings = { "VALUES", "VALUES_1 (?)", "VALUES2 (?)", "VALUES ?", "VALUES (1 /* open /* nested */" })
+    void conversionRejectsIncompleteOrMisleadingValuesClauses(final String suffix) throws SQLException {
+        final DataSource dataSource = dataSourceReporting("PostgreSQL");
+        final String sql = "INSERT INTO records(score) " + suffix;
+
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSource, sql));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "INSERT", "INSERTINTO records(id) VALUES (1)", "INSERT INTO", "INSERT INTO(records) VALUES (1)", "INSERT (id) VALUES (1)" })
     void conversionRejectsIncompleteInsertKeywords(final String sql) throws SQLException {
         final DataSource dataSource = dataSourceReporting("PostgreSQL");
 
@@ -241,6 +297,8 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
             // "-- " followed by whitespace or a control character is still a line comment.
             assertEquals("UPDATE order_history SET id = 1 -- c\n, status = 2 --\t),\n",
                     JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(mySql, "INSERT INTO order_history(id, status) VALUES (1 -- c\n, 2 --\t),\n)"));
+            assertEquals("UPDATE t SET a = 1 --\u007f),\n, b = 2",
+                    JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(mySql, "INSERT INTO t(a, b) VALUES (1 --\u007f),\n, 2)"));
         }
     }
 
@@ -579,17 +637,16 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
         assertTrue(ex.getCause().getMessage().contains("Unmatched closing parenthesis in SQL"), ex.getCause().getMessage());
     }
 
-    // The defensive "Unclosed SQL token" branch in splitSqlList (L2091-2092) likewise cannot be reached
-    // through the public method (findClosingParenthesis rejects unbalanced quotes first), so it is
-    // exercised directly via reflection (an unterminated single-quote literal).
-    @Test
-    public void testSplitSqlList_UnclosedToken_Reflection() throws Exception {
+    // The outer INSERT parser rejects unbalanced input before it reaches the list parser.
+    @ParameterizedTest
+    @ValueSource(strings = { "'abc", "fn(1, 2", "ARRAY[1, 2", "$tag$abc" })
+    void splitSqlList_rejectsUnclosedTokens(final String token) throws Exception {
         final java.lang.reflect.Method m = JdbcCodeGenerationUtil.class.getDeclaredMethod("splitSqlList", String.class, String.class, commentStyleClass(),
                 boolean.class, boolean.class);
         m.setAccessible(true);
 
         final java.lang.reflect.InvocationTargetException ex = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                () -> m.invoke(null, "'abc", "INSERT INTO t('abc) VALUES (1)", flatCommentStyle(), false, true));
+                () -> m.invoke(null, token, "INSERT INTO t(a) VALUES (" + token + ")", flatCommentStyle(), false, true));
         assertTrue(ex.getCause() instanceof IllegalArgumentException);
         assertTrue(ex.getCause().getMessage().contains("Unclosed SQL token in SQL"), ex.getCause().getMessage());
     }

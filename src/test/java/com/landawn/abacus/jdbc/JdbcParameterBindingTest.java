@@ -2,9 +2,11 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -14,10 +16,36 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.type.JdkOptionalType;
+import com.landawn.abacus.type.Type;
+
 class JdbcParameterBindingTest extends JdbcTestSupport {
+
+    @Test
+    void optionalWithoutElementMetadataKeepsItsDeclaredBinderAndValue() {
+        final JdkOptionalType<?> type = mock(JdkOptionalType.class);
+        final Optional<String> value = Optional.of("one");
+
+        final Jdbc.UnwrappedParameter result = Jdbc.unwrapBuiltInHolder(value, type);
+
+        assertSame(type, result.type());
+        assertSame(value, result.value());
+    }
+
+    @Test
+    void optionalWithObjectElementTypeUnwrapsAnOrdinaryValueWithoutChangingItsType() {
+        final Type<?> type = Type.of("java.util.Optional<Object>");
+        final Object value = new Object();
+
+        final Jdbc.UnwrappedParameter result = Jdbc.unwrapBuiltInHolder(Optional.of(value), type);
+
+        assertSame(Type.of(Object.class), result.type());
+        assertSame(value, result.value());
+    }
 
     @Test
     public void testBiParametersSetterAccept() throws SQLException {

@@ -72,6 +72,20 @@ class JdbcRowCallbacksTest extends JdbcTestSupport {
     }
 
     @Test
+    void composedFilters_shortCircuitBeforeAccessingAnUnneededColumn() throws SQLException {
+        final Jdbc.RowFilter neverMatch = rs -> false;
+        final Jdbc.RowFilter readFlag = rs -> rs.getBoolean("flag");
+        assertFalse(neverMatch.and(readFlag).test(mockResultSet));
+        assertTrue(neverMatch.negate().or(readFlag).test(mockResultSet));
+
+        final Jdbc.BiRowFilter hasFlag = (rs, labels) -> labels.contains("flag");
+        final Jdbc.BiRowFilter readLabeledFlag = (rs, labels) -> rs.getBoolean("flag");
+        assertFalse(hasFlag.and(readLabeledFlag).test(mockResultSet, List.of("id")));
+        assertTrue(hasFlag.or(readLabeledFlag).test(mockResultSet, List.of("flag")));
+        verify(mockResultSet, never()).getBoolean("flag");
+    }
+
+    @Test
     public void testBiRowFilterAnd() throws SQLException {
         when(mockResultSet.getInt(1)).thenReturn(20);
 
@@ -352,6 +366,9 @@ class JdbcRowCallbacksTest extends JdbcTestSupport {
 
         assertEquals(3, columnIndices.size());
         assertEquals(Arrays.asList(1, 2, 3), columnIndices);
+        consumer.accept(mockResultSet);
+        assertEquals(List.of(1, 2, 3, 1, 2, 3), columnIndices);
+        verify(mockResultSet).getMetaData();
     }
 
     @Test
@@ -586,13 +603,14 @@ class JdbcRowCallbacksTest extends JdbcTestSupport {
     @Test
     public void testRowFilterOr() throws SQLException {
         when(mockResultSet.getBoolean("active")).thenReturn(false);
-        when(mockResultSet.getInt("age")).thenReturn(16);
+        when(mockResultSet.getInt("age")).thenReturn(16, 18);
 
         Jdbc.RowFilter filter1 = rs -> rs.getBoolean("active");
         Jdbc.RowFilter filter2 = rs -> rs.getInt("age") >= 18;
         Jdbc.RowFilter combined = filter1.or(filter2);
 
         assertFalse(combined.test(mockResultSet));
+        assertTrue(combined.test(mockResultSet));
 
         when(mockResultSet.getBoolean("active")).thenReturn(true);
         assertTrue(combined.test(mockResultSet));

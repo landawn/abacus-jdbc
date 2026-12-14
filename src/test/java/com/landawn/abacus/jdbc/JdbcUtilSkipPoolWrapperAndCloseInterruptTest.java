@@ -48,6 +48,17 @@ class JdbcUtilSkipPoolWrapperAndCloseInterruptTest extends TestBase {
         Thread.interrupted();
     }
 
+    @Test
+    void skip_cannotRecordDriverSupportWhenUnwrapThrowsAVirtualMachineError() throws SQLException {
+        final PoolResultSet wrapper = rejectingPoolWrapper();
+        final OutOfMemoryError failure = new OutOfMemoryError("unwrapping driver");
+        when(wrapper.unwrap(ResultSet.class)).thenThrow(failure);
+
+        assertSame(failure, assertThrows(OutOfMemoryError.class, () -> JdbcUtil.skip(wrapper, 2L)));
+        assertFalse(JdbcUtil.isRecordedAsAbsoluteNotSupported(wrapper.getClass()));
+        verify(wrapper).absolute(2);
+    }
+
     private static <T extends ResultSet> T scrollable(final Class<T> type) throws SQLException {
         final T rs = mock(type);
         when(rs.getType()).thenReturn(ResultSet.TYPE_SCROLL_INSENSITIVE);

@@ -192,6 +192,12 @@ class DaoImplQueryDispatchCoverageTest extends TestBase {
                 Dispatch.error("rowsFilterBadOp", QueryOperation.queryAll, false, true, true, unsupported, "RowFilter"),
                 Dispatch.call("rowsFilter", QueryOperation.list, false, true, true, "list"),
                 Dispatch.call("rows", QueryOperation.list, false, true, false, "list"),
+                Dispatch.call("listValuedRow", QueryOperation.DEFAULT, false, true, false, "findFirst"),
+                Dispatch.call("listValuedRows", QueryOperation.DEFAULT, false, true, false, "list"),
+                Dispatch.call("wildcardRows", QueryOperation.DEFAULT, false, true, false, "list"),
+                Dispatch.call("wildcardMapper", QueryOperation.DEFAULT, false, true, false, "list"),
+                Dispatch.call("rawRows", QueryOperation.DEFAULT, false, true, false, "list"),
+                Dispatch.call("mappedRows", QueryOperation.DEFAULT, false, true, false, "list"),
                 Dispatch.call("findOnlyOneFilter", QueryOperation.findOnlyOne, false, true, true, "stream"),
                 Dispatch.call("findOnlyOneMapped", QueryOperation.findOnlyOne, false, true, false, "findOnlyOne"),
                 Dispatch.call("findFirstFilter", QueryOperation.findFirst, false, true, true, "stream"),
@@ -359,6 +365,20 @@ class DaoImplQueryDispatchCoverageTest extends TestBase {
         List<String> rowsFilter(Jdbc.RowFilter filter, Jdbc.RowMapper<String> mapper);
 
         List<String> rows(Jdbc.RowMapper<String> mapper);
+
+        List<String> listValuedRow(Jdbc.RowMapper<List<String>> mapper);
+
+        List<List<String>> listValuedRows(Jdbc.RowMapper<List<String>> mapper);
+
+        List<? extends Number> wildcardRows(Jdbc.BiRowMapper<Long> mapper);
+
+        List<Number> wildcardMapper(Jdbc.BiRowMapper<? extends Number> mapper);
+
+        @SuppressWarnings("rawtypes")
+        List rawRows(Jdbc.RowMapper<String> mapper);
+
+        @SuppressWarnings("rawtypes")
+        List<String> mappedRows(Jdbc.RowMapper mapper);
 
         Optional<String> findOnlyOneFilter(Jdbc.RowFilter filter, Jdbc.RowMapper<String> mapper);
 

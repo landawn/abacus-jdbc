@@ -46,6 +46,45 @@ import com.landawn.abacus.util.u.OptionalShort;
 
 class AbstractQueryResultTest extends AbstractQueryTestSupport {
 
+    @Test
+    void ifExists_emptyResults_skipBothConsumersAndMetadata() throws SQLException {
+        final ResultSet first = Mockito.mock(ResultSet.class);
+        final ResultSet second = Mockito.mock(ResultSet.class);
+        when(preparedStatement.executeQuery()).thenReturn(first, second);
+        final Jdbc.RowConsumer consumer = Mockito.mock(Jdbc.RowConsumer.class);
+        final Jdbc.BiRowConsumer withLabels = Mockito.mock(Jdbc.BiRowConsumer.class);
+
+        try (TestQuery reusable = query.closeAfterExecution(false)) {
+            reusable.ifExists(consumer);
+            reusable.ifExists(withLabels);
+        }
+
+        Mockito.verifyNoInteractions(consumer, withLabels);
+        verify(second, never()).getMetaData();
+        verify(first).close();
+        verify(second).close();
+        verify(preparedStatement).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void noneMatch_labelAwareFilter_returnsTheOppositeOfTheMatch(final boolean matches) throws SQLException {
+        final ResultSet rs = Mockito.mock(ResultSet.class);
+        final ResultSetMetaData meta = Mockito.mock(ResultSetMetaData.class);
+        when(preparedStatement.executeQuery()).thenReturn(rs);
+        when(rs.getMetaData()).thenReturn(meta);
+        when(meta.getColumnCount()).thenReturn(1);
+        when(meta.getColumnLabel(1)).thenReturn("name");
+        when(rs.next()).thenReturn(true, false);
+
+        assertEquals(!matches, query.noneMatch((row, labels) -> {
+            assertEquals(List.of("name"), labels);
+            return matches;
+        }));
+        verify(rs, Mockito.times(matches ? 1 : 2)).next();
+        verify(rs).close();
+    }
+
     @ParameterizedTest
     @ValueSource(strings = { "integer", "decimal", "date", "time", "timestamp", "bytes", "string", "type" })
     void emptyResultDiffersFromASqlNullAndBothCursorsAreClosed(final String kind) throws SQLException {
@@ -74,6 +113,24 @@ class AbstractQueryResultTest extends AbstractQueryTestSupport {
             verify(nullRow).close();
             verify(preparedStatement, never()).close();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "byte", "float", "double" })
+    void primitiveScalar_emptyCursorReturnsAnEmptyOptionalAndClosesTheQuery(final String type) throws SQLException {
+        final ResultSet empty = Mockito.mock(ResultSet.class);
+        when(preparedStatement.executeQuery()).thenReturn(empty);
+
+        switch (type) {
+            case "byte" -> assertEquals(OptionalByte.empty(), query.queryForByte());
+            case "float" -> assertEquals(OptionalFloat.empty(), query.queryForFloat());
+            case "double" -> assertEquals(OptionalDouble.empty(), query.queryForDouble());
+            default -> throw new AssertionError(type);
+        }
+
+        verify(empty).next();
+        verify(empty).close();
+        verify(preparedStatement).close();
     }
 
     @Test
@@ -327,6 +384,45 @@ class AbstractQueryResultTest extends AbstractQueryTestSupport {
 
         // checkArgNotNull closed the query, so the same call now reports the closed state.
         assertThrows(IllegalStateException.class, () -> query.query((Class<?>) null));
+    }
+
+    @Test
+    void query2ResultSets_noResults_skipsBothExtractors() throws SQLException {
+        when(preparedStatement.execute()).thenReturn(false);
+        when(preparedStatement.getUpdateCount()).thenReturn(-1);
+        final Jdbc.BiResultExtractor<String> extractor = (rs, labels) -> {
+            throw new AssertionError("no result set to extract");
+        };
+
+        final var result = query.query2ResultSets(extractor, extractor);
+
+        assertNull(result._1);
+        assertNull(result._2);
+        verify(preparedStatement, never()).getResultSet();
+        verify(preparedStatement).close();
+    }
+
+    @ParameterizedTest(name = "{0} result sets returned")
+    @ValueSource(ints = { 0, 1, 2 })
+    void query3ResultSets_missingTrailingResults_leaveOnlyThosePositionsNull(final int count) throws SQLException {
+        final ResultSet first = Mockito.mock(ResultSet.class);
+        final ResultSet second = Mockito.mock(ResultSet.class);
+        final ResultSetMetaData metadata = Mockito.mock(ResultSetMetaData.class);
+        when(first.getMetaData()).thenReturn(metadata);
+        when(second.getMetaData()).thenReturn(metadata);
+        when(preparedStatement.execute()).thenReturn(count > 0);
+        when(preparedStatement.getResultSet()).thenReturn(first, second);
+        when(preparedStatement.getMoreResults(Statement.KEEP_CURRENT_RESULT)).thenReturn(count > 1, false);
+        when(preparedStatement.getUpdateCount()).thenReturn(-1);
+
+        final var result = query.query3ResultSets((rs, labels) -> "one", (rs, labels) -> "two", (rs, labels) -> "three");
+
+        assertEquals(count > 0 ? "one" : null, result._1);
+        assertEquals(count > 1 ? "two" : null, result._2);
+        assertNull(result._3);
+        verify(first, Mockito.times(count > 0 ? 1 : 0)).close();
+        verify(second, Mockito.times(count > 1 ? 1 : 0)).close();
+        verify(preparedStatement).close();
     }
 
     @Test

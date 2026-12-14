@@ -3,6 +3,7 @@ package com.landawn.abacus.jdbc;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -38,6 +39,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.query.ParsedSql;
+import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.EntityId;
 
 class JdbcUtilParameterBindingTest extends JdbcUtilTestSupport {
@@ -145,11 +147,30 @@ class JdbcUtilParameterBindingTest extends JdbcUtilTestSupport {
 
     @Test
     void setParametersWithMissingTypeMetadataBindsByValue() throws SQLException {
-        JdbcUtil.setParameters(mockPreparedStatement, 1, new Object[] { "x" }, new com.landawn.abacus.type.Type[] { null });
-        JdbcUtil.setParameters(mockPreparedStatement, 1, new Object[] { null }, new com.landawn.abacus.type.Type[0]);
+        JdbcUtil.setParameters(mockPreparedStatement, 1, new Object[] { "x" }, new Type<?>[] { null });
+        JdbcUtil.setParameters(mockPreparedStatement, 1, new Object[] { null }, new Type<?>[0]);
 
         verify(mockPreparedStatement).setObject(1, "x");
         verify(mockPreparedStatement).setObject(1, null);
+    }
+
+    @Test
+    void incompleteTypeMetadataFallsBackToValuesForTheWholeRequiredPrefix() throws SQLException {
+        JdbcUtil.setParameters(mockPreparedStatement, 2, new Object[] { "abc", "def", "extra" }, new Type<?>[] { Type.of(Integer.class) });
+
+        verify(mockPreparedStatement).setString(1, "abc");
+        verify(mockPreparedStatement).setString(2, "def");
+        org.mockito.Mockito.verifyNoMoreInteractions(mockPreparedStatement);
+    }
+
+    @Test
+    void incompleteArrayAndCollectionParametersAreRejectedBeforeBinding() {
+        final ParsedSql sql = ParsedSql.parse("SELECT ?, ?");
+        for (final Object value : List.of(new Object[] { "one" }, List.of("one"))) {
+            final var error = assertThrows(IllegalArgumentException.class, () -> JdbcUtil.setParameters(sql, mockPreparedStatement, new Object[] { value }));
+            assertTrue(error.getMessage().contains("requires 2"), error::getMessage);
+        }
+        org.mockito.Mockito.verifyNoInteractions(mockPreparedStatement);
     }
 
     @Test
@@ -161,6 +182,54 @@ class JdbcUtilParameterBindingTest extends JdbcUtilTestSupport {
         assertThrows(IllegalArgumentException.class,
                 () -> JdbcUtil.setParameters(missingName, mockPreparedStatement, new Object[] { com.landawn.abacus.util.EntityId.of("other", 1) }));
         assertThrows(IllegalArgumentException.class, () -> JdbcUtil.setParameters(ParsedSql.parse("SELECT ?, ?"), mockPreparedStatement, new Object[] { 1 }));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void insufficientPositionalValuesAreRejectedBeforeBorrowingAConnection(final boolean nested) throws SQLException {
+        final Object[] row = { 4, "short" };
+        final Object[] arguments = nested ? new Object[] { row } : row;
+        final String sql = "UPDATE data SET a = ?, b = ? WHERE id = ?";
+
+        final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> JdbcUtil.executeUpdate(mockDataSource, sql, arguments));
+        assertTrue(error.getMessage().contains("requires 3"), error::getMessage);
+        verify(mockDataSource, never()).getConnection();
+    }
+
+    @Test
+    void batchParameterValidationReportsTheIndexOfAScalarAfterACompleteArray() {
+        final ParsedSql sql = ParsedSql.parse("INSERT INTO data VALUES (?, ?)");
+        final List<Object> rows = List.of(new Object[] { 1, 2 }, 3);
+
+        final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> JdbcUtil.checkBatchParameters(sql, rows));
+        assertTrue(error.getMessage().contains("index 1"), error::getMessage);
+        assertTrue(error.getMessage().contains("only 1"), error::getMessage);
+    }
+
+    @Test
+    void namedParameterSourceRequiresAnUnambiguousSingleValue() {
+        final ParsedSql sql = ParsedSql.parse("SELECT :a, :b");
+        final Map<String, Integer> params = Map.of("a", 1, "b", 2);
+        assertTrue(JdbcUtil.isEntityOrMapParameter(sql, params));
+        assertFalse(JdbcUtil.isEntityOrMapParameter(sql));
+        assertFalse(JdbcUtil.isEntityOrMapParameter(sql, (Object) null));
+        assertFalse(JdbcUtil.isEntityOrMapParameter(sql, params, params));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void prepareQuery_forwardsGeneratedKeyPolicyOnTheCallerConnection(final boolean generatedKeys) throws SQLException {
+        final String sql = "INSERT INTO users(name) VALUES (?)";
+        final int flag = generatedKeys ? Statement.RETURN_GENERATED_KEYS : Statement.NO_GENERATED_KEYS;
+        when(mockConnection.prepareStatement(sql, flag)).thenReturn(mockPreparedStatement);
+
+        try (PreparedQuery query = JdbcUtil.prepareQuery(mockConnection, sql, generatedKeys)) {
+            query.setString(1, "Ada");
+            verify(mockConnection).prepareStatement(sql, flag);
+            verify(mockPreparedStatement).setString(1, "Ada");
+        }
+        verify(mockPreparedStatement).close();
+        verify(mockConnection, never()).close();
     }
 
     @Test

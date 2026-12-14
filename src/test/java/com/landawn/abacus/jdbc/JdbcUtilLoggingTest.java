@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -18,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 import java.util.stream.Stream;
 
 import org.apache.logging.log4j.Level;
@@ -42,6 +44,21 @@ import com.landawn.abacus.util.function.TriConsumer;
 import com.zaxxer.hikari.pool.HikariProxyPreparedStatement;
 
 class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
+
+    @Test
+    void executeUpdate_sqlExtractorErrorRemainsVisibleAfterSuccessfulExecution() throws SQLException {
+        final AssertionError failure = new AssertionError("extractor");
+        JdbcUtil.setSqlLogHandler((sql, start, end) -> {
+            throw new AssertionError("handler must not run after an extractor error");
+        });
+        JdbcUtil.setSqlExtractor(stmt -> {
+            throw failure;
+        });
+        when(mockPreparedStatement.executeUpdate()).thenReturn(1);
+
+        assertSame(failure, assertThrows(AssertionError.class, () -> JdbcUtil.executeUpdate(mockPreparedStatement)));
+        verify(mockPreparedStatement).executeUpdate();
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
@@ -97,6 +114,69 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
     @ParameterizedTest(name = "global SQL logging enabled={0}")
     @ValueSource(booleans = { false, true })
     void logSql_globalSwitch_controlsEmittedMessages(final boolean enabled) {
+        withSqlLogCapture((logger, messages) -> {
+            JdbcUtil.enableSqlLog();
+            if (!enabled) {
+                JdbcUtil.disableSqlLogGlobally();
+            }
+
+            JdbcUtil.logSql("SELECT 42");
+
+            assertEquals(enabled ? List.of("[SQL]: SELECT 42") : List.of(), messages);
+        });
+    }
+
+    @Test
+    void logLengthLimitsAreIndependentAndLeaveHandlerTextIntact() {
+        final String sql = "SELECT amount FROM invoice";
+        final List<String> handled = new ArrayList<>();
+        withSqlLogCapture((logger, messages) -> {
+            JdbcUtil.enableSqlLog(9);
+            JdbcUtil.setSqlExtractor(stmt -> sql);
+            JdbcUtil.setSqlLogHandler((text, start, end) -> handled.add(text));
+
+            JdbcUtil.logSql(sql);
+            JdbcUtil.handleSqlLog(mockStatement, new SqlLogConfig(0L, 16), 1L, System.nanoTime());
+
+            assertEquals(2, messages.size());
+            assertEquals("[SQL]: SELECT...", messages.get(0));
+            assertTrue(messages.get(1).startsWith("[SQL-PERF]: "));
+            assertTrue(messages.get(1).endsWith(" ms, SELECT amount..."));
+            assertEquals(List.of(sql), handled);
+        });
+    }
+
+    @Test
+    void disablingPerformanceLogGloballyKeepsRegisteredHandlerActive() throws SQLException {
+        final List<String> handled = new ArrayList<>();
+        JdbcUtil.setSqlPerfLogThresholdMillis(0);
+        JdbcUtil.setSqlExtractor(stmt -> "UPDATE invoice SET paid = TRUE");
+        JdbcUtil.setSqlLogHandler((sql, start, end) -> handled.add(sql));
+        JdbcUtil.disableSqlPerfLogGlobally();
+        when(mockPreparedStatement.executeUpdate()).thenReturn(2);
+
+        assertEquals(2, JdbcUtil.executeUpdate(mockPreparedStatement));
+        assertEquals(List.of("UPDATE invoice SET paid = TRUE"), handled);
+        verify(mockPreparedStatement).clearParameters();
+    }
+
+    @Test
+    void infoLevelAndUnmetPerformanceThresholdSkipLoggingAndExtraction() {
+        withSqlLogCapture((logger, messages) -> {
+            logger.setLevel(Level.INFO);
+            JdbcUtil.enableSqlLog();
+            JdbcUtil.setSqlExtractor(stmt -> {
+                throw new AssertionError("A statement below the threshold should not be inspected");
+            });
+
+            JdbcUtil.logSql("SELECT 42");
+            JdbcUtil.handleSqlLog(mockStatement, new SqlLogConfig(Long.MAX_VALUE, 16), 1L, System.nanoTime());
+
+            assertTrue(messages.isEmpty());
+        });
+    }
+
+    private static void withSqlLogCapture(final BiConsumer<Logger, List<String>> check) {
         final List<String> messages = new ArrayList<>();
         final AbstractAppender appender = new AbstractAppender("jdbc-unit-log-capture", null, null, true, Property.EMPTY_ARRAY) {
             @Override
@@ -108,16 +188,9 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
         final Level previousLevel = logger.getLevel();
         appender.start();
         logger.addAppender(appender);
-        logger.setLevel(Level.DEBUG);
         try {
-            JdbcUtil.enableSqlLog();
-            if (!enabled) {
-                JdbcUtil.disableSqlLogGlobally();
-            }
-
-            JdbcUtil.logSql("SELECT 42");
-
-            assertEquals(enabled ? List.of("[SQL]: SELECT 42") : List.of(), messages);
+            logger.setLevel(Level.DEBUG);
+            check.accept(logger, messages);
         } finally {
             logger.removeAppender(appender);
             logger.setLevel(previousLevel);
@@ -148,6 +221,31 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
         when(mockPreparedStatement.executeUpdate()).thenReturn(3);
 
         assertEquals(3, JdbcUtil.executeUpdate(mockPreparedStatement));
+    }
+
+    @Test
+    void disabledLogSettings_keepNewLengthsWithoutReenablingEitherLog() {
+        JdbcUtil.setSqlLogEnabled(false, 64);
+        JdbcUtil.setSqlLogEnabled(false, 96);
+        JdbcUtil.setSqlPerfLogThresholdMillis(-1, 128);
+        JdbcUtil.setSqlPerfLogThresholdMillis(-1, 256);
+        assertEquals(new SqlLogConfig(false, 96), JdbcUtil.sqlLogConfig());
+        assertEquals(new SqlLogConfig(-1L, 256), JdbcUtil.sqlPerfLogConfig());
+    }
+
+    @Test
+    void settingsRemainEffectiveWhenDebugLoggingIsDisabled() {
+        final Logger logger = (Logger) LogManager.getLogger(JdbcUtil.class);
+        final Level previous = logger.getLevel();
+        try {
+            logger.setLevel(Level.WARN);
+            JdbcUtil.setSqlLogEnabled(true, 73);
+            JdbcUtil.setSqlPerfLogThresholdMillis(9, 139);
+            assertEquals(new SqlLogConfig(true, 73), JdbcUtil.sqlLogConfig());
+            assertEquals(new SqlLogConfig(9L, 139), JdbcUtil.sqlPerfLogConfig());
+        } finally {
+            logger.setLevel(previous);
+        }
     }
 
     @Test

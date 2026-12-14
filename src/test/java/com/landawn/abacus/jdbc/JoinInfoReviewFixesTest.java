@@ -23,6 +23,11 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -52,6 +57,10 @@ import com.landawn.abacus.jdbc.annotation.DaoConfig;
 import com.landawn.abacus.jdbc.dao.Dao;
 import com.landawn.abacus.jdbc.dao.DaoUtil;
 import com.landawn.abacus.jdbc.dao.JoinEntityHelper;
+import com.landawn.abacus.query.AbstractQueryBuilder.SP;
+import com.landawn.abacus.query.Dsl;
+import com.landawn.abacus.query.SqlBuilder;
+import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.function.BiFunction;
 import com.landawn.abacus.util.function.Function;
@@ -993,6 +1002,31 @@ public class JoinInfoReviewFixesTest extends TestBase {
 
         final JoinInfo mapJoin = new JoinInfo(DirectWhitespaceOwner.class, "ws_owner", "childByOwner", false);
         assertEquals(List.of("id"), mapJoin.sourcePropNames());
+    }
+
+    @Test
+    void batchDeletePreservesSqlAfterTheJunctionSubquery() {
+        // Keep the real junction SELECT and vary only the dialect's outer DELETE text.
+        final Dsl dsl = mock(Dsl.class, delegatesTo(PSC));
+        final SqlBuilder delete = mock(SqlBuilder.class, RETURNS_SELF);
+        doReturn(delete).when(dsl).deleteFrom(M2mQuotedDeleteTarget.class);
+        when(delete.build()).thenReturn(new SP("DELETE FROM target WHERE code IN (?, ?, ?) RETURNING code", ImmutableList.empty()));
+        final JoinInfo join = new JoinInfo(M2mQuotedDeleteOwner.class, "m2m_qdel_owner", "targets", false);
+        final String single = join.deleteSqlPlan(dsl)._1;
+        assertTrue(single.endsWith(" = ?) RETURNING code"), single);
+        assertEquals(single, join.batchDeleteSqlPlan(dsl)._1.apply(1));
+        assertEquals(single.substring(0, single.lastIndexOf(" = ?)")) + " IN (?, ?, ?)) RETURNING code", join.batchDeleteSqlPlan(dsl)._1.apply(3));
+    }
+
+    @Test
+    void joinSelectRejectsPlaceholdersFoundOnlyOutsideTheWhereClause() {
+        final Dsl dsl = mock(Dsl.class, delegatesTo(PSC));
+        final SqlBuilder select = mock(SqlBuilder.class, RETURNS_SELF);
+        doReturn(select).when(dsl).selectFrom(M2mQuotedDeleteTarget.class);
+        when(select.build()).thenReturn(new SP("SELECT '?, ?, ?' AS label FROM target WHERE code IN (?)", ImmutableList.empty()));
+        final JoinInfo join = new JoinInfo(M2mQuotedDeleteOwner.class, "m2m_qdel_owner", "targets", false);
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> join.selectSqlPlan(dsl));
+        assertTrue(failure.getMessage().contains("WHERE clause does not contain expected IN placeholders"), failure.getMessage());
     }
 
     @Test

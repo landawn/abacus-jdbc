@@ -1229,6 +1229,24 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
     // -------------------------------------------------------------------------
 
     @Test
+    void failureLoggingNewTransactionReleasesTheConnectionBeforeTheScopeIsPublished() throws SQLException {
+        final Connection connection = mockTransactionConnection();
+        final DataSource source = mockDataSource(connection);
+        final AssertionError failure = new AssertionError("failed to log new transaction");
+        final AtomicInteger errors = new AtomicInteger();
+
+        withLoggerThrowingErrorOn(JdbcUtil.class, "Created new SqlTransaction", errors, () -> failure,
+                () -> assertSame(failure, assertThrows(AssertionError.class, () -> JdbcUtil.beginTransaction(source, IsolationLevel.SERIALIZABLE))));
+
+        assertEquals(1, errors.get());
+        assertNull(TransactionContext.getTransaction(source, SqlTransaction.CreatedBy.JDBC_UTIL));
+        verify(connection).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+        verify(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+        verify(connection).setAutoCommit(true);
+        verify(connection).close();
+    }
+
+    @Test
     void transactionContextAppenderErrorNeverSkipsCleanupOrMasksPrimaryFailure() throws SQLException {
         final DataSource ds = mock(DataSource.class);
         final Connection conn = mock(Connection.class);
@@ -1923,12 +1941,8 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
 
     @Test
     void jdbcUtilUnsupportedFeatureFallbacksInIterateAllResultSetsAndIsResultSetClosed() throws SQLException {
-        final List<Throwable> unsupportedFailures = List.of(
-                new SQLFeatureNotSupportedException("not supported"),
-                new SQLException("sqlstate-0A000", "0A000"),
-                new SQLException("sqlstate-HYC00", "HYC00"),
-                new SQLException("sqlstate-S1C00", "S1C00"),
-                new UnsupportedOperationException("unsupported"),
+        final List<Throwable> unsupportedFailures = List.of(new SQLFeatureNotSupportedException("not supported"), new SQLException("sqlstate-0A000", "0A000"),
+                new SQLException("sqlstate-HYC00", "HYC00"), new SQLException("sqlstate-S1C00", "S1C00"), new UnsupportedOperationException("unsupported"),
                 new AbstractMethodError("legacy-jdbc"));
 
         // 1. JdbcUtil.isResultSetClosed(ResultSet)
@@ -2063,13 +2077,12 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
         final AssertionError leftErr1cA = new AssertionError("left-nested-leaked-a");
         final AssertionError leftErr1cB = new AssertionError("left-nested-leaked-b");
 
-        withLoggerThrowingErrorOn(SqlTransaction.class, "Left nested transaction scope", errors1c,
-                () -> errors1c.get() == 1 ? leftErr1cA : leftErr1cB, () -> {
-                    final IllegalStateException thrown = assertThrows(IllegalStateException.class, middle1c::commit);
-                    assertFalse(thrown instanceof RollbackOnlyException);
-                    assertTrue(List.of(thrown.getSuppressed()).contains(leftErr1cA));
-                    assertTrue(List.of(leftErr1cA.getSuppressed()).contains(leftErr1cB));
-                });
+        withLoggerThrowingErrorOn(SqlTransaction.class, "Left nested transaction scope", errors1c, () -> errors1c.get() == 1 ? leftErr1cA : leftErr1cB, () -> {
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class, middle1c::commit);
+            assertFalse(thrown instanceof RollbackOnlyException);
+            assertTrue(List.of(thrown.getSuppressed()).contains(leftErr1cA));
+            assertTrue(List.of(leftErr1cA.getSuppressed()).contains(leftErr1cB));
+        });
         assertEquals(2, errors1c.get());
         assertTrue(leaked1c.isExitedByEnclosingScope());
         assertEquals(SqlTransaction.Status.MARKED_ROLLBACK, outer1c.status());
@@ -2089,14 +2102,13 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
         final AssertionError leftErr1dA = new AssertionError("left-nested-iso-a");
         final AssertionError leftErr1dB = new AssertionError("left-nested-iso-b");
 
-        withLoggerThrowingErrorOn(SqlTransaction.class, "Left nested transaction scope", errors1d,
-                () -> errors1d.get() == 1 ? leftErr1dA : leftErr1dB, () -> {
-                    final RuntimeException thrown = assertThrows(RuntimeException.class, middle1d::commit);
-                    assertSame(isoRt, thrown);
-                    assertTrue(List.of(thrown.getSuppressed()).contains(leftErr1dA));
-                    assertTrue(List.of(thrown.getSuppressed()).contains(leftErr1dB));
-                    assertTrue(List.of(thrown.getSuppressed()).stream().anyMatch(IllegalStateException.class::isInstance));
-                });
+        withLoggerThrowingErrorOn(SqlTransaction.class, "Left nested transaction scope", errors1d, () -> errors1d.get() == 1 ? leftErr1dA : leftErr1dB, () -> {
+            final RuntimeException thrown = assertThrows(RuntimeException.class, middle1d::commit);
+            assertSame(isoRt, thrown);
+            assertTrue(List.of(thrown.getSuppressed()).contains(leftErr1dA));
+            assertTrue(List.of(thrown.getSuppressed()).contains(leftErr1dB));
+            assertTrue(List.of(thrown.getSuppressed()).stream().anyMatch(IllegalStateException.class::isInstance));
+        });
         assertTrue(leaked1d.isExitedByEnclosingScope());
         assertEquals(SqlTransaction.Status.MARKED_ROLLBACK, outer1d.status());
         doNothing().when(conn1d).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
@@ -2153,8 +2165,7 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
 
         withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to restore isolation level", errors2c, () -> isoWarnErr2c, () -> {
             final RollbackOnlyException thrown = assertThrows(RollbackOnlyException.class, outer2c::commit);
-            assertTrue(List.of(thrown.getSuppressed()).contains(isoWarnErr2c),
-                    "forced-exit isolation log Error must not demote RollbackOnlyException");
+            assertTrue(List.of(thrown.getSuppressed()).contains(isoWarnErr2c), "forced-exit isolation log Error must not demote RollbackOnlyException");
         });
         assertTrue(leaked2c.isExitedByEnclosingScope());
         assertEquals(SqlTransaction.Status.ROLLED_BACK, outer2c.status());
@@ -2343,8 +2354,7 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
         withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to run a rollback action", rbWarnCount, () -> rbWarnErr, () -> {
             final AssertionError thrown = assertThrows(AssertionError.class, txRunRb::rollback);
             assertSame(rbWarnErr, thrown);
-            assertTrue(List.of(thrown.getSuppressed()).contains(rbActionEx),
-                    "unlogged non-Error rollback action failure must be suppressed on appender Error");
+            assertTrue(List.of(thrown.getSuppressed()).contains(rbActionEx), "unlogged non-Error rollback action failure must be suppressed on appender Error");
         });
         assertEquals(1, rbWarnCount.get());
         assertEquals(1, rbActionsCompleted.get());
@@ -2406,8 +2416,8 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
                 final AssertionError completedErr = new AssertionError("completed-participating-err");
                 final AtomicInteger pCommitCount = new AtomicInteger();
 
-                withLoggerThrowingErrorOn(SqlTransaction.class, "transaction(id=", pCommitCount,
-                        () -> pCommitCount.get() == 1 ? discardErr : completedErr, () -> {
+                withLoggerThrowingErrorOn(SqlTransaction.class, "transaction(id=", pCommitCount, () -> pCommitCount.get() == 1 ? discardErr : completedErr,
+                        () -> {
                             final AssertionError thrown = assertThrows(AssertionError.class, participating::commit);
                             assertSame(discardErr, thrown);
                             assertTrue(List.of(thrown.getSuppressed()).contains(completedErr));
@@ -2554,6 +2564,197 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
     }
 
     @Test
+    void failedCommitKeepsTheLoggingFailureAndOriginalCacheInvalidationFailure() throws SQLException {
+        final Connection conn = mockTransactionConnection();
+        final SqlTransaction tx = JdbcUtil.beginTransaction(mockDataSource(conn));
+        final SQLException commit = new SQLException("commit");
+        final RuntimeException invalidation = new IllegalStateException("cache invalidation");
+        final AssertionError diagnostic = new AssertionError("commit action log");
+        doThrow(commit).when(conn).commit();
+        tx.context().addCommitAction("cache", () -> {
+            throw invalidation;
+        });
+
+        withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to run an action after the commit", new AtomicInteger(), () -> diagnostic, () -> {
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, tx::commit);
+            assertSame(commit, thrown.getCause());
+            assertEquals(List.of(diagnostic), List.of(thrown.getSuppressed()));
+            assertEquals(List.of(invalidation), List.of(diagnostic.getSuppressed()));
+        });
+        verify(conn).rollback();
+        verify(conn).close();
+    }
+
+    @Test
+    void failedRollbackKeepsBothTheFailedUndoAndItsDiagnostic() throws SQLException {
+        final Connection conn = mockTransactionConnection();
+        final SqlTransaction tx = JdbcUtil.beginTransaction(mockDataSource(conn));
+        final SQLException rollback = new SQLException("rollback");
+        final RuntimeException undo = new IllegalStateException("undo");
+        final AssertionError diagnostic = new AssertionError("rollback action log");
+        doThrow(rollback).when(conn).rollback();
+        tx.context().addRollbackAction(() -> {
+            throw undo;
+        });
+
+        withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to run a rollback action", new AtomicInteger(), () -> diagnostic, () -> {
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, tx::rollbackIfNotCommitted);
+            assertSame(rollback, thrown.getCause());
+            assertEquals(List.of(undo, diagnostic), List.of(thrown.getSuppressed()));
+        });
+        assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, tx.status());
+        verify(conn).close();
+    }
+
+    @Test
+    void postCommitActionErrorRetainsTheDiagnosticFromConnectionReset() throws SQLException {
+        final Connection conn = mockTransactionConnection();
+        final SqlTransaction tx = JdbcUtil.beginTransaction(mockDataSource(conn));
+        final AssertionError action = new AssertionError("commit action");
+        final AssertionError diagnostic = new AssertionError("auto-commit log");
+        final SQLException reset = new SQLException("reset");
+        doThrow(reset).when(conn).setAutoCommit(true);
+        tx.context().addCommitAction(null, () -> {
+            throw action;
+        });
+
+        withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to reset autoCommit", new AtomicInteger(), () -> diagnostic,
+                () -> assertSame(action, assertThrows(AssertionError.class, tx::commit)));
+        assertEquals(List.of(diagnostic), List.of(action.getSuppressed()));
+        assertEquals(List.of(reset), List.of(diagnostic.getSuppressed()));
+        assertEquals(SqlTransaction.Status.COMMITTED, tx.status());
+        verify(conn).close();
+    }
+
+    @Test
+    void reusedActionAndResetLoggingErrorDoesNotSuppressItselfThroughCleanup() throws SQLException {
+        final Connection conn = mockTransactionConnection();
+        final SqlTransaction tx = JdbcUtil.beginTransaction(mockDataSource(conn));
+        final AssertionError shared = new AssertionError("action and logger");
+        final SQLException reset = new SQLException("auto-commit");
+        final IllegalStateException cleanup = new IllegalStateException("isolation");
+        doThrow(reset).when(conn).setAutoCommit(true);
+        doThrow(cleanup).when(conn).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+        tx.context().addCommitAction(null, () -> {
+            throw shared;
+        });
+        withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to reset autoCommit", new AtomicInteger(), () -> shared,
+                () -> assertSame(shared, assertThrows(AssertionError.class, tx::commit)));
+        assertEquals(List.of(reset, cleanup), List.of(shared.getSuppressed()));
+        assertEquals(0, cleanup.getSuppressed().length);
+        verify(conn).close();
+    }
+
+    @Test
+    void laterResetWarningCannotAttachThePrimaryToAnEarlierDiagnostic() throws SQLException {
+        final Connection conn = mockTransactionConnection();
+        final SqlTransaction tx = JdbcUtil.beginTransaction(mockDataSource(conn));
+        final AssertionError primary = new AssertionError("action and isolation logger");
+        final AssertionError earlier = new AssertionError("auto-commit logger");
+        final SQLException reset = new SQLException("auto-commit");
+        final SQLException isolation = new SQLException("isolation");
+        doThrow(reset).when(conn).setAutoCommit(true);
+        doThrow(isolation).when(conn).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+        tx.context().addCommitAction(null, () -> {
+            throw primary;
+        });
+        final AtomicInteger count = new AtomicInteger();
+        withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to reset", count, () -> count.get() == 1 ? earlier : primary,
+                () -> assertSame(primary, assertThrows(AssertionError.class, tx::commit)));
+        assertEquals(2, count.get());
+        assertEquals(List.of(isolation, earlier), List.of(primary.getSuppressed()));
+        assertEquals(List.of(reset), List.of(earlier.getSuppressed()));
+        verify(conn).close();
+    }
+
+    @Test
+    void closeWarningRetainsTheDriverFailureAndTheRollbackReason() throws SQLException {
+        JdbcUtil.runIgnoringSpringTransaction(() -> {
+            for (final boolean leaked : List.of(false, true)) {
+                final Connection conn = mockTransactionConnection();
+                final DataSource ds = mockDataSource(conn);
+                final SqlTransaction outer = JdbcUtil.beginTransaction(ds);
+                final SqlTransaction nested = JdbcUtil.beginTransaction(ds);
+                if (!leaked) {
+                    nested.rollback();
+                }
+                final SQLException close = new SQLException("close");
+                final AssertionError diagnostic = new AssertionError("close logger");
+                doThrow(close).when(conn).close();
+                withLoggerThrowingErrorOn(JdbcUtil.class, "Failed to close Connection", new AtomicInteger(), () -> diagnostic, () -> {
+                    final RollbackOnlyException outcome = assertThrows(RollbackOnlyException.class, outer::commit);
+                    assertEquals(List.of(diagnostic), List.of(outcome.getSuppressed()));
+                    assertEquals(List.of(close), List.of(diagnostic.getSuppressed()));
+                });
+                assertEquals(leaked, nested.isExitedByEnclosingScope());
+                assertEquals(SqlTransaction.Status.ROLLED_BACK, outer.status());
+                verify(conn).rollback();
+                verify(conn).close();
+            }
+        });
+    }
+
+    @Test
+    void failedRollbackPreservesAbortWarningAndClosesEvenWhenLoggerFails() throws SQLException {
+        final Connection conn = mockTransactionConnection();
+        final SqlTransaction tx = JdbcUtil.beginTransaction(mockDataSource(conn));
+        final SQLException rollback = new SQLException("rollback");
+        final SQLException abort = new SQLException("abort");
+        final AssertionError diagnostic = new AssertionError("abort logger");
+        doThrow(rollback).when(conn).rollback();
+        doThrow(abort).when(conn).abort(any());
+        withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to abort the connection", new AtomicInteger(), () -> diagnostic, () -> {
+            final UncheckedSQLException primary = assertThrows(UncheckedSQLException.class, tx::rollback);
+            assertSame(rollback, primary.getCause());
+            assertEquals(List.of(diagnostic), List.of(primary.getSuppressed()));
+            assertEquals(List.of(abort), List.of(diagnostic.getSuppressed()));
+        });
+        assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, tx.status());
+        verify(conn).close();
+    }
+
+    @Test
+    void realCloseFailureTakesPrecedenceOverTheAbortDiagnostic() throws SQLException {
+        JdbcUtil.runIgnoringSpringTransaction(() -> {
+            final Connection conn = mockTransactionConnection();
+            final SqlTransaction tx = JdbcUtil.beginTransaction(mockDataSource(conn));
+            final SQLException rollback = new SQLException("rollback");
+            final AbstractMethodError abort = new AbstractMethodError("old driver");
+            final AssertionError diagnostic = new AssertionError("abort logger");
+            final AssertionError close = new AssertionError("close");
+            doThrow(rollback).when(conn).rollback();
+            doThrow(abort).when(conn).abort(any());
+            doThrow(close).when(conn).close();
+            withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to abort the connection", new AtomicInteger(), () -> diagnostic, () -> {
+                final UncheckedSQLException primary = assertThrows(UncheckedSQLException.class, tx::rollback);
+                assertSame(rollback, primary.getCause());
+                assertEquals(List.of(close), List.of(primary.getSuppressed()));
+                assertEquals(List.of(diagnostic), List.of(close.getSuppressed()));
+                assertEquals(List.of(abort), List.of(diagnostic.getSuppressed()));
+            });
+        });
+    }
+
+    @Test
+    void leakedScopeIsolationRestoreFailureRetainsTheLeakDiagnosticAfterRollback() throws SQLException {
+        final Connection conn = mockTransactionConnection();
+        final DataSource ds = mockDataSource(conn);
+        final SqlTransaction outer = JdbcUtil.beginTransaction(ds, IsolationLevel.READ_COMMITTED);
+        final SqlTransaction inner = JdbcUtil.beginTransaction(ds, IsolationLevel.SERIALIZABLE);
+        final IllegalStateException restore = new IllegalStateException("restore");
+        final AssertionError diagnostic = new AssertionError("leaked scope log");
+        doThrow(restore).doNothing().when(conn).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+
+        withLoggerThrowingErrorOn(SqlTransaction.class, "was never completed", new AtomicInteger(), () -> diagnostic,
+                () -> assertSame(restore, assertThrows(IllegalStateException.class, outer::rollbackIfNotCommitted)));
+        assertEquals(List.of(diagnostic), List.of(restore.getSuppressed()));
+        assertTrue(inner.isExitedByEnclosingScope());
+        assertEquals(SqlTransaction.Status.ROLLED_BACK, outer.status());
+        verify(conn).rollback();
+        verify(conn).close();
+    }
+
+    @Test
     void failedCommitPreservesRollbackDiagnosticsAndPendingActionFailures() throws SQLException {
         final Connection conn = mockTransactionConnection();
         final SqlTransaction tx = JdbcUtil.beginTransaction(mockDataSource(conn));
@@ -2619,14 +2820,12 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
         final AtomicInteger mrRbLogCount = new AtomicInteger();
 
         // Matches both "will be rolled back because it is marked for rollback only" and "has been rolled back successfully".
-        withLoggerThrowingErrorOn(SqlTransaction.class, "rolled back", mrRbLogCount,
-                () -> mrRbLogCount.get() == 1 ? mrWarnErr : rbSuccessErr, () -> {
-                    final RollbackOnlyException thrown = assertThrows(RollbackOnlyException.class, outerMrRbLog::commit);
-                    assertTrue(List.of(thrown.getSuppressed()).contains(mrWarnErr),
-                            "RollbackOnlyException must stay primary over appender Errors");
-                    assertTrue(List.of(mrWarnErr.getSuppressed()).contains(rbSuccessErr),
-                            "executeRollback() logFailure must follow earlier commit() logFailure chronologically");
-                });
+        withLoggerThrowingErrorOn(SqlTransaction.class, "rolled back", mrRbLogCount, () -> mrRbLogCount.get() == 1 ? mrWarnErr : rbSuccessErr, () -> {
+            final RollbackOnlyException thrown = assertThrows(RollbackOnlyException.class, outerMrRbLog::commit);
+            assertTrue(List.of(thrown.getSuppressed()).contains(mrWarnErr), "RollbackOnlyException must stay primary over appender Errors");
+            assertTrue(List.of(mrWarnErr.getSuppressed()).contains(rbSuccessErr),
+                    "executeRollback() logFailure must follow earlier commit() logFailure chronologically");
+        });
         assertEquals(2, mrRbLogCount.get());
         assertEquals(SqlTransaction.Status.ROLLED_BACK, outerMrRbLog.status());
         verify(connMrRbLog).rollback();
@@ -2882,8 +3081,7 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
         withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to restore isolation level", isoSqlLogCount, () -> isoSqlWarnErr, () -> {
             final AssertionError thrown = assertThrows(AssertionError.class, innerIsoSql::rollback);
             assertSame(isoSqlWarnErr, thrown);
-            assertTrue(List.of(thrown.getSuppressed()).contains(isoSqlEx),
-                    "unlogged SQLException from forced exitScope must be suppressed on appender Error");
+            assertTrue(List.of(thrown.getSuppressed()).contains(isoSqlEx), "unlogged SQLException from forced exitScope must be suppressed on appender Error");
         });
         assertEquals(1, isoSqlLogCount.get());
         assertTrue(innerIsoSql.isCompleted());

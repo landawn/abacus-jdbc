@@ -40,6 +40,20 @@ import com.landawn.abacus.exception.UncheckedSQLException;
 
 class JdbcUtilResultCleanupFailureTest extends JdbcUtilTestSupport {
 
+    @Test
+    void discardRemainingResults_propagatesTheLastCloseErrorAfterReadingToTheEnd() throws SQLException {
+        final LinkageError failure = new LinkageError("last cursor");
+        when(mockStatement.getMoreResults()).thenReturn(true, false);
+        when(mockStatement.getResultSet()).thenReturn(mockResultSet);
+        when(mockStatement.getUpdateCount()).thenReturn(-1);
+        when(mockResultSet.next()).thenReturn(true, false);
+        doThrow(failure).when(mockResultSet).close();
+
+        assertSame(failure, assertThrows(LinkageError.class, () -> JdbcUtil.discardRemainingResults(mockStatement, true, null)));
+        verify(mockResultSet, times(2)).next();
+        verify(mockResultSet).close();
+    }
+
     // Spring binds a holder at every proxy layer. After an aborted local transaction the next query must get a
     // working connection even while the enclosing SUPPORTS scope is still synchronizing those holders.
     @Tag("integration")

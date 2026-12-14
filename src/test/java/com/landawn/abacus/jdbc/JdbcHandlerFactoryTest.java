@@ -223,6 +223,34 @@ class JdbcHandlerFactoryTest extends JdbcTestSupport {
     }
 
     @Test
+    void get_byClassFallsBackToNamedSpringHandlerAfterTypeLookupFails() {
+        final ApplicationContext context = Mockito.mock(ApplicationContext.class);
+        final NamedSpringHandler bean = new NamedSpringHandler();
+        final String qualifier = NamedSpringHandler.class.getCanonicalName();
+        when(context.getBean(NamedSpringHandler.class)).thenThrow(new IllegalStateException("ambiguous type"));
+        when(context.getBean(qualifier)).thenReturn(bean);
+        final SpringApplicationContext registration = new SpringApplicationContext();
+        registration.setApplicationContext(context);
+        try {
+            assertSame(bean, Jdbc.HandlerFactory.get(NamedSpringHandler.class));
+            Mockito.verify(context).getBean(qualifier);
+        } finally {
+            registration.destroy();
+        }
+        assertNull(Jdbc.HandlerFactory.get(NamedSpringHandler.class));
+    }
+
+    @Test
+    void getOrCreate_usesRegistrationMadeDuringConstruction() {
+        try {
+            assertSame(RegisteringHandler.WINNER, Jdbc.HandlerFactory.getOrCreate(RegisteringHandler.class));
+            assertSame(RegisteringHandler.WINNER, Jdbc.HandlerFactory.get(RegisteringHandler.class));
+        } finally {
+            Jdbc.HandlerFactory.unregister(RegisteringHandler.class);
+        }
+    }
+
+    @Test
     public void testHandlerFactoryGetByClassReturnsConcurrentRegistrationWinner() {
         final SpringRaceHandler winner = new SpringRaceHandler();
         final ApplicationContext applicationContext = Mockito.mock(ApplicationContext.class);
@@ -387,6 +415,23 @@ class JdbcHandlerFactoryTest extends JdbcTestSupport {
 
         public FailingConstructorHandler() {
             throw FAILURE;
+        }
+    }
+
+    public static final class NamedSpringHandler implements Jdbc.Handler<Object> {
+    }
+
+    public static final class RegisteringHandler implements Jdbc.Handler<Object> {
+        static final RegisteringHandler WINNER = new RegisteringHandler(false);
+
+        public RegisteringHandler() {
+            this(true);
+        }
+
+        private RegisteringHandler(final boolean registerWinner) {
+            if (registerWinner) {
+                Jdbc.HandlerFactory.register(WINNER);
+            }
         }
     }
 

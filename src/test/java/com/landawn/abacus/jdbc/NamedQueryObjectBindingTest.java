@@ -1,6 +1,7 @@
 package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
@@ -228,6 +229,24 @@ class NamedQueryObjectBindingTest extends NamedQueryBindingTestSupport {
     void setObjectWithType_matchesNamedParameterPositions(final ParameterLayout layout) throws SQLException {
         final Type<String> type = TypeFactory.getType(String.class);
         assertNamedBinding(layout, (query, parameter) -> query.setObject(parameter, "hello", type), (statement, index) -> statement.setString(index, "hello"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(ParameterLayout.class)
+    void setObject_binaryStream_replaysPayloadForEachPosition(final ParameterLayout layout) throws Exception {
+        assertStreamBinding(layout, (query, name, stream) -> query.setObject(name, stream, Types.VARBINARY),
+                (statement, index, stream) -> statement.setObject(index, stream, eq(Types.VARBINARY)));
+        assertStreamBinding(layout, (query, name, stream) -> query.setObject(name, stream, JDBCType.VARBINARY, PAYLOAD.length()),
+                (statement, index, stream) -> statement.setObject(index, stream, eq(JDBCType.VARBINARY), eq(PAYLOAD.length())));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(ParameterLayout.class)
+    void setObject_characterStream_replaysTextForEachPosition(final ParameterLayout layout) throws Exception {
+        assertReaderBinding(layout, (query, name, reader) -> query.setObject(name, reader, JDBCType.CLOB),
+                (statement, index, reader) -> statement.setObject(index, reader, eq(JDBCType.CLOB)));
+        assertReaderBinding(layout, (query, name, reader) -> query.setObject(name, reader, Types.CLOB, READER_PAYLOAD.length()),
+                (statement, index, reader) -> statement.setObject(index, reader, eq(Types.CLOB), eq(READER_PAYLOAD.length())));
     }
 
     @Test

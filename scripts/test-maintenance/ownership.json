@@ -144,10 +144,22 @@
       "AbstractQuery",
       "JdbcUtil"
     ],
+    "SpringRollbackActionsTest": [
+      "JdbcUtil",
+      "SpringTransactionOwners",
+      "RollbackActionLog"
+    ],
     "SpringScopeLifecycleTest": [
       "SpringTransactionOwners",
       "TransactionContext",
       "JdbcUtil"
+    ],
+    "SpringTransactionAndJdbcUtilReviewFixesTest": [
+      "JdbcUtil",
+      "TransactionContext",
+      "SpringTransactionOwners",
+      "SpringTransactionTracker",
+      "RollbackActionLog"
     ],
     "SpringTransactionParticipationTest": [
       "JdbcUtil",

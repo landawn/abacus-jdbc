@@ -416,6 +416,26 @@ public class DaoImplIntegrationTest extends TestBase {
         assertEquals(ids, pagedIds);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "/*+", "/*!" })
+    void nestedCommentsWithSpecialPrefixesKeepThePredicateForCountsAndPages(final String opener) throws SQLException {
+        for (int i = 0; i < 4; i++) {
+            dao.insert(newUser("P" + i, "Page", 20 + i));
+        }
+        final String where = "id > 0 " + opener + " outer /* inner */ ORDER BY age LIMIT 1 */ AND age < 23";
+        assertEquals(3, dao.count(Filters.expr(where)));
+
+        final String literal = where + " ORDER BY id";
+        final var predicate = Filters.expr(literal);
+
+        assertEquals(3, dao.count(predicate));
+        try (var pages = dao.paginate(predicate, 2, (query, previous) -> {
+        })) {
+            assertEquals(2, pages.first().orElseThrow().size());
+        }
+        assertEquals(literal, predicate.literal());
+    }
+
     @Test
     void paginateAndCountHonorOnlyOuterClausesInLiteralPredicates() throws SQLException {
         for (int i = 0; i < 4; i++) {

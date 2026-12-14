@@ -5,7 +5,9 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -23,6 +25,8 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executor;
+import java.util.function.Supplier;
 
 import javax.sql.DataSource;
 
@@ -53,8 +57,10 @@ import com.landawn.abacus.jdbc.annotation.Transactional;
 import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.jdbc.dao.Dao;
 import com.landawn.abacus.jdbc.dao.DaoBase;
+import com.landawn.abacus.query.Dsl;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.SqlDialect;
+import com.landawn.abacus.query.SqlMapper;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.query.condition.Criteria;
 import com.landawn.abacus.query.condition.Limit;
@@ -811,6 +817,12 @@ public class DaoImplTest extends TestBase {
         @SqlScript(id = "selectOne")
         String SELECT_ONE = "SELECT 1";
 
+        @Query({ "selectOne", " SELECT 2; " })
+        @NonDBOperation
+        default List<String> statements(final String... sqls) {
+            return List.of(sqls);
+        }
+
         @Query(id = "selectOne")
         @NonDBOperation
         default String firstSql(final String... sqls) {
@@ -1354,13 +1366,53 @@ public class DaoImplTest extends TestBase {
     void testDaoPoolUsesCollisionSafeCompositeKeys() throws Exception {
         final DataSource dataSource = mockDataSourceForDaoCreation();
         final IdOnlyCrudDao dao = DaoImpl.createDao(IdOnlyCrudDao.class, null, dataSource, PSC, null, null, null);
-        final java.lang.reflect.Field poolField = DaoImpl.class.getDeclaredField("daoPool");
-        poolField.setAccessible(true);
-        final Map<?, ?> pool = (Map<?, ?>) poolField.get(null);
-        final Object key = pool.entrySet().stream().filter(entry -> pooledDao(entry.getValue()) == dao).map(Map.Entry::getKey).findFirst().orElse(null);
+        final Object key = pooledKey(dao);
 
         assertNotNull(key);
         assertFalse(key instanceof String, "DAO pool correctness must not depend on a concatenated identity-hash string");
+        assertTrue(key.equals(key), "DAO cache keys must be reflexive");
+        assertFalse(key.equals(dao), "DAO cache keys must be distinct from their values");
+        assertSame(dao, DaoImpl.createDao(IdOnlyCrudDao.class, null, dataSource, PSC, null, null, null));
+    }
+
+    @ParameterizedTest(name = "distinct DAO pool keys for different {0}")
+    @ValueSource(strings = { "interface", "table", "source", "mapper", "cache", "executor", "dsl", "dialect", "handler" })
+    void daoPool_differentConfigurationsNeverShareAProxy(final String difference) throws Exception {
+        final DataSource source = mockDataSourceForDaoCreation();
+        final var type = NoCacheAnnotationNonUpdateDao.class;
+        final SqlDialect dialect = PSC.sqlDialect().toBuilder().productInfo(SqlDialect.ProductInfo.of("PostgreSQL", "16")).build();
+        final Supplier<NoCacheAnnotationNonUpdateDao> create = "handler".equals(difference) || "dialect".equals(difference)
+                ? () -> DaoImpl.createDaoForDialect(type, source, dialect, null)
+                : () -> DaoImpl.createDao(type, null, source, PSC, null, null, null);
+        final var original = create.get();
+        final Object other = switch (difference) {
+            case "interface" -> DaoImpl.createDao(IdOnlyCrudDao.class, null, source, PSC, null, null, null);
+            case "table" -> DaoImpl.createDao(type, "archive", source, PSC, null, null, null);
+            case "source" -> DaoImpl.createDao(type, null, mockDataSourceForDaoCreation(), PSC, null, null, null);
+            case "mapper" -> DaoImpl.createDao(type, null, source, PSC, new SqlMapper(), null, null);
+            case "cache" -> DaoImpl.createDao(type, null, source, PSC, null, Jdbc.DaoCache.createByMap(), null);
+            case "executor" -> DaoImpl.createDao(type, null, source, PSC, null, null, Runnable::run);
+            case "dsl" -> DaoImpl.createDao(type, null, source, Dsl.PAC, null, null, null);
+            case "dialect" -> DaoImpl.createDaoForDialect(type, source, dialect.toBuilder().productInfo(SqlDialect.ProductInfo.of("H2", "2")).build(), null);
+            case "handler" -> DaoImpl.createDaoForDialect(type, source,
+                    dialect.toBuilder().namedParameterHandler((sql, name) -> sql.append('@').append(name)).build(), null);
+            default -> throw new AssertionError(difference);
+        };
+
+        assertNotSame(original, other);
+        // Compare the keys directly so different hash buckets cannot hide a missing equality check.
+        final Object originalKey = pooledKey(original);
+        final Object otherKey = pooledKey(other);
+        assertNotEquals(originalKey, otherKey);
+        assertNotEquals(otherKey, originalKey);
+        assertSame(original, create.get());
+    }
+
+    private static Object pooledKey(final Object dao) throws ReflectiveOperationException {
+        final java.lang.reflect.Field poolField = DaoImpl.class.getDeclaredField("daoPool");
+        poolField.setAccessible(true);
+        final Map<?, ?> pool = (Map<?, ?>) poolField.get(null);
+        return pool.entrySet().stream().filter(entry -> pooledDao(entry.getValue()) == dao).map(Map.Entry::getKey).findFirst().orElseThrow();
     }
 
     // Returns the DAO proxy of a DAO pool entry.
@@ -1564,6 +1616,13 @@ public class DaoImplTest extends TestBase {
             org.mockito.Mockito.verify(query).findOnlyOne(ArgumentMatchers.any(Jdbc.BiRowMapper.class));
             org.mockito.Mockito.verify(query, org.mockito.Mockito.never()).findFirst(ArgumentMatchers.any(Jdbc.BiRowMapper.class));
         }
+    }
+
+    @Test
+    void queryInfo_rejectsMissingSqlBeforeParsing() {
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> new DaoImpl.QueryInfo(null, null, 0, 0, false, 0, QueryOperation.DEFAULT, false, false, true, false, false, false));
+        assertTrue(failure.getMessage().contains("sql"), failure::getMessage);
     }
 
     // QueryInfo: sql ends with ";" - trims it (L6536 branch)
@@ -2289,6 +2348,21 @@ public class DaoImplTest extends TestBase {
         final SqlIdDefaultMethodDao dao = DaoImpl.createDao(SqlIdDefaultMethodDao.class, null, mockDataSourceForDaoCreation(), PSC, null, null, null);
 
         assertEquals("SELECT 1", dao.firstSql());
+        assertEquals(List.of("SELECT 1", "SELECT 2"), dao.statements());
+        assertThrows(IllegalArgumentException.class, () -> dao.statements("caller supplied SQL"));
+    }
+
+    @Test
+    void executor_defaultAndExplicitExecutorsDoNotShareAPooledDao() throws SQLException {
+        final DataSource source = mockDataSourceForDaoCreation();
+        final Executor direct = Runnable::run;
+        final NoArgDefaultMethodDao defaultDao = DaoImpl.createDao(NoArgDefaultMethodDao.class, null, source, PSC, null, null, null);
+        final NoArgDefaultMethodDao customDao = DaoImpl.createDao(NoArgDefaultMethodDao.class, null, source, PSC, null, null, direct);
+
+        assertSame(JdbcUtil.asyncExecutor.getExecutor(), defaultDao.executor());
+        assertSame(direct, customDao.executor());
+        assertSame(customDao, DaoImpl.createDao(NoArgDefaultMethodDao.class, null, source, PSC, null, null, direct));
+        assertSame(defaultDao, DaoImpl.createDao(NoArgDefaultMethodDao.class, null, source, PSC, null, null, null));
     }
 
     // The @SqlScript and Handler fields of a nested interface that the DAO also extends were collected twice and rejected
@@ -3051,11 +3125,13 @@ public class DaoImplTest extends TestBase {
     // brackets, as the query builder renders it; an '=' in the assignment target leaves it a (possibly unknown) property name.
     @Test
     public void testIsRawSetExpression_RequiresTopLevelEquals() {
-        for (final String raw : List.of("score = score + 5", "name=CONCAT(name, '=x')", "a = (b = c)", "x = 'it''s = ok'", "notes['k'] = 'v'")) {
+        for (final String raw : List.of("score = score + 5", "name=CONCAT(name, '=x')", "a = (b = c)", "x = 'it''s = ok'", "notes['k'] = 'v'",
+                "notes['it''s=ok'] = ?", "`a``b` = ?", "\"a\"\"=b\" = ?")) {
             assertTrue(DaoImpl.isRawSetExpression(raw), raw);
         }
 
-        for (final String target : List.of("name", "notes['a=b']", "\"a=b\"", "`a=b`", "score[(1 = 1)]", "f(a = b)", "'unterminated = x", "'a\\' = b'")) {
+        for (final String target : List.of("name", "notes['a=b']", "\"a=b\"", "`a=b`", "score[(1 = 1)]", "f(a = b)", "notes['it''s=k']", "`a``=b`",
+                "\"a\"\"=b\"", "'unterminated = x", "'a\\' = b'")) {
             assertFalse(DaoImpl.isRawSetExpression(target), target);
         }
     }

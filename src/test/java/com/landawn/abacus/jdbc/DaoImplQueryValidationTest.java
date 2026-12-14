@@ -1,6 +1,7 @@
 package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -8,6 +9,8 @@ import static org.mockito.Mockito.verifyNoInteractions;
 
 import java.sql.SQLException;
 import java.sql.Types;
+import java.util.Calendar;
+import java.util.GregorianCalendar;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -18,16 +21,20 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.Table;
+import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.annotation.Bind;
 import com.landawn.abacus.jdbc.annotation.BindList;
 import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.annotation.FetchColumnByEntityClass;
 import com.landawn.abacus.jdbc.annotation.MappedByKey;
 import com.landawn.abacus.jdbc.annotation.MergedById;
+import com.landawn.abacus.jdbc.annotation.NonDBOperation;
 import com.landawn.abacus.jdbc.annotation.OutParameter;
 import com.landawn.abacus.jdbc.annotation.PrefixFieldMapping;
 import com.landawn.abacus.jdbc.annotation.Query;
@@ -35,19 +42,23 @@ import com.landawn.abacus.jdbc.annotation.RefreshCache;
 import com.landawn.abacus.jdbc.annotation.SqlFragment;
 import com.landawn.abacus.jdbc.annotation.SqlFragmentList;
 import com.landawn.abacus.jdbc.annotation.SqlScript;
+import com.landawn.abacus.jdbc.annotation.SqlSource;
+import com.landawn.abacus.jdbc.annotation.Transactional;
 import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.jdbc.dao.DaoBase;
 import com.landawn.abacus.jdbc.dao.NonUpdateCrudDao;
 import com.landawn.abacus.jdbc.dao.ReadOnlyDao;
 import com.landawn.abacus.jdbc.dao.UncheckedNonUpdateDao;
+import com.landawn.abacus.query.SqlMapper;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.Optional;
 
 class DaoImplQueryValidationTest extends TestBase {
 
     @ParameterizedTest(name = "{0}: {2}")
-    @MethodSource({ "invalidDeclarations", "invalidCacheDeclarations" })
+    @MethodSource({ "invalidDeclarations", "invalidCacheDeclarations", "invalidIdDeclarations", "invalidMethodAndFieldDeclarations" })
     void createDao_invalidDeclaration_rejectsBeforePreparingSql(final Class<? extends DaoBase> daoType, final Class<? extends RuntimeException> exceptionType,
             final String message) {
         final DataSource dataSource = mock(DataSource.class);
@@ -106,8 +117,92 @@ class DaoImplQueryValidationTest extends TestBase {
         verifyNoInteractions(dataSource);
     }
 
+    @Test
+    void createDao_implicitFragmentNameRequiresParameterMetadata() throws ReflectiveOperationException {
+        final DataSource source = mock(DataSource.class);
+        if (ImplicitFragmentDao.class.getDeclaredMethod("read", String.class).getParameters()[0].isNamePresent()) {
+            assertDoesNotThrow(() -> JdbcUtil.createDao(ImplicitFragmentDao.class, source));
+        } else {
+            final var failure = assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(ImplicitFragmentDao.class, source));
+            assertTrue(failure.getMessage().contains("Empty value in @SqlFragment on parameter[0]"), failure::getMessage);
+        }
+        verifyNoInteractions(source);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void createDao_duplicateMapperIdAcrossSourcesDoesNotReplaceTheOriginalStatement(final boolean fromFile) {
+        final DataSource source = mock(DataSource.class);
+        final SqlMapper original = new SqlMapper();
+        original.add("lookup", "SELECT 1");
+        final SqlMapper external = new SqlMapper();
+        external.add("lookup", "SELECT 2");
+        final var options = JdbcUtil.DaoCreationOptions.builder().sqlMapper(original).build();
+
+        try (var mappers = Mockito.mockStatic(SqlMapper.class)) {
+            mappers.when(() -> SqlMapper.loadFrom("conflict.xml")).thenReturn(external);
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> {
+                if (fromFile) {
+                    JdbcUtil.createDao(ConflictingSqlSourceDao.class, source, options);
+                } else {
+                    JdbcUtil.createDao(ConflictingScriptDao.class, source, options);
+                }
+            });
+            assertTrue(failure.getMessage().contains("Duplicated sql keys"), failure::getMessage);
+            assertTrue(failure.getMessage().contains("lookup"), failure::getMessage);
+        }
+        assertEquals("SELECT 1", original.get("lookup").originalSql());
+        verifyNoInteractions(source);
+    }
+
+    @Test
+    void createDao_acceptsAScalarIdWithAccessorsAndAMoreSpecificPropertyType() {
+        final DataSource source = mock(DataSource.class);
+        final CalendarIdDao dao = JdbcUtil.createDao(CalendarIdDao.class, source);
+
+        assertEquals(DatedRow.class, dao.targetEntityClass());
+        verifyNoInteractions(source);
+    }
+
+    private static Stream<Arguments> invalidIdDeclarations() {
+        return Stream.of(Arguments.of(MapIdDao.class, IllegalArgumentException.class, "can't be a Map"),
+                Arguments.of(NoIdDao.class, IllegalArgumentException.class, "at least one field annotated with @Id"),
+                Arguments.of(WrongIdTypeDao.class, IllegalArgumentException.class, "is not assignable from the id property type"),
+                Arguments.of(SingleBeanIdDao.class, IllegalArgumentException.class, "cannot be EntityId/Map or Entity for single id"),
+                Arguments.of(SingleEntityIdDao.class, IllegalArgumentException.class, "cannot be EntityId/Map or Entity for single id"),
+                Arguments.of(ScalarCompositeIdDao.class, IllegalArgumentException.class, "To support composite ids"),
+                Arguments.of(IncompleteIdDao.class, IllegalArgumentException.class, "has no property: lineNumber"));
+    }
+
+    private static Stream<Arguments> invalidMethodAndFieldDeclarations() {
+        return Stream.of(Arguments.of(MultipleFragmentDao.class, UnsupportedOperationException.class, "Multiple SQL fragment annotations"),
+                Arguments.of(WhitespaceFragmentDao.class, UnsupportedOperationException.class, "Empty placeholder name in @SqlFragment"),
+                Arguments.of(EmptyBracesDao.class, UnsupportedOperationException.class, "Empty placeholder name in @BindList"),
+                Arguments.of(BlankBracesDao.class, UnsupportedOperationException.class, "Empty placeholder name in @SqlFragmentList"),
+                Arguments.of(NullScriptDao.class, IllegalArgumentException.class, "Field annotated with @SqlScript must not be null"),
+                Arguments.of(NonStringScriptDao.class, IllegalArgumentException.class, "Field annotated with @SqlScript must be static"),
+                Arguments.of(InstanceScriptDao.class, IllegalArgumentException.class, "Field annotated with @SqlScript must be static"),
+                Arguments.of(MutableScriptDao.class, IllegalArgumentException.class, "Field annotated with @SqlScript must be static"),
+                Arguments.of(SpacedScriptIdDao.class, IllegalArgumentException.class, "contains whitespace"),
+                Arguments.of(InstanceHandlerDao.class, IllegalArgumentException.class, "Handler Fields defined in Dao"),
+                Arguments.of(MutableHandlerDao.class, IllegalArgumentException.class, "Handler Fields defined in Dao"),
+                Arguments.of(NullHandlerDao.class, IllegalArgumentException.class, "Handler field must not be null"),
+                Arguments.of(DuplicateHandlerDao.class, IllegalArgumentException.class, "Two Handler fields have the same id"),
+                Arguments.of(JoinWithoutMappingDao.class, IllegalArgumentException.class, "must have at least one join entity property"),
+                Arguments.of(PrefixScalarDao.class, IllegalArgumentException.class, "QueryOperation for method annotated by @PrefixFieldMapping"),
+                Arguments.of(PrefixWithoutColumnMappingDao.class, IllegalArgumentException.class, "requires fetchColumnByEntityClass=true"),
+                Arguments.of(InsertWithoutIdDao.class, UnsupportedOperationException.class, "for no id entities only can be: void/Void"),
+                Arguments.of(DeleteReturningStringDao.class, UnsupportedOperationException.class, "Unsupported combination of SQL kind"),
+                Arguments.of(BothSqlExceptionTypesDao.class, UnsupportedOperationException.class, "Invalid method declaration"),
+                Arguments.of(FetchColumnOnUpdateDao.class, IllegalArgumentException.class, "@FetchColumnByEntityClass is only supported on query methods"),
+                Arguments.of(MissingMappedKeyDao.class, IllegalArgumentException.class, "Mapped Key name can't be null or empty"),
+                Arguments.of(InvalidExplicitUpdateDao.class, UnsupportedOperationException.class, "return type of update/delete operations"),
+                Arguments.of(TransactionalLocalDao.class, UnsupportedOperationException.class, "@Transactional is not supported on a @NonDBOperation"));
+    }
+
     private static Stream<Arguments> invalidDeclarations() {
         return Stream.of(Arguments.of(EmptySqlDao.class, IllegalArgumentException.class, "Sql script and id both"),
+                Arguments.of(SemicolonOnlyDao.class, IllegalArgumentException.class, "sql"),
                 Arguments.of(BothSqlSourcesDao.class, IllegalArgumentException.class, "Sql script and id both"),
                 Arguments.of(InvalidSqlIdDao.class, IllegalArgumentException.class, "Invalid query identifiers"),
                 Arguments.of(MissingSqlIdDao.class, IllegalArgumentException.class, "No predefined SQL found"),
@@ -116,6 +211,9 @@ class DaoImplQueryValidationTest extends TestBase {
                 Arguments.of(DeleteOnNonUpdateDao.class, UnsupportedOperationException.class, "Only SELECT and INSERT queries are supported"),
                 Arguments.of(UnboundScalarDao.class, UnsupportedOperationException.class, "bound with names through annotation @Bind"),
                 Arguments.of(PartiallyBoundDao.class, UnsupportedOperationException.class, "parameters[2]: int is not bound"),
+                Arguments.of(JavaOptionalIntDao.class, UnsupportedOperationException.class, "Please use the OptionalXXX"),
+                Arguments.of(JavaOptionalLongDao.class, UnsupportedOperationException.class, "Please use the OptionalXXX"),
+                Arguments.of(JavaOptionalDoubleDao.class, UnsupportedOperationException.class, "Please use the OptionalXXX"),
                 Arguments.of(JavaOptionalDao.class, UnsupportedOperationException.class, "Please use the OptionalXXX"),
                 // These used to be created and then read the first column as the "stream"/"iterator", failing every call.
                 Arguments.of(JdkStreamDao.class, UnsupportedOperationException.class, "Please use com.landawn.abacus.util.stream.Stream"),
@@ -123,6 +221,7 @@ class DaoImplQueryValidationTest extends TestBase {
                 Arguments.of(IteratorDao.class, UnsupportedOperationException.class, "Please use com.landawn.abacus.util.stream.Stream"),
                 Arguments.of(AbacusIntStreamDao.class, UnsupportedOperationException.class, "Please use com.landawn.abacus.util.stream.Stream"),
                 Arguments.of(SeqDao.class, UnsupportedOperationException.class, "Please use com.landawn.abacus.util.stream.Stream"),
+                Arguments.of(StreamThrowsUncheckedSqlDao.class, UnsupportedOperationException.class, "lazily evaluated"),
                 Arguments.of(StreamThrowsSqlDao.class, UnsupportedOperationException.class, "lazily evaluated"),
                 Arguments.of(PositionalBindDao.class, UnsupportedOperationException.class, "@Bind parameters are defined for non-named query"),
                 Arguments.of(BoundFragmentDao.class, UnsupportedOperationException.class, "@Bind cannot be combined with @SqlFragment on parameter[0]"),
@@ -136,6 +235,8 @@ class DaoImplQueryValidationTest extends TestBase {
                 Arguments.of(FilterNotLastDao.class, UnsupportedOperationException.class, "RowFilter/BiRowFilter must be the last parameter"),
                 Arguments.of(MultipleFiltersDao.class, UnsupportedOperationException.class, "Only one RowFilter/BiRowFilter"),
                 Arguments.of(FilterWithoutMapperDao.class, UnsupportedOperationException.class, "not supported without last parameter"),
+                Arguments.of(FilterAndExtractorDao.class, UnsupportedOperationException.class, "not supported without last parameter"),
+                Arguments.of(FilterAndMapperDao.class, UnsupportedOperationException.class, "is not enabled at present"),
                 Arguments.of(MapperWrongOperationDao.class, UnsupportedOperationException.class, "not supported by queryOperation"),
                 Arguments.of(ExtractorWrongOperationDao.class, UnsupportedOperationException.class, "not supported by queryOperation"),
                 Arguments.of(ArrayFragmentDao.class, UnsupportedOperationException.class, "must be annotated with @SqlFragmentList or @BindList"),
@@ -149,12 +250,19 @@ class DaoImplQueryValidationTest extends TestBase {
                 Arguments.of(OutWithBothLocationsDao.class, UnsupportedOperationException.class, "Only one of the attribute: (name, position)"),
                 Arguments.of(MultipleResultsWithoutProcedureDao.class, UnsupportedOperationException.class,
                         "only supported by @Query methods with procedure=true"),
+                Arguments.of(BatchLongSizeDao.class, UnsupportedOperationException.class, "it only can be int"),
+                Arguments.of(BatchScalarWithSizeDao.class, UnsupportedOperationException.class, "the first parameter must be Collection"),
+                Arguments.of(SingleBatchBoxedSizeDao.class, UnsupportedOperationException.class, "Don't set 'collectionAsSingleParameter'"),
+                Arguments.of(ProcedureEntityArgDao.class, UnsupportedOperationException.class, "cannot supply the parameters of a positional procedure call"),
                 Arguments.of(BatchScalarDao.class, UnsupportedOperationException.class, "the first parameter must be Collection"),
                 // A batch query bound no parameters: every call failed with an unset parameter (or ignored the batch rows).
                 Arguments.of(BatchSelectDao.class, UnsupportedOperationException.class, "Batch execution is only supported for INSERT/UPDATE/DELETE"),
                 Arguments.of(BatchProcedureQueryDao.class, UnsupportedOperationException.class, "Batch execution is only supported for INSERT/UPDATE/DELETE"),
                 Arguments.of(MappedUnknownKeyDao.class, IllegalArgumentException.class, "No property found by mapped key"),
                 Arguments.of(MappedWrongOperationDao.class, IllegalArgumentException.class, "QueryOperation for method annotated by @MappedByKey"),
+                Arguments.of(MappedAbstractMapDao.class, IllegalArgumentException.class, "must be a public concrete Map implementation"),
+                Arguments.of(MappedWildcardKeyDao.class, IllegalArgumentException.class, "annotated by @MappedByKey must be"),
+                Arguments.of(MappedCompositeMergeDao.class, IllegalArgumentException.class, "must be same"),
                 Arguments.of(MappedWrongReturnDao.class, IllegalArgumentException.class, "annotated by @MappedByKey must be"),
                 Arguments.of(MappedWrongKeyTypeDao.class, IllegalArgumentException.class, "annotated by @MappedByKey must be"),
                 Arguments.of(MappedWrongValueTypeDao.class, IllegalArgumentException.class, "annotated by @MappedByKey must be"),
@@ -218,6 +326,8 @@ class DaoImplQueryValidationTest extends TestBase {
                 Arguments.of(PrefixOptionalQueryDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
                 Arguments.of(PrefixOptionalStreamDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
                 Arguments.of(ScalarQueryOperationDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
+                Arguments.of(ProcedureScalarOutputsDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
+                Arguments.of(ProcedureRawTupleDao.class, UnsupportedOperationException.class, "second type argument"),
                 Arguments.of(ProcedureListAllRawNestedDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
                 Arguments.of(ProcedureListAllRawListDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
                 Arguments.of(ProcedureQueryAllInvalidTupleListDao.class, UnsupportedOperationException.class, "not supported by the specified queryOperation"),
@@ -227,9 +337,11 @@ class DaoImplQueryValidationTest extends TestBase {
                 Arguments.of(GenericEntityDao.class, IllegalArgumentException.class, "Failed to resolve entity generic type parameter"),
                 Arguments.of(GenericIdDao.class, IllegalArgumentException.class, "Failed to resolve entity/id generic type parameters"),
                 Arguments.of(DuplicateSqlScriptDao.class, IllegalArgumentException.class, "Two fields annotated with @SqlScript have the same id"),
-                Arguments.of(InvalidSqlScriptIdDao.class, IllegalArgumentException.class, "Query IDs don't match Java identifier specification"),
+                Arguments.of(InvalidSqlScriptIdDao.class, IllegalArgumentException.class, "Query IDs don't match Java identifier specification: [invalid-id]"),
                 Arguments.of(JoinWithoutSubEntityDao.class, IllegalArgumentException.class, "has no sub-entity properties"),
                 Arguments.of(InvalidCacheCapacityDao.class, UnsupportedOperationException.class, "both must be >= 0"),
+                Arguments.of(InvalidEvictionDelayDao.class, UnsupportedOperationException.class, "both must be >= 0"),
+                Arguments.of(MultipleSqlWrongLastParameterDao.class, UnsupportedOperationException.class, "int in method:"),
                 Arguments.of(DaoImplReviewFixTest.Probe.MissingCacheConstructorDao.class, IllegalArgumentException.class,
                         "must declare a constructor (int capacity, long evictDelay)"),
                 Arguments.of(MultipleSqlAbstractDao.class, UnsupportedOperationException.class,
@@ -516,6 +628,11 @@ class DaoImplQueryValidationTest extends TestBase {
                 Arguments.of(NegativeCacheMaxSizeDao.class, UnsupportedOperationException.class, "maxSize"),
                 Arguments.of(ReversedCacheSizeDao.class, UnsupportedOperationException.class, "minSize"),
                 Arguments.of(CachedStreamDao.class, UnsupportedOperationException.class, "not cacheable"),
+                Arguments.of(TypeCachedMutableDao.class, UnsupportedOperationException.class, "Cache is only supported for Cacheable DAOs"),
+                Arguments.of(TypeRefreshedMutableDao.class, UnsupportedOperationException.class, "Cache is only supported for Cacheable DAOs"),
+                Arguments.of(CacheConfiguredMutableDao.class, UnsupportedOperationException.class, "Cache is only supported for Cacheable DAOs"),
+                Arguments.of(CachedMutableDao.class, UnsupportedOperationException.class, "methods declared in Cacheable DAOs"),
+                Arguments.of(RefreshedMutableDao.class, UnsupportedOperationException.class, "methods declared in Cacheable DAOs"),
                 Arguments.of(RefreshWithoutCacheDao.class, UnsupportedOperationException.class, "none of them is annotated with @CacheResult"),
                 // op = update/largeUpdate on a plain SELECT used to be ignored: the method ran as a query and returned a column value.
                 Arguments.of(UpdateOperationOnSelectDao.class, UnsupportedOperationException.class,
@@ -594,6 +711,30 @@ class DaoImplQueryValidationTest extends TestBase {
         int remember() throws SQLException;
     }
 
+    @CacheResult(enabled = true, filter = "get")
+    interface TypeCachedMutableDao extends CrudDao<Record, Long, TypeCachedMutableDao> {
+    }
+
+    @RefreshCache(filter = "update")
+    interface TypeRefreshedMutableDao extends CrudDao<Record, Long, TypeRefreshedMutableDao> {
+    }
+
+    @com.landawn.abacus.jdbc.annotation.Cache
+    interface CacheConfiguredMutableDao extends CrudDao<Record, Long, CacheConfiguredMutableDao> {
+    }
+
+    interface CachedMutableDao extends CrudDao<Record, Long, CachedMutableDao> {
+        @CacheResult(enabled = true)
+        @Query("SELECT name FROM validation_record WHERE id = ?")
+        String findValue(long id) throws SQLException;
+    }
+
+    interface RefreshedMutableDao extends CrudDao<Record, Long, RefreshedMutableDao> {
+        @RefreshCache
+        @Query("UPDATE validation_record SET name = ?")
+        int updateValues(String value) throws SQLException;
+    }
+
     interface NegativeCacheLifetimeDao extends NonUpdateCrudDao<Record, Long, NegativeCacheLifetimeDao> {
         @CacheResult(enabled = true, maxLiveTimeMillis = -1)
         default String findValue() {
@@ -648,6 +789,11 @@ class DaoImplQueryValidationTest extends TestBase {
         int read() throws SQLException;
     }
 
+    interface SemicolonOnlyDao extends CrudDao<Record, Long, SemicolonOnlyDao> {
+        @Query("  ;  ")
+        int read() throws SQLException;
+    }
+
     interface BothSqlSourcesDao extends CrudDao<Record, Long, BothSqlSourcesDao> {
         @Query(value = "SELECT 1", id = "read")
         int read() throws SQLException;
@@ -665,6 +811,21 @@ class DaoImplQueryValidationTest extends TestBase {
 
     interface MissingQueryDao extends CrudDao<Record, Long, MissingQueryDao> {
         int read() throws SQLException;
+    }
+
+    interface JavaOptionalIntDao extends CrudDao<Record, Long, JavaOptionalIntDao> {
+        @Query("SELECT id FROM validation_record")
+        java.util.OptionalInt read() throws SQLException;
+    }
+
+    interface JavaOptionalLongDao extends CrudDao<Record, Long, JavaOptionalLongDao> {
+        @Query("SELECT id FROM validation_record")
+        java.util.OptionalLong read() throws SQLException;
+    }
+
+    interface JavaOptionalDoubleDao extends CrudDao<Record, Long, JavaOptionalDoubleDao> {
+        @Query("SELECT id FROM validation_record")
+        java.util.OptionalDouble read() throws SQLException;
     }
 
     interface JavaOptionalDao extends CrudDao<Record, Long, JavaOptionalDao> {
@@ -695,6 +856,11 @@ class DaoImplQueryValidationTest extends TestBase {
     interface SeqDao extends CrudDao<Record, Long, SeqDao> {
         @Query("SELECT id FROM validation_record")
         com.landawn.abacus.util.Seq<Long, SQLException> read() throws SQLException;
+    }
+
+    interface StreamThrowsUncheckedSqlDao extends CrudDao<Record, Long, StreamThrowsUncheckedSqlDao> {
+        @Query("SELECT id FROM validation_record")
+        com.landawn.abacus.util.stream.Stream<Long> read() throws UncheckedSQLException;
     }
 
     interface StreamThrowsSqlDao extends CrudDao<Record, Long, StreamThrowsSqlDao> {
@@ -780,6 +946,16 @@ class DaoImplQueryValidationTest extends TestBase {
         List<Long> read(Jdbc.RowFilter filter) throws SQLException;
     }
 
+    interface FilterAndExtractorDao extends CrudDao<Record, Long, FilterAndExtractorDao> {
+        @Query("SELECT id FROM validation_record")
+        List<Long> read(Jdbc.BiRowFilter filter, Jdbc.BiResultExtractor<List<Long>> extractor) throws SQLException;
+    }
+
+    interface FilterAndMapperDao extends CrudDao<Record, Long, FilterAndMapperDao> {
+        @Query(value = "SELECT id FROM validation_record", op = QueryOperation.findFirst)
+        List<Long> read(Jdbc.BiRowFilter filter, Jdbc.BiRowMapper<List<Long>> mapper) throws SQLException;
+    }
+
     interface MapperWrongOperationDao extends CrudDao<Record, Long, MapperWrongOperationDao> {
         @Query(value = "SELECT id FROM validation_record", op = QueryOperation.query)
         Dataset read(Jdbc.RowMapper<Long> mapper) throws SQLException;
@@ -843,6 +1019,26 @@ class DaoImplQueryValidationTest extends TestBase {
         List<List<Long>> read() throws SQLException;
     }
 
+    interface BatchLongSizeDao extends CrudDao<Record, Long, BatchLongSizeDao> {
+        @Query(value = "UPDATE validation_record SET name = ?", batch = true)
+        int rename(List<String> names, long size) throws SQLException;
+    }
+
+    interface BatchScalarWithSizeDao extends CrudDao<Record, Long, BatchScalarWithSizeDao> {
+        @Query(value = "UPDATE validation_record SET name = ?", batch = true)
+        int rename(String name, int size) throws SQLException;
+    }
+
+    interface SingleBatchBoxedSizeDao extends CrudDao<Record, Long, SingleBatchBoxedSizeDao> {
+        @Query(value = "UPDATE validation_record SET name = ?", batch = true, collectionAsSingleParameter = true)
+        int rename(List<String> names, Integer size) throws SQLException;
+    }
+
+    interface ProcedureEntityArgDao extends CrudDao<Record, Long, ProcedureEntityArgDao> {
+        @Query(value = "{call save_record(?)}", procedure = true)
+        void saveRecord(Record record) throws SQLException;
+    }
+
     interface BatchScalarDao extends CrudDao<Record, Long, BatchScalarDao> {
         @Query(value = "UPDATE validation_record SET name = ?", batch = true)
         int updateName(String name) throws SQLException;
@@ -867,6 +1063,25 @@ class DaoImplQueryValidationTest extends TestBase {
     interface MappedWrongOperationDao extends CrudDao<Record, Long, MappedWrongOperationDao> {
         @Query(value = "SELECT * FROM validation_record", op = QueryOperation.findFirst)
         @MappedByKey("id")
+        Map<Long, Record> read() throws SQLException;
+    }
+
+    interface MappedAbstractMapDao extends CrudDao<Record, Long, MappedAbstractMapDao> {
+        @Query("SELECT * FROM validation_record")
+        @MappedByKey(value = "id", mapClass = java.util.AbstractMap.class)
+        Map<Long, Record> read() throws SQLException;
+    }
+
+    interface MappedWildcardKeyDao extends CrudDao<Record, Long, MappedWildcardKeyDao> {
+        @Query("SELECT * FROM validation_record")
+        @MappedByKey("id")
+        Map<? extends Number, Record> read() throws SQLException;
+    }
+
+    interface MappedCompositeMergeDao extends CrudDao<Record, Long, MappedCompositeMergeDao> {
+        @Query("SELECT * FROM validation_record")
+        @MappedByKey("id")
+        @MergedById("id, name")
         Map<Long, Record> read() throws SQLException;
     }
 
@@ -979,6 +1194,18 @@ class DaoImplQueryValidationTest extends TestBase {
         Long read() throws SQLException;
     }
 
+    interface ProcedureScalarOutputsDao extends CrudDao<Record, Long, ProcedureScalarOutputsDao> {
+        @Query(value = "{call sample(?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        @OutParameter(position = 1, sqlType = Types.INTEGER)
+        int read() throws SQLException;
+    }
+
+    interface ProcedureRawTupleDao extends CrudDao<Record, Long, ProcedureRawTupleDao> {
+        @Query(value = "{call sample(?)}", procedure = true, op = QueryOperation.query)
+        @OutParameter(position = 1, sqlType = Types.INTEGER)
+        com.landawn.abacus.util.Tuple.Tuple2 read() throws SQLException;
+    }
+
     interface ProcedureListAllRawNestedDao extends CrudDao<Record, Long, ProcedureListAllRawNestedDao> {
         @Query(value = "{call sample()}", procedure = true, op = QueryOperation.listAll)
         @OutParameter(position = 1, sqlType = Types.INTEGER)
@@ -1017,6 +1244,196 @@ class DaoImplQueryValidationTest extends TestBase {
     interface GenericIdDao<T> extends CrudDao<Record, T, GenericIdDao<T>> {
     }
 
+    public record WithoutId(String name) {
+    }
+
+    public record Line(@Id long orderNumber, @Id int lineNumber, String description) {
+    }
+
+    public record IncompleteKey(long orderNumber) {
+    }
+
+    interface MapIdDao extends CrudDao<Record, Map<String, Long>, MapIdDao> {
+    }
+
+    interface NoIdDao extends CrudDao<WithoutId, Long, NoIdDao> {
+    }
+
+    interface WrongIdTypeDao extends CrudDao<Record, String, WrongIdTypeDao> {
+    }
+
+    public record BeanKeyRow(@Id IncompleteKey key, String label) {
+    }
+
+    public record EntityKeyRow(@Id EntityId key, String label) {
+    }
+
+    public record DatedRow(@Id GregorianCalendar stamp, String label) {
+    }
+
+    interface SingleBeanIdDao extends CrudDao<BeanKeyRow, IncompleteKey, SingleBeanIdDao> {
+    }
+
+    interface SingleEntityIdDao extends CrudDao<EntityKeyRow, EntityId, SingleEntityIdDao> {
+    }
+
+    interface CalendarIdDao extends CrudDao<DatedRow, Calendar, CalendarIdDao> {
+    }
+
+    interface ScalarCompositeIdDao extends CrudDao<Line, Long, ScalarCompositeIdDao> {
+    }
+
+    interface IncompleteIdDao extends CrudDao<Line, IncompleteKey, IncompleteIdDao> {
+    }
+
+    interface ImplicitFragmentDao extends CrudDao<Record, Long, ImplicitFragmentDao> {
+        @Query("SELECT id FROM validation_record WHERE {condition}")
+        long read(@SqlFragment String condition) throws SQLException;
+    }
+
+    interface MultipleFragmentDao extends CrudDao<Record, Long, MultipleFragmentDao> {
+        @Query("SELECT id FROM validation_record WHERE id IN ({ids})")
+        List<Long> read(@SqlFragmentList("ids") @BindList("ids") List<Long> ids) throws SQLException;
+    }
+
+    interface WhitespaceFragmentDao extends CrudDao<Record, Long, WhitespaceFragmentDao> {
+        @Query("SELECT id FROM validation_record WHERE {condition}")
+        long read(@SqlFragment(" ") String condition) throws SQLException;
+    }
+
+    interface EmptyBracesDao extends CrudDao<Record, Long, EmptyBracesDao> {
+        @Query("SELECT id FROM validation_record WHERE id IN ({ids})")
+        List<Long> read(@BindList("{}") List<Long> ids) throws SQLException;
+    }
+
+    interface BlankBracesDao extends CrudDao<Record, Long, BlankBracesDao> {
+        @Query("SELECT {columns} FROM validation_record")
+        List<Long> read(@SqlFragmentList("{  }") List<String> columns) throws SQLException;
+    }
+
+    interface NullScriptDao extends CrudDao<Record, Long, NullScriptDao> {
+        @SqlScript
+        String lookup = null;
+    }
+
+    interface NonStringScriptDao extends CrudDao<Record, Long, NonStringScriptDao> {
+        @SqlScript
+        int lookup = 1;
+    }
+
+    interface InstanceScriptDao extends CrudDao<Record, Long, InstanceScriptDao> {
+        class Scripts {
+            @SqlScript
+            final String lookup = "SELECT 1";
+        }
+    }
+
+    interface MutableScriptDao extends CrudDao<Record, Long, MutableScriptDao> {
+        class Scripts {
+            @SqlScript
+            static String lookup = "SELECT 1";
+        }
+    }
+
+    interface SpacedScriptIdDao extends CrudDao<Record, Long, SpacedScriptIdDao> {
+        @SqlScript(id = "find record")
+        String lookup = "SELECT 1";
+    }
+
+    interface InstanceHandlerDao extends CrudDao<Record, Long, InstanceHandlerDao> {
+        class Handlers {
+            final Jdbc.Handler<Object> audit = new Jdbc.Handler<>() {
+            };
+        }
+    }
+
+    interface MutableHandlerDao extends CrudDao<Record, Long, MutableHandlerDao> {
+        class Handlers {
+            static Jdbc.Handler<Object> audit = new Jdbc.Handler<>() {
+            };
+        }
+    }
+
+    interface NullHandlerDao extends CrudDao<Record, Long, NullHandlerDao> {
+        Jdbc.Handler<Object> handler = null;
+    }
+
+    interface DuplicateHandlerDao extends CrudDao<Record, Long, DuplicateHandlerDao> {
+        Jdbc.Handler<Object> audit = new Jdbc.Handler<>() {
+        };
+
+        interface LocalHandlers {
+            Jdbc.Handler<Object> audit = new Jdbc.Handler<>() {
+            };
+        }
+    }
+
+    interface JoinWithoutMappingDao extends com.landawn.abacus.jdbc.dao.Dao<PrefixOwner, JoinWithoutMappingDao>,
+            com.landawn.abacus.jdbc.dao.JoinEntityHelper<PrefixOwner, JoinWithoutMappingDao> {
+    }
+
+    interface PrefixScalarDao extends CrudDao<PrefixOwner, Long, PrefixScalarDao> {
+        @Query(value = "SELECT name FROM prefix_owner", op = QueryOperation.queryForSingle)
+        @PrefixFieldMapping("a=address")
+        Optional<String> read() throws SQLException;
+    }
+
+    interface PrefixWithoutColumnMappingDao extends CrudDao<PrefixOwner, Long, PrefixWithoutColumnMappingDao> {
+        @Query("SELECT id, name FROM prefix_owner")
+        @PrefixFieldMapping("a=address")
+        @FetchColumnByEntityClass(false)
+        Dataset read() throws SQLException;
+    }
+
+    interface InsertWithoutIdDao extends com.landawn.abacus.jdbc.dao.Dao<WithoutId, InsertWithoutIdDao> {
+        @Query("INSERT INTO validation_record (name) VALUES (?)")
+        long insertName(String name) throws SQLException;
+    }
+
+    interface DeleteReturningStringDao extends CrudDao<Record, Long, DeleteReturningStringDao> {
+        @Query("DELETE FROM validation_record WHERE id = ?")
+        String remove(long id) throws SQLException;
+    }
+
+    interface BothSqlExceptionTypesDao extends CrudDao<Record, Long, BothSqlExceptionTypesDao> {
+        @Query("SELECT id FROM validation_record")
+        Long read() throws SQLException, UncheckedSQLException;
+    }
+
+    interface FetchColumnOnUpdateDao extends CrudDao<Record, Long, FetchColumnOnUpdateDao> {
+        @FetchColumnByEntityClass
+        @Query(value = "DELETE FROM validation_record", op = QueryOperation.update)
+        Dataset deleteAll() throws SQLException;
+    }
+
+    interface MissingMappedKeyDao extends ReadOnlyDao<WithoutId, MissingMappedKeyDao> {
+        @MappedByKey
+        @Query("SELECT name FROM validation_record")
+        Map<String, WithoutId> read() throws SQLException;
+    }
+
+    interface InvalidExplicitUpdateDao extends CrudDao<Record, Long, InvalidExplicitUpdateDao> {
+        @Query(value = "UPDATE validation_record SET name = 'x'", op = QueryOperation.update)
+        String rename() throws SQLException;
+    }
+
+    interface TransactionalLocalDao extends CrudDao<Record, Long, TransactionalLocalDao> {
+        @Transactional
+        @NonDBOperation
+        default String label() {
+            return "test";
+        }
+    }
+
+    @SqlSource("conflict.xml")
+    interface ConflictingSqlSourceDao extends CrudDao<Record, Long, ConflictingSqlSourceDao> {
+    }
+
+    interface ConflictingScriptDao extends CrudDao<Record, Long, ConflictingScriptDao> {
+        @SqlScript
+        String lookup = "SELECT 2";
+    }
+
     interface DuplicateSqlScriptDao extends CrudDao<Record, Long, DuplicateSqlScriptDao> {
         @SqlScript(id = "duplicate")
         String first = "SELECT 1";
@@ -1027,6 +1444,8 @@ class DaoImplQueryValidationTest extends TestBase {
     interface InvalidSqlScriptIdDao extends CrudDao<Record, Long, InvalidSqlScriptIdDao> {
         @SqlScript(id = "invalid-id")
         String invalid = "SELECT 1";
+        @SqlScript
+        String valid = "SELECT 2";
     }
 
     interface JoinWithoutSubEntityDao extends com.landawn.abacus.jdbc.dao.Dao<Record, JoinWithoutSubEntityDao>,
@@ -1035,6 +1454,17 @@ class DaoImplQueryValidationTest extends TestBase {
 
     @com.landawn.abacus.jdbc.annotation.Cache(capacity = -1)
     interface InvalidCacheCapacityDao extends NonUpdateCrudDao<Record, Long, InvalidCacheCapacityDao> {
+    }
+
+    @com.landawn.abacus.jdbc.annotation.Cache(evictDelayMillis = -1)
+    interface InvalidEvictionDelayDao extends NonUpdateCrudDao<Record, Long, InvalidEvictionDelayDao> {
+    }
+
+    interface MultipleSqlWrongLastParameterDao extends CrudDao<Record, Long, MultipleSqlWrongLastParameterDao> {
+        @Query({ "SELECT 1", "SELECT 2" })
+        default int read(final int index) {
+            return index;
+        }
     }
 
     interface MultipleSqlAbstractDao extends CrudDao<Record, Long, MultipleSqlAbstractDao> {
