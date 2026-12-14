@@ -249,6 +249,22 @@ class MappedSelectTest {
     }
 
     @Test
+    void mixedScansStandaloneArraysAndSubscriptsWithTheDialectEscapeRules() {
+        for (final String product : List.of("DuckDB", "Snowflake")) {
+            assertMixedExpression(dslFor(product, "1"), "['] FROM items'] AS a");
+            assertMixedExpression(dslFor(product, "1"), "[['] FROM items']] AS a");
+        }
+        final Dsl snowflake = dslFor("Snowflake", "1");
+        assertMixedExpression(snowflake, "arr['a\\' ] FROM items'] AS a");
+        assertMixedExpression(snowflake, "arr[$tag$] AS a");
+        assertMixedExpression(snowflake, "$tag$ AS identifier");
+        final Dsl h2 = dslFor("H2", "2");
+        assertMixedExpression(h2, "arr[$tag$] AS a");
+        assertMixedExpression(h2, "E'it\\'s FROM items' AS a");
+        assertMixedExpression(h2, "1 + colE'path\\'");
+    }
+
+    @Test
     void mixedTreatsSQLiteBracketsAfterArrayAsAnAlias() {
         assertMixedExpression(dslFor("SQLite", "3"), "1 + array [item's total]");
     }
@@ -280,6 +296,15 @@ class MappedSelectTest {
                     sb -> new SP(cte + sb.build().query() + " WHERE id = ?", ImmutableList.of(1L)));
             assertEquals(cte + "SELECT COUNT(*), " + mapped + " FROM items WHERE id = ?", withCte.query());
             assertEquals(List.of(1L), withCte.parameters());
+
+            // In NO_BACKSLASH_ESCAPES mode the second literal contains a decoy outer SELECT.
+            final String misleadingCte = "WITH paths AS (SELECT 'C:\\' AS path, ' ) SELECT junk FROM items ' AS note) ";
+            final String first = stripSelectFrom(MappedSelect.column(dsl, ITEM_BEAN, "ownerCode").from("items", SampleItem.class).build().query(),
+                    " FROM items");
+            final SP ambiguous = MappedSelect.build(dsl, ITEM_BEAN, List.of("ownerCode", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                    sb -> new SP(misleadingCte + sb.build().query() + " WHERE id = ?", ImmutableList.of(1L)));
+            assertEquals(misleadingCte + "SELECT " + first + ", " + mapped + " FROM items WHERE id = ?", ambiguous.query());
+            assertEquals(List.of(1L), ambiguous.parameters());
         }
     }
 

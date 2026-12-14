@@ -262,7 +262,7 @@ class JoinEntityParallelTaskErrorTest extends TestBase {
             final Future<Integer> caller = pool.submit(() -> {
                 callerThread.set(Thread.currentThread());
                 try {
-                    return JoinTasks.delete(dao, names, executor, name -> {
+                    return JoinTasks.delete(dao, JoinTasks.transactionState(dao), names, executor, name -> {
                         entered.countDown();
                         awaitLatch(release);
                         return updates.incrementAndGet();
@@ -323,7 +323,7 @@ class JoinEntityParallelTaskErrorTest extends TestBase {
         };
 
         final List<String> names = rejectSecond ? List.of("orders", "address") : List.of("orders");
-        final LinkageError thrown = assertThrows(LinkageError.class, () -> JoinTasks.delete(dao, names, executor, name -> {
+        final LinkageError thrown = assertThrows(LinkageError.class, () -> JoinTasks.delete(dao, JoinTasks.transactionState(dao), names, executor, name -> {
             assertTrue(current.get().cancel(false));
             throw error;
         }));
@@ -348,7 +348,7 @@ class JoinEntityParallelTaskErrorTest extends TestBase {
             command.run();
         };
 
-        final Error thrown = assertThrows(Error.class, () -> JoinTasks.delete(dao, List.of("orders", "address"), executor, name -> {
+        final Error thrown = assertThrows(Error.class, () -> JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("orders", "address"), executor, name -> {
             if ("orders".equals(name)) {
                 assertTrue(current.get().cancel(false));
                 throw first;
@@ -376,7 +376,7 @@ class JoinEntityParallelTaskErrorTest extends TestBase {
             task.run();
         };
         final List<String> names = rejectLast ? List.of("a", "b", "c", "d") : List.of("a", "b", "c");
-        final LinkageError thrown = assertThrows(LinkageError.class, () -> JoinTasks.delete(dao, names, executor, name -> {
+        final LinkageError thrown = assertThrows(LinkageError.class, () -> JoinTasks.delete(dao, JoinTasks.transactionState(dao), names, executor, name -> {
             if ("a".equals(name)) {
                 assertTrue(current.get().cancel(false));
             }
@@ -403,7 +403,7 @@ class JoinEntityParallelTaskErrorTest extends TestBase {
             current.set((Future<?>) task);
             task.run();
         };
-        assertSame(sql, assertThrows(SQLException.class, () -> JoinTasks.delete(dao, List.of("a", "b"), executor, name -> {
+        assertSame(sql, assertThrows(SQLException.class, () -> JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("a", "b"), executor, name -> {
             if ("a".equals(name)) {
                 throw sql;
             }
@@ -425,7 +425,7 @@ class JoinEntityParallelTaskErrorTest extends TestBase {
             throw rejected;
         };
 
-        assertSame(error, assertThrows(LinkageError.class, () -> JoinTasks.delete(dao, List.of("orders"), executor, name -> {
+        assertSame(error, assertThrows(LinkageError.class, () -> JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("orders"), executor, name -> {
             throw error;
         })));
         assertEquals(List.of(rejected), Arrays.asList(error.getSuppressed()));
@@ -468,7 +468,7 @@ class JoinEntityParallelTaskErrorTest extends TestBase {
             throw new RejectedExecutionException("submission failed after enqueue");
         };
 
-        assertThrows(RejectedExecutionException.class, () -> JoinTasks.delete(dao, List.of("orders"), executor, name -> updates.incrementAndGet()));
+        assertThrows(RejectedExecutionException.class, () -> JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("orders"), executor, name -> updates.incrementAndGet()));
         queued.getFirst().run();
         assertEquals(0, updates.get());
     }

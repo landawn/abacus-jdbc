@@ -1295,15 +1295,20 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
         when(ds.getConnection()).thenReturn(conn4);
         when(conn4.getAutoCommit()).thenReturn(true);
         when(conn4.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
-        doThrow(new SQLException("reset-failed")).when(conn4).setAutoCommit(true);
+        final SQLException resetSql = new SQLException("reset-failed");
+        doThrow(resetSql).when(conn4).setAutoCommit(true);
 
         final AtomicInteger rb4 = new AtomicInteger();
         final AtomicInteger rbErrors = new AtomicInteger();
         final SqlTransaction tx4 = JdbcUtil.beginTransaction(ds);
         tx4.context().addRollbackAction(rb4::incrementAndGet);
 
-        withLoggerThrowingErrorOn(SqlTransaction.class, "", rbErrors, () -> new AssertionError("appender-rb"),
-                () -> assertThrows(AssertionError.class, tx4::rollback));
+        final AssertionError rollbackLog = new AssertionError("appender-rollback");
+        final AssertionError resetLog = new AssertionError("appender-reset");
+        withLoggerThrowingErrorOn(SqlTransaction.class, "", rbErrors, () -> rbErrors.get() == 1 ? rollbackLog : resetLog,
+                () -> assertSame(rollbackLog, assertThrows(AssertionError.class, tx4::rollback)));
+        assertEquals(List.of(resetLog), List.of(rollbackLog.getSuppressed()));
+        assertEquals(List.of(resetSql), List.of(resetLog.getSuppressed()));
         assertTrue(rbErrors.get() >= 2, "both rollback-success and reset-autoCommit appender errors must be hit");
         assertEquals(1, rb4.get());
         assertEquals(SqlTransaction.Status.ROLLED_BACK, tx4.status());
@@ -1527,6 +1532,17 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
             new TransactionTemplate(manager).executeWithoutResult(status -> {
                 final SqlTransaction outer = JdbcUtil.beginTransaction(ds);
                 try {
+                    final SqlTransaction.CreatedBy failingRegistry = mock(SqlTransaction.CreatedBy.class);
+                    final AssertionError suspendFailure = new AssertionError("suspend failed");
+                    doThrow(suspendFailure).when(failingRegistry).replace(ds, null);
+                    final AtomicBoolean called = new AtomicBoolean();
+                    assertSame(suspendFailure, assertThrows(AssertionError.class,
+                            () -> TransactionContext.callOutsideTransaction(ds, failingRegistry, "outside", () -> called.compareAndSet(false, true))));
+                    assertFalse(called.get());
+                    verify(failingRegistry, never()).current(ds);
+                    assertTrue(JdbcUtil.isSpringTransactionalUsed(ds));
+                    assertSame(outer.context(), TransactionContext.getTransaction(ds, SqlTransaction.CreatedBy.JDBC_UTIL));
+
                     // 1. Leaked inner transaction rollback throws AssertionError (caught inside rollBackLeftOpen).
                     final AssertionError leakRollbackError = new AssertionError("leaked-rollback-error");
 
@@ -2449,6 +2465,143 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
             assertEquals(2, markFailCount.get());
             assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, lateParticipating.get().status());
             assertNull(TransactionContext.getTransaction(h2Ds, SqlTransaction.CreatedBy.JDBC_UTIL));
+        }
+    }
+
+    @Test
+    void failedIsolationChangeKeepsRestoreActionAndLoggingFailures() throws SQLException {
+        final Connection conn = mockTransactionConnection();
+        final DataSource ds = mockDataSource(conn);
+        final SqlTransaction outer = JdbcUtil.beginTransaction(ds, IsolationLevel.READ_COMMITTED);
+        final SQLException change = new SQLException("change");
+        final SQLException restore = new SQLException("restore");
+        final IllegalStateException action = new IllegalStateException("action");
+        final AssertionError log = new AssertionError("rollback action log");
+        doThrow(change).when(conn).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+        doThrow(restore).doNothing().when(conn).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+        outer.context().addRollbackAction(() -> {
+            throw action;
+        });
+        withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to run a rollback action", new AtomicInteger(), () -> log, () -> {
+            final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class, () -> JdbcUtil.beginTransaction(ds, IsolationLevel.SERIALIZABLE));
+            assertSame(change, failure.getCause());
+            assertEquals(List.of(restore, action, log), List.of(failure.getSuppressed()));
+        });
+        assertEquals(SqlTransaction.Status.MARKED_ROLLBACK, outer.status());
+        outer.rollback();
+        verify(conn).close();
+    }
+
+    @Test
+    void failedNestedCommitRetainsTheEarlierLeakedScopeWarning() throws SQLException {
+        final Connection conn = mockTransactionConnection();
+        final DataSource ds = mockDataSource(conn);
+        final SqlTransaction outer = JdbcUtil.beginTransaction(ds, IsolationLevel.READ_COMMITTED);
+        final SqlTransaction nested = JdbcUtil.beginTransaction(ds, IsolationLevel.SERIALIZABLE);
+        final SqlTransaction leaked = JdbcUtil.beginTransaction(ds, IsolationLevel.SERIALIZABLE);
+        final SQLException restore = new SQLException("restore");
+        doThrow(restore).doNothing().when(conn).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+        final AssertionError log = new AssertionError("leak warning");
+        withLoggerThrowingErrorOn(SqlTransaction.class, "was never completed", new AtomicInteger(), () -> log, () -> {
+            final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class, nested::commit);
+            assertSame(restore, failure.getCause());
+            assertTrue(List.of(failure.getSuppressed()).contains(log));
+        });
+        assertTrue(leaked.isExitedByEnclosingScope());
+        assertFalse(nested.isCompleted());
+        nested.rollback();
+        outer.rollback();
+        verify(conn).close();
+    }
+
+    @Test
+    void rollbackWithLeakedScopeReportsDiagnosticFailuresInOrder() throws SQLException {
+        final Connection conn = mockTransactionConnection();
+        final DataSource ds = mockDataSource(conn);
+        final SqlTransaction outer = JdbcUtil.beginTransaction(ds);
+        final SqlTransaction leaked = JdbcUtil.beginTransaction(ds);
+        final AssertionError leakLog = new AssertionError("leak");
+        final AssertionError rollbackLog = new AssertionError("rollback");
+        final AtomicInteger errors = new AtomicInteger();
+        // Match both "A nested scope of transaction(id=...)" and "Transaction(id=...)".
+        withLoggerThrowingErrorOn(SqlTransaction.class, "ransaction(id=", errors, () -> errors.get() == 1 ? leakLog : rollbackLog,
+                () -> assertSame(leakLog, assertThrows(AssertionError.class, outer::rollback)));
+        assertEquals(2, errors.get());
+        assertEquals(List.of(rollbackLog), List.of(leakLog.getSuppressed()));
+        assertTrue(leaked.isExitedByEnclosingScope());
+        verify(conn).rollback();
+        verify(conn).close();
+    }
+
+    @Test
+    void realCleanupFailureKeepsEarlierAndResetDiagnosticsInOrder() throws SQLException {
+        final Connection conn = mockTransactionConnection();
+        final SqlTransaction tx = JdbcUtil.beginTransaction(mockDataSource(conn));
+        final SQLException reset = new SQLException("auto-commit");
+        final IllegalStateException cleanup = new IllegalStateException("isolation");
+        doThrow(reset).when(conn).setAutoCommit(true);
+        doThrow(cleanup).when(conn).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+        final AssertionError committed = new AssertionError("commit log");
+        final AssertionError warning = new AssertionError("reset log");
+        final AtomicInteger count = new AtomicInteger();
+        withLoggerThrowingErrorOn(SqlTransaction.class, "", count, () -> count.get() == 1 ? committed : warning,
+                () -> assertSame(cleanup, assertThrows(IllegalStateException.class, tx::commit)));
+        assertEquals(List.of(committed), List.of(cleanup.getSuppressed()));
+        assertEquals(List.of(warning), List.of(committed.getSuppressed()));
+        assertEquals(List.of(reset), List.of(warning.getSuppressed()));
+        assertEquals(SqlTransaction.Status.COMMITTED, tx.status());
+        verify(conn).close();
+    }
+
+    @Test
+    void failedCommitPreservesRollbackDiagnosticsAndPendingActionFailures() throws SQLException {
+        final Connection conn = mockTransactionConnection();
+        final SqlTransaction tx = JdbcUtil.beginTransaction(mockDataSource(conn));
+        final SQLException commit = new SQLException("commit");
+        doThrow(commit).when(conn).commit();
+        final AssertionError action = new AssertionError("commit action");
+        tx.context().addCommitAction("cache", () -> {
+            throw action;
+        });
+        final AssertionError rollbackLog = new AssertionError("rollback log");
+        withLoggerThrowingErrorOn(SqlTransaction.class, "has been rolled back successfully", new AtomicInteger(), () -> rollbackLog, () -> {
+            final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class, tx::commit);
+            assertSame(commit, failure.getCause());
+            assertEquals(List.of(rollbackLog, action), List.of(failure.getSuppressed()));
+        });
+        verify(conn).rollback();
+        verify(conn).close();
+    }
+
+    @Test
+    void failedResetWarningsPreserveTheCommitOutcomeAndBothSqlExceptions() throws SQLException {
+        for (final boolean leaked : List.of(false, true)) {
+            final Connection conn = mockTransactionConnection();
+            final DataSource ds = mockDataSource(conn);
+            final SqlTransaction outer = JdbcUtil.beginTransaction(ds);
+            final SqlTransaction inner = JdbcUtil.beginTransaction(ds);
+            if (!leaked) {
+                inner.rollback();
+            }
+
+            final SQLException autoCommit = new SQLException("auto-commit");
+            final SQLException isolation = new SQLException("isolation");
+            doThrow(autoCommit).when(conn).setAutoCommit(true);
+            doThrow(isolation).when(conn).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            final AssertionError first = new AssertionError("auto-commit log");
+            final AssertionError second = new AssertionError("isolation log");
+            final AtomicInteger count = new AtomicInteger();
+            withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to reset", count, () -> count.get() == 1 ? first : second, () -> {
+                final RollbackOnlyException primary = assertThrows(RollbackOnlyException.class, outer::commit);
+                assertEquals(List.of(first), List.of(primary.getSuppressed()));
+                assertEquals(List.of(autoCommit, second), List.of(first.getSuppressed()));
+                assertEquals(List.of(isolation), List.of(second.getSuppressed()));
+            });
+            assertEquals(2, count.get());
+            assertEquals(leaked, inner.isExitedByEnclosingScope());
+            assertEquals(SqlTransaction.Status.ROLLED_BACK, outer.status());
+            verify(conn).rollback();
+            verify(conn).close();
         }
     }
 

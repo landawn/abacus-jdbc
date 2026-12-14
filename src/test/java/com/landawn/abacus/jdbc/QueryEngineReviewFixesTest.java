@@ -279,6 +279,24 @@ class QueryEngineReviewFixesTest extends TestBase {
     }
 
     @Test
+    void extremeLocalDatesUseNativeObjectBindingForDirectRepeatedAndBatchParameters() throws SQLException {
+        for (final LocalDate date : List.of(LocalDate.MIN, LocalDate.MAX)) {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            try (PreparedQuery query = new PreparedQuery(ps)) {
+                query.setObject(1, date);
+                query.setObjectForIndices(date, 2, 3);
+                query.addBatchParameters(List.of(date), LocalDate.class);
+                query.addBatchParameters(List.of(date));
+            }
+            verify(ps, times(3)).setObject(1, date);
+            verify(ps).setObject(2, date);
+            verify(ps).setObject(3, date);
+            verify(ps, times(2)).addBatch();
+            verify(ps, never()).setDate(anyInt(), any());
+        }
+    }
+
+    @Test
     void testSetDateLocalDateValidAndNullBindNormally() throws SQLException {
         final LocalDate valid = LocalDate.of(2026, 6, 15);
         final Date expected = Date.valueOf(valid);

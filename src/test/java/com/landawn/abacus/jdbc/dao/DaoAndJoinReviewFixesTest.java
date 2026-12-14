@@ -90,7 +90,6 @@ import javax.sql.DataSource;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
-import org.mockito.exceptions.base.MockitoException;
 import org.springframework.jdbc.CannotGetJdbcConnectionException;
 
 import com.landawn.abacus.TestBase;
@@ -1365,6 +1364,24 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         }
     }
 
+    @Test
+    void missingJoinKeyValidationChecksEveryAbsentOwnerAndAllowsDelegationWithoutMetadata() {
+        final RevParentDao dao = mock(RevParentDao.class);
+        final RevParent valid = new RevParent(1L);
+        final RevParent invalid = new RevParent(null);
+        final List<String> absent = new ArrayList<>();
+        assertFalse(DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("ones"), List.of(valid), absent));
+        assertFalse(DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("ones"), valid, absent));
+        doReturn(RevParentDao.class).when(dao).targetDaoInterface();
+        doReturn(RevParent.class).when(dao).targetEntityClass();
+        doReturn("rev_parent").when(dao).targetTableName();
+        assertThrows(IllegalArgumentException.class,
+                () -> DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("ones"), List.of(valid, invalid), absent));
+        absent.clear();
+        assertTrue(DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("id"), List.of(valid, invalid), absent));
+        assertEquals(List.of("id"), absent);
+    }
+
     // --- 14. JoinLoader checks all requested classes are mapped before checking entity keys ---
 
     @Test
@@ -1706,8 +1723,12 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
             // Use a dynamic proxy over SimpleCrudDao rather than declaring a DAO interface overriding batchUpsert
             // in package com.landawn.abacus.jdbc.dao, which JdbcUtilColumnConverterLifecycleTest scans.
             final AtomicReference<Consumer<Collection<? extends SimpleEntity>>> mutatingHook = new AtomicReference<>();
+            final AtomicReference<Collection<?>> insertArgument = new AtomicReference<>();
             final SimpleCrudDao mutatingDao = (SimpleCrudDao) java.lang.reflect.Proxy.newProxyInstance(SimpleCrudDao.class.getClassLoader(),
                     new Class<?>[] { SimpleCrudDao.class }, (proxy, method, args) -> {
+                        if ("batchInsert".equals(method.getName())) {
+                            insertArgument.set((Collection<?>) args[0]);
+                        }
                         if ("batchUpsert".equals(method.getName())) {
                             if (args != null && args.length == 3) {
                                 final Consumer<Collection<? extends SimpleEntity>> hook = mutatingHook.get();
@@ -1813,6 +1834,11 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
                         .batchUpsert(new LinkedHashSet<>(List.of(new SimpleEntity(28L, "first"), new SimpleEntity(29L, "second"))), 10);
                 assertEquals(ArrayList.class, reusedResult.getClass());
                 assertNotSame(capturedRef.get(), reusedResult);
+                assertEquals(ArrayList.class, insertArgument.get().getClass());
+                assertNotSame(capturedRef.get(), insertArgument.get());
+                assertNotSame(insertArgument.get(), reusedResult);
+                insertArgument.get().clear();
+                assertEquals(2, reusedResult.size());
                 assertTrue(capturedRef.get() instanceof BatchUpsert.ValidatedBatchList);
                 final BatchUpsert.ValidatedBatchList<SimpleEntity> consumed = (BatchUpsert.ValidatedBatchList<SimpleEntity>) capturedRef.get();
                 assertFalse(consumed.isUnmodified(),
@@ -2035,15 +2061,31 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
     // --- 23. DaoUtil.requireReadOps (UncheckedJoinEntityDeleteOps) & collectSubmittedTaskFailure wrapped dup suppression ---
 
     @Test
-    public void testDaoUtilRequireReadOpsAndCollectSubmittedTaskFailureWrappedDuplicateSuppression() {
-        // UncheckedJoinEntityDeleteOps is a sealed interface permitting only UncheckedJoinEntityHelper (which also
-        // extends UncheckedJoinEntityReadOps), and Mockito disallows mocking sealed interfaces directly, so the RHS
-        // `dao instanceof UncheckedJoinEntityDeleteOps<?, ?>` guard in DaoUtil.requireReadOps is defensive for future
-        // permitted subtypes and cannot be instantiated independently of UncheckedJoinEntityReadOps.
-        assertTrue(UncheckedJoinEntityDeleteOps.class.isSealed());
-        assertEquals(List.of(UncheckedJoinEntityHelper.class), Arrays.asList(UncheckedJoinEntityDeleteOps.class.getPermittedSubclasses()));
-        assertThrows(MockitoException.class, () -> mock(UncheckedJoinEntityDeleteOps.class));
+    void transactionExecutorDeletesRequireUncheckedReadsJustLikeSequentialDeletes() {
+        final UncheckedJoinOnly dao = mock(UncheckedJoinOnly.class,
+                withSettings().extraInterfaces(CheckedReadOnlyRevParentDao.class).defaultAnswer(CALLS_REAL_METHODS));
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:delete_capability_" + System.nanoTime());
+        doReturn(ds).when((DaoBase<?, ?>) dao).dataSource();
+        doReturn(RevParentUncheckedDao.class).when(dao).targetDaoInterface();
+        doReturn(RevParent.class).when(dao).targetEntityClass();
+        doReturn("rev_parent").when(dao).targetTableName();
+        final RevParent parent = new RevParent(1L);
+        final List<String> names = List.of("ones", "twos");
+        try (SqlTransaction tx = JdbcUtil.beginTransaction(ds)) {
+            for (final UnsupportedOperationException error : List.of(
+                    assertThrows(UnsupportedOperationException.class, () -> dao.deleteJoinEntities(parent, names)),
+                    assertThrows(UnsupportedOperationException.class, () -> dao.deleteJoinEntities(parent, names, Runnable::run)),
+                    assertThrows(UnsupportedOperationException.class, () -> dao.deleteJoinEntities(List.of(parent), names)),
+                    assertThrows(UnsupportedOperationException.class, () -> dao.deleteJoinEntities(List.of(parent), names, Runnable::run)))) {
+                assertTrue(error.getMessage().contains("UncheckedReadOps"));
+            }
+            tx.commit();
+        }
+    }
 
+    @Test
+    public void testDaoUtilRequireReadOpsAndCollectSubmittedTaskFailureWrappedDuplicateSuppression() {
         // UncheckedJoinEntityHelper (implementing UncheckedJoinEntityDeleteOps) without UncheckedReadOps must require UncheckedReadOps.
         final UncheckedJoinOnly deleteOnlyHelper = mock(UncheckedJoinOnly.class);
         final UnsupportedOperationException uoe1 = assertThrows(UnsupportedOperationException.class, () -> DaoUtil.getReadOps(deleteOnlyHelper));
@@ -2916,6 +2958,47 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void pinnedStreamsCloseParentsAndRestoreTheRouteOnShortReadsAndFailures() throws SQLException {
+        final RevParentDao dao = mock(RevParentDao.class);
+        final Condition cond = Filters.alwaysTrue();
+        final RevParent row = new RevParent(1L);
+        for (final DataSource ds : Arrays.asList(new JdbcDataSource(), null)) {
+            doReturn(ds).when(dao).dataSource();
+            final AtomicInteger closes = new AtomicInteger();
+            for (final boolean fail : List.of(false, true)) {
+                final Stream<RevParent> parent = Stream.of(row, row).onClose(closes::incrementAndGet);
+                doReturn(parent).when(dao).stream((Collection<String>) null, cond);
+                final SQLException failure = new SQLException("load failed");
+                try (Stream<RevParent> joined = JoinTasks.streamPinned(dao, null, cond, batch -> {
+                    assertSame(ds, DaoUtil.pinnedDataSource(dao));
+                    if (fail) {
+                        throw failure;
+                    }
+                })) {
+                    if (fail) {
+                        assertSame(failure, assertThrows(UncheckedSQLException.class, joined::toList).getCause());
+                    } else {
+                        assertSame(row, joined.first().get());
+                    }
+                }
+                assertNull(DaoUtil.pinnedDataSource(dao));
+                assertEquals(fail ? 2 : 1, closes.get());
+            }
+
+            final Stream<RevParent> broken = mock(Stream.class);
+            final IllegalStateException split = new IllegalStateException("split failed");
+            doThrow(split).when(broken).split(JdbcUtil.DEFAULT_BATCH_SIZE);
+            doReturn(broken).when(dao).stream((Collection<String>) null, cond);
+            try (Stream<RevParent> joined = JoinTasks.streamPinned(dao, null, cond, batch -> {})) {
+                assertSame(split, assertThrows(IllegalStateException.class, joined::toList));
+            }
+            verify(broken).close();
+            assertNull(DaoUtil.pinnedDataSource(dao));
+        }
+    }
+
     // --- 30. Parallel JoinTasks.load & JoinTasks.delete (outside a transaction) pin resolved DataSource on worker threads ---
 
     @Test
@@ -2952,7 +3035,7 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
             try {
                 final AtomicInteger routeCalls = new AtomicInteger();
 
-                // 1) Direct JoinTasks.load & 4-arg JoinTasks.delete on a worker thread:
+                // 1) Direct JoinTasks.load and JoinTasks.delete on a worker thread:
                 // verify worker != caller, worker sees dsA pinned, dataSource() resolved once, and worker ThreadLocal is cleared afterward.
                 for (final JoinEntityHelper<RevParent, ?> dao : List.<JoinEntityHelper<RevParent, ?>> of(checkedDao, uncheckedDao)) {
                     final DaoBase<?, ?> daoBase = (DaoBase<?, ?>) dao;
@@ -2970,7 +3053,7 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
 
                     routeCalls.set(0);
                     final List<DataSource> deleteWorkerDs = Collections.synchronizedList(new ArrayList<>());
-                    final int deleted = JoinTasks.delete(dao, List.of("ones", "twos"), singleWorker, prop -> {
+                    final int deleted = JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("ones", "twos"), singleWorker, prop -> {
                         assertNotSame(callerThread, Thread.currentThread());
                         deleteWorkerDs.add(DaoUtil.pinnedDataSource(daoBase));
                         return 1;
@@ -2992,14 +3075,26 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
                         assertEquals(List.of(dsA, dsA), inheritedLoadDs);
 
                         final List<DataSource> inheritedDeleteDs = Collections.synchronizedList(new ArrayList<>());
-                        assertEquals(2, JoinTasks.delete(dao, List.of("ones", "twos"), singleWorker, prop -> {
+                        assertEquals(2, JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("ones", "twos"), singleWorker, prop -> {
                             inheritedDeleteDs.add(DaoUtil.pinnedDataSource(daoBase));
                             return 1;
                         }));
                         assertEquals(List.of(dsA, dsA), inheritedDeleteDs);
+                        assertEquals(1, JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("ones"), Runnable::run, prop -> {
+                            assertSame(dsA, DaoUtil.pinnedDataSource(daoBase));
+                            return 1;
+                        }));
+                        assertSame(dsA, DaoUtil.pinnedDataSource(daoBase));
+                        final IllegalStateException failed = new IllegalStateException("worker failed");
+                        assertSame(failed, assertThrows(IllegalStateException.class, () -> JoinTasks.delete(dao, JoinTasks.transactionState(dao),
+                                List.of("ones"), singleWorker, prop -> {
+                                    assertSame(dsA, DaoUtil.pinnedDataSource(daoBase));
+                                    throw failed;
+                                })));
                         return null;
                     });
                     assertEquals(0, routeCalls.get());
+                    assertNull(singleWorker.submit(() -> pinTl.get()).get(5, TimeUnit.SECONDS));
                 }
 
                 // 2) End-to-end parallel loadJoinEntities & deleteJoinEntities against H2 DB A vs DB B (outside a transaction).
@@ -3021,6 +3116,11 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
 
                     routeCalls.set(0);
                     assertEquals(2, dao.deleteJoinEntities(p, List.of("ones", "twos"), pool));
+                    assertEquals(1, routeCalls.get());
+                    JdbcUtil.executeUpdate(connA, "INSERT INTO rev_child_one VALUES (1, 'from-A')");
+                    JdbcUtil.executeUpdate(connA, "INSERT INTO rev_child_two VALUES (1, 'from-A')");
+                    routeCalls.set(0);
+                    assertEquals(2, dao.deleteJoinEntities(List.of(p), List.of("ones", "twos"), pool));
                     assertEquals(1, routeCalls.get());
                     assertEquals(0, JdbcUtil.prepareQuery(connA, "SELECT COUNT(*) FROM rev_child_one").queryForInt().orElseZero());
                     assertEquals(0, JdbcUtil.prepareQuery(connA, "SELECT COUNT(*) FROM rev_child_two").queryForInt().orElseZero());

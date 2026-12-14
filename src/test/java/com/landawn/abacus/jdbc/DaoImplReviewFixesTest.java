@@ -341,6 +341,9 @@ public class DaoImplReviewFixesTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(DefaultMappedByKeyDao.class, ds));
         assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(DefaultMergedByIdDao.class, ds));
         assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(DefaultPrefixMappingDao.class, ds));
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(EmptyDefaultPrefixDao.class, ds));
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(EmptyBuiltInPrefixDao.class, ds));
+        assertTrue(JdbcUtil.createDao(EmptyQueryPrefixDao.class, dataSource).read().isEmpty());
         assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(DefaultFetchColumnDao.class, ds));
 
         // Rejected on abstract re-declarations of built-in DAO methods (both abstract and default built-ins)
@@ -937,6 +940,17 @@ public class DaoImplReviewFixesTest extends TestBase {
         assertNotSame(optFirst.get(), optCached.get());
         assertInstanceOf(Long.class, optCached.get().getColumn(0).get(0));
         assertEquals(42L, optCached.get().getColumn(0).get(0));
+
+        JSON_DATASET_CALLS.set(0);
+        final Dataset nullable = dao.nullableDataset().get();
+        final Dataset nullableCopy = dao.nullableDataset().get();
+        assertNotSame(nullable, nullableCopy);
+        assertEquals(42L, nullableCopy.getColumn(0).get(0));
+        final Dataset optional = dao.jdkOptionalDataset().orElseThrow();
+        final Dataset optionalCopy = dao.jdkOptionalDataset().orElseThrow();
+        assertNotSame(optional, optionalCopy);
+        assertEquals(42L, optionalCopy.getColumn(0).get(0));
+        assertEquals(2, JSON_DATASET_CALLS.get());
     }
 
     // =========================================================================
@@ -1748,6 +1762,25 @@ public class DaoImplReviewFixesTest extends TestBase {
         }
     }
 
+    public interface EmptyDefaultPrefixDao extends CrudDao<Item, Long, EmptyDefaultPrefixDao> {
+        @PrefixFieldMapping("")
+        default List<Item> read() {
+            return List.of();
+        }
+    }
+
+    public interface EmptyBuiltInPrefixDao extends CrudDao<Item, Long, EmptyBuiltInPrefixDao> {
+        @Override
+        @PrefixFieldMapping("")
+        List<Item> list(Condition cond) throws SQLException;
+    }
+
+    public interface EmptyQueryPrefixDao extends CrudDao<Item, Long, EmptyQueryPrefixDao> {
+        @Query("SELECT id, name, code FROM rf_item WHERE 1 = 0")
+        @PrefixFieldMapping("")
+        List<Item> read() throws SQLException;
+    }
+
     public interface DefaultPrefixMappingDao extends CrudDao<Item, Long, DefaultPrefixMappingDao> {
         @PrefixFieldMapping("c=code")
         default List<Item> read() {
@@ -2352,6 +2385,18 @@ public class DaoImplReviewFixesTest extends TestBase {
         default u.Optional<Dataset> optionalDataset() {
             JSON_DATASET_CALLS.incrementAndGet();
             return u.Optional.of(sampleDataset());
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default u.Nullable<Dataset> nullableDataset() {
+            JSON_DATASET_CALLS.incrementAndGet();
+            return u.Nullable.of(sampleDataset());
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default java.util.Optional<Dataset> jdkOptionalDataset() {
+            JSON_DATASET_CALLS.incrementAndGet();
+            return java.util.Optional.of(sampleDataset());
         }
     }
 

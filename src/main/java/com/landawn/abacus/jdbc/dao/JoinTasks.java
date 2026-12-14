@@ -125,16 +125,6 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
         }
     }
 
-    /** Runs validated, independent deletes outside a transaction and returns their total affected-row count. */
-    static int delete(final JoinEntityBase<?, ?> dao, final Collection<String> names, final Executor executor,
-            final Throwables.Function<String, Integer, SQLException> action) throws SQLException {
-        final DaoBase<?, ?> daoBase = dao instanceof final DaoBase<?, ?> base ? base : null;
-        // WHY: honor any active outer pin before calling dataSource() once so worker threads share one target.
-        final DataSource pinned = DaoUtil.pinnedDataSource(daoBase);
-        final DataSource ds = pinned != null ? pinned : (daoBase != null ? daoBase.dataSource() : null);
-        return delete(dao, new TransactionState(daoBase, ds, false), names, executor, action);
-    }
-
     /** Runs validated, independent deletes outside a transaction using an already-resolved {@link TransactionState}. */
     static int delete(final JoinEntityBase<?, ?> dao, final TransactionState txState, final Collection<String> names, final Executor executor,
             final Throwables.Function<String, Integer, SQLException> action) throws SQLException {

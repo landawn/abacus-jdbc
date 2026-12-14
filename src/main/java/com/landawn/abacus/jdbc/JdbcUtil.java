@@ -2660,7 +2660,7 @@ public final class JdbcUtil {
     /**
      * Returns the number of columns in the given {@link ResultSet}.
      *
-     * <p>Equivalent to {@code rs.getMetaData().getColumnCount()}.</p>
+     * <p>Returns zero when the driver supplies no metadata, consistent with {@link #getColumnLabels(ResultSet)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2680,7 +2680,17 @@ public final class JdbcUtil {
     public static int getColumnCount(final ResultSet rs) throws IllegalArgumentException, SQLException {
         N.checkArgNotNull(rs, cs.rs);
 
-        return rs.getMetaData().getColumnCount();
+        final ResultSetMetaData metadata = rs.getMetaData();
+        return metadata == null ? 0 : metadata.getColumnCount();
+    }
+
+    private static ResultSetMetaData requireColumnMetadata(final ResultSet rs) throws SQLException {
+        final ResultSetMetaData metadata = rs.getMetaData();
+        if (metadata == null) {
+            // A projection or dataset cannot be reconstructed from missing column definitions.
+            throw new SQLException("The driver returned no result-set metadata");
+        }
+        return metadata;
     }
 
     /**
@@ -2905,7 +2915,7 @@ public final class JdbcUtil {
             stmt = prepareStatement(conn, query);
             rs = executeQuery(stmt);
 
-            final ResultSetMetaData metaData = rs.getMetaData();
+            final ResultSetMetaData metaData = requireColumnMetadata(rs);
             final int columnCount = metaData.getColumnCount();
             final List<String> columnNameList = new ArrayList<>(columnCount);
 
@@ -3065,7 +3075,7 @@ public final class JdbcUtil {
      *
      * @param rs The {@link ResultSet} to search within; must not be {@code null}.
      * @param columnLabel The column label (or name) to look up; case-insensitive.
-     * @return The 1-based index of the matching column, or {@code -1} if none matches.
+     * @return The 1-based index of the matching column, or {@code -1} if none matches or metadata is unavailable.
      * @throws IllegalArgumentException if {@code rs} is {@code null}.
      * @throws SQLException if obtaining metadata or reading column labels and names fails.
      * @see #getColumnIndex(ResultSetMetaData, String)
@@ -3073,7 +3083,8 @@ public final class JdbcUtil {
     public static int getColumnIndex(final ResultSet rs, final String columnLabel) throws IllegalArgumentException, SQLException {
         N.checkArgNotNull(rs, cs.rs);
 
-        return getColumnIndex(rs.getMetaData(), columnLabel);
+        final ResultSetMetaData metadata = rs.getMetaData();
+        return metadata == null ? -1 : getColumnIndex(metadata, columnLabel);
     }
 
     /**
@@ -8713,11 +8724,11 @@ public final class JdbcUtil {
      *        every row, so an element it does not set keeps the previous row's value.
      * @param checkDateType Whether to normalize database-specific date/time types to standard Java types.
      * @return A {@link Dataset} containing the extracted data.
-     * @throws SQLException if reading metadata, advancing or reading rows, or invoking a supplied row filter or extractor throws an SQL exception.
+     * @throws SQLException if metadata is missing or reading metadata or rows, filtering or extracting a row fails with an SQL exception.
      */
     static Dataset extractResultSetToDataset(final ResultSet rs, final int offset, int count, final RowFilter filter, final RowExtractor rowExtractor,
             final boolean checkDateType) throws SQLException {
-        final ResultSetMetaData rsmd = rs.getMetaData();
+        final ResultSetMetaData rsmd = requireColumnMetadata(rs);
         final int columnCount = rsmd.getColumnCount();
         final List<String> columnNameList = new ArrayList<>(columnCount);
         final List<List<Object>> columnList = new ArrayList<>(columnCount);

@@ -89,7 +89,9 @@ import com.landawn.abacus.jdbc.dao.DaoUtil;
 import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.query.condition.Binary;
 import com.landawn.abacus.query.condition.Condition;
+import com.landawn.abacus.query.condition.Operator;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Dataset;
@@ -745,8 +747,44 @@ class JdbcCoreReviewFixesTest {
         assertEquals(1, backing.size());
     }
 
+    public record FloatingPointBindings(Double score, Float rating) {
+    }
+
     @Test
-    void createCacheKeyInJsonModeNormalizesEntityIdConditionsMapsArraysHoldersAndBackfill() {
+    void jsonConditionKeysPreserveMembershipRowsAndSkipUnsupportedOperandsQuietly() {
+        try (MockedStatic<ParserFactory> pf = mockStatic(ParserFactory.class, CALLS_REAL_METHODS)) {
+            pf.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+            final var logger = mock(com.landawn.abacus.logging.Logger.class);
+            final java.util.function.Function<Object, String> key = arg -> JdbcUtil.createCacheKey("items", "ItemDao.find", "dao1", new Object[] { arg }, logger);
+            final List<String> props = List.of("a", "b");
+            final String rows = key.apply(Filters.in(props, List.of(List.of(1, 2), List.of(3, 4))));
+            assertNotNull(rows);
+            assertNotEquals(rows, key.apply(Filters.in(props, List.of(List.of(1L, 2), List.of(3, 4)))));
+            assertNotNull(key.apply(Filters.notIn(props, List.of(List.of(1, 2)))));
+            assertNull(key.apply(Filters.in(props, List.of(List.of(1, List.of(2, 3))))));
+            for (final Operator op : List.of(Operator.IN, Operator.NOT_IN)) {
+                final String ids = key.apply(new Binary("id", op, List.of(1, 2)));
+                assertNotNull(ids);
+                assertNotEquals(ids, key.apply(new Binary("id", op, List.of(1L, 2))));
+                assertNotEquals(ids, key.apply(new Binary("id", op, List.of(1, 3))));
+                assertNull(key.apply(new Binary("id", op, List.of(List.of(1, 2)))));
+            }
+            assertNull(key.apply(Filters.eq("id", EntityId.of("id", 1))));
+            for (final Number value : List.of(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Float.NaN, Float.POSITIVE_INFINITY,
+                    Float.NEGATIVE_INFINITY)) {
+                assertNull(key.apply(Filters.eq("score", value)));
+                assertNull(key.apply(Filters.in("score", List.of(1, value))));
+                final Object typed = DaoUtil.TypedParameter.of(value,
+                        ParserUtil.getBeanInfo(FloatingPointBindings.class).getPropInfo(value instanceof Double ? "score" : "rating"));
+                assertInstanceOf(DaoUtil.TypedParameter.class, typed);
+                assertNull(key.apply(Filters.eq("score", typed)));
+            }
+            verifyNoInteractions(logger);
+        }
+    }
+
+    @Test
+    void createCacheKeyInJsonModeSnapshotsEntityIdsConditionsMapsArraysAndHolders() {
         try (MockedStatic<ParserFactory> pf = mockStatic(ParserFactory.class, CALLS_REAL_METHODS)) {
             pf.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
 
@@ -818,7 +856,7 @@ class JdbcCoreReviewFixesTest {
             assertNotNull(longOnlyKey);
             assertNotEquals(intOnlyKey, longOnlyKey);
 
-            // (c) Typed Condition[] arrays must normalize into Object[] without throwing ArrayStoreException.
+            // (c) Snapshot typed arrays without storing normalized values back into the source array.
             final Condition[] condArr1 = new Condition[] { Filters.eq("a", 1), Filters.eq("b", 2) };
             final Condition[] condArr2 = new Condition[] { Filters.eq("a", 1), Filters.eq("b", 3) };
             final Condition[] condArrNullFirst = new Condition[] { null, Filters.eq("b", 2) };
@@ -863,7 +901,7 @@ class JdbcCoreReviewFixesTest {
             assertEquals(uOpt1Key, jsonKey.apply(u.Optional.of(Filters.eq("a", 1))));
             assertEquals(nullable1Key, jsonKey.apply(u.Nullable.of(Filters.eq("a", 1))));
 
-            // (e) Multi-element Collection, Map, and EntityId where element 0 is unchanged and a later element triggers backfill.
+            // (e) A snapshot must retain earlier values when a later element needs normalization.
             final String listAKey = jsonKey.apply(List.of("keep0", 42, Filters.eq("a", 1)));
             final String listBKey = jsonKey.apply(List.of("diff0", 42, Filters.eq("a", 1)));
             final String listCKey = jsonKey.apply(List.of("keep0", 99, Filters.eq("a", 1)));
@@ -970,5 +1008,27 @@ class JdbcCoreReviewFixesTest {
         assertNotNull(labels);
         assertTrue(labels.isEmpty());
         verify(rs).getMetaData();
+        assertEquals(0, JdbcUtil.getColumnCount(rs));
+        assertEquals(-1, JdbcUtil.getColumnIndex(rs, "id"));
+        assertTrue(assertThrows(SQLException.class, () -> JdbcUtil.extractResultSetToDataset(rs, 0, 1, null, null, false))
+                .getMessage().contains("metadata"));
+        verify(rs, never()).next();
+    }
+
+    @Test
+    void columnProbeWithoutMetadataFailsAndClosesBothResources() throws SQLException {
+        final java.sql.Connection conn = mock(java.sql.Connection.class);
+        final java.sql.DatabaseMetaData db = mock(java.sql.DatabaseMetaData.class);
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+        when(conn.getMetaData()).thenReturn(db);
+        when(db.getDatabaseProductName()).thenReturn("H2");
+        when(db.getIdentifierQuoteString()).thenReturn("\"");
+        when(db.getColumns(any(), any(), any(), any())).thenReturn(mock(ResultSet.class));
+        when(conn.prepareStatement(anyString())).thenReturn(stmt);
+        when(stmt.executeQuery()).thenReturn(rs);
+        assertTrue(assertThrows(SQLException.class, () -> JdbcUtil.getColumnNames(conn, "items")).getMessage().contains("metadata"));
+        verify(rs).close();
+        verify(stmt).close();
     }
 }

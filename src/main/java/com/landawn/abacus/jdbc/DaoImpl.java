@@ -130,6 +130,7 @@ import com.landawn.abacus.query.condition.Criteria;
 import com.landawn.abacus.query.condition.Join;
 import com.landawn.abacus.query.condition.Junction;
 import com.landawn.abacus.query.condition.Limit;
+import com.landawn.abacus.query.condition.Operator;
 import com.landawn.abacus.query.condition.OrderBy;
 import com.landawn.abacus.query.condition.SqlExpression;
 import com.landawn.abacus.query.condition.SubQuery;
@@ -1002,8 +1003,16 @@ final class DaoImpl {
             // A collection used as one bound operand is rendered again by Condition.toString() and later by JDBC.
             // Its order can change between traversals. Bypass JSON caching before touching it. IN lists still
             // visit their individual operands, and ordinary container arguments are snapshotted below.
-            if (json && jsonValues == null && (value instanceof Collection || value instanceof Map || value instanceof EntityId)) {
-                return false;
+            if (json && jsonValues == null) {
+                if (value instanceof Collection || value instanceof Map || value instanceof EntityId) {
+                    return false;
+                }
+                // A non-finite SQL literal cannot be rendered portably. Bypass the cache before
+                // Condition.toString() throws and logs a warning on every lookup.
+                final Object operand = value instanceof final DaoUtil.TypedParameter typed ? typed.value() : value;
+                if ((operand instanceof final Double d && !Double.isFinite(d)) || (operand instanceof final Float f && !Float.isFinite(f))) {
+                    return false;
+                }
             }
 
             if (value instanceof final Condition condition) {
@@ -1067,12 +1076,26 @@ final class DaoImpl {
             return true;
         }
 
-        private static Object jsonScalar(final Object value) {
-            if (value == null) {
-                return null;
+        private static Object jsonScalar(final Object parameter) {
+            final Object value = parameter instanceof final DaoUtil.TypedParameter typed ? typed.value() : parameter;
+            // The signature already captures enum identity and temporal precision. Avoid resolving
+            // application enums (including constant-specific subclasses) in the global type cache.
+            if (value instanceof final Enum<?> constant) {
+                return constant.name();
+            } else if (value instanceof final java.util.Date date) {
+                return date.getTime();
             }
-            final var type = N.typeOf(value.getClass());
-            return type.isSerializable() || type.isArray() || type.isBean() ? value : value.toString();
+            return isExactlyCopiedJsonDateTime(value) ? value.toString() : value;
+        }
+
+        // Binary membership lists and AbstractIn tuple rows are copied by the condition. Only that
+        // structural level is safe to traverse again. Each operand still passes the normal guards.
+        private boolean collectInOperands(final Collection<?> operands, final int depth) {
+            if (depth > MAX_NESTING || remaining-- == 0) {
+                return false;
+            }
+            recordJsonType(operands);
+            return collectChildren(operands, depth, null);
         }
 
         private boolean collectCondition(final Condition condition, final int depth) {
@@ -1083,7 +1106,11 @@ final class DaoImpl {
             }
 
             if (condition instanceof final Binary binary) {
-                return collect(binary.propValue(), depth + 1);
+                final Object operand = binary.propValue();
+                if (json && (binary.operator() == Operator.IN || binary.operator() == Operator.NOT_IN) && operand instanceof final Collection<?> values) {
+                    return collectInOperands(values, depth + 1);
+                }
+                return collect(operand, depth + 1);
             } else if (condition instanceof final AbstractBetween range) {
                 return collect(range.minValue(), depth + 1) && collect(range.maxValue(), depth + 1);
             } else if (condition instanceof final SubQuery query) {
@@ -1102,6 +1129,14 @@ final class DaoImpl {
             }
 
             if (condition instanceof final AbstractIn in) {
+                if (json && in.usesRowValueConstructor()) {
+                    for (final Object row : in.values()) {
+                        if (!(row instanceof final Collection<?> values) || !collectInOperands(values, depth + 1)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
                 return collectChildren(in.values(), depth, null);
             } else if (condition instanceof final Junction junction) {
                 return collectChildren(junction.conditions(), depth, null);
@@ -1152,6 +1187,9 @@ final class DaoImpl {
             signature.append(argument).append('.').append(index);
 
             if (typed != null) {
+                // Terminate a run of identical enclosing holders at its actual depth. The binding
+                // index alone counts operands and cannot distinguish Optional<T> from Optional<Optional<T>>.
+                recordJsonType(typed);
                 signature.append('t').append(identities.get(typed.bindingType()));
             }
 

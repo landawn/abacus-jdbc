@@ -473,7 +473,8 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             }
 
             if (txState.dao() != null && txState.dataSource() != null) {
-                return deleteInTransaction(txState.dao(), txState.dataSource(), distinctPropNames, name -> deleteJoinEntities(entity, name));
+                // Enforce the same read capability as the sequential overload without resolving the route twice.
+                return deleteInTransaction(DaoUtil.getReadOps(this), txState.dataSource(), distinctPropNames, name -> deleteJoinEntities(entity, name));
             }
 
             return deleteInTransaction(distinctPropNames, name -> deleteJoinEntities(entity, name));
@@ -703,7 +704,8 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             }
 
             if (txState.dao() != null && txState.dataSource() != null) {
-                return deleteInTransaction(txState.dao(), txState.dataSource(), distinctPropNames, name -> deleteJoinEntities(entities, name));
+                // Enforce the same read capability as the sequential overload without resolving the route twice.
+                return deleteInTransaction(DaoUtil.getReadOps(this), txState.dataSource(), distinctPropNames, name -> deleteJoinEntities(entities, name));
             }
 
             return deleteInTransaction(distinctPropNames, name -> deleteJoinEntities(entities, name));

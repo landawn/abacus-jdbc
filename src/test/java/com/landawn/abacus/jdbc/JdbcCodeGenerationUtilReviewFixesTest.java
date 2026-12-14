@@ -285,6 +285,7 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
                 "import java.lang.annotation.*;\npublic final class UnnamedOuter {\n"
                         + "  @Target(ElementType.TYPE) public @interface NestedTable { String name(); }\n"
                         + "  @Target(ElementType.FIELD) public @interface NestedColumn { String name(); }\n"
+                        + "  public static class Group { @Target(ElementType.TYPE) public @interface DeepTable { String name(); } }\n"
                         + "  @Target(ElementType.FIELD) public @interface NestedId {}\n}\n",
                 StandardCharsets.UTF_8);
 
@@ -297,8 +298,14 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
             final Class<? extends Annotation> nestedTable = loader.loadClass("UnnamedOuter$NestedTable").asSubclass(Annotation.class);
             final Class<? extends Annotation> nestedColumn = loader.loadClass("UnnamedOuter$NestedColumn").asSubclass(Annotation.class);
             final Class<? extends Annotation> nestedId = loader.loadClass("UnnamedOuter$NestedId").asSubclass(Annotation.class);
+            final Class<? extends Annotation> deepTable = loader.loadClass("UnnamedOuter$Group$DeepTable").asSubclass(Annotation.class);
 
             final Connection unusedConn = mock(Connection.class);
+
+            final EntityCodeConfig derivedName = EntityCodeConfig.builder().tableAnnotationClass(deepTable).build();
+            final IllegalArgumentException collision = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClassByQuery(unusedConn, "unnamed_outer", "SELECT 1", derivedName));
+            assertTrue(collision.getMessage().contains("collides with"), collision.getMessage());
 
             // Named package cannot reference unnamed-package annotations (rejected before DB access).
             for (final EntityCodeConfig cfg : List.of(
@@ -326,6 +333,10 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
             // Unnamed package: className matching a nested annotation's own simple name (not its outermost enclosing type)
             // is accepted because custom annotations are always emitted qualified via outermostType, and compiles cleanly.
             setupFullGenerateEntityClassMock();
+            final String deepCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, derivedName);
+            assertTrue(deepCode.contains("@UnnamedOuter.Group.DeepTable("), deepCode);
+            assertCompiles(dir, dir, "OrderHistory", deepCode);
+
             final String nestedTableCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
                     EntityCodeConfig.builder().className("NestedTable").tableAnnotationClass(nestedTable).build());
             assertTrue(nestedTableCode.contains("public class NestedTable {"), nestedTableCode);
@@ -836,6 +847,33 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
                 () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, escapedBackslashBeforeClose))
                 .getMessage()
                 .contains("Builder.wait(long)"));
+    }
+
+    @Test
+    void malformedAnnotationDoesNotExposePackageNamesInsideTextBlocks() throws Exception {
+        final var check = JdbcCodeGenerationUtil.class.getDeclaredMethod("obscuresLeadingPackageSegment", String.class, String.class);
+        check.setAccessible(true);
+        final String malformed = "@A(\"\"\"\n \" java.lang.String\n \"\"\"";
+        assertFalse((boolean) check.invoke(null, "java", malformed));
+        assertTrue((boolean) check.invoke(null, "java", malformed + " java.lang.String"));
+        assertFalse((boolean) check.invoke(null, "java", "@A(\"\"\"\n \" java.lang.String\\"));
+    }
+
+    @Test
+    void nestedFieldsAfterInstanceofAndAnnotationsKeepTheirImports(@TempDir final Path dir) throws Exception {
+        setupFullGenerateEntityClassMock();
+        final String body = "static class Nested {\n"
+                + "    boolean b = (new String[] { \"\"\"\n x\n \"\"\" } /* tail */ instanceof String[]); private List<String> tags; // more\n"
+                + "    String text() { return \"\"\"\n x\n \"\"\"; } /* next */ @Deprecated void other() {} private Set<String> ids;\n"
+                + "    int count; protected Map<String, Integer> counts;\n"
+                + "    void clear() { counts.clear(); }\n"
+                + "}";
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                EntityCodeConfig.builder().className("OrderHistoryInstanceOf").additionalClassBodySource(body).build());
+        for (final String name : List.of("List", "Set", "Map")) {
+            assertTrue(code.contains("import java.util." + name + ";"), code);
+        }
+        assertCompiles(dir, null, "OrderHistoryInstanceOf", code);
     }
 
     // ---- Fix 16 (Bug #7): getSourceCodeLines expression tails and declarations/sibling blocks after '}' or ';' ----

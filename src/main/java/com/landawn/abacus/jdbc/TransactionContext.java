@@ -927,7 +927,7 @@ final class TransactionContext {
                     logFailure);
 
             // WHY pass null as primaryFailure to complete(): a connection cleanup failure must stay primary over an appender Error.
-            complete(null, logFailure);
+            logFailure = complete(null, logFailure);
 
             if (logFailure != null) {
                 throw JdbcFailures.rethrow(logFailure);
@@ -968,7 +968,7 @@ final class TransactionContext {
 
                 // WHY pass only semantic commitActionError (never postCommitLogFailure) to complete(): a connection
                 // cleanup failure must stay primary over an appender Error, with postCommitLogFailure suppressed.
-                complete(commitActionError, commitActionError == null ? postCommitLogFailure : null);
+                postCommitLogFailure = complete(commitActionError, commitActionError == null ? postCommitLogFailure : null);
 
                 final Throwable postCommitFailure = commitActionError != null ? commitActionError : postCommitLogFailure;
                 if (postCommitFailure != null) {
@@ -1218,7 +1218,7 @@ final class TransactionContext {
 
                 // WHY pass only semanticFailure (never logFailure) to complete(): a connection cleanup failure on an
                 // otherwise clean rollback must stay primary over an appender Error, with logFailure suppressed.
-                complete(semanticFailure, semanticFailure == null ? logFailure : null);
+                logFailure = complete(semanticFailure, semanticFailure == null ? logFailure : null);
             }
 
             if (actionError != null) {
@@ -1257,8 +1257,6 @@ final class TransactionContext {
             final ExitResult actionResult = runRollbackActions(rollbackFailure);
             actionError = actionResult.failure();
             localLogFailure = withSuppressed(localLogFailure, actionResult.logFailure());
-            logFailure = localLogFailure;
-
             final Throwable semanticFailure;
             if (rollbackFailure != null) {
                 if (localLogFailure != null) {
@@ -1276,7 +1274,7 @@ final class TransactionContext {
 
             // WHY pass only semanticFailure (never logFailure) to complete(): a connection cleanup failure on an
             // otherwise clean rollback must stay primary over an appender Error, with logFailure suppressed.
-            complete(semanticFailure, semanticFailure == null ? localLogFailure : null);
+            logFailure = complete(semanticFailure, semanticFailure == null ? localLogFailure : null);
         }
 
         if (actionError != null) {
@@ -1489,30 +1487,41 @@ final class TransactionContext {
      * @param primaryFailure an already propagating failure, or {@code null}
      */
     void complete(final Throwable primaryFailure) {
-        try {
-            resetAndCloseConnection();
-        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-            if (primaryFailure == null) {
-                throw e;
-            }
-
-            addSuppressed(primaryFailure, e);
+        final Throwable logFailure = complete(primaryFailure, null);
+        if (logFailure != null) {
+            throw JdbcFailures.rethrow(logFailure);
         }
     }
 
     /**
-     * Attempts the connection cleanup with only a semantic {@code primaryFailure}; if {@code primaryFailure} is {@code null}
-     * and cleanup throws, any prior {@code logFailure} is attached as suppressed on the cleanup failure before rethrowing.
+     * Keeps diagnostic errors separate until the caller has determined the transaction outcome.
+     *
+     * @param primaryFailure an existing transaction or action failure, or {@code null}
+     * @param logFailure earlier logging errors not already attached to the primary failure, or {@code null}
+     * @return the first remaining logging error with later ones suppressed, or {@code null} when already handled
      */
-    private void complete(final Throwable primaryFailure, final Throwable logFailure) {
+    private Throwable complete(final Throwable primaryFailure, final Throwable logFailure) {
+        ExitResult cleanup;
         try {
-            complete(primaryFailure);
-        } catch (final Throwable cleanupFailure) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-            if (logFailure != null) {
-                addSuppressed(cleanupFailure, logFailure);
-            }
-            throw cleanupFailure;
+            cleanup = resetAndCloseConnection();
+        } catch (final Throwable failure) { //NOSONAR - also an undeclared checked exception from a driver or Spring
+            cleanup = new ExitResult(failure, null);
         }
+
+        // Merge diagnostics chronologically before attaching them to any real cleanup failure.
+        final Throwable diagnostics = withSuppressed(logFailure, cleanup.logFailure());
+        if (cleanup.failure() != null) {
+            final Throwable failure = withSuppressed(cleanup.failure(), diagnostics);
+            if (primaryFailure == null) {
+                throw JdbcFailures.rethrow(failure);
+            }
+            addSuppressed(primaryFailure, failure);
+        } else if (primaryFailure == null) {
+            return diagnostics;
+        } else if (diagnostics != null) {
+            addSuppressed(primaryFailure, diagnostics);
+        }
+        return null;
     }
 
     /**
@@ -1544,8 +1553,10 @@ final class TransactionContext {
      * transaction's connection is left to Spring while Spring binds another resource to the data source, or none (see
      * {@link JdbcUtil#releaseUnboundParticipatingConnection}). Called after commit or rollback, and by
      * {@link JdbcUtil#beginTransaction} when opening the first scope fails.
+     *
+     * @return the cleanup failure and any logging error separately, so the caller can preserve their precedence
      */
-    void resetAndCloseConnection() {
+    private ExitResult resetAndCloseConnection() {
         if (_springParticipating) {
             // Nothing was changed on the connection, and Spring's transaction completion resets and releases it.
             if (isParticipatedResourceBound()) {
@@ -1556,7 +1567,7 @@ final class TransactionContext {
                 JdbcUtil.releaseUnboundParticipatingConnection(_ds, _springResource);
             }
 
-            return;
+            return ExitResult.NONE;
         }
 
         if (_status == Status.FAILED_ROLLBACK) {
@@ -1593,11 +1604,11 @@ final class TransactionContext {
                 }
 
                 if (cleanupFailure != null) {
-                    throw JdbcFailures.rethrow(cleanupFailure);
+                    return new ExitResult(cleanupFailure, null);
                 }
             }
 
-            return;
+            return ExitResult.NONE;
         }
 
         Throwable cleanupFailure = null;
@@ -1609,8 +1620,7 @@ final class TransactionContext {
         try {
             _conn.setAutoCommit(_originalAutoCommit);
         } catch (final SQLException e) {
-            logFailure = logCapturingError(() -> logger.warn(e, "Failed to reset autoCommit for transaction(id={}) to {}", _timedId, _originalAutoCommit),
-                    logFailure);
+            logFailure = logResetFailure(e, () -> logger.warn(e, "Failed to reset autoCommit for transaction(id={}) to {}", _timedId, _originalAutoCommit));
         } catch (final Throwable e) { //NOSONAR - see above
             cleanupFailure = e;
         }
@@ -1618,8 +1628,8 @@ final class TransactionContext {
         try {
             _conn.setTransactionIsolation(_originalIsolationLevel);
         } catch (final SQLException e) {
-            logFailure = logCapturingError(
-                    () -> logger.warn(e, "Failed to reset transaction isolation for transaction(id={}) to {}", _timedId, _originalIsolationLevel), logFailure);
+            logFailure = withSuppressed(logFailure, logResetFailure(e,
+                    () -> logger.warn(e, "Failed to reset transaction isolation for transaction(id={}) to {}", _timedId, _originalIsolationLevel)));
         } catch (final Throwable e) { //NOSONAR - see above
             cleanupFailure = withSuppressed(cleanupFailure, e);
         }
@@ -1632,11 +1642,16 @@ final class TransactionContext {
             }
         }
 
-        cleanupFailure = withSuppressed(cleanupFailure, logFailure);
+        return cleanupFailure == null && logFailure == null ? ExitResult.NONE : new ExitResult(cleanupFailure, logFailure);
+    }
 
-        if (cleanupFailure != null) {
-            throw JdbcFailures.rethrow(cleanupFailure);
+    private static Throwable logResetFailure(final SQLException failure, final Runnable warning) {
+        // A reset SQLException normally only appears in the log. Keep it reachable when the appender fails.
+        final Throwable logError = logCapturingError(warning);
+        if (logError != null) {
+            addSuppressed(logError, failure);
         }
+        return logError;
     }
 
     /**

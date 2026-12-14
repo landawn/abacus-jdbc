@@ -706,7 +706,7 @@ public final class DaoUtil {
         return !(type == boolean.class || type == Boolean.class || type == byte.class || type == Byte.class || type == short.class || type == Short.class
                 || type == int.class || type == Integer.class || type == long.class || type == Long.class || type == BigInteger.class || type == UUID.class
                 || type == LocalDate.class || type == AtomicInteger.class || type == AtomicLong.class || type == AtomicBoolean.class
-                || (type != Enum.class && Enum.class.isAssignableFrom(type)));
+                || (type != Enum.class && Enum.class.isAssignableFrom(type) && !CharSequence.class.isAssignableFrom(type)));
     }
 
     static boolean mayHaveKeyAliases(final BeanInfo bean, final List<String> properties) {
@@ -761,6 +761,9 @@ public final class DaoUtil {
     }
 
     private static boolean hasDiaeresis(final Object key) {
+        if (key instanceof final Enum<?> constant && key instanceof CharSequence) {
+            return hasDiaeresis(constant.name());
+        }
         if (key instanceof final String text) {
             return text.indexOf('\u00dc') >= 0 || text.indexOf('\u00fc') >= 0 || text.indexOf('\u0308') >= 0;
         }
@@ -802,6 +805,10 @@ public final class DaoUtil {
             return new TextCandidate(text);
         } else if (value instanceof final Character ch) {
             return new TextCandidate(ch.toString());
+        } else if (value instanceof final Enum<?> constant && value instanceof CharSequence) {
+            // Even if both spellings have exact owner matches, the database may equate them.
+            // Group by the enum's stored name as a hint and verify with the original bindings.
+            return new TextCandidate(constant.name());
         } else if (value instanceof final BigDecimal decimal) {
             return decimal.stripTrailingZeros();
         } else if (value instanceof final Instant instant) {
@@ -1825,9 +1832,7 @@ public final class DaoUtil {
     // DAO. Overload resolution would use the static type of "this" inside a checked default method.
     @SuppressWarnings("unchecked")
     private static <V> V requireReadOps(final JoinEntityBase<?, ?> dao, final Class<? super V> checked, final Class<?> unchecked) {
-        // WHY: UncheckedJoinEntityDeleteOps does not extend UncheckedJoinEntityReadOps, so a standalone
-        // unchecked delete helper must still select the unchecked read interface (e.g. UncheckedReadOps).
-        final Class<?> operations = dao instanceof UncheckedJoinEntityReadOps<?, ?> || dao instanceof UncheckedJoinEntityDeleteOps<?, ?> ? unchecked : checked;
+        final Class<?> operations = dao instanceof UncheckedJoinEntityReadOps<?, ?> ? unchecked : checked;
         if (!operations.isInstance(dao)) {
             throw new UnsupportedOperationException(
                     ClassUtil.getCanonicalClassName(dao.getClass()) + " does not implement " + operations.getSimpleName() + " interface");

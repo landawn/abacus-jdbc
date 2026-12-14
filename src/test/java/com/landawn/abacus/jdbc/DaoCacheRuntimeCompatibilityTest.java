@@ -177,6 +177,15 @@ class DaoCacheRuntimeCompatibilityTest {
             FIRST, SECOND
         }
 
+        public enum ConstantBody {
+            FIRST {
+                @Override
+                public String toString() {
+                    throw new AssertionError("A cache key must not render an enum via toString()");
+                }
+            }
+        }
+
         public record Bindings(Code byName, @Type(enumerated = EnumType.ORDINAL) Code byOrdinal) {
         }
 
@@ -323,6 +332,7 @@ class DaoCacheRuntimeCompatibilityTest {
                 if (noKryo) {
                     verifyJsonCacheKeyFallback();
                     verifyArgumentTypes(dao);
+                    verifyChildLoaderEnums();
                     DaoCacheBindingPrecisionTest.verifyBindingKeys(false);
                     DaoCacheJsonComparatorTest.verifyNoKryoThreadScope();
                 }
@@ -365,8 +375,35 @@ class DaoCacheRuntimeCompatibilityTest {
             assertNotEquals(jsonKey(List.of(1, 2)), jsonKey(new Integer[] { 1, 2 }));
             assertNotEquals(jsonKey(new Integer[0]), jsonKey(new Long[0]));
             assertNotEquals(jsonKey('x'), jsonKey("x"));
+            final Object typed = DaoUtil.TypedParameter.of(1L, ParserUtil.getBeanInfo(Value.class).getPropInfo("id"));
+            assertTrue(typed instanceof DaoUtil.TypedParameter);
+            assertNotEquals(jsonKey(u.Optional.of(typed)), jsonKey(u.Optional.of(u.Optional.of(typed))));
+            assertNotEquals(jsonKey(u.Nullable.of(typed)), jsonKey(u.Nullable.of(u.Nullable.of(typed))));
+            assertNotEquals(jsonKey(List.of(java.util.Optional.of(typed))), jsonKey(List.of(java.util.Optional.of(java.util.Optional.of(typed)))));
+            assertNotEquals(jsonKey(Filters.eq("id", u.Optional.of(typed))), jsonKey(Filters.eq("id", u.Optional.of(u.Optional.of(typed)))));
+            for (final Object time : List.of(java.time.Period.ofDays(2), java.time.YearMonth.of(2026, 1), java.time.OffsetTime.parse("12:34:56.123456789Z"),
+                    java.time.ZoneId.of("Europe/Paris"))) {
+                assertEquals(jsonKey(time), jsonKey(time));
+                assertNotEquals(jsonKey(time), jsonKey(time.toString()));
+            }
             assertNotEquals(jsonKey(Filters.eq("id", 1)), jsonKey(Filters.eq("id", 1L)));
             assertEquals(jsonKey(Map.of("id", List.of(1L, 2L))), jsonKey(Map.of("id", List.of(1L, 2L))));
+        }
+
+        private static void verifyChildLoaderEnums() throws Exception {
+            final URL classes = Probe.class.getProtectionDomain().getCodeSource().getLocation();
+            try (URLClassLoader child = new URLClassLoader(new URL[] { classes }, ClassLoader.getPlatformClassLoader())) {
+                for (final Enum<?> original : List.of(Code.FIRST, ConstantBody.FIRST)) {
+                    final Object copy = child.loadClass(original.getDeclaringClass().getName()).getEnumConstants()[0];
+                    assertNotSame(original.getClass(), copy.getClass());
+                    assertNotEquals(jsonKey(original), jsonKey(copy));
+                    assertEquals(jsonKey(copy), jsonKey(copy));
+                    // A name visible in both loaders can resolve successfully and still retain the child.
+                    final Field types = com.landawn.abacus.type.TypeFactory.class.getDeclaredField("javaType2TypeCache");
+                    types.setAccessible(true);
+                    assertFalse(((Map<?, ?>) types.get(null)).containsKey(copy.getClass()));
+                }
+            }
         }
 
         private static String jsonKey(final Object argument) {

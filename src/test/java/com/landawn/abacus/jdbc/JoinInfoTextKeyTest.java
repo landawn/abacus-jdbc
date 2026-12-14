@@ -343,6 +343,38 @@ class JoinInfoTextKeyTest extends TestBase {
     }
 
     @Test
+    void charSequenceEnumOwnersMatchSingleLoadsEvenWhenEachSpellingHasAnExactMatch() throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE text_enum (code VARCHAR_IGNORECASE(12))");
+            statement.execute("INSERT INTO text_enum VALUES ('abc')");
+        }
+        final EnumOwnerDao dao = JdbcUtil.createDao(EnumOwnerDao.class, ds);
+        final EnumOwner upper = new EnumOwner();
+        upper.setCode(TextCode.ABC);
+        final EnumOwner lower = new EnumOwner();
+        lower.setCode(TextCode.abc);
+        final EnumOwner absent = new EnumOwner();
+        absent.setCode(TextCode.XYZ);
+
+        dao.loadJoinEntities(upper, "items");
+        final List<EnumItem> single = upper.getItems();
+        assertEquals(1, single.size());
+        dao.loadJoinEntities(List.of(upper, absent), "items");
+        assertEquals(single, upper.getItems());
+        assertTrue(absent.getItems().isEmpty());
+
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("INSERT INTO text_enum VALUES ('ABC')");
+        }
+        dao.loadJoinEntities(upper, "items");
+        final List<EnumItem> both = upper.getItems();
+        assertEquals(2, both.size());
+        dao.loadJoinEntities(List.of(upper, lower), "items");
+        assertEquals(both, upper.getItems());
+        assertEquals(both, lower.getItems());
+    }
+
+    @Test
     void charSequenceEnumLinksUseTheTargetCollationForBatchDeduplication() throws SQLException {
         try (Statement statement = connection.createStatement()) {
             statement.execute("CREATE TABLE code_link (target_key BIGINT, enum_code VARCHAR(12))");
@@ -650,8 +682,21 @@ class JoinInfoTextKeyTest extends TestBase {
         private List<EnumItem> viaEnum;
     }
 
+    public interface EnumOwnerDao extends CrudDao<EnumOwner, Long, EnumOwnerDao>, CrudJoinEntityHelper<EnumOwner, Long, EnumOwnerDao> {
+    }
+
+    @Data
+    @Table("enum_owner")
+    public static class EnumOwner {
+        @Id
+        private Long id;
+        private TextCode code;
+        @JoinedBy("code=code")
+        private List<EnumItem> items;
+    }
+
     public enum TextCode implements CharSequence {
-        ABC;
+        ABC, abc, XYZ;
 
         @Override
         public int length() {

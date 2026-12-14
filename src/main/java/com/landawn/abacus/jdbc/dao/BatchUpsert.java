@@ -612,10 +612,11 @@ final class BatchUpsert<T> {
 
     private List<T> write(final List<T> input, final Matches<T> matches) throws SQLException {
         if (matches.storedRows == 0) {
-            dao.batchInsert(input, batchSize);
-            // WHY: never return the internal ValidatedBatchList subclass to callers; copying it into
-            // a plain ArrayList also prevents aliasing with any reference retained by an override.
-            return input instanceof ValidatedBatchList ? new ArrayList<>(input) : input;
+            // Both batchUpsert and batchInsert can be overridden. Keep their lists separate from
+            // the result while sharing the entities so generated IDs remain visible to the caller.
+            final List<T> result = input instanceof ValidatedBatchList ? new ArrayList<>(input) : input;
+            dao.batchInsert(new ArrayList<>(result), batchSize);
+            return result;
         }
 
         final List<T> paired = matches.paired;

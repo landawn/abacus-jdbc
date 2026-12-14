@@ -17,6 +17,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -117,7 +118,54 @@ class JdbcWorkerFactoryTest {
     }
 
     @Test
+    void elasticPoolRequiresARestartableCoreAndBalancesReturningRejectionPolicies() throws Exception {
+        final JdbcWorkerFactory.ElasticTaskQueue queue = new JdbcWorkerFactory.ElasticTaskQueue() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            boolean forceOffer(final Runnable task) {
+                return false; // A genuine rejection while the pool is still running.
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> new JdbcWorkerFactory.ElasticThreadPoolExecutor(0, 2, 60, TimeUnit.SECONDS, queue));
+        final var pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 2, 60, TimeUnit.SECONDS, queue);
+        queue.bind(pool);
+        try {
+            assertThrows(IllegalArgumentException.class, () -> pool.setCorePoolSize(0));
+            assertEquals(1, pool.getCorePoolSize());
+            assertThrows(NullPointerException.class, () -> pool.setRejectedExecutionHandler(null));
+            final AtomicInteger calls = new AtomicInteger();
+            pool.setThreadFactory(task -> null);
+            pool.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+            pool.execute(calls::incrementAndGet);
+            assertEquals(1, calls.get());
+            assertEquals(0, pool.submittedTaskCount());
+            assertTrue(queue.isEmpty());
+
+            pool.shutdown();
+            for (final RejectedExecutionHandler policy : List.of(new ThreadPoolExecutor.DiscardPolicy(), new ThreadPoolExecutor.CallerRunsPolicy(),
+                    new ThreadPoolExecutor.DiscardOldestPolicy())) {
+                pool.setRejectedExecutionHandler(policy);
+                assertSame(policy, pool.getRejectedExecutionHandler());
+                pool.execute(calls::incrementAndGet);
+                assertEquals(1, calls.get());
+                assertEquals(0, pool.submittedTaskCount());
+                assertNull(currentExecuteFrame());
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
     void forceOfferFallbackHandlesConcurrentRaceAtMaximumPoolSize() throws Exception {
+        for (final RejectedExecutionHandler policy : List.of(new ThreadPoolExecutor.AbortPolicy(), new ThreadPoolExecutor.DiscardPolicy(),
+                new ThreadPoolExecutor.CallerRunsPolicy(), new ThreadPoolExecutor.DiscardOldestPolicy())) {
+            checkCapRace(policy);
+        }
+    }
+
+    private static void checkCapRace(final RejectedExecutionHandler policy) throws Exception {
         final AsyncExecutor executor = JdbcWorkerFactory.newAsyncExecutor();
         final ThreadPoolExecutor pool = (ThreadPoolExecutor) executor.getExecutor();
         final CountDownLatch firstRunning = new CountDownLatch(1);
@@ -130,7 +178,7 @@ class JdbcWorkerFactoryTest {
             pool.setMaximumPoolSize(2);
             pool.setRejectedExecutionHandler((r, e) -> {
                 rejections.incrementAndGet();
-                throw new RejectedExecutionException("rejected at cap");
+                policy.rejectedExecution(r, e);
             });
 
             // Occupy the core worker so poolSize == 1 < maximumPoolSize == 2.
@@ -165,9 +213,9 @@ class JdbcWorkerFactoryTest {
             assertEquals(1, pool.getPoolSize());
 
             // offer() sees poolSize (1) < maxPoolSize (2) and returns false; addWorker() fails at ctl cap (2),
-            // triggering RejectedExecutionException -> ElasticTaskQueue.forceOffer().
+            // triggering ElasticTaskQueue.forceOffer() before a rejection policy can act.
             final Future<String> third = pool.submit(() -> "queued-via-forceOffer");
-            assertEquals(1, rejections.get(), "should trigger RejectedExecutionException and recover via forceOffer");
+            assertEquals(0, rejections.get(), "recoverable cap races should not reach " + policy);
             assertEquals(1, pool.getQueue().size(), "fallback task should be queued via forceOffer");
             assertEquals(3, submittedTaskCount(pool));
 

@@ -73,8 +73,9 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * {@code null}, including inside nested optionals. The JSON path skips unsupported temporal values, excessively deep
  * or large containers, and bean arguments whose complex or temporal properties may lose information.
  * It also skips conditions binding a collection, map or entity ID as a single operand because rendering
- * and binding can encounter the elements in different orders. An {@code IN} list of scalar operands
- * remains eligible. Other exclusions include application-defined conditions and raw subqueries with bound parameters. A raw
+ * and binding can encounter the elements in different orders. Condition-owned {@code IN} and {@code NOT IN}
+ * lists and tuple rows of scalar operands remain eligible. Conditions with non-finite floating-point
+ * operands are skipped. Other exclusions include application-defined conditions and raw subqueries with bound parameters. A raw
  * subquery renders only the SQL template, so distinct bindings can produce identical text.
  * Kryo key serialization limits nesting to 64 levels so recursive containers cannot exhaust the stack
  * through repeated serialization. When a serializer reports a failure, the proxy logs a warning and

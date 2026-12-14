@@ -117,9 +117,9 @@ import com.landawn.abacus.util.stream.Stream;
  * If both reading and closing fail, the read failure propagates with any distinct close failure
  * suppressed. A close failure after a successful read propagates on its own.</p>
  *
- * <p>Built-in timestamp bindings reject conversions outside the range of {@link Timestamp} with
- * {@link IllegalArgumentException}. A direct {@code setTimestamp} or {@code setDate(..., LocalDate)}
- * call closes the query on overflow. Overflow in a direct {@code setObject} call leaves cleanup to
+ * <p>Direct {@code setTimestamp} and {@code setDate(..., LocalDate)} calls reject conversions outside
+ * the range of {@link Timestamp} and {@link java.sql.Date}, respectively, with {@link IllegalArgumentException}
+ * and close the query on overflow. Overflow in a direct {@code setObject} call leaves cleanup to
  * the caller. An extreme {@link LocalDateTime} or {@link LocalDate} can still be bound natively
  * through {@link #setObject(int, Object)} when the driver supports it. Custom {@link Type}
  * implementations control their own conversions.</p>
@@ -9894,7 +9894,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         return JdbcUtil.executeQuery(stmt);
     }
 
-    /** Applies the same implicit fetch direction to single-result reads of prepared and callable statements. */
+    /** Applies the implicit fetch direction to single-result reads and callable multi-result reads. */
     final void setForwardFetchDirectionIfUnset() throws SQLException {
         if (!isFetchDirectionSet) {
             try {
@@ -11679,8 +11679,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * <p>This method is called internally by {@link #close()} to perform the actual statement
      * cleanup. Before closing the statement, it restores the original values (captured the
      * first time each property was changed via this query's fluent setters — or, for the fetch
-     * direction, when {@link #executeQuery()} applied the implicit {@code FETCH_FORWARD}
-     * default) of:</p>
+     * direction, when a single-result or callable multi-result read applied the implicit
+     * {@code FETCH_FORWARD} default) of:</p>
      * <ul>
      *   <li>fetch direction</li>
      *   <li>fetch size</li>

@@ -538,7 +538,7 @@ public final class JoinInfo {
 
                 // Even a concrete enum can implement CharSequence and use a case-insensitive text column.
                 final Class<?> targetType = referencedPropInfos[0].clazz;
-                if (DaoUtil.mayHaveKeyAliases(targetType) || CharSequence.class.isAssignableFrom(targetType)) {
+                if (DaoUtil.mayHaveKeyAliases(targetType)) {
                     // WHY: any target key type where distinct junction values can compare equal in SQL
                     // (e.g. case-insensitive text, BigDecimal scales, temporal offsets/precision, byte[]
                     // padding, or custom scalars) must deduplicate (owner, stored target key) after

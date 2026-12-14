@@ -138,7 +138,7 @@ final class MappedSelect {
 
         // Render the remaining columns (1..n-1) once each, then render column 0 once with finish()
         // and splice ", col1, ..., colN" right before the outer FROM clause so leading modifiers such as
-        // DISTINCT/TOP remain before column 0 and no column is rendered twice.
+        // DISTINCT/TOP remain before column 0. Only conflicting MySQL scans need an extra render.
         final StringBuilder suffix = new StringBuilder();
         for (int i = 1; i < requestedNames.length; i++) {
             final String part = from.apply(column(dsl, requestedNames[i], canonicalNames[i])).build().query();
@@ -157,11 +157,16 @@ final class MappedSelect {
         // NO_BACKSLASH_ESCAPES. If both scans find a FROM, prefer the one following the actual
         // first expression over a match inside a literal in the projection or a later predicate.
         if (scanDialect.escapes() == StringEscapes.MYSQL && sql.indexOf('\\') >= 0) {
-            // The builder strips surrounding whitespace before appending FROM.
-            final String first = requestedNames[0].strip();
-            if (offset < 0 || !sql.startsWith(first, offset - first.length())) {
-                final int alternative = findOuterFromOffset(sql, fromClause, scanDialect.withoutBackslashEscapes());
-                if (offset < 0 || (alternative >= 0 && sql.startsWith(first, alternative - first.length()))) {
+            final int alternative = findOuterFromOffset(sql, fromClause, scanDialect.withoutBackslashEscapes());
+            if (offset < 0) {
+                offset = alternative;
+            } else if (alternative >= 0 && alternative != offset) {
+                // Only ambiguous scans need another render. A mapped property can be qualified,
+                // renamed and aliased, so its Java name cannot identify the true projection end.
+                final String first = from.apply(column(dsl, requestedNames[0], canonicalNames[0])).build().query();
+                final int length = first.length() - SELECT_PREFIX.length() - fromLength;
+                if (length > 0 && !sql.regionMatches(offset - length, first, SELECT_PREFIX.length(), length)
+                        && sql.regionMatches(alternative - length, first, SELECT_PREFIX.length(), length)) {
                     offset = alternative;
                 }
             }
@@ -191,12 +196,17 @@ final class MappedSelect {
         STANDARD, E_PREFIX, SNOWFLAKE, MYSQL
     }
 
-    private record SqlScanDialect(SqlCommentStyle commentStyle, boolean bracketIdentifiers, DollarQuoteMode dollarQuoteMode, boolean oracleQQuotes,
+    private enum Brackets {
+        AUTO, IDENTIFIERS, ARRAYS
+    }
+
+    private record SqlScanDialect(SqlCommentStyle commentStyle, Brackets brackets, DollarQuoteMode dollarQuoteMode, boolean oracleQQuotes,
             StringEscapes escapes) {
         static SqlScanDialect of(final SqlDialect.ProductInfo productInfo) {
             final SqlCommentStyle commentStyle = SqlCommentStyle.of(productInfo);
-            final boolean bracketIdentifiers = productInfo != null
-                    && (productInfo.isSQLite() || productInfo.isSQLServer() || SqlIdentifierUtil.usesBracketQuotes(productInfo.name()));
+            final Brackets brackets = productInfo == null ? Brackets.AUTO
+                    : productInfo.isSQLite() || productInfo.isSQLServer() || SqlIdentifierUtil.usesBracketQuotes(productInfo.name())
+                            ? Brackets.IDENTIFIERS : Brackets.ARRAYS;
             final DollarQuoteMode dollarQuoteMode = DollarQuoteMode.of(productInfo);
             // WHY: Oracle supports alternative quote literals q'<d>...<close-d>' and nq'<d>...<close-d>' whose inner
             // single quotes and FROM/SELECT keywords must be skipped as one string literal rather than closing early.
@@ -211,11 +221,11 @@ final class MappedSelect {
             } else {
                 escapes = StringEscapes.STANDARD;
             }
-            return new SqlScanDialect(commentStyle, bracketIdentifiers, dollarQuoteMode, oracleQQuotes, escapes);
+            return new SqlScanDialect(commentStyle, brackets, dollarQuoteMode, oracleQQuotes, escapes);
         }
 
         SqlScanDialect withoutBackslashEscapes() {
-            return new SqlScanDialect(commentStyle, bracketIdentifiers, dollarQuoteMode, oracleQQuotes, StringEscapes.STANDARD);
+            return new SqlScanDialect(commentStyle, brackets, dollarQuoteMode, oracleQQuotes, StringEscapes.STANDARD);
         }
     }
 
@@ -254,7 +264,7 @@ final class MappedSelect {
         final int fromLength = fromClause == null ? 0 : fromClause.length();
         final boolean endsWithWord = fromClause != null && isWordChar(fromClause.charAt(fromLength - 1));
         final SqlCommentStyle commentStyle = dialect.commentStyle();
-        final boolean bracketIdentifiers = dialect.bracketIdentifiers();
+        final Brackets brackets = dialect.brackets();
         final DollarQuoteMode dollarQuoteMode = dialect.dollarQuoteMode();
         final boolean oracleQQuotes = dialect.oracleQQuotes();
 
@@ -294,10 +304,10 @@ final class MappedSelect {
                 }
                 previousTokenStart = i;
                 previousTokenEnd = ++i;
-            } else if (ch == '[' && (arrayDepth > 0 || JdbcCodeGenerationUtil.startsArrayExpression(sql, i, previousTokenStart, previousTokenEnd,
-                    commentStyle, bracketIdentifiers))) {
-                // WHY: Distinguish SQL array constructors/subscripts (e.g. ARRAY['] FROM items'], arr[idx[1]]) from
-                // bracketed identifiers so a quoted literal or nested '[' inside an array never hides the outer clause.
+            } else if (ch == '[' && (brackets == Brackets.ARRAYS || arrayDepth > 0 || (brackets == Brackets.AUTO
+                    && JdbcCodeGenerationUtil.startsArrayExpression(sql, i, previousTokenStart, previousTokenEnd, commentStyle, false)))) {
+                // Only an unspecified dialect needs the heuristic. A standalone array can start
+                // the projection and its literals must follow the same escape rules as the outer SQL.
                 arrayDepth++;
                 previousTokenStart = i;
                 previousTokenEnd = ++i;
@@ -454,9 +464,6 @@ final class MappedSelect {
      * are left untouched.
      */
     private static int skipDollarQuotedString(final String sql, final int i, final int len, final DollarQuoteMode mode) {
-        if (mode == DollarQuoteMode.NONE) {
-            return i;
-        }
         int j = i + 1;
         if (j >= len) {
             return i;

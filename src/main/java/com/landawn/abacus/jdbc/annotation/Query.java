@@ -558,7 +558,8 @@ public @interface Query {
      *   <li>No other statement parameters are supported; {@link SqlFragment} and {@link SqlFragmentList}
      *       parameters may additionally supply SQL text shared by the batch</li>
      *   <li>A {@code null} or empty batch {@code Collection} executes no statement: a batch INSERT
-     *       returns {@code null} for {@code Void} or an empty list otherwise, and a batch UPDATE/DELETE reports
+     *       returns nothing for {@code void}, {@code null} for {@code Void}, or an empty list for a list return type.
+     *       A batch UPDATE/DELETE reports
      *       {@code 0} ({@code false} for a boolean return type, {@code null} for {@code Void})</li>
      * </ul>
      *

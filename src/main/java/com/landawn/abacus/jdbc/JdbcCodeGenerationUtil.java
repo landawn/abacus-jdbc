@@ -3380,8 +3380,8 @@ public final class JdbcCodeGenerationUtil {
                     // are stored mixed-case but compared case-insensitively (storesMixedCaseQuotedIdentifiers() &&
                     // !supportsMixedCaseQuotedIdentifiers(), e.g. H2 CASE_INSENSITIVE_IDENTIFIERS=TRUE). When quoted
                     // identifiers are case-sensitive (supportsMixedCaseQuotedIdentifiers(), e.g. PostgreSQL or default H2),
-                    // a quoted table name must match exact stored case and an unquoted name must not fold onto a distinct
-                    // mixed-case quoted table.
+                    // a quoted table name must match exact stored case. Unquoted names can still fold if the
+                    // driver reports case-insensitive, mixed-case storage for unquoted identifiers.
                     final String foldedTable = optionalMetadataName(() -> ((isUnquotedTable && metadata.storesMixedCaseIdentifiers())
                             || (metadata.storesMixedCaseQuotedIdentifiers() && !metadata.supportsMixedCaseQuotedIdentifiers()))
                                     ? requestedTable.toUpperCase(Locale.ROOT)
@@ -4782,10 +4782,9 @@ public final class JdbcCodeGenerationUtil {
      * {@code ;} after the closing delimiter at the brace depth the line begins at or a lower one) is returned, preceded by
      * a space (nothing if that statement does not end on the line or only whitespace/comments follow); the code after each
      * later {@code ;} at a lower depth than the previous one is returned as well when non-whitespace, non-comment code
-     * follows, preceded by a space. Likewise, code after a <code>}</code> whose resulting brace depth is at or below
-     * {@code blockCloseDepth} (covering enclosing blocks as well as sibling methods or initializer blocks at that depth) is
-     * returned, preceded by a space, only when the next non-whitespace, non-comment token starts a declaration or statement
-     * ({@code @} or a Java identifier start, skipping expression tails such as {@code [0];} or {@code + ""}), which also
+     * follows, preceded by a space. Likewise, code following the closing brace of an enclosing or sibling block is
+     * returned, preceded by a space, only when the next non-whitespace, non-comment token can start a declaration or statement
+     * (skipping expression tails such as {@code [0];}, {@code instanceof String[]} or {@code + ""}), which also
      * lowers the subsequent {@code ;} emission depth below that brace depth. Of a line that begins inside a block comment,
      * only the code after the end of that comment is returned, preceded by a space in place of the comment (nothing if the
      * comment does not end on the line). Comments that begin in code on a returned line are kept; see
@@ -4884,9 +4883,13 @@ public final class JdbcCodeGenerationUtil {
                         if (nextCode < len) {
                             final char nextCh = line.charAt(nextCode);
 
-                            if (nextCh == '@' || Character.isJavaIdentifierStart(line.codePointAt(nextCode))) {
+                            // An instanceof tail can still close parentheses opened before the text block.
+                            // Starting a fresh declaration there would hide the next field's semicolon.
+                            final boolean instanceOf = line.startsWith("instanceof", nextCode)
+                                    && javaIdentifierEnd(line, nextCode) == nextCode + "instanceof".length();
+                            if (nextCh == '@' || (Character.isJavaIdentifierStart(line.codePointAt(nextCode)) && !instanceOf)) {
                                 result.add(" " + line.substring(i + 1));
-                                statementEndDepth = Math.min(statementEndDepth, braceDepth - 1);
+                                statementEndDepth = braceDepth - 1;
                                 addCodeAfterTextBlock = false;
                             }
                         }
@@ -5233,7 +5236,8 @@ public final class JdbcCodeGenerationUtil {
             }
 
             if (ch == '"' || ch == '\'') {
-                i = skipJavaLiteral(typeSource, i);
+                // A malformed annotation can fall through the annotation scanner with its arguments intact.
+                i = typeSource.startsWith("\"\"\"", i) ? skipJavaTextBlock(typeSource, i) : skipJavaLiteral(typeSource, i);
                 previousToken = ch;
                 continue;
             }
