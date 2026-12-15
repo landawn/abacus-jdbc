@@ -301,6 +301,49 @@ class TransactionCallbackIsolationTest {
         }
     }
 
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void runOutsideTransaction_leakedRollbackCallbackCannotCommitOrJoinTheSuspendedWork(final boolean springOwned) throws SQLException {
+        final JdbcDataSource db = new JdbcDataSource();
+        db.setURL("jdbc:h2:mem:outside_cleanup_" + System.nanoTime());
+        final DataSourceTransactionManager manager = new DataSourceTransactionManager(db);
+        SpringTransactionTracker.register(manager);
+        final TransactionTemplate template = new TransactionTemplate(manager);
+        template.setPropagationBehavior(springOwned ? TransactionDefinition.PROPAGATION_REQUIRED : TransactionDefinition.PROPAGATION_SUPPORTS);
+
+        try (Connection observer = db.getConnection()) {
+            JdbcUtil.executeUpdate(observer, "CREATE TABLE items (id INT PRIMARY KEY)");
+            template.executeWithoutResult(status -> {
+                try (SqlTransaction outer = JdbcUtil.beginTransaction(db)) {
+                    JdbcUtil.executeUpdate(db, "INSERT INTO items VALUES (1)");
+                    final var leak = assertThrows(IllegalStateException.class, () -> outer.runOutsideTransaction(() -> {
+                        final SqlTransaction unclosed = JdbcUtil.beginTransaction(db);
+                        unclosed.context().addRollbackAction(() -> {
+                            try (SqlTransaction cleanup = JdbcUtil.beginTransaction(db)) {
+                                JdbcUtil.executeUpdate(db, "INSERT INTO items VALUES (2)");
+                                cleanup.commit();
+                            } catch (final SQLException e) {
+                                throw new AssertionError(e);
+                            }
+                        });
+                    }));
+                    assertEquals(0, leak.getSuppressed().length);
+                    assertSame(outer.context(), SqlTransaction.CreatedBy.JDBC_UTIL.current(db));
+                    assertTrue(JdbcUtil.isSpringTransactionalUsed(db));
+                    assertEquals(List.of(2), readIds(observer));
+                    if (springOwned) {
+                        outer.commit();
+                        status.setRollbackOnly();
+                    }
+                } catch (final SQLException e) {
+                    throw new AssertionError(e);
+                }
+            });
+            assertEquals(List.of(2), readIds(observer));
+        }
+    }
+
     private static DataSource callbackSource(final DataSource db, final String methodName, final AtomicReference<Runnable> driverCallback,
             final AtomicInteger connections, final SQLException failure) {
         return new DelegatingDataSource(db) {

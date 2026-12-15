@@ -148,6 +148,9 @@
       "DaoImpl",
       "CallableQuery"
     ],
+    "ProcedureTupleQueryListTest": [
+      "DaoImpl"
+    ],
     "QueryStreamIteratorLifecycleTest": [
       "AbstractQuery",
       "PreparedQuery"

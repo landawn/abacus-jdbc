@@ -79,10 +79,14 @@ import com.landawn.abacus.util.Throwables;
  * {@code NCHAR} of the literal's length so that comparisons keep blank-padded semantics.
  * The cast is omitted when the length in the database cannot be known for certain: an
  * ordinary string with non-ASCII characters, a national string with supplementary
- * characters or more than 666 characters, or a string longer than 2000 characters. Such
- * an expression is a {@code VARCHAR2}, so compared with a {@code CHAR} column its trailing
- * blanks are significant; write the literal without a backslash before an apostrophe, or
- * bind the value as a parameter, when that matters.</p>
+ * characters or more than 666 characters, or a string longer than 2000 characters.
+ * In these cases {@code REPLACE} returns {@code VARCHAR2}, so trailing blanks matter
+ * when comparing the result with a {@code CHAR} column. A shorter value bound with
+ * {@link java.sql.PreparedStatement#setString(int, String) PreparedStatement.setString}
+ * can also fail to match a blank-padded column value. To account for padding, cast the
+ * parameter to the column's declared type and width (for example, {@code CAST(? AS CHAR(10))}
+ * for a {@code CHAR(10)} column) or use {@code OraclePreparedStatement.setFixedCHAR}
+ * where supported.</p>
  *
  * <p>Use an explicit, unquoted alias such as {@code AS item_label} when reading an
  * expression by its column label. The SQL builder can derive a label from the rendered
