@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import java.io.File;
 import java.lang.management.ManagementFactory;
 import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
@@ -37,7 +38,6 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
@@ -125,25 +125,6 @@ class DaoCacheRuntimeCompatibilityTest {
         }
     }
 
-    @ParameterizedTest
-    @CsvSource({ "com.esotericsoftware.kryo., absent from the classpath", "com.esotericsoftware.minlog., one of its dependencies is missing" })
-    void missingLibrary_diagnosesTheCauseWhenCopyingAMutableValue(final String missingPackage, final String reason) throws Exception {
-        final DataSource dataSource = Mockito.mock(DataSource.class);
-        try (URLClassLoader loader = new URLClassLoader(classpathUrls(), ClassLoader.getPlatformClassLoader()) {
-            @Override
-            protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
-                if (name.startsWith(missingPackage)) {
-                    throw new ClassNotFoundException(name);
-                }
-                return super.loadClass(name, resolve);
-            }
-        }) {
-            final Class<?> probe = Class.forName(Probe.class.getName(), true, loader);
-            probe.getMethod("checkMissingLibrary", DataSource.class, String.class).invoke(null, dataSource, reason);
-        }
-        Mockito.verifyNoInteractions(dataSource);
-    }
-
     @ParameterizedTest(name = "Kryo visible through the parent = {0}")
     @ValueSource(booleans = { false, true })
     void missingUnsafeHelper_doesNotDisableOrdinaryCopies(final boolean sharedKryo) throws Exception {
@@ -183,7 +164,8 @@ class DaoCacheRuntimeCompatibilityTest {
                 throw new IllegalStateException("diagnostic unavailable");
             }
         };
-        try (var parsers = Mockito.mockStatic(ParserFactory.class)) {
+        // The first reflective call can initialize DaoImpl. Its shared JSON parser must still come from the real factory.
+        try (var parsers = Mockito.mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS)) {
             parsers.when(ParserFactory::createKryoParser)
                     .thenThrow(new IllegalStateException(new NoClassDefFoundError("com/esotericsoftware/kryo/io/Input")))
                     .thenThrow(new NoClassDefFoundError("Could not initialize class com.esotericsoftware.kryo.Kryo"))
@@ -235,7 +217,7 @@ class DaoCacheRuntimeCompatibilityTest {
         command.addAll(List.of("-cp", classpath, Probe.class.getName(), mode));
         final Process process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.toFile()).start();
         try {
-            assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Cache compatibility probe did not finish");
+            assertTrue(process.waitFor(30, TimeUnit.SECONDS), () -> "Cache compatibility probe " + mode + " did not finish\n" + readOutput(output));
             if (mode.startsWith("deniedUnsafe")) {
                 assumeFalse(readOutput(output).contains("Unrecognized option: --sun-misc-unsafe-memory-access"),
                         "This JVM does not support the Unsafe memory-access policy option");
@@ -299,13 +281,21 @@ class DaoCacheRuntimeCompatibilityTest {
             }
         }
 
-        public static void checkMissingLibrary(final DataSource source, final String reason) {
+        private static void checkMissingLibrary(final String reason) {
+            // A fresh JVM would have to attach a mocking agent just to verify that no JDBC method runs.
+            final AtomicInteger calls = new AtomicInteger();
+            final DataSource source = (DataSource) Proxy.newProxyInstance(Probe.class.getClassLoader(), new Class<?>[] { DataSource.class },
+                    (proxy, method, args) -> {
+                        calls.incrementAndGet();
+                        throw new AssertionError("Unexpected data source call: " + method);
+                    });
             final ProbeDao dao = JdbcUtil.createDao(ProbeDao.class, source);
             assertEquals("immutable", dao.getLabel());
             final UnsupportedOperationException failure = assertThrows(UnsupportedOperationException.class, dao::getBean);
             assertTrue(failure.getMessage().contains(reason), failure::getMessage);
             assertTrue(failure.getMessage().contains("CacheSerialization.JSON"), failure::getMessage);
             assertEquals("original", dao.getJson().get(0).getName());
+            assertEquals(0, calls.get());
         }
 
         public interface ProbeDao extends NonUpdateCrudDao<Value, Long, ProbeDao> {
@@ -377,6 +367,12 @@ class DaoCacheRuntimeCompatibilityTest {
                 assertFalse(com.esotericsoftware.kryo.util.Util.unsafe);
             }
             Class.forName("com.landawn.abacus.jdbc.DaoImpl");
+            // Creating the DAO starts background cache eviction. Keep the dependency checks in this
+            // process so no task outlives a short-lived URLClassLoader in the main test JVM.
+            if (noKryo || noMinlog) {
+                checkMissingLibrary(noKryo ? "absent from the classpath" : "one of its dependencies is missing");
+            }
+
             try (com.zaxxer.hikari.HikariDataSource dataSource = (com.zaxxer.hikari.HikariDataSource) JdbcUtil
                     .createHikariDataSource("jdbc:h2:mem:cache_compatibility", "sa", "")) {
                 final ProbeDao dao = JdbcUtil.createDao(ProbeDao.class, dataSource);

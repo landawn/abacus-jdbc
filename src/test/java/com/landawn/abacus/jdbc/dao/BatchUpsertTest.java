@@ -177,6 +177,27 @@ class BatchUpsertTest {
     }
 
     @Test
+    void resizingTheInsertListCannotMakeAMixedBatchUpdateTheSameRowTwice() throws SQLException {
+        final Item stored = new Item(8L, "gold", "old");
+        final Item inserted = new Item(null, "blue", "new");
+        when(dao.list(any(Condition.class))).thenReturn(List.of(stored));
+        when(dao.findOnlyOne(any(Condition.class))).thenReturn(Optional.empty());
+        when(dao.batchInsert(anyCollection(), eq(3))).thenAnswer(call -> {
+            final List<Item> inserts = call.getArgument(0);
+            assertEquals(List.of(inserted), inserts);
+            inserts.add(new Item(null, "green", "extra"));
+            return List.of(9L, 10L);
+        });
+
+        final List<Item> result = upsert(List.of(new Item(null, "gold", "first"), inserted, new Item(null, "gold", "last")), 3);
+
+        assertEquals(List.of(stored, inserted, stored), result);
+        assertEquals("last", stored.getLabel());
+        verify(dao).batchUpdate(List.of(stored), 3);
+        verify(connection).commit();
+    }
+
+    @Test
     void repeatedKeyAmongOtherRowsInBothBatchesIsUpdatedOnlyOnce() throws SQLException {
         final Item gold = new Item(8L, "gold", "old");
         final Item blue = new Item(9L, "blue", "old");

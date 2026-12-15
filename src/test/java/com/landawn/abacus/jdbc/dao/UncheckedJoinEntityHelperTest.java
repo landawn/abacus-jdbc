@@ -1050,6 +1050,8 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
         doNothing().when(dao).loadJoinEntities(ArgumentMatchers.same(entity), ArgumentMatchers.anyString(), ArgumentMatchers.same(selectProps));
 
         try (MockedStatic<DaoUtil> daoUtil = Mockito.mockStatic(DaoUtil.class)) {
+            // Keep the routing callback live while stubbing the join metadata.
+            daoUtil.when(() -> DaoUtil.callPinned(ArgumentMatchers.same(dao), ArgumentMatchers.any())).thenCallRealMethod();
             daoUtil.when(() -> DaoUtil.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(),
                     ArgumentMatchers.eq(String.class))).thenReturn(List.of("orders", "addresses"));
 

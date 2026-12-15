@@ -14,6 +14,10 @@
 
 package com.landawn.abacus.jdbc;
 
+import static com.landawn.abacus.jdbc.JdbcFailures.logCapturingError;
+import static com.landawn.abacus.jdbc.JdbcFailures.mergePreservingVmError;
+import static com.landawn.abacus.jdbc.JdbcUtil.logCleanupFailure;
+
 import java.lang.management.ManagementFactory;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
@@ -33,6 +37,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntConsumer;
+import java.util.function.LongSupplier;
 
 import javax.sql.DataSource;
 
@@ -182,6 +188,9 @@ public final class DBLock implements AutoCloseable {
      */
     private final DataSource ds;
 
+    // SQL timestamps and the handoff check need the same wall clock. Retry budgets use nanoTime.
+    private final LongSupplier leaseTimeMillis;
+
     /**
      * Handle of the periodic lock-refresh task scheduled by the constructor;
      * cancelled (interrupting an in-flight run) in {@link #close()}.
@@ -272,17 +281,24 @@ public final class DBLock implements AutoCloseable {
      */
     DBLock(final DataSource ds, final String tableName)
             throws IllegalArgumentException, UncheckedSQLException, IllegalStateException, RejectedExecutionException {
+        this(ds, tableName, System::currentTimeMillis);
+    }
+
+    /** The clock supplies epoch milliseconds for lease writes, reclamation and delivery. */
+    DBLock(final DataSource ds, final String tableName, final LongSupplier leaseTimeMillis) {
         N.checkArgNotNull(ds, cs.ds);
         N.checkArgNotBlank(tableName, cs.tableName);
+        N.checkArgNotNull(leaseTimeMillis, "leaseTimeMillis");
         JdbcUtil.splitQualifiedSqlIdentifier(tableName, cs.tableName);
 
         this.ds = ds;
+        this.leaseTimeMillis = leaseTimeMillis;
         final String sqlTableName;
         try {
             // A failed connection can rethrow the identifier lookup failure when returned to its pool.
             sqlTableName = JdbcFailures.useAndClose(openLockConnection(), conn -> initializeTable(conn, tableName));
         } catch (final SQLException e) {
-            JdbcUtil.logSafely(() -> logger.warn(e, "Failed to initialize DBLock(tableName={})", tableName));
+            JdbcFailures.logBeforeThrowing(() -> logger.warn(e, "Failed to initialize DBLock(tableName={})", tableName), e);
             throw new UncheckedSQLException(e);
         }
 
@@ -293,7 +309,7 @@ public final class DBLock implements AutoCloseable {
         scheduledFuture = new RefreshTask(this).schedule();
     }
 
-    private static String initializeTable(final Connection conn, final String tableName) throws SQLException {
+    private String initializeTable(final Connection conn, final String tableName) throws SQLException {
         final String sqlTableName = JdbcUtil.toQualifiedSqlIdentifier(conn, tableName, cs.tableName);
         final String datetimeType = datetimeColumnType(conn);
         final String schema = "CREATE TABLE " + sqlTableName
@@ -312,7 +328,7 @@ public final class DBLock implements AutoCloseable {
         final String removeDeadLockSQL = "DELETE FROM " + sqlTableName + " WHERE host_name = ? AND create_time < ? AND update_time < ?";
 
         final int removedDeadLocks = JdbcUtil.executeUpdate(conn, removeDeadLockSQL, boundHostName(IOUtil.getHostName()),
-                Dates.createTimestamp(ManagementFactory.getRuntimeMXBean().getStartTime()), Dates.createTimestamp(System.currentTimeMillis() - MAX_IDLE_TIME));
+                Dates.createTimestamp(ManagementFactory.getRuntimeMXBean().getStartTime()), Dates.createTimestamp(leaseTimeMillis.getAsLong() - MAX_IDLE_TIME));
 
         JdbcUtil.logSafely(() -> logger.info("Initialized DBLock(tableName={}, removedDeadLocks={})", tableName, removedDeadLocks));
         return sqlTableName;
@@ -448,7 +464,7 @@ public final class DBLock implements AutoCloseable {
                 // AssertionError from the driver). None may abort the batch and leave all later locks
                 // un-refreshed.
                 try {
-                    final int updated = refreshStatement.execute(entry.getKey(), info.code(), info);
+                    final int updated = refreshStatement.execute(entry.getKey(), info.code, info);
 
                     if (updated == 0) {
                         // WHY: close() may have deleted this lock's row after the checks above (it clears the pool only after
@@ -462,7 +478,7 @@ public final class DBLock implements AutoCloseable {
                         if (targetCodePool.remove(entry.getKey(), info)) {
                             staleRemoved++;
 
-                            JdbcUtil.logSafely(() -> logger.warn("Removed stale lock from pool(target={})", entry.getKey()));
+                            logRefresh(() -> logger.warn("Removed stale lock from pool(target={})", entry.getKey()));
                         }
                     } else {
                         refreshed++;
@@ -475,11 +491,11 @@ public final class DBLock implements AutoCloseable {
                     // meanwhile (e.g. a pool that fails a connection request of an interrupted thread) is no lock left
                     // unrefreshed: a WARN would be a false alarm, and refreshing the rest of the closed instance's locks is moot.
                     if (isClosed && e instanceof Exception) {
-                        JdbcUtil.logSafely(() -> logger.debug(e, "Stopped refreshing DB locks: DBLock closed during refresh(target={})", entry.getKey()));
+                        logRefresh(() -> logger.debug(e, "Stopped refreshing DB locks: DBLock closed during refresh(target={})", entry.getKey()));
                         break;
                     }
 
-                    JdbcUtil.logSafely(() -> {
+                    logRefresh(() -> {
                         if (e instanceof Exception) {
                             logger.warn(e, "Failed to refresh DB lock(target={})", entry.getKey());
                         } else {
@@ -503,16 +519,21 @@ public final class DBLock implements AutoCloseable {
             // after which all locks of this instance silently expire after their liveTime while their holders still
             // believe they own them. The next cycle retries every held lock.
             JdbcFailures.restoreInterruptIfInterrupted(e);
-            try {
+            logRefresh(() -> {
                 if (!(e instanceof Exception)) {
                     logger.error(e, "Error occurred in DB lock refresh task(active={})", targetCodePool.size());
                 } else if (logger.isWarnEnabled()) {
                     logger.warn(e, "Error occurred in DB lock refresh task(active={})", targetCodePool.size());
                 }
-            } catch (final Throwable logFailure) { // NOSONAR
-                // Even logging failed (e.g. out of memory); keeping the refresh schedule alive matters more.
-                JdbcFailures.restoreInterruptIfInterrupted(logFailure);
-            }
+            });
+        }
+    }
+
+    private static void logRefresh(final Runnable diagnostic) {
+        try {
+            JdbcUtil.logSafely(diagnostic);
+        } catch (final Throwable logFailure) { // NOSONAR - a background warning must not skip the next lease or cancel future refreshes
+            JdbcFailures.restoreInterruptIfInterrupted(logFailure);
         }
     }
 
@@ -668,14 +689,21 @@ public final class DBLock implements AutoCloseable {
      * <p>Before each insert, the caller tries to remove an expired or stale row for the target.
      * If an attempt fails or another caller on this instance is already attempting the same target,
      * the caller waits up to {@code retryInterval} milliseconds before trying again. A lease that
-     * expires or is superseded on this instance before registration also counts as a failed attempt.
+     * expires or is superseded on this instance before delivery also counts as a failed attempt.
      * The elapsed time includes the database calls, but the timeout does not cancel a call already in progress.</p>
      *
      * <p>If the thread is interrupted while waiting or a driver throws an {@link InterruptedException}
-     * before acquisition, retries stop and the interrupt status is preserved. After a connection wait
-     * or expired-row cleanup the caller checks for closure and interruption before starting an insert.
+     * before acquisition, retries stop and the interrupt status is preserved. The caller checks for
+     * closure and interruption after obtaining a connection and again after binding each statement.
+     * Neither cancellation nor the retry timeout can stop an update already executing.
      * Once a valid lease is acquired, the method returns the ownership code even if an interrupt arrives
-     * during connection cleanup.</p>
+     * during connection cleanup. After logging the acquisition, the caller rechecks local ownership
+     * and the time since insertion or the latest successful renewal. A renewal counts as soon as
+     * JDBC confirms that the UPDATE changed the row. A count of zero invalidates the lease
+     * even if SQL logging or parameter cleanup is still in progress.
+     * If an error prevents delivery of the code after the INSERT succeeds,
+     * this instance stops renewing the lease and attempts to release that row.
+     * A release failure is suppressed on the original error.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -726,7 +754,8 @@ public final class DBLock implements AutoCloseable {
         N.checkArgNotNegative(timeout, cs.timeout);
         N.checkArgNotNegative(retryInterval, cs.retryInterval);
 
-        final String code = Strings.uuid();
+        String code = Strings.uuid();
+        final InsertExecution execution = new InsertExecution();
 
         final long startNanos = System.nanoTime();
         final long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeout);
@@ -749,10 +778,23 @@ public final class DBLock implements AutoCloseable {
 
             final long attempt = ++attempts;
             Timestamp insertedAt = null;
+            if (execution.executed) {
+                // An undelivered lease may still have a renewal in flight. Its code must never match a later INSERT.
+                code = Strings.uuid();
+                execution.executed = false;
+            }
 
             try {
-                insertedAt = tryAcquireLock(target, hostName, code, liveTime);
-            } catch (final Exception e) {
+                insertedAt = tryAcquireLock(target, hostName, code, liveTime, execution);
+            } catch (final Throwable failure) { // NOSONAR - an Error during parameter or resource cleanup can follow a committed INSERT
+                if (execution.executed) {
+                    // The acquisition connection has been returned. A concurrent replacement has a different code.
+                    pendingCodes.remove(target, code);
+                    releaseUndeliveredLock(target, code, failure);
+                }
+                if (!(failure instanceof final Exception e)) {
+                    throw JdbcFailures.rethrow(failure);
+                }
                 JdbcFailures.restoreInterruptIfInterrupted(e);
                 JdbcUtil.logSafely(() -> logger.debug(e, "Failed to acquire DB lock(target={}, attempt={})", target, attempt));
                 lastException = e;
@@ -763,40 +805,45 @@ public final class DBLock implements AutoCloseable {
                 // from a driver or connection pool is an acquisition failure and must still be retried.
                 // Synchronizing with close() keeps registration in targetCodePool atomic with isClosed,
                 // while keeping JDBC cleanup and logging outside the monitor.
-                final boolean closedConcurrently;
                 final boolean superseded;
                 final boolean registered;
+                final LockInfo registration = new LockInfo(code, liveTime, insertedAt.getTime());
 
                 synchronized (this) {
-                    closedConcurrently = isClosed;
                     // A newer owner may already have unlocked by now. Its absence from targetCodePool
                     // does not make the older code valid again. Only the latest pending code can win.
                     superseded = !pendingCodes.remove(target, code);
-                    registered = !closedConcurrently && !superseded && System.currentTimeMillis() - insertedAt.getTime() <= Math.min(liveTime, MAX_IDLE_TIME);
-
+                    registered = !isClosed && !superseded && registration.isCurrent(leaseTimeMillis.getAsLong());
                     if (registered) {
-                        targetCodePool.put(target, new LockInfo(code, liveTime));
+                        targetCodePool.put(target, registration);
                     }
                 }
 
                 if (registered) {
-                    // The row is committed and registered. A logging failure must not cost the caller its release code.
-                    JdbcUtil.logSafely(() -> logger.info("Acquired DB lock(target={}, liveTime={}, attempts={})", target, liveTime, attempt));
-
-                    return code;
+                    try {
+                        JdbcUtil.logSafely(() -> logger.info("Acquired DB lock(target={}, liveTime={}, attempts={})", target, liveTime, attempt));
+                        // A blocking appender can outlast a lease. Another instance can reclaim the row
+                        // without changing our local pool, but a successful renewal extends the handoff window.
+                        if (!isClosed && targetCodePool.get(target) == registration && registration.isCurrent(leaseTimeMillis.getAsLong())) {
+                            return code;
+                        }
+                    } catch (final Throwable e) { // NOSONAR - the caller cannot release a code it never received
+                        // Stop renewing even if DELETE fails. A concurrent re-lock must keep its own registration.
+                        if (targetCodePool.remove(target, registration)) {
+                            releaseUndeliveredLock(target, code, e);
+                        }
+                        throw e;
+                    }
                 }
 
-                if (!superseded) {
+                // Close owns registered leases once it starts. A concurrent replacement owns its own row.
+                if (!superseded && (!registered || (!isClosed && targetCodePool.remove(target, registration)))) {
                     try {
                         releaseLock(target, code);
                     } catch (final Exception cleanupFailure) {
                         JdbcFailures.restoreInterruptIfInterrupted(cleanupFailure);
                         JdbcUtil.logSafely(() -> logger.warn(cleanupFailure, "Failed to remove unregistered DB lock(target={})", target));
                     }
-                }
-
-                if (closedConcurrently) {
-                    throw new IllegalStateException("This DBLock has been closed");
                 }
             }
 
@@ -853,6 +900,17 @@ public final class DBLock implements AutoCloseable {
         return isClosed || Thread.currentThread().isInterrupted();
     }
 
+    // One mark per retry loop. JDBC reports successful execution before SQL logging and clearParameters,
+    // either of which can throw before the caller receives the update count.
+    private static final class InsertExecution implements IntConsumer {
+        private boolean executed;
+
+        @Override
+        public void accept(final int updatedRows) {
+            executed = updatedRows > 0;
+        }
+    }
+
     /**
      * Deletes an expired or stale row and attempts to insert the new lock using the same owned
      * auto-commit connection. If cleanup fails, the insertion still gets an independent attempt
@@ -862,15 +920,18 @@ public final class DBLock implements AutoCloseable {
      * @param hostName the current host name
      * @param code the new ownership code
      * @param liveTime the lock lease duration
+     * @param execution records a successful INSERT before statement and connection cleanup
      * @return the inserted lease's start time, or {@code null} if no row was inserted
      * @throws SQLException if obtaining the insertion connection or inserting the lock fails
      */
-    private Timestamp tryAcquireLock(final String target, final String hostName, final String code, final long liveTime) throws SQLException {
+    private Timestamp tryAcquireLock(final String target, final String hostName, final String code, final long liveTime, final InsertExecution execution)
+            throws SQLException {
         if (!acquiringTargets.add(target)) {
             return null;
         }
 
         Connection conn = null;
+        PreparedStatement insert = null;
         Throwable failure = null;
 
         try {
@@ -889,11 +950,19 @@ public final class DBLock implements AutoCloseable {
                 }
             }
 
-            // The lease starts once the connection is in hand: taken before a slow acquisition (a pool wait after a failed
-            // cleanup), the row was written with a lease shortened by the wait, already expired or stale if it was long.
-            final Timestamp now = Dates.currentTimestamp();
+            // Preparation can also block. Start the lease after the driver has prepared the INSERT
+            // and bind the fixed parameter types directly, avoiding a SQL parse and varargs per retry.
+            insert = JdbcUtil.prepareStatement(conn, lockSQL);
+            insert.setString(1, hostName);
+            insert.setString(2, target);
+            insert.setString(3, code);
+            insert.setString(4, LOCKED);
+            final Timestamp now = Dates.createTimestamp(leaseTimeMillis.getAsLong());
+            insert.setTimestamp(5, expiryTimestamp(now, liveTime));
+            insert.setTimestamp(6, now);
+            insert.setTimestamp(7, now);
 
-            if (JdbcUtil.executeUpdate(conn, lockSQL, hostName, target, code, LOCKED, expiryTimestamp(now, liveTime), now, now) <= 0) {
+            if (acquisitionCancelled() || JdbcUtil.executeUpdateWithCount(insert, execution) <= 0) {
                 return null;
             }
 
@@ -909,12 +978,15 @@ public final class DBLock implements AutoCloseable {
 
             // The INSERT is committed independently of the caller's transaction. A normal close
             // failure must not turn a successful insertion into a retry of an unregistered lock.
-            try {
-                closeLockConnection(conn, failure);
-            } catch (final Error e) {
-                pendingCodes.remove(target, code);
-                throw e;
-            }
+            closeLockResources(insert, conn, failure);
+        }
+    }
+
+    private void releaseUndeliveredLock(final String target, final String code, final Throwable failure) {
+        try {
+            releaseLock(target, code);
+        } catch (final Throwable cleanupFailure) { // NOSONAR - a failed release leaves the lease to expire
+            JdbcFailures.addSuppressed(failure, cleanupFailure);
         }
     }
 
@@ -937,29 +1009,46 @@ public final class DBLock implements AutoCloseable {
             if (acquisitionCancelled()) {
                 return conn;
             }
-            // WHY after openLockConnection(): a slow pool wait must not make "now" stale, which would treat a row that
-            // expired during the wait as still live (and use an outdated idle cutoff).
-            final Timestamp now = Dates.currentTimestamp();
 
-            if (JdbcUtil.executeUpdate(conn, removeExpiredLockSQL, target, now, Dates.createTimestamp(now.getTime() - MAX_IDLE_TIME)) > 0) {
-                // The DELETE commits independently of the next INSERT. Even if the INSERT fails, a delayed
-                // previous caller cannot publish the deleted code and there is no old lease left to refresh.
-                pendingCodes.remove(target);
-                targetCodePool.remove(target);
-                JdbcUtil.logSafely(() -> logger.info("Removed expired DB lock(target={})", target));
-            }
-
+            deleteExpiredRow(conn, target);
             return conn;
         } catch (final Exception e) {
             // A failed statement may have left the connection unusable. Discard it before
             // trying the INSERT on a fresh connection.
-            closeLockConnection(conn, e);
+            closeLockResources(null, conn, e);
             JdbcFailures.restoreInterruptIfInterrupted(e);
             JdbcUtil.logSafely(() -> logger.warn(e, "Failed to remove expired DB lock(target={})", target));
             return null;
         } catch (final Throwable e) { // NOSONAR
-            closeLockConnection(conn, e);
+            closeLockResources(null, conn, e);
             throw e;
+        }
+    }
+
+    private void deleteExpiredRow(final Connection conn, final String target) throws SQLException {
+        final PreparedStatement delete = JdbcUtil.prepareStatement(conn, removeExpiredLockSQL);
+        Throwable failure = null;
+        try {
+            delete.setString(1, target);
+            // Include rows that expired while borrowing the connection or preparing the DELETE.
+            final Timestamp now = Dates.createTimestamp(leaseTimeMillis.getAsLong());
+            delete.setTimestamp(2, now);
+            delete.setTimestamp(3, Dates.createTimestamp(now.getTime() - MAX_IDLE_TIME));
+            if (!acquisitionCancelled() && JdbcUtil.executeUpdateWithCount(delete, count -> {
+                if (count > 0) {
+                    // Retire the deleted lease before a logging or cleanup callback can publish
+                    // a pending code or leave a non-existent row in the refresh pool.
+                    pendingCodes.remove(target);
+                    targetCodePool.remove(target);
+                }
+            }) > 0) {
+                JdbcUtil.logSafely(() -> logger.info("Removed expired DB lock(target={})", target));
+            }
+        } catch (final Throwable e) { // NOSONAR - preserve undeclared driver failures
+            failure = e;
+            throw e;
+        } finally {
+            closeLockResources(delete, null, failure);
         }
     }
 
@@ -1018,7 +1107,7 @@ public final class DBLock implements AutoCloseable {
 
         final LockInfo lockInfo = targetCodePool.get(target);
 
-        if (lockInfo != null && Strings.equals(code, lockInfo.code())) {
+        if (lockInfo != null && Strings.equals(code, lockInfo.code)) {
             // Remove local ownership before executing DELETE so a concurrent refreshLocks() cycle does not contend on
             // or extend the releasing row, nor log a false stale-lock warning right after DELETE completes. Stopping
             // refresh upfront is also desired if DELETE fails, so any leftover row expires naturally instead of staying pinned.
@@ -1030,7 +1119,7 @@ public final class DBLock implements AutoCloseable {
         try {
             unlocked = releaseLock(target, code) > 0;
         } catch (final SQLException e) {
-            JdbcUtil.logSafely(() -> logger.warn(e, "Failed to release DB lock(target={})", target));
+            JdbcFailures.logBeforeThrowing(() -> logger.warn(e, "Failed to release DB lock(target={})", target), e);
             throw new UncheckedSQLException(e);
         }
 
@@ -1067,8 +1156,9 @@ public final class DBLock implements AutoCloseable {
      *
      * <p>An {@link Error} while stopping the refresh task propagates after the release attempt.
      * An error during release stops the loop and propagates, suppressed on the cancellation error
-     * if both steps failed. Calling this method on an already closed instance does not raise
-     * {@link IllegalStateException}. Cancelling the refresh task does not wait for a refresh run that is
+     * if both steps failed. Logging errors are deferred until cleanup finishes and are suppressed
+     * on a cancellation or release error. Calling this method on an already closed instance does not
+     * raise {@link IllegalStateException}. Cancelling the refresh task does not wait for a refresh run that is
      * already in flight; interruption is requested and the run may overlap the lock release that follows, which is harmless
      * because a refresh only updates rows that still exist. A refresh failing with an exception once this method has begun
      * (for example because of the interruption) is logged at debug level only and ends that run.</p>
@@ -1099,10 +1189,14 @@ public final class DBLock implements AutoCloseable {
         isClosed = true;
         closed.countDown();
 
-        JdbcUtil.logSafely(() -> logger.info("Closing DBLock(activeLocks={})", targetCodePool.size()));
+        // Once the closed flag is visible a second close cannot retry cleanup. Defer diagnostic
+        // errors so they cannot strand rows or mask an error stopping the task or releasing a lock.
+        // A VirtualMachineError among them is merged as primary: it was suppressed under an earlier
+        // diagnostic error or a failure to stop the task or release a lock, and reported as an ordinary failure.
+        Throwable logFailure = logCapturingError(() -> logger.info("Closing DBLock(activeLocks={})", targetCodePool.size()));
 
         // Cancel the scheduled refresh task first to prevent interference during lock release
-        Error cancellationFailure = null;
+        Throwable failure = null;
         if (scheduledFuture != null) {
             try {
                 // Cancellation can fail too; still release the held rows below because close()
@@ -1114,15 +1208,14 @@ public final class DBLock implements AutoCloseable {
             } catch (final InterruptedException e) {
                 // Preserve interrupt flag so callers up the stack can detect cancellation.
                 Thread.currentThread().interrupt();
-                JdbcUtil.logSafely(() -> logger.debug(e, "Interrupted while awaiting DB lock refresh task termination during close"));
+                logFailure = mergePreservingVmError(logFailure,
+                        logCleanupFailure(e, () -> logger.debug(e, "Interrupted while awaiting DB lock refresh task termination during close")));
             } catch (final Exception e) {
                 // A scheduler can wrap interruption of this wait. A worker's ExecutionException is independent.
                 JdbcFailures.restoreInterruptIfInterrupted(e);
-                JdbcUtil.logSafely(() -> logger.debug(e, "DB lock refresh task stopped during close"));
-            } catch (final Error e) {
-                // The closed flag already stops renewals. Release the rows before propagating the error,
-                // since a second close() cannot retry this work.
-                cancellationFailure = e;
+                logFailure = mergePreservingVmError(logFailure, logCleanupFailure(e, () -> logger.debug(e, "DB lock refresh task stopped during close")));
+            } catch (final Throwable e) { // NOSONAR - release the rows even if the scheduler throws an undeclared failure
+                failure = e;
             }
         }
 
@@ -1135,35 +1228,36 @@ public final class DBLock implements AutoCloseable {
                 attempted++;
 
                 try {
-                    unlockStatement.execute(entry.getKey(), entry.getValue().code(), null);
-                    JdbcUtil.logSafely(() -> logger.debug("Released DB lock(target={}) during close", entry.getKey()));
+                    unlockStatement.execute(entry.getKey(), entry.getValue().code, null);
+                    logFailure = logCapturingError(() -> logger.debug("Released DB lock(target={}) during close", entry.getKey()), logFailure);
                 } catch (final Exception e) {
                     JdbcFailures.restoreInterruptIfInterrupted(e);
-                    JdbcUtil.logSafely(() -> logger.warn(e, "Failed to release DB lock(target={}) during close", entry.getKey()));
+                    logFailure = mergePreservingVmError(logFailure,
+                            logCleanupFailure(e, () -> logger.warn(e, "Failed to release DB lock(target={}) during close", entry.getKey())));
 
                     // As in refreshLocks(): an unavailable pool must cost at most one acquisition timeout, rather than
                     // one per held lock while this synchronized method blocks.
                     if (unlockStatement.connectionAcquisitionFailed) {
                         final int skipped = heldLocks - attempted;
                         if (skipped > 0) {
-                            JdbcUtil.logSafely(() -> logger.warn(
+                            logFailure = logCapturingError(() -> logger.warn(
                                     "Stopped releasing DB locks during close: no connection could be obtained(skipped={}). Remaining rows can expire.",
-                                    skipped));
+                                    skipped), logFailure);
                         }
 
                         break;
                     }
                 }
             }
-        } catch (final Error releaseFailure) {
-            throw JdbcFailures.withSuppressed(cancellationFailure, releaseFailure);
+        } catch (final Throwable releaseFailure) { // NOSONAR
+            failure = mergePreservingVmError(failure, releaseFailure);
         } finally {
             // A driver Error still escapes, but this closed instance cannot release or refresh any entry again.
             targetCodePool.clear();
         }
 
-        if (cancellationFailure != null) {
-            throw cancellationFailure;
+        if (failure != null || logFailure != null) {
+            throw JdbcFailures.rethrow(mergePreservingVmError(failure, logFailure));
         }
 
         JdbcUtil.logSafely(() -> logger.info("Closed DBLock"));
@@ -1201,7 +1295,7 @@ public final class DBLock implements AutoCloseable {
             try {
                 conn.close();
             } catch (final Throwable closeFailure) { // NOSONAR
-                handleConnectionCloseFailure(e, closeFailure);
+                handleCloseFailure(e, closeFailure);
             }
 
             throw e;
@@ -1215,18 +1309,17 @@ public final class DBLock implements AutoCloseable {
         }
     }
 
-    @SuppressWarnings("deprecation")
-    private static void closeLockConnection(final Connection conn, final Throwable failure) {
+    private static void closeLockResources(final PreparedStatement stmt, final Connection conn, final Throwable failure) {
         try {
-            JdbcUtil.closeQuietly(conn);
+            JdbcUtil.closeQuietly(stmt, conn);
         } catch (final Error closing) {
-            handleConnectionCloseFailure(failure, closing);
+            handleCloseFailure(failure, closing);
         }
     }
 
     // A close Error must not hide an earlier driver Error or get swallowed by the retry loop when
     // either connection setup or statement execution failed with an ordinary exception.
-    private static void handleConnectionCloseFailure(final Throwable failure, final Throwable closing) {
+    private static void handleCloseFailure(final Throwable failure, final Throwable closing) {
         if (closing instanceof final Error error && !(failure instanceof Error)) {
             if (failure != null) {
                 JdbcFailures.addSuppressed(error, failure);
@@ -1242,11 +1335,13 @@ public final class DBLock implements AutoCloseable {
     }
 
     /** Reuses an owned auto-commit connection and statement within one maintenance cycle. */
-    private final class LockStatement implements AutoCloseable {
+    private final class LockStatement implements AutoCloseable, IntConsumer {
         private final LockOperation operation;
         private Connection connection;
         private PreparedStatement statement;
         private boolean connectionAcquisitionFailed;
+        private LockInfo refreshing;
+        private long renewalTime;
 
         private LockStatement(final LockOperation operation) {
             this.operation = operation;
@@ -1282,11 +1377,11 @@ public final class DBLock implements AutoCloseable {
                 if (operation == LockOperation.REFRESH) {
                     // A pool wait can exceed the lease. Sample the clock only after the statement is ready,
                     // otherwise even a successful refresh can write an expiry time that is already in the past.
-                    final Timestamp now = Dates.currentTimestamp();
+                    final Timestamp now = Dates.createTimestamp(leaseTimeMillis.getAsLong());
                     // The SQL and parameter types are fixed. Bind directly to avoid parsing the same statement
                     // on every cycle and allocating a parameter array for each held lock.
                     statement.setTimestamp(1, now);
-                    statement.setTimestamp(2, expiryTimestamp(now, info.liveTime()));
+                    statement.setTimestamp(2, expiryTimestamp(now, info.liveTime));
                     statement.setString(3, target);
                     statement.setString(4, code);
 
@@ -1295,11 +1390,20 @@ public final class DBLock implements AutoCloseable {
                     if (isClosed || targetCodePool.get(target) != info) {
                         return 0;
                     }
-                } else {
-                    statement.setString(1, target);
-                    statement.setString(2, code);
+
+                    // Reuse the callback for the whole cycle. Publish the bound time before SQL logging
+                    // or clearParameters can block or fail while tryLock is handing out this lease.
+                    refreshing = info;
+                    renewalTime = now.getTime();
+                    try {
+                        return JdbcUtil.executeUpdateWithCount(statement, this);
+                    } finally {
+                        refreshing = null;
+                    }
                 }
 
+                statement.setString(1, target);
+                statement.setString(2, code);
                 return JdbcUtil.executeUpdate(statement);
             } catch (final Throwable e) { // NOSONAR - discard failed resources even for an undeclared checked exception
                 // A failed driver statement/connection may be unusable. A later lock can make
@@ -1307,9 +1411,18 @@ public final class DBLock implements AutoCloseable {
                 try {
                     close();
                 } catch (final Error closeFailure) {
-                    handleConnectionCloseFailure(e, closeFailure);
+                    handleCloseFailure(e, closeFailure);
                 }
                 throw e;
+            }
+        }
+
+        @Override
+        public void accept(final int updatedRows) {
+            if (updatedRows >= 0) {
+                // On zero rows, invalidate the handoff before a failed cleanup can prevent
+                // refreshLocks from removing the entry from the pool.
+                refreshing.updatedAt = updatedRows == 0 ? LockInfo.MISSING : renewalTime;
             }
         }
 
@@ -1332,7 +1445,22 @@ public final class DBLock implements AutoCloseable {
      * the lock and its {@code liveTime} (lease-expiry window in milliseconds) used by the
      * background refresh task.
      */
-    private record LockInfo(String code, long liveTime) {
+    private static final class LockInfo {
+        private static final long MISSING = Long.MIN_VALUE;
+        private final String code;
+        private final long liveTime;
+        private volatile long updatedAt;
 
+        LockInfo(final String code, final long liveTime, final long insertedAt) {
+            this.code = code;
+            this.liveTime = liveTime;
+            updatedAt = insertedAt;
+        }
+
+        boolean isCurrent(final long now) {
+            // The cleanup DELETE uses a strict inequality for both expiration and stale-row reclamation.
+            final long lastWrite = updatedAt;
+            return lastWrite != MISSING && now - lastWrite <= Math.min(liveTime, MAX_IDLE_TIME);
+        }
     }
 }

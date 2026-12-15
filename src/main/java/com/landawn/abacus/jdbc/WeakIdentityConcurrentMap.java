@@ -20,6 +20,7 @@ import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 
 /**
  * Concurrent map with weak keys compared by reference identity. Values are held strongly,
@@ -28,7 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * @param <V> the type of value associated with each key
  */
 final class WeakIdentityConcurrentMap<V> {
-    private final ConcurrentHashMap<Object, V> map = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<WeakKey, V> map = new ConcurrentHashMap<>();
     private final ReferenceQueue<Object> queue = new ReferenceQueue<>();
 
     /**
@@ -38,6 +39,7 @@ final class WeakIdentityConcurrentMap<V> {
      * @param key the key to look up, may be {@code null}
      * @return the associated value, or {@code null} if absent or if {@code key} is {@code null}
      */
+    @SuppressWarnings("unlikely-arg-type") // LookupKey and WeakKey share identity equality and hashing. Only WeakKey is stored.
     V get(final Object key) {
         if (key == null) {
             return null;
@@ -71,6 +73,20 @@ final class WeakIdentityConcurrentMap<V> {
     /** Number of entries, including collected keys awaiting removal by the next read or write. */
     int size() {
         return map.size();
+    }
+
+    /**
+     * Removes collected keys and live keys matching the supplied predicate. The traversal is weakly
+     * consistent. Callers that need a stable set of keys must coordinate concurrent updates.
+     *
+     * @param predicate returns {@code true} for a live key to remove
+     */
+    void removeKeysIf(final Predicate<Object> predicate) {
+        expungeStaleEntries();
+        map.keySet().removeIf(reference -> {
+            final Object key = reference.get();
+            return key == null || predicate.test(key);
+        });
     }
 
     private void expungeStaleEntries() {

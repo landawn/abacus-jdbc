@@ -41,14 +41,15 @@ import com.landawn.abacus.jdbc.annotation.NonDBOperation;
  * {@code @GeneratedValue}); without exactly one such declaration it is not assigned (a warning is logged). Register
  * a custom extractor with {@code JdbcUtil.setIdExtractorForDao} for other layouts.</p>
  *
- * <p><b>Batches and transactions:</b> a {@code batchInsert} of more than one entity runs in one transaction (even if
- * the entities fit in one batch) and writes the generated IDs back to the entities after its transaction scope commits;
- * a single entity runs without one, except in {@code batchInsert(entities)} and
- * {@code batchInsert(entities, batchSize)} when the {@code generateId()} called for it returns a default ID. Inside an
- * active Spring-managed transaction that owns the data source's connection, that transaction participates in Spring's
- * (see {@code JdbcUtil.beginTransaction}; a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} must have been
- * registered with its transaction manager before that transaction began, or the call fails with
- * {@code IllegalStateException}): Spring commits the work, and a failure marks Spring's transaction rollback-only.</p>
+ * <p>A {@code batchInsert} with more than one entity uses a single transaction across all batches.
+ * The DAO writes database-generated IDs back after its transaction scope commits. A single entity
+ * normally needs no additional scope. The overloads without custom SQL or a property list also open
+ * a scope for one entity if {@code generateId()} leaves the ID unset.</p>
+ *
+ * <p>When Spring owns the connection, the batch scope participates in the Spring transaction.
+ * Register a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} with its manager before the
+ * transaction begins. Without it, opening the scope fails with {@code IllegalStateException}.
+ * Spring handles the commit. A failed scope marks the Spring transaction rollback-only.</p>
  *
  * <p><b>Rollback of an enclosing transaction.</b> When the transaction rolls back, the DAO attempts to restore
  * the original ID on each entity that still has the value written by the insert. An application change made

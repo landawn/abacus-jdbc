@@ -16,6 +16,7 @@
 package com.landawn.abacus.jdbc.dao;
 
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.lang.reflect.UndeclaredThrowableException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -51,6 +52,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.Consumer;
 
 import javax.sql.DataSource;
@@ -127,6 +129,16 @@ public final class DaoUtil {
         @Override
         protected Set<String> computeValue(final Class<?> type) {
             return Set.copyOf(JdbcUtil.getSelectPropNames(type));
+        }
+    };
+
+    // Probing an enum binding can call a JSON value accessor for every constant, so remember the answer
+    // per enum class: slot 0 for the ordinal and slot 1 for the code representation. The values reference
+    // only JDK classes, so an entry on a JDK enum (such as TimeUnit) keeps no class loader of this library reachable.
+    private static final ClassValue<AtomicReferenceArray<Boolean>> INTEGER_ENUM_BINDINGS = new ClassValue<>() {
+        @Override
+        protected AtomicReferenceArray<Boolean> computeValue(final Class<?> type) {
+            return new AtomicReferenceArray<>(2);
         }
     };
 
@@ -212,6 +224,120 @@ public final class DaoUtil {
         }
 
         return null;
+    }
+
+    /**
+     * Keeps a join load, batched read or upsert on one database. Resolve only after argument
+     * validation and honor an enclosing pin even when a custom DAO overrides {@code dataSource()}.
+     * A DAO without a data source can still execute an in-memory operation.
+     */
+    static <T> T callPinned(final DaoBase<?, ?> dao, final Throwables.Supplier<T, SQLException> operation) throws SQLException {
+        if (pinnedDataSource(dao) != null) {
+            return operation.get();
+        }
+
+        final DataSource source = dao.dataSource();
+        return source == null ? operation.get() : withPinnedDataSource(dao, source, operation);
+    }
+
+    static <T> T readBatches(final DaoBase<?, ?> dao, final boolean multipleQueries, final Throwables.Supplier<T, SQLException> read) throws SQLException {
+        return multipleQueries ? callPinned(dao, read) : read.get();
+    }
+
+    static <T> T executeUpsert(final DaoBase<?, ?> dao, final boolean multipleRows, final Throwables.Supplier<T, SQLException> operation) throws SQLException {
+        return callPinned(dao, () -> {
+            final DataSource source = pinnedDataSource(dao);
+            // Include the lookup in the rollback scope. A single row outside a transaction must
+            // still work on externally managed connections that prohibit local transactions.
+            final SqlTransaction transaction = multipleRows || JdbcUtil.isInTransaction(source) ? JdbcUtil.beginTransaction(source) : null;
+            Throwable failure = null;
+
+            try {
+                final T result = operation.get();
+                if (transaction != null) {
+                    transaction.commit();
+                }
+                return result;
+            } catch (final Throwable ex) {
+                failure = ex;
+                throw ex;
+            } finally {
+                rollbackIfNotCommitted(transaction, failure);
+            }
+        });
+    }
+
+    /**
+     * A default method can enter a join helper through {@code Interface.super} without invoking
+     * the proxy for the helper. The nested parent SELECT still goes through the proxy and must
+     * not hand out a cached object that the helper will populate in place.
+     *
+     * @param dao the DAO performing the SELECT
+     * @return whether the current join helper is reading its parent through this DAO
+     */
+    @Internal
+    public static boolean isReadingJoinParent(final DaoBase<?, ?> dao) {
+        return JoinTasks.isReadingParent(dao);
+    }
+
+    private record JoinDeleteObserver(DaoBase<?, ?> dao, Throwables.TriConsumer<Collection<String>, Integer, DataSource, SQLException> observer,
+            JoinDeleteObserver previous) {
+    }
+
+    private static final ThreadLocal<JoinDeleteObserver> JOIN_DELETE_OBSERVER = new ThreadLocal<>();
+
+    /**
+     * Reports each group of executor deletes to the calling proxy after all its workers finish,
+     * including on failure. A forwarding default method can read the affected tables before it
+     * returns. Observing only the helper leaves its executor and unrelated tasks untouched.
+     *
+     * @param <T> the invocation result type
+     * @param <E> the failure type of the invocation
+     * @param dao the DAO issuing the deletes
+     * @param observer receives the selected names, row count (null on failure), and resolved data source on the submitting thread
+     * @param operation the invocation to observe
+     * @return the result of the invocation
+     * @throws E if the invocation fails
+     */
+    @Internal
+    public static <T, E extends Throwable> T withJoinDeleteObserver(final DaoBase<?, ?> dao,
+            final Throwables.TriConsumer<Collection<String>, Integer, DataSource, SQLException> observer, final Throwables.Supplier<T, E> operation) throws E {
+        final JoinDeleteObserver previous = JOIN_DELETE_OBSERVER.get();
+        JOIN_DELETE_OBSERVER.set(new JoinDeleteObserver(dao, observer, previous));
+        try {
+            return operation.get();
+        } finally {
+            if (previous == null) {
+                JOIN_DELETE_OBSERVER.remove();
+            } else {
+                JOIN_DELETE_OBSERVER.set(previous);
+            }
+        }
+    }
+
+    static void completedJoinDeletes(final JoinEntityBase<?, ?> dao, final java.util.function.Supplier<Collection<String>> names, final int count,
+            final DataSource source, final Throwable failure) throws SQLException {
+        // A callback inside another DAO's default can still submit deletes for the outer DAO.
+        JoinDeleteObserver current = JOIN_DELETE_OBSERVER.get();
+        while (current != null && current.dao != dao) {
+            current = current.previous;
+        }
+        if (current != null) {
+            try {
+                current.observer.accept(names.get(), failure == null ? count : null, source);
+            } catch (final Throwable refreshFailure) {
+                // The executor may have committed a delete and then rejected the submission.
+                // Preserve that failure as well as any error invalidating the caller's cache.
+                if (failure == null) {
+                    throw refreshFailure;
+                }
+                if (refreshFailure instanceof final VirtualMachineError fatal && !(failure instanceof VirtualMachineError)) {
+                    addSuppressedIfDifferent(fatal, failure);
+                    throw fatal;
+                }
+                addSuppressedIfDifferent(failure, refreshFailure);
+            }
+        }
     }
 
     private record UpsertMatchContext(DaoBase<?, ?> dao, Condition cond, Collection<String> propNames, UpsertMatchContext previous) {
@@ -452,8 +578,10 @@ public final class DaoUtil {
             // qualified column, so the lookup failed in the database ("Column ADDRESS.STREET not found").
             N.checkArgument(propInfo != null, "No property found with name: %s in class: %s", propName, ClassUtil.getCanonicalClassName(cls));
 
-            if (resolvedPropNames != null) {
-                resolvedPropNames.add(propInfo.name);
+            // Public upserts supply a set of canonical names. A second spelling of a match
+            // column must not re-read a computed getter or bind a stream a second time.
+            if (resolvedPropNames != null && !resolvedPropNames.add(propInfo.name)) {
+                continue;
             }
 
             conditions.add(typedEqual(propInfo.name, propInfo.getPropValue(entity), propInfo));
@@ -549,6 +677,10 @@ public final class DaoUtil {
                 // hit in the batch can hide a second spelling. SQL verifies the original bindings.
                 final int lower = Character.toLowerCase(cp);
                 switch (lower) {
+                    // Finnish can equate V with W, and Lithuanian I with Y, even for ASCII
+                    // keys. Include these pairs in the Latin-1 hash too. SQL decides the match.
+                    case 'w' -> folded.append('v');
+                    case 'i' -> folded.append('y');
                     case '\u00e6' -> folded.append("ae");
                     case '\u0153' -> folded.append("oe");
                     case '\u00fe' -> folded.append("th");
@@ -688,8 +820,9 @@ public final class DaoUtil {
     }
 
     /**
-     * Whether two distinct Java keys of this declared type can have the same SQL representation.
-     * Used to limit extra comparisons to the affected mappings.
+     * Whether the database can compare distinct Java keys of this declared type as equal.
+     * For example, the default enum mapping binds names, so a case-insensitive column can
+     * match two different constants even when the enum does not implement {@link CharSequence}.
      *
      * @param type the declared key component type
      * @return whether this component can need verification against the database
@@ -705,13 +838,45 @@ public final class DaoUtil {
 
         return !(type == boolean.class || type == Boolean.class || type == byte.class || type == Byte.class || type == short.class || type == Short.class
                 || type == int.class || type == Integer.class || type == long.class || type == Long.class || type == BigInteger.class || type == UUID.class
-                || type == LocalDate.class || type == AtomicInteger.class || type == AtomicLong.class || type == AtomicBoolean.class
-                || (type != Enum.class && Enum.class.isAssignableFrom(type) && !CharSequence.class.isAssignableFrom(type)));
+                || type == LocalDate.class || type == AtomicInteger.class || type == AtomicLong.class || type == AtomicBoolean.class);
+    }
+
+    /**
+     * Whether the database can compare distinct Java keys of this property as equal.
+     * Unlike {@link #mayHaveKeyAliases(Class)}, this also reads the property's persistence type: an enum
+     * property mapped by ordinal or code (for example {@code @Type(enumerated = EnumType.ORDINAL)}) binds a
+     * distinct integer for each constant, so two constants can never select the same row.
+     *
+     * @param property the key property, possibly {@code null}
+     * @return whether this component can need verification against the database
+     */
+    @Internal
+    public static boolean mayHaveKeyAliasesFor(final PropInfo property) {
+        // WHY: the declared class alone treats every enum as text-bound, because the default name
+        // binding can meet a case-insensitive column. An ordinal or code binding paid the same
+        // extra verification queries although SQL integer equality cannot alias two constants.
+        if (property == null) {
+            return true;
+        }
+
+        return !bindsDistinctIntegers(property) && mayHaveKeyAliases(property.clazz);
+    }
+
+    /**
+     * Same as {@link #mayMatchOutsideHint(Class)}, but an enum property bound by ordinal or code is
+     * an exact key (see {@link #mayHaveKeyAliasesFor(PropInfo)}).
+     *
+     * @param property the key property, possibly {@code null}
+     * @return whether an unmatched key can need a further SQL lookup
+     */
+    @Internal
+    public static boolean mayMatchOutsideHintFor(final PropInfo property) {
+        return property == null || (!bindsDistinctIntegers(property) && mayMatchOutsideHint(property.clazz));
     }
 
     static boolean mayHaveKeyAliases(final BeanInfo bean, final List<String> properties) {
         for (final String name : properties) {
-            if (mayHaveKeyAliases(bean.getPropInfo(name).clazz)) {
+            if (mayHaveKeyAliasesFor(bean.getPropInfo(name))) {
                 return true;
             }
         }
@@ -719,10 +884,79 @@ public final class DaoUtil {
     }
 
     /**
-     * Selects the same comparison hint for every component of the stored and requested keys in one lookup.
-     * Nordic primary collations can equate Y with U-diaeresis, which our accent folding reduces to U.
-     * Without a common hint, two exact spellings hide each other's rows. Folding ordinary U and Y in
-     * every batch would force single-key queries even for unrelated ASCII codes.
+     * Whether the property's persistence type binds every enum constant as a different integer.
+     * The configured ordinal or code representation is not enough: a JSON value accessor on the enum
+     * takes precedence and can bind text. Bind each constant to a recording statement to see what
+     * the DAO actually sends. The answer depends only on the enum class and its representation,
+     * because the enum type handler is final and reads the accessor from the enum's annotations.
+     */
+    private static boolean bindsDistinctIntegers(final PropInfo property) {
+        if (!(property.dbType instanceof final com.landawn.abacus.type.EnumType<?> enumType)
+                || enumType.enumerated() == com.landawn.abacus.util.EnumType.NAME) {
+            return false;
+        }
+
+        final AtomicReferenceArray<Boolean> answers = INTEGER_ENUM_BINDINGS.get(enumType.javaType());
+        final int slot = enumType.enumerated() == com.landawn.abacus.util.EnumType.ORDINAL ? 0 : 1;
+        Boolean answer = answers.get(slot);
+        if (answer == null) {
+            // Concurrent callers can probe twice. They compute the same answer.
+            answer = probeDistinctIntegers(enumType);
+            answers.set(slot, answer);
+        }
+        return answer;
+    }
+
+    private static boolean probeDistinctIntegers(final com.landawn.abacus.type.EnumType<?> enumType) {
+        final Object[] constants = enumType.javaType().getEnumConstants();
+        if (N.isEmpty(constants)) {
+            return false;
+        }
+
+        final List<Object> bound = new ArrayList<>(1);
+        final PreparedStatement recorder = (PreparedStatement) Proxy.newProxyInstance(DaoUtil.class.getClassLoader(),
+                new Class<?>[] { PreparedStatement.class }, (proxy, method, args) -> {
+                    final String name = method.getName();
+                    if (args != null && args.length == 2
+                            && (name.equals("setInt") || name.equals("setLong") || name.equals("setShort") || name.equals("setByte"))) {
+                        bound.add(((Number) args[1]).longValue());
+                    } else {
+                        bound.add(method);
+                    }
+                    if (method.getReturnType() == boolean.class) {
+                        return false;
+                    } else if (method.getReturnType() == int.class) {
+                        return 0;
+                    } else if (method.getReturnType() == long.class) {
+                        return 0L;
+                    }
+                    return null;
+                });
+
+        @SuppressWarnings("unchecked")
+        final Type<Object> type = (Type<Object>) (Type<?>) enumType;
+        final Set<Long> values = N.newHashSet(constants.length);
+        for (final Object constant : constants) {
+            bound.clear();
+            try {
+                type.set(recorder, 1, constant);
+            } catch (final SQLException | RuntimeException e) {
+                // Unknown binding: keep the conservative text rule.
+                return false;
+            }
+            if (bound.size() != 1 || !(bound.getFirst() instanceof final Long value) || !values.add(value)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Selects one comparison hint for all stored and requested keys in a lookup.
+     * Primary-strength collations can equate Y with Ü or Ű in Swedish, aa with å in Danish
+     * and Norwegian, and æ with ä in Danish. Accent folding alone hides such collisions
+     * when both spellings have exact hits. Broaden these hints only for batches containing
+     * the affected letters, so ordinary U and Y keys can still share one batch lookup.
      *
      * @param keys the keys in the lookup index
      * @param composite whether each key contains several components
@@ -730,44 +964,93 @@ public final class DaoUtil {
      */
     @Internal
     public static Function<Object, Object> matchHintForBatch(final Collection<?> keys, final boolean composite) {
-        // WHY: check 1-row result sets as well so a single stored diaeresis key (e.g. "Ü") still
-        // folds "y" -> "u" when paired against multiple requested keys (e.g. "Y" and "Ü").
+        final TextVariants variants = new TextVariants();
         for (final Object key : keys) {
-            if (hasDiaeresis(key, composite)) {
-                return value -> {
-                    final Object hint = normalizedMatchCandidate(value);
-                    return hint instanceof final TextCandidate text ? text.folded().replace('y', 'u') : hint;
-                };
+            if (key instanceof final IdValuesKey id) {
+                variants.includeAll(id.comparison);
+            } else if (!composite) {
+                variants.include(key);
+            } else if (key instanceof final EntityId id) {
+                for (final String name : id.keySet()) {
+                    variants.include(id.get(name));
+                }
+            } else if (key instanceof final Wrapper<?> wrapper && wrapper.value() instanceof final Object[] values) {
+                variants.includeAll(values);
+            } else if (key instanceof final Tuple<?> tuple) {
+                variants.includeAll(tuple.toArray());
+            } else if (key instanceof final List<?> values) {
+                values.forEach(variants::include);
             }
         }
-        return DaoUtil::normalizedMatchCandidate;
+        return variants.foldY || variants.foldAa || variants.foldAe ? variants::hint : DaoUtil::normalizedMatchCandidate;
     }
 
-    private static boolean hasDiaeresis(final Object key, final boolean composite) {
-        if (key instanceof final IdValuesKey id) {
-            return N.anyMatch(id.comparison, DaoUtil::hasDiaeresis);
-        } else if (!composite) {
-            return hasDiaeresis(key);
-        } else if (key instanceof final EntityId id) {
-            return N.anyMatch(id.keySet(), name -> hasDiaeresis(id.get(name)));
-        } else if (key instanceof final Wrapper<?> wrapper && wrapper.value() instanceof final Object[] values) {
-            return N.anyMatch(values, DaoUtil::hasDiaeresis);
-        } else if (key instanceof final Tuple<?> tuple) {
-            return N.anyMatch(tuple.toArray(), DaoUtil::hasDiaeresis);
-        } else if (key instanceof final List<?> values) {
-            return N.anyMatch(values, DaoUtil::hasDiaeresis);
-        }
-        return false;
-    }
+    private static final class TextVariants {
+        private boolean foldY;
+        private boolean foldAa;
+        private boolean foldAe;
 
-    private static boolean hasDiaeresis(final Object key) {
-        if (key instanceof final Enum<?> constant && key instanceof CharSequence) {
-            return hasDiaeresis(constant.name());
+        void includeAll(final Object[] values) {
+            for (final Object value : values) {
+                include(value);
+            }
         }
-        if (key instanceof final String text) {
-            return text.indexOf('\u00dc') >= 0 || text.indexOf('\u00fc') >= 0 || text.indexOf('\u0308') >= 0;
+
+        void include(final Object value) {
+            if (value instanceof final Character ch) {
+                include(ch.charValue());
+            } else {
+                final String text = value instanceof final Enum<?> constant ? constant.name() : value instanceof final String str ? str : null;
+                if (text != null) {
+                    for (int i = 0; i < text.length(); i++) {
+                        include(text.charAt(i));
+                    }
+                }
+            }
         }
-        return key instanceof final Character ch && (ch == '\u00dc' || ch == '\u00fc');
+
+        private void include(final char ch) {
+            switch (ch) {
+                case 'Ü', 'ü', 'Ű', 'ű', '\u030b' -> foldY = true;
+                case 'Å', 'å', 'Ǻ', 'ǻ', '\u212b', '\u030a' -> foldAa = true;
+                case 'Ä', 'ä' -> foldAe = true;
+                case '\u0308' -> foldY = foldAe = true; // Combining diaeresis, as in U + ¨ or A + ¨.
+                default -> {
+                    // Other characters require no additional folding.
+                }
+            }
+        }
+
+        Object hint(final Object value) {
+            final Object hint = normalizedMatchCandidate(value);
+            if (!(hint instanceof final TextCandidate candidate)) {
+                return hint;
+            }
+
+            final String text = foldY ? candidate.folded().replace('y', 'u') : candidate.folded();
+            if (!foldAa && !foldAe) {
+                return text;
+            }
+
+            // Fold entire runs so embedded and overlapping pairs (aaa vs åa) agree.
+            // Avoid a copy for the other components of the batch.
+            StringBuilder result = null;
+            boolean afterA = false;
+            for (int i = 0; i < text.length(); i++) {
+                final char ch = text.charAt(i);
+                if (afterA && ((foldAa && ch == 'a') || (foldAe && ch == 'e'))) {
+                    if (result == null) {
+                        result = new StringBuilder(text.length()).append(text, 0, i);
+                    }
+                } else {
+                    if (result != null) {
+                        result.append(ch);
+                    }
+                    afterA = ch == 'a';
+                }
+            }
+            return result == null ? text : result.toString();
+        }
     }
 
     // Refresh extracts a composite EntityId. Upsert captures the same components in a compact
@@ -787,10 +1070,10 @@ public final class DaoUtil {
 
     /**
      * Groups possible aliases for SQL verification. Text hints include compatibility forms, common
-     * Latin variants, decimal digits from different scripts and equivalent kana spellings. These
-     * values must never replace the actual bind parameters or decide a match by themselves. For
-     * example, a binary collation distinguishes {@code O} from {@code Ø}, and a custom type may
-     * persist the offset as well as the instant.
+     * Latin variants (including Finnish V/W and Lithuanian I/Y), decimal digits from different
+     * scripts and equivalent kana spellings. These values must never replace the actual bind
+     * parameters or decide a match by themselves. For example, a binary collation distinguishes
+     * {@code O} from {@code Ø}, and a custom type may persist the offset as well as the instant.
      *
      * @param value one key component, possibly {@code null}
      * @return a comparison hint for common SQL conversions and collations
@@ -805,9 +1088,9 @@ public final class DaoUtil {
             return new TextCandidate(text);
         } else if (value instanceof final Character ch) {
             return new TextCandidate(ch.toString());
-        } else if (value instanceof final Enum<?> constant && value instanceof CharSequence) {
-            // Even if both spellings have exact owner matches, the database may equate them.
-            // Group by the enum's stored name as a hint and verify with the original bindings.
+        } else if (value instanceof final Enum<?> constant) {
+            // An overridden toString() can differ from the stored name. Keep the original
+            // binding for SQL verification because a property may instead use ordinals.
             return new TextCandidate(constant.name());
         } else if (value instanceof final BigDecimal decimal) {
             return decimal.stripTrailingZeros();
@@ -2891,7 +3174,8 @@ public final class DaoUtil {
     }
 
     /**
-     * Executes a statement-building action and translates a checked SQL failure for the unchecked DAO hierarchy.
+     * Executes a statement-building or metadata action for an unchecked DAO. A SQL failure can be
+     * wrapped by Spring or a reflective proxy. When unwrapping it, retain each suppressed failure once.
      *
      * @param <R> the result type of {@code action}
      * @param action the action to execute
@@ -2899,7 +3183,7 @@ public final class DaoUtil {
      * @throws NullPointerException if {@code action} is {@code null}
      * @throws UncheckedSQLException if the action fails with a SQL-related exception; other runtime failures are propagated
      */
-    static <R> R uncheckedSql(final Throwables.Supplier<R, SQLException> action) throws NullPointerException, UncheckedSQLException {
+    public static <R> R uncheckedSql(final Throwables.Supplier<R, SQLException> action) throws NullPointerException, UncheckedSQLException {
         try {
             return action.get();
         } catch (final Exception e) {

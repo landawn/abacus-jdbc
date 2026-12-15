@@ -1,5 +1,7 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -32,6 +34,106 @@ class JdbcScratchRowRetentionTest {
 
     enum Factory {
         FINISHER, LABEL_FINISHER, FILTERED_MAP, MAP, CONVERTED_MAP, CONSUMER, TYPED_CONSUMER, BI_CONSUMER, TYPED_BI_CONSUMER
+    }
+
+    @Test
+    void nestedColumnReadKeepsTheOuterRowWidth() throws SQLException {
+        final ResultSet inner = resultSet(new Object[] { "inner" }, null);
+        final Object[] values = { "outer", "payload" };
+        final var builder = Jdbc.RowMapper.builder();
+        for (final Jdbc.RowMapper<?> mapper : List.of(Jdbc.RowMapper.toArray(Jdbc.ColumnGetter.GET_OBJECT), Jdbc.RowMapper.toList(Jdbc.ColumnGetter.GET_OBJECT),
+                builder.toArray(), builder.toList(), builder.toMap())) {
+            final ResultSet outer = resultSet(values, null, () -> mapper.apply(inner));
+            assertCopiedResult(mapper.apply(outer), values);
+        }
+    }
+
+    @Test
+    void nestedColumnFailureDoesNotReplaceTheOuterLayout() throws SQLException {
+        final SQLException failure = new SQLException("inner read");
+        final ResultSet inner = resultSet(new Object[] { "inner" }, failure);
+        final Object[] values = { "outer", "payload" };
+        final var builder = Jdbc.BiRowMapper.builder();
+        for (final Jdbc.BiRowMapper<?> mapper : List.of(builder.to(Object[].class), builder.to(List.class), builder.to(Map.class), builder.to(PayloadRow.class),
+                Jdbc.BiRowMapper.to(Map.class, name -> true, null, false), Jdbc.BiRowMapper.to(PayloadRow.class),
+                Jdbc.BiRowMapper.to(PayloadRow.class, Map.of("p", "first")), Jdbc.BiRowMapper.toMap(Jdbc.RowExtractor.forType(PayloadRow.class)),
+                Jdbc.BiRowMapper.toMap(Jdbc.RowExtractor.builder().build()))) {
+            final ResultSet outer = resultSet(values, null,
+                    () -> assertSame(failure, assertThrows(SQLException.class, () -> mapper.apply(inner, List.of("first")))));
+            assertCopiedResult(mapper.apply(outer, LABELS), values);
+        }
+    }
+
+    @Test
+    void nestedReadWithReorderedLabelsDoesNotMoveTheConfiguredGetter() throws SQLException {
+        final Jdbc.BiRowMapper<?> mapper = Jdbc.BiRowMapper.builder().get("first", (rs, index) -> "tag:" + rs.getObject(index)).to(Map.class);
+        final ResultSet inner = resultSet(new Object[] { "other", "inner" }, null);
+        final ResultSet outer = resultSet(new Object[] { "outer", "payload" }, null,
+                () -> assertEquals(Map.of("first", "tag:inner", "second", "other"), mapper.apply(inner, List.of("second", "first"))));
+
+        assertEquals(Map.of("first", "tag:outer", "second", "payload"), mapper.apply(outer, LABELS));
+    }
+
+    @Test
+    void mapSupplierCanReadAnotherResultWithoutReplacingTheOuterKeys() throws SQLException {
+        final ResultSet inner = resultSet(new Object[] { "inner" }, null);
+        final ResultSet outer = resultSet(new Object[] { "outer", "payload" }, null);
+        final Jdbc.BiRowMapper<?>[] mapper = new Jdbc.BiRowMapper<?>[1];
+        mapper[0] = Jdbc.BiRowMapper.toMap(name -> name, size -> {
+            if (size == 2) {
+                assertEquals(Map.of("other", "inner"), assertDoesNotThrow(() -> mapper[0].apply(inner, List.of("other"))));
+            }
+            return new HashMap<>();
+        });
+        assertEquals(Map.of("first", "outer", "second", "payload"), mapper[0].apply(outer, LABELS));
+    }
+
+    @Test
+    void perColumnConsumerFinishesTheOuterRowAfterReadingAShorterResult() throws SQLException {
+        final ResultSet inner = resultSet(new Object[] { "inner" }, null);
+        final ResultSet outer = resultSet(new Object[] { "outer", "payload" }, null);
+        final List<Object> visited = new ArrayList<>();
+        final Jdbc.RowConsumer[] reader = new Jdbc.RowConsumer[1];
+        reader[0] = Jdbc.RowConsumer.forEachColumn((rs, index) -> {
+            visited.add(rs.getObject(index));
+            if (rs == outer && index == 1) {
+                reader[0].accept(inner);
+            }
+        });
+
+        reader[0].accept(outer);
+        assertEquals(List.of("outer", "inner", "payload"), visited);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Factory.class)
+    void nestedReadDoesNotClearOrReplaceTheOuterCallbackRow(final Factory factory) throws Exception {
+        final Callback[] callback = new Callback[1];
+        final List<DisposableObjArray> views = new ArrayList<>();
+        final Object[] outer = { "outer", "payload" };
+        final Object[] inner = { "inner", "other" };
+        final SQLException failure = new SQLException("nested column");
+        callback[0] = callback(factory, row -> {
+            views.add(row);
+            if ("outer".equals(row.get(0))) {
+                try {
+                    assertCopiedResult(callback[0].invoke(resultSet(inner, null)), inner);
+                    assertEquals(List.of(outer), row.toList());
+                    assertSame(failure, assertThrows(SQLException.class, () -> callback[0].invoke(resultSet(inner, failure))));
+                    assertEquals(List.of(outer), row.toList());
+                } catch (final SQLException e) {
+                    throw new AssertionError(e);
+                }
+            }
+        });
+
+        assertCopiedResult(callback[0].invoke(resultSet(outer, null)), outer);
+        assertEquals(2, views.size());
+        for (final DisposableObjArray view : views) {
+            assertNull(view.get(0));
+            assertNull(view.get(1));
+        }
+        assertReleased(scratch(callback[0].owner()));
     }
 
     @ParameterizedTest
@@ -197,7 +299,12 @@ class JdbcScratchRowRetentionTest {
     }
 
     private static void assertCopiedResult(final Object result, final Object[] expected) {
-        if (result instanceof Map<?, ?> map) {
+        if (result instanceof Object[] row) {
+            assertArrayEquals(expected, row);
+        } else if (result instanceof PayloadRow row) {
+            assertSame(expected[0], row.getFirst());
+            assertSame(expected[1], row.getSecond());
+        } else if (result instanceof Map<?, ?> map) {
             assertSame(expected[0], map.get("first"));
             assertSame(expected[1], map.get("second"));
         } else if (result instanceof List<?> list) {
@@ -207,11 +314,17 @@ class JdbcScratchRowRetentionTest {
     }
 
     private static Object[] scratch(final Object callback) throws ReflectiveOperationException {
-        // Inspect the retained references directly, avoiding assertions that depend on GC timing.
+        // A failed read may never invoke the consumer. Inspect the callback and its captured
+        // reader directly, so this assertion also works before the first successful callback.
         for (final Field field : callback.getClass().getDeclaredFields()) {
             if (field.getType() == Object[].class) {
                 field.setAccessible(true);
                 return (Object[]) field.get(callback);
+            }
+
+            if (callback.getClass().isSynthetic() && field.getType().getEnclosingClass() == Jdbc.class && !field.getType().isInterface()) {
+                field.setAccessible(true);
+                return scratch(field.get(callback));
             }
         }
 
@@ -227,9 +340,13 @@ class JdbcScratchRowRetentionTest {
     }
 
     private static ResultSet resultSet(final Object[] values, final SQLException readFailure) {
+        return resultSet(values, readFailure, null);
+    }
+
+    private static ResultSet resultSet(final Object[] values, final SQLException readFailure, final Throwables.Runnable<SQLException> beforeFirst) {
         final ResultSetMetaData metadata = (ResultSetMetaData) Proxy.newProxyInstance(JdbcScratchRowRetentionTest.class.getClassLoader(),
                 new Class<?>[] { ResultSetMetaData.class }, (proxy, method, args) -> switch (method.getName()) {
-                    case "getColumnCount" -> LABELS.size();
+                    case "getColumnCount" -> values.length;
                     case "getColumnLabel", "getColumnName" -> LABELS.get((int) args[0] - 1);
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
@@ -240,7 +357,10 @@ class JdbcScratchRowRetentionTest {
                     case "getObject" -> {
                         final int index = (int) args[0];
 
-                        if (index == 2 && readFailure != null) {
+                        if (index == 1 && beforeFirst != null) {
+                            beforeFirst.run();
+                        }
+                        if (index == values.length && readFailure != null) {
                             throw readFailure;
                         }
 

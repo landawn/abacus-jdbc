@@ -64,14 +64,17 @@ import java.lang.annotation.Target;
  *
  * <p><b>Dynamic WHERE clause that itself binds named parameters:</b></p>
  * <pre>{@code
- * @Query(value = "SELECT * FROM promotions WHERE {whereClause}",
- *        fragmentsContainNamedParameters = true)
- * List<Promotion> findActive(
- *     @SqlFragment("whereClause") String whereClause,
- *     @Bind("minDiscount")        int    minDiscount) throws SQLException;
+ * public interface PromotionDao extends Dao<Promotion, PromotionDao> {
+ *     @Query(value = "SELECT * FROM promotions WHERE {whereClause}",
+ *            fragmentsContainNamedParameters = true)
+ *     List<Promotion> findActive(@SqlFragment("whereClause") String whereClause,
+ *                                @Bind("minDiscount") int minDiscount) throws SQLException;
+ * }
  *
- * // Caller:
- * dao.findActive("discount >= :minDiscount AND status = 'ACTIVE'", 10);
+ * static List<Promotion> activePromotions(PromotionDao dao, int minimum) throws SQLException {
+ *     // The application supplies the SQL. Only the discount varies with the request.
+ *     return dao.findActive("discount >= :minDiscount AND status = 'ACTIVE'", minimum);
+ * }
  * }</pre>
  *
  * @see SqlFragmentList

@@ -212,7 +212,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
     /**
      * The bean parameter plan resolved for the last bean class bound by this query (see
-     * {@link #resolveOrGetCachedBeanParameters(Class)}), reused while the same class is bound again (a batch of beans, or a
+     * {@link #resolveOrGetCachedBeanParameters(Class, List)}), reused for the same class and property names (a batch of beans, or a
      * reusable query), or {@code null}. It references that class, and so its class loader, only while this query is open:
      * {@link #closeStatement()} drops it, and a bean bound after the close is not cached, so a closed query a caller keeps
      * does not pin a bean class loaded by a child class loader. An open query pins it no longer than the statement and connection it holds.
@@ -384,11 +384,12 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * The resolved bean properties that supply this query's placeholders for one bean class.
      *
      * @param beanClass the bean class the plan was resolved for
-     * @param propInfos per placeholder, the property whose value and type are bound (see
-     *        {@link #resolveBeanParameters(Class, PropInfo[])})
+     * @param names the stable list of property names in placeholder order
+     * @param firstIndexes the first occurrence of each property name, or {@code null} for distinct names
+     * @param propInfos per placeholder, the property whose value and type are bound
      * @param propPaths per placeholder, the nested property path to read, or {@code null} if no name resolves to one
      */
-    private record BeanParameterPlan(Class<?> beanClass, PropInfo[] propInfos, List<PropInfo>[] propPaths) {
+    private record BeanParameterPlan(Class<?> beanClass, List<String> names, int[] firstIndexes, PropInfo[] propInfos, List<PropInfo>[] propPaths) {
     }
 
     // Resolve all @Bind arguments as one operation. Different names and repeated occurrences of a
@@ -464,7 +465,17 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      */
     private int[] firstIndexesOfRepeatedNames() {
         if (!firstIndexesOfRepeatedNamesResolved) {
-            firstIndexesOfRepeatedNames = JdbcUtil.firstIndexesOfRepeatedNames(parameterNames);
+            if (paramNameIndexMap == null) {
+                firstIndexesOfRepeatedNames = JdbcUtil.firstIndexesOfRepeatedNames(parameterNames);
+            } else if (nextParameterIndexes != null) {
+                // A preceding by-name setter already indexed the SQL. Reuse those 1-based positions
+                // instead of scanning pairs of names or building a second map for a wide statement.
+                final int[] firstIndexes = new int[parameterCount];
+                for (int i = 0; i < parameterCount; i++) {
+                    firstIndexes[i] = paramNameIndexMap.get(parameterNames.get(i)) - 1;
+                }
+                firstIndexesOfRepeatedNames = firstIndexes;
+            }
             firstIndexesOfRepeatedNamesResolved = true;
         }
 
@@ -505,26 +516,22 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     }
 
     /**
-     * Returns the bean parameter plan of {@code cls}: the cached one if {@code cls} is the class last bound, otherwise a newly
-     * resolved one, which replaces it in the cache unless this query is closed. A class whose names fail to resolve leaves the
-     * cache unchanged.
+     * Reuses the plan for the same class and property list. A failed resolution leaves the cached plan unchanged.
      *
      * @param cls the bean class
+     * @param names the query's names or the DAO's corresponding property names, stable across rows
      * @return the plan of {@code cls}
-     * @throws IllegalArgumentException if a placeholder name resolves to no property of {@code cls} (see
-     *         {@link #resolveBeanParameters(Class, PropInfo[])})
+     * @throws IllegalArgumentException if a non-reserved name resolves to no property of {@code cls}
      */
-    private BeanParameterPlan resolveOrGetCachedBeanParameters(final Class<?> cls) throws IllegalArgumentException {
+    private BeanParameterPlan resolveOrGetCachedBeanParameters(final Class<?> cls, final List<String> names) throws IllegalArgumentException {
         final BeanParameterPlan cached = cachedBeanParameterPlan;
 
         // WHY one cached record: rebuilding a record from separate fields on every hit allocated it once per bound bean.
-        if (cached != null && cached.beanClass() == cls) {
+        if (cached != null && cached.beanClass() == cls && cached.names() == names) {
             return cached;
         }
 
-        final PropInfo[] propInfos = new PropInfo[parameterCount];
-        final List<PropInfo>[] propPaths = resolveBeanParameters(cls, propInfos);
-        final BeanParameterPlan plan = new BeanParameterPlan(cls, propInfos, propPaths);
+        final BeanParameterPlan plan = resolveBeanParameters(cls, names);
 
         // WHY: binding does not check for a closed query (only execution methods do), and closeStatement() already dropped
         // the cache of a closed one; caching here would pin the bean class (and its class loader) again.
@@ -586,16 +593,15 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * Resolves the bean property that supplies each placeholder of this query.
      *
      * @param cls the bean class
-     * @param propInfos receives, per placeholder, the property whose value and type are bound (the leaf of a nested
-     *        path), or {@code null} for a reserved system date/time name without a matching property
-     * @return per placeholder, the nested property path to read (see {@link JdbcUtil#getNestedParameterPropPath}); or
-     *         {@code null} if no name resolves to a nested property path
+     * @param names the property names in placeholder order
+     * @return the property, nested path and repeated-name information for each placeholder
      * @throws IllegalArgumentException if a name other than a reserved system date/time name resolves to neither a property
      *         nor a nested property path of the bean
      */
-    private List<PropInfo>[] resolveBeanParameters(final Class<?> cls, final PropInfo[] propInfos) throws IllegalArgumentException {
+    private BeanParameterPlan resolveBeanParameters(final Class<?> cls, final List<String> names) throws IllegalArgumentException {
         final BeanInfo entityInfo = ParserUtil.getBeanInfo(cls);
-        final int[] firstIndexes = firstIndexesOfRepeatedNames();
+        final int[] firstIndexes = names == parameterNames ? firstIndexesOfRepeatedNames() : JdbcUtil.firstIndexesOfRepeatedNames(names);
+        final PropInfo[] propInfos = new PropInfo[parameterCount];
         List<PropInfo>[] propPaths = null;
 
         for (int i = 0; i < parameterCount; i++) {
@@ -606,7 +612,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                 continue;
             }
 
-            final String parameterName = parameterNames.get(i);
+            final String parameterName = names.get(i);
             PropInfo propInfo = entityInfo.getPropInfo(parameterName);
 
             if (propInfo == null) {
@@ -627,16 +633,32 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
             propInfos[i] = propInfo;
         }
 
-        return propPaths;
+        return new BeanParameterPlan(cls, names, firstIndexes, propInfos, propPaths);
+    }
+
+    // The DAO may map generated placeholder names back to their original properties. Its setter
+    // supplies one stable list for the whole batch and handles query cleanup on binding failure.
+    void setBeanParameters(final Object bean, final List<String> names) throws SQLException {
+        final BeanParameterPlan plan = resolveOrGetCachedBeanParameters(bean.getClass(), names);
+        final Object[] values = plan.firstIndexes() == null ? null : borrowRepeatedNameValues();
+
+        try {
+            setBeanParameters(bean, plan.propInfos(), plan.propPaths(), plan.firstIndexes(), values);
+        } finally {
+            if (values != null) {
+                // Cleared by setBeanParameters. Every property is present, so no presence flags are borrowed.
+                repeatedNameValues = values;
+            }
+        }
     }
 
     /**
-     * Binds one bean's values to the placeholders resolved by {@link #resolveBeanParameters(Class, PropInfo[])}.
+     * Binds one bean's values to the placeholders resolved by {@link #resolveBeanParameters(Class, List)}.
      *
      * @param bean the bean supplying the values
      * @param propInfos the resolved properties
      * @param propPaths the resolved nested property paths, or {@code null}
-     * @param firstIndexes the result of {@link #firstIndexesOfRepeatedNames()}
+     * @param firstIndexes the first occurrence of each property name, or {@code null} for distinct names
      * @param values scratch space of {@code parameterCount} elements, required only when {@code firstIndexes} is not {@code null}
      * @throws SQLException if buffering a repeated stream or reader, or binding a value, fails
      */
@@ -3089,9 +3111,9 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *
      * <p>For each distinct named parameter declared in the SQL, this method looks the name up in the map
      * once; if the map contains a matching key, its value is bound to that parameter using the default
-     * SQL type mapping (as if by {@code setObject}). Keys are matched with {@code containsKey}, so they
-     * must equal the parameter names exactly; unlike bean binding, no case or underscore normalization is
-     * applied. A name that occurs several times in the SQL is read with one {@code containsKey} and, if
+     * SQL type mapping (as if by {@code setObject}). The query passes each name unchanged to the map.
+     * Matching follows the map's own key comparison rules, including any custom comparator.
+     * A name that occurs several times in the SQL is read with one {@code containsKey} and, if
      * present, one {@code get} call, and that same value is bound at every occurrence, so a defaulting or
      * non-idempotent map (one computing or producing a new value, such as a stream, per {@code get}) binds
      * one consistent value. Map entries whose keys do not correspond to
@@ -3269,7 +3291,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setParameters(final Object parameters) throws IllegalArgumentException, SQLException {
         checkArgNotNull(parameters, cs.parameters);
 
-        final Class<?> cls = parameters.getClass();
         final boolean isBean;
 
         try {
@@ -3283,20 +3304,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
         if (isBean) {
             try {
-                final BeanParameterPlan plan = resolveOrGetCachedBeanParameters(cls);
-                final int[] firstIndexes = firstIndexesOfRepeatedNames();
-
-                // Reused across calls (e.g. a bean bound per execution) instead of allocated per call, as in setParameters(Map).
-                final Object[] values = firstIndexes == null ? null : borrowRepeatedNameValues();
-
-                try {
-                    setBeanParameters(parameters, plan.propInfos(), plan.propPaths(), firstIndexes, values);
-                } finally {
-                    if (values != null) {
-                        // Cleared by setBeanParameters. Every property is present, so no presence flags are borrowed.
-                        repeatedNameValues = values;
-                    }
-                }
+                setBeanParameters(parameters, parameterNames);
             } catch (final Throwable e) { // NOSONAR - as in setParameters(Map): also a custom Type of a property
                 closeSuppressingFailure(e);
                 throw e;
@@ -3386,11 +3394,15 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     public NamedQuery setParameters(final Object entity, final Collection<String> parameterNamesToSet) throws IllegalArgumentException, SQLException {
         checkArgNotNull(entity, cs.entity);
         final Class<?> cls = entity.getClass();
-        checkArgument(Beans.isBeanClass(cls),
-                "Unsupported parameter type: " + ClassUtil.getCanonicalClassName(cls) + ". Only Entity/Record types are supported here");
-        checkArgNotNull(parameterNamesToSet, cs.parameterNamesToSet);
 
         try {
+            // Discovering bean properties can itself fail before getBeanInfo() is reached.
+            if (!Beans.isBeanClass(cls)) {
+                throw new IllegalArgumentException(
+                        "Unsupported parameter type: " + ClassUtil.getCanonicalClassName(cls) + ". Only Entity/Record types are supported here");
+            }
+            checkArgNotNull(parameterNamesToSet, cs.parameterNamesToSet);
+
             // Inside the try: copying a custom Collection runs its code (toArray), which may fail, and must close the query too.
             // WHY always a copy, also of an ImmutableList: ImmutableList.wrap(list) is a live view of a mutable list, and the
             // names must not change between the check of every name and the binding loop.
@@ -3458,14 +3470,14 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                     effectiveType = rawDbType;
                 }
 
-                if (JdbcUtil.usesBuiltInStreamBinding(effectiveValue, effectiveType)) {
+                final boolean hasMoreNames = parameter + 1 < nameCount;
+                if (hasMoreNames && JdbcUtil.usesBuiltInStreamBinding(effectiveValue, effectiveType)) {
                     if (boundStreamNames == null) {
                         boundStreamNames = N.newHashSet();
                     }
                     boundStreamNames.add(parameterName);
                 }
 
-                final boolean hasMoreNames = parameter + 1 < nameCount;
                 for (int index = parameterIndexes[parameter]; index != 0;) {
                     final int nextIndex = nextParameterIndex(parameterName, index);
                     pending = setUnwrappedParameter(index, effectiveValue, effectiveType, hasMoreNames || nextIndex != 0, pending);
@@ -3665,22 +3677,13 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Using an iterator from a database result
-     * Iterator<User> userIterator = getUsersFromSource();
-     * query.addBatchParameters(userIterator)
-     *      .batchUpdate();
-     *
-     * // Using a separately prepared query and a stream of parameter objects
-     * anotherQuery.addBatchParameters(
-     *     userRepository.findAllActive()
-     *                  .stream()
-     *                  .filter(u -> u.getLastLogin().isAfter(oneMonthAgo))
-     *                  .iterator()
-     * ).batchUpdate();
-     *
-     * // Consume an existing stream; all rows are queued before the batch executes.
-     * insertQuery.addBatchParameters(streamOfRecords.iterator())
-     *            .batchUpdate();
+     * String sql = "UPDATE users SET email = :email WHERE id = :id";
+     * // The iterator supplies one bean per batch entry. All entries are queued before execution.
+     * try (java.util.stream.Stream<User> active = users.stream().filter(User::isActive);
+     *      NamedQuery update = JdbcUtil.prepareNamedQuery(dataSource, sql)) {
+     *     int[] counts = update.addBatchParameters(active.iterator()).batchUpdate();
+     *     System.out.println("Submitted " + counts.length + " updates");
+     * }
      * }</pre>
      *
      * @param batchParameters an iterator providing parameter objects for batch processing
@@ -3741,7 +3744,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                 final Class<?> cls = first.getClass();
 
                 if (isBeanParameters(first)) {
-                    final BeanParameterPlan plan = resolveOrGetCachedBeanParameters(cls);
+                    final BeanParameterPlan plan = resolveOrGetCachedBeanParameters(cls, parameterNames);
                     final PropInfo[] propInfos = plan.propInfos();
                     final List<PropInfo>[] propPaths = plan.propPaths();
                     boolean hasBeanProperty = false;
@@ -3753,7 +3756,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                         }
                     }
 
-                    final int[] firstIndexes = firstIndexesOfRepeatedNames();
+                    final int[] firstIndexes = plan.firstIndexes();
                     // Reused across rows and across calls (cleared by setBeanParameters after every row).
                     final Object[] values = firstIndexes == null ? null : borrowRepeatedNameValues();
 

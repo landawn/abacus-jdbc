@@ -793,34 +793,36 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
                 : null;
         final Map<Object, Object> firstBatchById = rowIdExtractor == null ? null : N.newHashMap(idList.size());
 
-        for (int i = 0, end, size = idList.size(); i < size; i = end) {
-            end = i + Math.min(batchSize, size - i);
-            final List<T> entities = list(selectPropNames, idList.condition(i, end));
+        return DaoUtil.readBatches(this, idList.size() > batchSize, () -> {
+            for (int i = 0, end, size = idList.size(); i < size; i = end) {
+                end = i + Math.min(batchSize, size - i);
+                final List<T> entities = list(selectPropNames, idList.condition(i, end));
 
-            if (entities.size() > end - i) {
-                throw new DuplicateResultException("The size of result: " + entities.size() + " is bigger than the size of the current id batch: " + (end - i)
-                        + " (batchSize=" + batchSize + ", total distinct ids=" + idList.size() + ")");
-            }
+                if (entities.size() > end - i) {
+                    throw new DuplicateResultException("The size of result: " + entities.size() + " is bigger than the size of the current id batch: "
+                            + (end - i) + " (batchSize=" + batchSize + ", total distinct ids=" + idList.size() + ")");
+                }
 
-            if (firstBatchById == null) {
-                resultList.addAll(entities);
-            } else if (!entities.isEmpty()) {
-                // Keep different rows with the same ID within a batch. A token identifies the batch without
-                // retaining its rows or collecting a temporary list of keys for a second pass.
-                final Object batch = new Object();
+                if (firstBatchById == null) {
+                    resultList.addAll(entities);
+                } else if (!entities.isEmpty()) {
+                    // Keep different rows with the same ID within a batch. A token identifies the batch without
+                    // retaining its rows or collecting a temporary list of keys for a second pass.
+                    final Object batch = new Object();
 
-                for (final T entity : entities) {
-                    final Object rowId = DaoUtil.valueKey(rowIdExtractor.apply(entity));
-                    final Object firstBatch = firstBatchById.putIfAbsent(rowId, batch);
+                    for (final T entity : entities) {
+                        final Object rowId = DaoUtil.valueKey(rowIdExtractor.apply(entity));
+                        final Object firstBatch = firstBatchById.putIfAbsent(rowId, batch);
 
-                    if (firstBatch == null || firstBatch == batch) {
-                        resultList.add(entity);
+                        if (firstBatch == null || firstBatch == batch) {
+                            resultList.add(entity);
+                        }
                     }
                 }
             }
-        }
 
-        return resultList;
+            return resultList;
+        });
     }
 
     // Whether a batchGet selection reads every id property, so that the id of a loaded row is known: the default selection
@@ -952,14 +954,17 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
         final List<String> idPropNameList = entityClass == null ? N.emptyList() : QueryUtil.idPropNames(entityClass);
         final BeanInfo entityInfo = entityClass == null ? null : ParserUtil.getBeanInfo(entityClass);
         final DaoUtil.LookupIds idList = DaoUtil.distinctIds(ids, idPropNameList, entityInfo);
-        long result = 0;
 
-        for (int i = 0, end, size = idList.size(); i < size; i = end) {
-            end = i + Math.min(batchSize, size - i);
-            result += count(idList.condition(i, end));
-        }
+        return DaoUtil.readBatches(this, idList.size() > batchSize, () -> {
+            long result = 0;
 
-        return Math.toIntExact(result);
+            for (int i = 0, end, size = idList.size(); i < size; i = end) {
+                end = i + Math.min(batchSize, size - i);
+                result += count(idList.condition(i, end));
+            }
+
+            return Math.toIntExact(result);
+        });
     }
 
     private static boolean isMatchableExtractedCompositeId(final EntityId entityId, final List<String> idPropNameList) {
@@ -1266,21 +1271,12 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     }
 
     /**
-     * SQL may match values that differ in collation, numeric scale, time zone or timestamp precision. A single-ID query
-     * already identifies the target. For a larger batch ask the database about ambiguous
-     * spellings before assigning a row. Applying a case-insensitive comparison locally would
-     * update unrelated entities when the column actually distinguishes case.
+     * SQL may match values that differ in collation, numeric scale, time zone or timestamp precision.
+     * For a multi-ID query, ask the database about ambiguous spellings before assigning a row.
+     * Comparing case-insensitively here would update unrelated entities on a case-sensitive column.
      */
     private void matchRefreshIds(final List<DaoUtil.RefreshId> ids, final Collection<String> selectPropNames, final List<String> idNames,
             final BeanInfo entityInfo, final List<DaoUtil.RefreshId> pending, final Map<Object, T> rows) throws SQLException {
-        if (ids.size() == 1) {
-            if (rows.size() != 1) {
-                throw new DuplicateResultException("More than one record found for id: " + ids.getFirst().id());
-            }
-            rows.putIfAbsent(ids.getFirst().key(), rows.values().iterator().next());
-            return;
-        }
-
         final Map<Object, Integer> counts = N.newHashMap(ids.size());
         final Function<Object, Object> componentHint = pending == null ? DaoUtil::normalizedMatchCandidate
                 : DaoUtil.matchHintForBatch(rows.keySet(), idNames.size() > 1);
@@ -1326,15 +1322,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     private T loadRefreshId(final DaoUtil.RefreshId entry, final Collection<String> selectPropNames, final List<String> idPropNameList,
             final BeanInfo entityInfo) throws SQLException {
         final List<T> verified = queryRefreshBatch(List.of(entry), selectPropNames, idPropNameList, entityInfo);
-        if (N.isEmpty(verified)) {
-            return null;
-        }
-
-        if (verified.size() > 1) {
-            throw new DuplicateResultException("More than one record found for id: " + entry.id());
-        }
-
-        return verified.getFirst();
+        return N.isEmpty(verified) ? null : verified.getFirst();
     }
 
     /**
@@ -1347,7 +1335,9 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * For time and timestamp IDs the driver can also round or truncate fractional seconds.
      * The DAO can combine unresolved text and temporal IDs from several batches and recheck them in groups.
      * It can also query individual IDs to confirm matches under the database collation, for example
-     * {@code Y} and {@code Ü} under Swedish primary collation.
+     * {@code Y} and {@code Ü} under Swedish primary collation or {@code aa} and {@code å} under
+     * Danish primary collation. This also applies to enum IDs stored by name. Use IDs that are
+     * unique under the column's comparison rules.
      * All lookups finish before any entity is changed. Each matching input counts once,
      * including repeated IDs across batches. Only requested properties are changed, so
      * selecting just non-ID properties preserves the original spelling of each ID.</p>
@@ -1475,48 +1465,60 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
         // Check the whole input for ambiguous rows before mutating any target. Index each
         // query separately so the same stored row can satisfy different IDs in two batches.
         final boolean checkAliases = DaoUtil.mayHaveKeyAliases(entityInfo, idPropNameList);
-        final boolean checkMisses = checkAliases && N.anyMatch(idPropNameList, name -> DaoUtil.mayMatchOutsideHint(entityInfo.getPropInfo(name).clazz));
+        final boolean checkMisses = checkAliases && N.anyMatch(idPropNameList, name -> DaoUtil.mayMatchOutsideHintFor(entityInfo.getPropInfo(name)));
         final List<DaoUtil.RefreshId> pending = checkMisses ? new ArrayList<>() : null;
 
-        for (int i = 0, end, size = idsToLoad.size(); i < size; i = end) {
-            end = i + Math.min(batchSize, size - i);
-            final List<DaoUtil.RefreshId> batch = idsToLoad.subList(i, end);
-            final List<T> batchRows = queryRefreshBatch(batch, selectPropNames, idPropNameList, entityInfo);
+        final boolean multipleQueries = idsToLoad.size() > batchSize || (checkAliases && idsToLoad.size() > 1);
+        DaoUtil.readBatches(this, multipleQueries, () -> {
+            for (int i = 0, end, size = idsToLoad.size(); i < size; i = end) {
+                end = i + Math.min(batchSize, size - i);
+                final List<DaoUtil.RefreshId> batch = idsToLoad.subList(i, end);
+                final List<T> batchRows = queryRefreshBatch(batch, selectPropNames, idPropNameList, entityInfo);
 
-            if (N.notEmpty(batchRows)) {
-                final Map<Object, T> rows = N.newHashMap(batchRows.size());
-                for (final T row : batchRows) {
-                    final Object id = idExtractorFunc.apply(row);
-                    if (rows.putIfAbsent(DaoUtil.valueKey(id), row) != null) {
-                        throw new DuplicateResultException("More than one record found for id: " + id);
+                if (batch.size() == 1) {
+                    // queryRefreshBatch already ruled out a second row. A single predicate identifies
+                    // the target under database collation. For exact types, still check a custom list's result.
+                    if (N.notEmpty(batchRows)) {
+                        final Object key = batch.getFirst().key();
+                        final T row = batchRows.getFirst();
+                        if (checkAliases || key.equals(DaoUtil.valueKey(idExtractorFunc.apply(row)))) {
+                            targets.get(key).source = row;
+                        }
+                    }
+                } else if (N.notEmpty(batchRows)) {
+                    final Map<Object, T> rows = N.newHashMap(batchRows.size());
+                    for (final T row : batchRows) {
+                        final Object id = idExtractorFunc.apply(row);
+                        if (rows.putIfAbsent(DaoUtil.valueKey(id), row) != null) {
+                            throw new DuplicateResultException("More than one record found for id: " + id);
+                        }
+                    }
+
+                    if (checkAliases) {
+                        matchRefreshIds(batch, selectPropNames, idPropNameList, entityInfo, pending, rows);
+                    }
+
+                    for (final DaoUtil.RefreshId entry : batch) {
+                        final T row = rows.get(entry.key());
+                        if (row != null) {
+                            targets.get(entry.key()).source = row;
+                        }
                     }
                 }
 
-                // Even one returned row must match the requested ID for exact types. In particular,
-                // a custom list implementation can return the same row for two separate batches.
-                if (checkAliases) {
-                    matchRefreshIds(batch, selectPropNames, idPropNameList, entityInfo, pending, rows);
-                }
-
-                for (final DaoUtil.RefreshId entry : batch) {
-                    final T row = rows.get(entry.key());
-                    if (row != null) {
-                        targets.get(entry.key()).source = row;
+                // Combine misses from different batches, draining a full group as soon as possible.
+                // The last batch can be empty, so flush the tail even when it returns no rows.
+                if (pending != null) {
+                    while (pending.size() >= batchSize || (end == size && !pending.isEmpty())) {
+                        final List<DaoUtil.RefreshId> group = pending.subList(0, Math.min(pending.size(), batchSize));
+                        DaoUtil.verifyMissingKeys(group, part -> N.notEmpty(queryRefreshBatch(part, selectPropNames, idPropNameList, entityInfo)),
+                                entry -> targets.get(entry.key()).source = loadRefreshId(entry, selectPropNames, idPropNameList, entityInfo));
+                        group.clear();
                     }
                 }
             }
-
-            // Combine misses from different batches, draining a full group as soon as possible.
-            // The last batch can be empty, so flush the tail even when it returns no rows.
-            if (pending != null) {
-                while (pending.size() >= batchSize || (end == size && !pending.isEmpty())) {
-                    final List<DaoUtil.RefreshId> group = pending.subList(0, Math.min(pending.size(), batchSize));
-                    DaoUtil.verifyMissingKeys(group, part -> N.notEmpty(queryRefreshBatch(part, selectPropNames, idPropNameList, entityInfo)),
-                            entry -> targets.get(entry.key()).source = loadRefreshId(entry, selectPropNames, idPropNameList, entityInfo));
-                    group.clear();
-                }
-            }
-        }
+            return null;
+        });
 
         int refreshedCount = 0;
         for (final RefreshGroup group : targets.values()) {

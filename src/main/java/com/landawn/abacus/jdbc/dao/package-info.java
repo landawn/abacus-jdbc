@@ -17,15 +17,14 @@
 /**
  * Composable Data Access Object interfaces for entity-oriented JDBC operations.
  *
- * <p>{@link com.landawn.abacus.jdbc.dao.Dao} provides condition-based query, insert,
- * update, and delete capabilities, while {@link com.landawn.abacus.jdbc.dao.CrudDao}
- * adds primary-key-based CRUD and upsert operations. Restricted variants such as
- * {@link com.landawn.abacus.jdbc.dao.ReadOnlyDao},
- * {@link com.landawn.abacus.jdbc.dao.ReadOnlyCrudDao},
- * {@link com.landawn.abacus.jdbc.dao.NonUpdateDao}, and
- * {@link com.landawn.abacus.jdbc.dao.NonUpdateCrudDao} expose narrower mutation policies.
- * Corresponding {@code Unchecked*} interfaces report database failures as unchecked SQL
- * exceptions.</p>
+ * <p>{@link com.landawn.abacus.jdbc.dao.Dao} supports queries, inserts, updates, deletes and
+ * upserts by condition or match properties. {@link com.landawn.abacus.jdbc.dao.CrudDao} adds
+ * ID-based operations, generated keys, refreshes and batch upserts.
+ * {@link com.landawn.abacus.jdbc.dao.ReadOnlyDao} and {@link com.landawn.abacus.jdbc.dao.ReadOnlyCrudDao}
+ * expose reads. {@link com.landawn.abacus.jdbc.dao.NonUpdateDao} and
+ * {@link com.landawn.abacus.jdbc.dao.NonUpdateCrudDao} also expose inserts.
+ * Corresponding {@code Unchecked*} interfaces translate checked SQL failures to
+ * {@link com.landawn.abacus.exception.UncheckedSQLException}.</p>
  *
  * <p>The DAO contracts are composed from small sealed capability interfaces (such as
  * {@code ReadOps}, {@code InsertOps}, {@code UpdateOps}, and {@code DeleteOps}) rooted at
@@ -49,6 +48,10 @@
  * interface extending one of these DAO contracts and create its implementation with
  * {@link com.landawn.abacus.jdbc.JdbcUtil#createDao(Class, javax.sql.DataSource)}. Custom
  * SQL methods can be declared with {@link com.landawn.abacus.jdbc.annotation.Query}.</p>
+ *
+ * <p>Built-in reads that request join entities fetch fresh parents before populating their
+ * associations. See {@link com.landawn.abacus.jdbc.JdbcUtil#openDaoCacheScope()} for the
+ * cache behavior of joined reads and deletes.</p>
  *
  * @see com.landawn.abacus.jdbc.dao.DaoBase
  * @see com.landawn.abacus.jdbc.dao.Dao

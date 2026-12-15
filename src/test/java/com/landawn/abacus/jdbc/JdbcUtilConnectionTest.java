@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -17,6 +18,7 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
@@ -156,6 +158,23 @@ class JdbcUtilConnectionTest extends JdbcUtilTestSupport {
     }
 
     @Test
+    void createConnection_loggerFails_keepsDriverFailure() {
+        final SQLException failure = new SQLException("connection refused");
+        final AssertionError log = new AssertionError("appender");
+        final RegistrationDriver driver = new RegistrationDriver();
+        try (MockedStatic<DriverManager> manager = mockStatic(DriverManager.class)) {
+            manager.when(DriverManager::drivers).thenAnswer(invocation -> Stream.of(driver));
+            manager.when(() -> DriverManager.getConnection(RegistrationDriver.URL, "user", "pass")).thenThrow(failure);
+
+            FailingLogAppender.withLoggerThrowingErrorOn(JdbcUtil.class, "Failed to create JDBC connection", new AtomicInteger(), () -> log, () -> assertSame(
+                    failure,
+                    assertThrows(UncheckedSQLException.class, () -> JdbcUtil.createConnection(RegistrationDriver.class, RegistrationDriver.URL, "user", "pass"))
+                            .getCause()));
+            assertEquals(List.of(log), List.of(failure.getSuppressed()));
+        }
+    }
+
+    @Test
     public void testGetConnection() throws SQLException {
         Connection conn = JdbcUtil.getConnection(mockDataSource);
         assertNotNull(conn);
@@ -170,6 +189,17 @@ class JdbcUtilConnectionTest extends JdbcUtilTestSupport {
 
         // Releasing a null connection should be a safe no-op
         assertDoesNotThrow(() -> JdbcUtil.releaseConnection(null, mockDataSource));
+    }
+
+    @Test
+    void closingMetadataRowsWithoutAStatementLeavesTheCallersConnectionOpen() throws SQLException {
+        try (Connection connection = DriverManager.getConnection("jdbc:h2:mem:");
+             var rows = connection.getMetaData().getTables(null, null, "%", null)) {
+            assertNull(rows.getStatement());
+            JdbcUtil.closeQuietly(rows, true, true);
+            assertTrue(rows.isClosed());
+            assertFalse(connection.isClosed());
+        }
     }
 
     @Test

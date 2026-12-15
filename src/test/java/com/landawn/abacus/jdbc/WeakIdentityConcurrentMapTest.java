@@ -64,6 +64,31 @@ class WeakIdentityConcurrentMapTest {
     }
 
     @Test
+    void removalTestsLiveIdentitiesAndDropsClearedReferencesBeforeEnqueue() throws ReflectiveOperationException {
+        final WeakIdentityConcurrentMap<Integer> map = new WeakIdentityConcurrentMap<>();
+        final Key cleared = new Key("same");
+        map.put(cleared, 1);
+        final var field = WeakIdentityConcurrentMap.class.getDeclaredField("map");
+        field.setAccessible(true);
+        final Reference<?> stale = (Reference<?>) ((Map<?, ?>) field.get(map)).keySet().iterator().next();
+        stale.clear();
+        final Key retained = new Key("same");
+        final Key removed = new Key("same");
+        map.put(retained, 2);
+        map.put(removed, 3);
+
+        map.removeKeysIf(key -> {
+            assertTrue(key == retained || key == removed);
+            return key == removed;
+        });
+        assertEquals(1, map.size());
+        assertEquals(2, map.get(retained));
+        assertNull(map.get(removed));
+        stale.enqueue();
+        assertEquals(2, map.get(retained));
+    }
+
+    @Test
     void lookupAndStoredKeys_agreeOnIdentityUntilTheReferentIsCleared() throws ReflectiveOperationException {
         final WeakIdentityConcurrentMap<String> map = new WeakIdentityConcurrentMap<>();
         final Key key = new Key("same");

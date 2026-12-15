@@ -98,7 +98,11 @@ import com.landawn.abacus.util.stream.ObjIteratorEx;
  * {@code RAISERROR}); a failure of the read itself stays primary, with that failure suppressed. With MySQL Connector/J
  * streaming, the unread rows and the remaining results are read to their end when the first result set closes, whether or not
  * the query is reusable (the driver accepts no other statement on the connection before that), and an error met while
- * reading them is thrown the same way.
+ * reading them is thrown the same way.</p>
+ *
+ * <p>Single-result and multi-result reads request forward fetching unless a direction was set on this query.
+ * When the driver reports a result set but returns {@code null} from {@code getResultSet()}, these queries
+ * advance to the next result so that subsequent rows remain available.</p>
  *
  * <p>Remember: when using positional methods inherited from {@link AbstractQuery}, parameter/column
  * indexes in {@link CallableStatement}/{@link ResultSet} start from 1, not 0.
@@ -106,10 +110,10 @@ import com.landawn.abacus.util.stream.ObjIteratorEx;
  * <p><b>Note on named parameters:</b> unlike {@link NamedQuery} (which resolves parameter names against the
  * SQL it parses and reports an unknown name with an {@link IllegalArgumentException}), the name-based
  * {@code setXxx(String parameterName, ...)} and {@code registerOutParameter(String parameterName, ...)}
- * methods of this class forward the name directly to the JDBC driver, so the driver validates it. Only
- * OUT-parameter registration rejects a {@code null} or blank name itself, with {@link IllegalArgumentException}
- * (an unknown non-blank name is left to the driver); the named value setters (such as
- * {@link #setString(String, String)}) pass every name to the driver as it is, also a {@code null} or empty one.</p>
+ * methods of this class rely on the JDBC driver to recognize a name. OUT-parameter registration and
+ * {@link #setParameters(Map)} reject a {@code null} or blank name with {@link IllegalArgumentException}.
+ * Individual named value setters (such as {@link #setString(String, String)}) pass every name to the
+ * driver as supplied, including a {@code null} or empty one.</p>
  *
  * <p>OUT registration with a {@link SQLType} resolves its vendor number before calling the driver.
  * If this lookup throws or returns {@code null}, the query closes before the failure is reported.</p>
@@ -1772,7 +1776,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
 
     /**
      * Sets an object value for the specified named parameter using a JDBC 4.2 {@link SQLType}.
-     * The value may be {@code null} to set SQL {@code NULL}. This mirrors {@link NamedQuery#setObject(String, Object, SQLType)}.
+     * The value may be {@code null} to set SQL {@code NULL}. The driver receives the supplied {@link SQLType} directly.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1797,7 +1801,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
 
     /**
      * Sets an object value for the specified named parameter using a JDBC 4.2 {@link SQLType} and a scale/length.
-     * This mirrors {@link NamedQuery#setObject(String, Object, SQLType, int)}.
+     * The driver receives the supplied {@code scaleOrLength} directly and validates it for the given value.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1890,13 +1894,17 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
 
         try {
             PendingBindings<String> pending = null;
-            for (final Iterator<? extends Map.Entry<?, ?>> iter = parameters.entrySet().iterator(); iter.hasNext();) {
+            final Iterator<? extends Map.Entry<?, ?>> iter = parameters.entrySet().iterator();
+            boolean hasMore = iter.hasNext();
+            while (hasMore) {
                 final Map.Entry<?, ?> entry = iter.next();
                 if (!(entry.getKey() instanceof final String name) || Strings.isBlank(name)) {
                     throw new IllegalArgumentException("A stored procedure parameter name must be a nonblank string");
                 }
                 final Object value = entry.getValue();
-                pending = setParameter(name, value, JdbcUtil.runtimeParameterType(value), iter.hasNext(), pending);
+                final Type<Object> type = JdbcUtil.runtimeParameterType(value);
+                hasMore = iter.hasNext();
+                pending = setParameter(name, value, type, hasMore, pending);
             }
             if (pending != null) {
                 pending.bind();
@@ -2012,11 +2020,15 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
     public CallableQuery setParameters(final Object entity, final Collection<String> parameterNamesToSet) throws IllegalArgumentException, SQLException {
         checkArgNotNull(entity, cs.entity);
         final Class<?> cls = entity.getClass();
-        checkArgument(Beans.isBeanClass(cls),
-                "Unsupported parameter type: " + ClassUtil.getCanonicalClassName(cls) + ". Only Entity/Record types are supported here");
-        checkArgNotNull(parameterNamesToSet, cs.parameterNamesToSet);
 
         try {
+            // Bean discovery can itself fail while inspecting application classes.
+            if (!Beans.isBeanClass(cls)) {
+                throw new IllegalArgumentException(
+                        "Unsupported parameter type: " + ClassUtil.getCanonicalClassName(cls) + ". Only Entity/Record types are supported here");
+            }
+            checkArgNotNull(parameterNamesToSet, cs.parameterNamesToSet);
+
             // Inside the try: copying a custom Collection runs its code (toArray), which may fail, and must close the query too.
             final List<String> names = new ArrayList<>(parameterNamesToSet);
             final PropInfo[] propInfos = new PropInfo[names.size()];
@@ -2065,7 +2077,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
                     effectiveType = rawDbType;
                 }
 
-                if (JdbcUtil.usesBuiltInStreamBinding(effectiveValue, effectiveType)) {
+                if (i + 1 < size && JdbcUtil.usesBuiltInStreamBinding(effectiveValue, effectiveType)) {
                     if (boundStreamNames == null) {
                         boundStreamNames = N.newHashSet();
                     }
@@ -2134,32 +2146,29 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
 
         final Class<?> cls = parameters.getClass();
 
-        if (Beans.isBeanClass(cls)) {
-            try {
-                final List<PropInfo> propInfoList = ParserUtil.getBeanInfo(cls).propInfoList;
-                PendingBindings<String> pending = null;
+        try {
+            if (!Beans.isBeanClass(cls)) {
+                throw new IllegalArgumentException("Unsupported parameter type for name-based binding: " + cls
+                        + ". Pass a bean or a Map (or use the positional setXxx(int, ...) methods).");
+            }
 
-                for (int i = 0, size = propInfoList.size(); i < size; i++) {
-                    final PropInfo propInfo = propInfoList.get(i);
-                    final Object propValue = propInfo.getPropValue(parameters);
-                    // As NamedQuery's bean binding: a stream held by a property with the built-in ObjectType (Object, Closeable, ...) binds as a stream.
-                    pending = setParameter(propInfo.name, propValue, NamedQuery.resolveBeanPropDbType(propInfo, propValue), i + 1 < size, pending);
-                }
-                if (pending != null) {
-                    pending.bind();
-                }
-            } catch (final Throwable e) { // NOSONAR - also close on an undeclared checked exception (Kotlin, sneaky throw)
-                closeSuppressingFailure(e);
-                throw e;
+            final List<PropInfo> propInfoList = ParserUtil.getBeanInfo(cls).propInfoList;
+            PendingBindings<String> pending = null;
+
+            for (int i = 0, size = propInfoList.size(); i < size; i++) {
+                final PropInfo propInfo = propInfoList.get(i);
+                final Object propValue = propInfo.getPropValue(parameters);
+                // A property with the built-in ObjectType (Object, Closeable, ...) can still hold a stream.
+                pending = setParameter(propInfo.name, propValue, NamedQuery.resolveBeanPropDbType(propInfo, propValue), i + 1 < size, pending);
+            }
+            if (pending != null) {
+                pending.bind();
             }
 
             return this;
-        } else {
-            final IllegalArgumentException iae = new IllegalArgumentException(
-                    "Unsupported parameter type for name-based binding: " + cls + ". Pass a bean or a Map (or use the positional setXxx(int, ...) methods).");
-
-            closeSuppressingFailure(iae);
-            throw iae;
+        } catch (final Throwable e) { // NOSONAR - also close on an undeclared checked exception (Kotlin, sneaky throw)
+            closeSuppressingFailure(e);
+            throw e;
         }
     }
 
@@ -2765,10 +2774,9 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         }
 
         final boolean byIndex = outParameter.parameterIndex() > 0;
-        Jdbc.OutParam existingOutParam = null;
 
         for (int i = 0, size = outParams.size(); i < size; i++) {
-            existingOutParam = outParams.get(i);
+            final Jdbc.OutParam existingOutParam = outParams.get(i);
 
             if (byIndex ? existingOutParam.parameterIndex() == outParameter.parameterIndex()
                     : N.equals(existingOutParam.parameterName(), outParameter.parameterName())) {
@@ -2836,7 +2844,10 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * ({@code closeAfterExecution(false)}), its {@code close()} then reads and discards the statement's remaining results and
      * throws what it meets (for example an error the procedure raised after its first result). With MySQL Connector/J
      * streaming, its {@code close()} reads the unread rows and the remaining results to their end instead of closing the
-     * streamed result directly.
+     * streamed result directly. If retrieving the first cursor, reading a count or advancing past it
+     * fails, cleanup still attempts to release the remaining results of a reusable statement or a
+     * detected Connector/J stream. A cleanup failure
+     * is suppressed on the lookup error.</p>
      *
      * @return the first {@link ResultSet} produced by the procedure, or an empty {@code ResultSet} if the procedure
      *         did not return one
@@ -2848,6 +2859,14 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         final ResultSet rs = executeQueryOrNull();
 
         return rs == null ? emptyResultSet(cstmt) : rs;
+    }
+
+    @Override
+    ObjIteratorEx<ResultSet> executeForResultSets() throws SQLException {
+        setForwardFetchDirectionIfUnset();
+        // As in executeQueryOrNull, a driver may report a result set but return null from getResultSet().
+        // Even with an update count of -1, later results and OUT parameters can still follow that claim.
+        return JdbcUtil.iterateAllResultSets(cstmt, executeStatement(), true);
     }
 
     /**
@@ -2864,23 +2883,28 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
     private ResultSet executeQueryOrNull() throws SQLException {
         setForwardFetchDirectionIfUnset();
 
-        boolean ret = JdbcUtil.execute(cstmt);
+        boolean ret = executeStatement();
 
         while (true) {
             if (ret) {
-                final ResultSet currentRs = cstmt.getResultSet();
+                final ResultSet currentRs = JdbcUtil.claimCurrentResult(cstmt, !isCloseAfterExecution, false);
 
                 if (currentRs != null) {
-                    return wrapFirstResultSet(currentRs);
+                    try {
+                        return wrapFirstResultSet(currentRs);
+                    } catch (final Throwable failure) { // NOSONAR - the streaming probe or its diagnostic can fail before ownership transfers
+                        closeFirstResultSet(currentRs, failure);
+                        throw failure;
+                    }
                 }
                 // Some drivers have been observed to claim a ResultSet while returning null from
                 // getResultSet(). Treat the claim as stale and keep advancing rather than losing a
                 // valid later ResultSet.
-            } else if (cstmt.getUpdateCount() == -1) {
+            } else if (!JdbcUtil.hasUpdateCount(cstmt, !isCloseAfterExecution, false)) {
                 return null;
             }
 
-            ret = cstmt.getMoreResults();
+            ret = JdbcUtil.advanceToNextResult(cstmt, !isCloseAfterExecution);
         }
     }
 
@@ -2891,7 +2915,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * query is retained for reuse ({@code closeAfterExecution == false}).
      */
     private ResultSet wrapFirstResultSet(final ResultSet currentRs) {
-        if (usesMySqlStreamingResultsOrFalse()) {
+        if (JdbcUtil.usesMySqlStreamingResults(cstmt, logger)) {
             return ResultSetProxy.wrapStreaming(currentRs, current -> {
                 // WHY isStatementKnownClosed(): a driver or pool proxy whose isClosed() throws must not make closing the
                 // result set fail; the remaining results are then read as for an open statement. WHY !isClosed first: a query
@@ -2903,60 +2927,25 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         }
 
         if (!isCloseAfterExecution) {
-            return ResultSetProxy.wrap(currentRs, false, () -> {
-                Throwable closeFailure = null;
-
-                try {
-                    currentRs.close();
-                } catch (final Throwable e) { // NOSONAR - keep primary close failure over trailing-result drain failure
-                    closeFailure = e;
-                    throw e;
-                } finally {
-                    // WHY the closed check inside the try: evaluated in the condition, its failure escaped from the finally block
-                    // and replaced the close failure of the result set. WHY isStatementKnownClosed(): a driver or pool proxy
-                    // whose isClosed() throws (SQLFeatureNotSupportedException, AbstractMethodError) made the close of every
-                    // read of a reusable query fail after all rows were read; such a failure now counts as "not closed".
-                    try {
-                        if (!isCloseAfterExecution && !isClosed && !isStatementKnownClosed()) {
-                            JdbcUtil.discardRemainingResults(cstmt, false, null);
-                        }
-                    } catch (final Throwable drainFailure) { // NOSONAR
-                        if (closeFailure == null) {
-                            throw drainFailure;
-                        }
-
-                        suppressCleanupFailure(closeFailure, drainFailure);
-                    }
-                }
-            });
+            return ResultSetProxy.wrap(currentRs, false, () -> closeFirstResultSet(currentRs, null));
         }
 
         return ResultSetProxy.wrap(currentRs);
     }
 
-    /**
-     * Returns {@code JdbcUtil.usesMySqlStreamingResults(cstmt)}, counting a failure of the detection itself (a driver or
-     * pool proxy throwing a runtime exception, an {@code Error} or an undeclared checked exception from
-     * {@code getFetchSize()}, {@code getConnection()}, ...) as "not streamed", the detection's own answer for an
-     * unidentified driver. A {@link VirtualMachineError} is rethrown, and the thread's interrupt status is restored for
-     * an {@link InterruptedException}.
-     *
-     * @return {@code true} only if the detection identified MySQL Connector/J streaming results
-     */
-    private boolean usesMySqlStreamingResultsOrFalse() {
-        // WHY a failure is not propagated: the procedure has already executed, and 4.10.0 ran no detection for a
-        // single-result read; a failing detection must not make every such read fail on a driver that streams nothing.
-        // The same holds for the drain before the OUT parameters of executeAndGetOutParameters() are read.
+    /** Releases a buffered result or a cursor that could not be wrapped for delivery. */
+    private void closeFirstResultSet(final ResultSet current, final Throwable primary) throws SQLException {
+        Throwable failure = primary;
         try {
-            return JdbcUtil.usesMySqlStreamingResults(cstmt);
-        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-            if (e instanceof final VirtualMachineError vme) {
-                throw vme;
+            current.close();
+        } catch (final Throwable closeFailure) { // NOSONAR - drain a reusable statement even after a failed close
+            if (failure == null) {
+                failure = closeFailure;
+                throw closeFailure;
             }
-
-            JdbcFailures.restoreInterruptIfInterrupted(e);
-            JdbcUtil.logSafely(() -> logger.debug(e, "Failed to identify Connector/J streaming results; retaining normal ResultSet close behavior"));
-            return false;
+            suppressCleanupFailure(failure, closeFailure);
+        } finally {
+            discardRemainingResultsIfStatementWillBeReused(failure);
         }
     }
 
@@ -3258,7 +3247,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         checkArgNotNull(func, cs.func);
 
         return executeAndClose(() -> {
-            final boolean isFirstResultSet = JdbcUtil.execute(cstmt);
+            final boolean isFirstResultSet = executeStatement();
             final List<Jdbc.OutParam> outParamsToUse = copyOutParams();
 
             return func.apply(cstmt, outParamsToUse, isFirstResultSet);
@@ -3398,7 +3387,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         checkArgNotNull(consumer, cs.consumer);
 
         executeAndClose(() -> {
-            final boolean isFirstResultSet = JdbcUtil.execute(cstmt);
+            final boolean isFirstResultSet = executeStatement();
             final List<Jdbc.OutParam> outParamsToUse = copyOutParams();
 
             consumer.accept(cstmt, outParamsToUse, isFirstResultSet);
@@ -3434,7 +3423,12 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *
      * <p>Before reading the OUT parameters, any remaining result sets and update counts produced by
      * the procedure are drained, because some drivers (notably SQL Server and Oracle) only finalize
-     * OUT parameter values once all results have been consumed.</p>
+     * OUT parameter values once all results have been consumed. If streaming detection fails with
+     * an error before the drain, a reusable query still attempts to discard the outstanding results.
+     * When a drain is needed for streaming or reuse, cleanup retries a failed update count or
+     * streaming cursor lookup once. The original error remains primary even if cleanup succeeds.
+     * A buffered statement closing after execution needs no such retry.
+     * Later failures are suppressed on that error.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3460,13 +3454,23 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         assertNotClosed();
 
         return executeAndClose(() -> {
-            final boolean isResultSet = JdbcUtil.execute(cstmt);
+            final boolean isResultSet = executeStatement();
 
             // OUT parameters are final only after every result has been consumed. A false execute()
             // with update count -1 already marks the end, which some drivers reject advancing past.
-            if (isResultSet || cstmt.getUpdateCount() != -1) {
-                final boolean streaming = usesMySqlStreamingResultsOrFalse();
-                final ResultSetProxy current = streaming && isResultSet ? ResultSetProxy.wrap(cstmt.getResultSet(), true) : null;
+            if (isResultSet || JdbcUtil.hasUpdateCount(cstmt, !isCloseAfterExecution, false)) {
+                final boolean streaming;
+                try {
+                    streaming = JdbcUtil.usesMySqlStreamingResults(cstmt, logger);
+                } catch (final Throwable failure) { // NOSONAR - even the diagnostic can fail after successful execution
+                    // No iterator owns these results. Advancing the statement releases its current
+                    // result without retrying the failed detection or reading unfinished OUT values.
+                    discardRemainingResultsIfStatementWillBeReused(failure);
+                    throw failure;
+                }
+                final ResultSetProxy current = streaming && isResultSet
+                        ? ResultSetProxy.wrap(JdbcUtil.claimCurrentResult(cstmt, !isCloseAfterExecution, true), true)
+                        : null;
                 JdbcUtil.discardRemainingResults(cstmt, streaming, current);
             }
 
@@ -3632,8 +3636,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         Throwable primaryFailure = null;
 
         try {
-            setForwardFetchDirectionIfUnset();
-            iter = JdbcUtil.iterateAllResultSets(cstmt, JdbcUtil.execute(cstmt), true);
+            iter = executeForResultSets();
             R result = null;
 
             if (JdbcUtil.hasNextResultSet(iter)) {
@@ -3806,11 +3809,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         Throwable primaryFailure = null;
 
         try {
-            // WHY: Apply the same implicit FETCH_FORWARD hint as executeQuery() and pass advancePastNullResultSet=true
-            // so a driver's false result-set claim (execute/getMoreResults=true with getResultSet()=null and updateCount=-1)
-            // is skipped instead of truncating remaining result sets and OUT parameters, while sharing streaming cleanup.
-            setForwardFetchDirectionIfUnset();
-            iter = JdbcUtil.iterateAllResultSets(cstmt, JdbcUtil.execute(cstmt), true);
+            iter = executeForResultSets();
 
             final List<R> resultList = new ArrayList<>();
 
@@ -3893,11 +3892,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         Throwable primaryFailure = null;
 
         try {
-            // WHY: Apply the same implicit FETCH_FORWARD hint as executeQuery() and pass advancePastNullResultSet=true
-            // so a driver's false result-set claim (execute/getMoreResults=true with getResultSet()=null and updateCount=-1)
-            // is skipped instead of truncating remaining result sets and OUT parameters, while sharing streaming cleanup.
-            setForwardFetchDirectionIfUnset();
-            iter = JdbcUtil.iterateAllResultSets(cstmt, JdbcUtil.execute(cstmt), true);
+            iter = executeForResultSets();
 
             R1 result1 = null;
             R2 result2 = null;
@@ -3994,11 +3989,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         Throwable primaryFailure = null;
 
         try {
-            // WHY: Apply the same implicit FETCH_FORWARD hint as executeQuery() and pass advancePastNullResultSet=true
-            // so a driver's false result-set claim (execute/getMoreResults=true with getResultSet()=null and updateCount=-1)
-            // is skipped instead of truncating remaining result sets and OUT parameters, while sharing streaming cleanup.
-            setForwardFetchDirectionIfUnset();
-            iter = JdbcUtil.iterateAllResultSets(cstmt, JdbcUtil.execute(cstmt), true);
+            iter = executeForResultSets();
 
             R1 result1 = null;
             R2 result2 = null;
@@ -4365,8 +4356,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         try {
             final List<T> result;
 
-            setForwardFetchDirectionIfUnset();
-            iter = JdbcUtil.iterateAllResultSets(cstmt, JdbcUtil.execute(cstmt), true);
+            iter = executeForResultSets();
 
             if (JdbcUtil.hasNextResultSet(iter)) {
                 // As in queryAndGetOutParameters, the iterator owns the result: for a MySQL Connector/J streamed result,

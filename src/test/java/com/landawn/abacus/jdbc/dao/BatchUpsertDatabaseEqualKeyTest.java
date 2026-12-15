@@ -627,17 +627,20 @@ class BatchUpsertDatabaseEqualKeyTest extends TestBase {
     }
 
     @ParameterizedTest
-    @CsvSource({ "1, false", "10, false", "1, true", "10, true" })
-    void matchingTwoExactSpellingsMustStillRejectANonUniqueMatchKey(final int batchSize, final boolean composite) throws SQLException {
+    @CsvSource({ "1, false, SWEDISH, Y, Ü", "10, false, SWEDISH, Y, Ü", "1, true, SWEDISH, Y, Ü", "10, true, SWEDISH, Y, Ü", "1, false, DANISH, aa, å",
+            "10, true, DANISH, aa, å", "10, false, DANISH, æ, ä", "10, true, NORWEGIAN, aa, å", "10, false, FINNISH, vuosi, wuosi",
+            "10, true, LITHUANIAN, i, y", "10, false, SWEDISH, Y, Ű", "10, true, DANISH, aa, ǻ" })
+    void matchingTwoExactSpellingsMustStillRejectANonUniqueMatchKey(final int batchSize, final boolean composite, final String collation, final String first,
+            final String second) throws SQLException {
         final JdbcDataSource source = new JdbcDataSource();
-        source.setURL("jdbc:h2:mem:swedish_non_unique_match_" + UUID.randomUUID());
+        source.setURL("jdbc:h2:mem:non_unique_match_" + UUID.randomUUID());
         try (Connection connection = source.getConnection();
              Statement stmt = connection.createStatement()) {
-            stmt.execute("SET COLLATION SWEDISH STRENGTH PRIMARY");
+            stmt.execute("SET COLLATION " + collation + " STRENGTH PRIMARY");
             stmt.execute("CREATE TABLE deq_item(id BIGINT PRIMARY KEY, code VARCHAR(50), tag CHAR(5), amount NUMERIC(10,2), name VARCHAR(50))");
-            stmt.execute("INSERT INTO deq_item(id, code, name) VALUES(1, 'Y', 'old-1'), (2, '\u00dc', 'old-2')");
+            stmt.execute("INSERT INTO deq_item(id, code, name) VALUES(1, '" + first + "', 'old-1'), (2, '" + second + "', 'old-2')");
             final DeqItemDao dao = JdbcUtil.createDao(DeqItemDao.class, source);
-            final List<DeqItem> input = List.of(item("Y", null, null, "new"), item("\u00dc", null, null, "newer"));
+            final List<DeqItem> input = List.of(item(first, null, null, "new"), item(second, null, null, "newer"));
             // A second, null component must keep the collation check on the other component.
             final List<String> properties = composite ? List.of("tag", "code") : List.of("code");
             assertThrows(DuplicateResultException.class, () -> dao.batchUpsert(input, properties, batchSize));

@@ -226,6 +226,23 @@ public class SqlIdentifierUtilTest extends TestBase {
     }
 
     @Test
+    void quotedNamesAndCaseFoldingAreLocalToEachLookup() throws SQLException {
+        final String sqlName = " \u2003[cat..]]log] . straße . \"a\"\"b\" ";
+        final SqlIdentifierUtil.QualifiedName name = SqlIdentifierUtil.parseQualifiedName(sqlName, "name");
+        final SqlIdentifierUtil.QualifiedName other = SqlIdentifierUtil.parseQualifiedName(sqlName, "name");
+        final DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        when(metadata.storesUpperCaseIdentifiers()).thenReturn(true);
+
+        assertTrue(name.foldUnquotedParts(metadata));
+        assertArrayEquals(new String[] { "cat..]log", "STRASSE", "a\"b" }, name.parts());
+        assertArrayEquals(new boolean[] { true, true, true }, name.exact());
+        assertFalse(name.foldUnquotedParts(metadata));
+        verify(metadata).storesUpperCaseIdentifiers();
+        assertArrayEquals(new String[] { "cat..]log", "straße", "a\"b" }, other.parts());
+        assertArrayEquals(new boolean[] { true, false, true }, other.exact());
+    }
+
+    @Test
     public void testExplicitlyDelimitedIdentifierParts() {
         assertArrayEquals(new boolean[] { false }, SqlIdentifierUtil.explicitlyDelimitedIdentifierParts("users", 1));
         assertArrayEquals(new boolean[] { true }, SqlIdentifierUtil.explicitlyDelimitedIdentifierParts(" \"users\" ", 1));

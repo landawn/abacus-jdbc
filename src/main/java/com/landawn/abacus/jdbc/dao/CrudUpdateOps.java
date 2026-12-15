@@ -77,10 +77,13 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      *                          a generated placeholder (property names in it are mapped to column names).
      *                         Use one spelling of each mapped property or column. For example, {@code FIRST_NAME} and
      *                         {@code firstname} both refer to {@code firstName}. A raw assignment to a simple column
-     *                         also counts as a write to that column. The SQL dialect determines how expressions are rendered.
+     *                         also counts as a write to that column. Omit SQL comments from raw assignments.
+     *                         Selecting an ID property by name binds the same value in {@code SET} and
+     *                         {@code WHERE}, even when the value is a stream.
      * @return the number of rows updated
-     * @throws IllegalArgumentException if {@code entity} is {@code null}, if {@code propNamesToUpdate} is {@code null} or empty, or if
-     *         a target is repeated, null, blank or neither an entity property nor a raw SET expression
+     * @throws IllegalArgumentException if {@code entity} is {@code null}, if {@code propNamesToUpdate} is {@code null} or empty, if
+     *         a target is repeated, null, blank or neither an entity property nor a raw SET expression, or if a raw SET
+     *         expression contains a SQL comment
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an UPDATE statement fails
@@ -97,10 +100,13 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      * }</pre>
      *
      * @param propName the property or column to update. Recognized property aliases use the mapped column.
-     * @param propValue the new value for the property
+     * @param propValue the new value for the property or a {@code Condition} supplying a SQL expression
      * @param id the ID of the entity to update
      * @return the number of rows updated
-     * @throws IllegalArgumentException if {@code propName} is {@code null}, empty, or blank, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code propName} is null, blank or contains a SQL comment, if {@code id} is null,
+     *         or if the DAO cannot resolve a literal or comment boundary in a value expression. Examples
+     *         are an unfinished block comment, an executable {@code /*!} or {@code /*M!} comment on MySQL or MariaDB, and
+     *         another comment opener inside a {@code /*+} optimizer hint on Oracle, MySQL or MariaDB
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an UPDATE statement fails
@@ -117,9 +123,12 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      * Updates multiple properties of an entity identified by ID without loading the entire entity.
      * Keys that resolve to an entity property, including spelling variants such as {@code FIRST_NAME} for
      * {@code firstName}, write the property's mapped column. Other keys are passed to the SQL builder as column names.
-     * A {@code Condition} value supplies a SQL expression. A null or type-compatible value uses the property's JDBC
-     * conversion, including custom {@code @Type} mappings. Other values bind by runtime type. An {@code InputStream}
-     * or {@code Reader} for a property using the default object handler binds as a binary or character stream.
+     * Use a {@code Condition} value such as {@code Filters.expr("score + 1")} for a SQL expression.
+     * Column names cannot contain SQL comments. The DAO reads comments in a value expression with the
+     * database's syntax, and rejects those it cannot pass safely to the SQL builder, as listed for
+     * {@code IllegalArgumentException} below. A null or type-compatible value uses the property's JDBC conversion, including custom
+     * {@code @Type} mappings. Other values bind by runtime type. An {@code InputStream} or {@code Reader}
+     * for a property using the default object handler binds as a binary or character stream.
      *
      * <p>For a composite ID, every ID property is matched, as by {@code getOrNull(id)} and {@code deleteById(id)}: an
      * {@code EntityId} that lacks one of the ID properties, or holds {@code null} for one, matches no row.</p>
@@ -136,8 +145,11 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      * @param updateProps property or column names and the values to assign
      * @param id the ID of the entity to update
      * @return the number of rows updated
-     * @throws IllegalArgumentException if {@code updateProps} is {@code null} or empty, contains a null or blank key,
-     *         assigns the same property more than once, or if {@code id} is {@code null}
+     * @throws IllegalArgumentException if {@code id} is null, if {@code updateProps} is null or empty, contains a
+     *         null or blank key or assigns the same property twice, if a key contains a SQL comment, or if the DAO cannot
+     *         resolve a literal or comment boundary in a value expression. Examples
+     *         are an unfinished block comment, an executable {@code /*!} or {@code /*M!} comment on MySQL or MariaDB, and
+     *         another comment opener inside a {@code /*+} optimizer hint on Oracle, MySQL or MariaDB
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an UPDATE statement fails
@@ -223,12 +235,15 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      *                          an element may also be a raw SET expression such as {@code "score = score + 5"}.
      *                         Use one spelling of each mapped property or column. For example, {@code FIRST_NAME} and
      *                         {@code firstname} both refer to {@code firstName}. A raw assignment to a simple column
-     *                         also counts as a write to that column. The SQL dialect determines how expressions are rendered.
+     *                         also counts as a write to that column. Omit SQL comments from raw assignments.
+     *                         Selecting an ID property by name binds the same value in {@code SET} and
+     *                         {@code WHERE}, even when the value is a stream.
      * @return the total number of rows updated (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null} or empty
      * @throws IllegalArgumentException if {@code propNamesToUpdate} is {@code null} or empty, if a target is repeated, null, blank
      *         or neither an entity property nor a raw SET expression (checked even when {@code entities} is {@code null} or empty),
-     *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
+     *         if an element of {@code entities} is {@code null} (checked for every element before any row is written), or,
+     *         when {@code entities} has an element, if a raw SET expression contains a SQL comment
      * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
      *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
@@ -261,7 +276,9 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      *                          an element may also be a raw SET expression such as {@code "score = score + 5"}.
      *                         Use one spelling of each mapped property or column. For example, {@code FIRST_NAME} and
      *                         {@code firstname} both refer to {@code firstName}. A raw assignment to a simple column
-     *                         also counts as a write to that column. The SQL dialect determines how expressions are rendered.
+     *                         also counts as a write to that column. Omit SQL comments from raw assignments.
+     *                         Selecting an ID property by name binds the same value in {@code SET} and
+     *                         {@code WHERE}, even when the value is a stream.
      * @param batchSize maximum number of entities per JDBC batch. All batches share one transaction
      *                  when the input contains more than one element.
      * @return the total number of rows updated (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
@@ -269,7 +286,8 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      * @throws IllegalArgumentException if {@code propNamesToUpdate} is {@code null} or empty, if a target is repeated, null, blank
      *         or neither an entity property nor a raw SET expression, or if {@code batchSize} is not positive
      *         (all checked even when {@code entities} is {@code null} or empty),
-     *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
+     *         if an element of {@code entities} is {@code null} (checked for every element before any row is written), or,
+     *         when {@code entities} has an element, if a raw SET expression contains a SQL comment
      * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
      *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.

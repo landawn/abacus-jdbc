@@ -823,9 +823,9 @@ public @interface Query {
      *   <li>Explicitly binding a reserved name with {@code @Bind("now")}, {@code @Bind("sysTime")}, or
      *       {@code @Bind("sysDate")} (or a Java parameter of those names when {@code @Bind} is empty) on a
      *       named query fails DAO creation with {@code UnsupportedOperationException}</li>
-     *   <li>When parameters are supplied by an unannotated bean, record, {@code Map}, or {@code EntityId},
-     *       any property or key named {@code now}, {@code sysTime}, or {@code sysDate} is overwritten at
-     *       runtime with the automatically injected system-time value</li>
+     *   <li>For an unannotated bean, record, {@code Map} or {@code EntityId}, the injected value
+     *       takes precedence over a property or key named {@code now}, {@code sysTime} or {@code sysDate}
+     *       when binding the statement. The proxy leaves the caller's object unchanged.</li>
      * </ul>
      *
      * <p>When not to use this feature:</p>
@@ -844,64 +844,22 @@ public @interface Query {
     boolean injectCurrentTimeParameters() default false;
 
     /**
-     * Specifies the query timeout in seconds.
-     * Non-negative values are passed to {@link java.sql.Statement#setQueryTimeout(int)}; zero disables
-     * the statement timeout. The driver
-     * determines the exact cancellation timing and the {@link java.sql.SQLException} it reports.
-     * A {@link com.landawn.abacus.query.SqlMapper#TIMEOUT} attribute on an externally mapped SQL
-     * entry takes precedence over this value.
+     * Sets the statement timeout in seconds. The proxy forwards non-negative values to
+     * {@link java.sql.Statement#setQueryTimeout(int)}. Zero disables the statement timeout and a
+     * negative value leaves it unchanged. A {@link com.landawn.abacus.query.SqlMapper#TIMEOUT}
+     * attribute on an externally mapped statement takes precedence.
      *
-     * <p>Setting an appropriate timeout is important for:</p>
-     * <ul>
-     *   <li>Preventing resource exhaustion from long-running queries</li>
-     *   <li>Meeting Service Level Agreement (SLA) requirements</li>
-     *   <li>Detecting and failing fast on inefficient queries</li>
-     *   <li>Protecting the application from database performance issues</li>
-     *   <li>Preventing connection pool starvation</li>
-     * </ul>
+     * <p>The driver controls cancellation timing and reports failures through
+     * {@link java.sql.SQLException}. This setting gives no deadline for obtaining a connection
+     * or for completing all statements and callbacks in a DAO method.</p>
      *
-     * <p>Timeout guidelines (in seconds):</p>
-     * <ul>
-     *   <li>{@code -1} (default) - This annotation leaves the statement timeout unchanged</li>
-     *   <li>{@code 0} - No timeout (wait indefinitely - not recommended)</li>
-     *   <li>{@code 1-5} - For simple, well-indexed queries that should be very fast</li>
-     *   <li>{@code 10-30} - For complex queries with joins or aggregations</li>
-     *   <li>{@code 60+} - For batch operations, data migrations, or reporting queries</li>
-     * </ul>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Quick lookup that should complete fast
      * @Query(value = "SELECT * FROM users WHERE id = :id", queryTimeoutSeconds = 2)
      * User getUserById(@Bind("id") Long id) throws SQLException;
-     *
-     * // Complex reporting query
-     * @Query(value = "SELECT SUM(amount) FROM sales WHERE sale_month = :month", queryTimeoutSeconds = 60)
-     * double getMonthlySalesTotal(@Bind("month") int month) throws SQLException;
-     *
-     * // Batch operation with generous timeout
-     * @Query(value = "INSERT INTO archive SELECT * FROM data WHERE year = :year",
-     *        queryTimeoutSeconds = 300)
-     * void archiveYearData(@Bind("year") int year) throws SQLException;
-     *
-     * // External API call timeout
-     * @Query(value = "SELECT get_external_data(:param)", queryTimeoutSeconds = 10)
-     * String callExternalService(@Bind("param") String param) throws SQLException;
      * }</pre>
      *
-     * <p>Best practices:</p>
-     * <ul>
-     *   <li>Set timeouts based on expected query performance in production</li>
-     *   <li>Consider network latency and database load</li>
-     *   <li>Use shorter timeouts for user-facing operations</li>
-     *   <li>Log timeout exceptions to identify slow queries</li>
-     *   <li>Review and optimize queries that frequently time out</li>
-     * </ul>
-     *
-     * <p>Note: The actual timeout behavior depends on the JDBC driver implementation.
-     * Some drivers may not support all timeout values or may have their own minimum/maximum limits.</p>
-     *
-     * @return the timeout in seconds, or {@code -1} to leave the statement timeout unchanged
+     * @return the statement timeout in seconds, or a negative value (default {@code -1})
+     *         to leave it unchanged
      */
     int queryTimeoutSeconds() default -1;
 

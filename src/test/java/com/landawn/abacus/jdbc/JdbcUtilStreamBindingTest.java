@@ -305,6 +305,41 @@ class JdbcUtilStreamBindingTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 1023, 1024, 1025, 8191, 8192, 8193, 16385 })
+    void repeatedBinding_fragmentedInputAtBufferBoundaries_stopsExactlyAtLimit(final int limit) throws Exception {
+        final byte[] bytes = new byte[limit + 1];
+        for (int i = 0; i < bytes.length; i++) {
+            bytes[i] = (byte) i;
+        }
+        final String text = "x\u03b2".repeat(limit / 2 + 1);
+        try (InputStream input = new ByteArrayInputStream(bytes) {
+            @Override
+            public int read(final byte[] dst, final int off, final int len) {
+                return super.read(dst, off, Math.min(len, 13));
+            }
+        };
+             Reader reader = new StringReader(text) {
+                 @Override
+                 public int read(final char[] dst, final int off, final int len) throws IOException {
+                     return super.read(dst, off, Math.min(len, 17));
+                 }
+             }) {
+            final Supplier<InputStream> binary = JdbcUtil.bufferForRepeatedBinding(input, limit);
+            final Supplier<Reader> characters = JdbcUtil.bufferForRepeatedBinding(reader, limit);
+            assertEquals(Byte.toUnsignedInt(bytes[limit]), input.read());
+            assertEquals(text.charAt(limit), reader.read());
+
+            for (int i = 0; i < 2; i++) {
+                try (InputStream replay = binary.get();
+                     Reader replayText = characters.get()) {
+                    assertArrayEquals(java.util.Arrays.copyOf(bytes, limit), replay.readAllBytes());
+                    assertEquals(text.substring(0, limit), readString(replayText));
+                }
+            }
+        }
+    }
+
     @Test
     void lengthBeyondEofCopiesAllRemainingDataAcrossMultipleChunks() throws Exception {
         final byte[] expectedBytes = new byte[20017];
@@ -326,6 +361,42 @@ class JdbcUtilStreamBindingTest {
             assertEquals(-1, reader.read());
             assertFalse(input.closed);
             assertFalse(reader.closed);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 4095, 4096, 4097, 8192, 8193 })
+    void repeatedBinding_unknownLength_detachesReplaysFromReadBuffers(final int size) throws Exception {
+        final byte[] expected = new byte[size];
+        java.util.Arrays.fill(expected, (byte) 19);
+        final String text = "\u03b2".repeat(size);
+        final var input = new ByteArrayInputStream(expected) {
+            private byte[] scratch;
+
+            @Override
+            public int read(final byte[] dst, final int off, final int len) {
+                scratch = dst;
+                return super.read(dst, off, len);
+            }
+        };
+        final var reader = new StringReader(text) {
+            private char[] scratch;
+
+            @Override
+            public int read(final char[] dst, final int off, final int len) throws IOException {
+                scratch = dst;
+                return super.read(dst, off, len);
+            }
+        };
+
+        final Supplier<InputStream> bytes = JdbcUtil.bufferForRepeatedBinding((InputStream) input, Long.MAX_VALUE);
+        final Supplier<Reader> characters = JdbcUtil.bufferForRepeatedBinding((Reader) reader, Long.MAX_VALUE);
+        java.util.Arrays.fill(input.scratch, (byte) 0);
+        java.util.Arrays.fill(reader.scratch, 'x');
+        try (InputStream replay = bytes.get();
+             Reader replayText = characters.get()) {
+            assertArrayEquals(expected, replay.readAllBytes());
+            assertEquals(text, readString(replayText));
         }
     }
 

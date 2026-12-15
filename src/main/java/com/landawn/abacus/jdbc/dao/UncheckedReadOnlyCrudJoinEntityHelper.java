@@ -36,28 +36,22 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Define a read-only CRUD DAO with join entity support
- * public interface UserReadOnlyDao
- *         extends UncheckedReadOnlyCrudDao<User, Long, UserReadOnlyDao>, UncheckedReadOnlyCrudJoinEntityHelper<User, Long, UserReadOnlyDao> {
- *     // Inherits read-only CRUD and join entity operations with unchecked exceptions
+ * public interface UserReadOnlyDao extends UncheckedReadOnlyCrudDao<User, Long, UserReadOnlyDao>,
+ *          UncheckedReadOnlyCrudJoinEntityHelper<User, Long, UserReadOnlyDao> {
  * }
  *
- * UserReadOnlyDao userDao = JdbcUtil.createDao(UserReadOnlyDao.class, dataSource);
+ * static List<User> usersWithOrders(DataSource dataSource, List<Long> ids) {
+ *     UserReadOnlyDao dao = JdbcUtil.createDao(UserReadOnlyDao.class, dataSource);
+ *     return dao.batchGet(ids, Order.class);
+ * }
  *
- * // Fetch a user with their orders - no checked exceptions
- * com.landawn.abacus.util.u.Optional<User> userWithOrders = userDao.get(123L, Order.class);
- * User userWithAll = userDao.getOrNull(123L, true);   // Load all join entities
+ * static User userWithAllJoins(UserReadOnlyDao dao, long id) {
+ *     return dao.getOrNull(id, true);
+ * }
  *
- * // Batch get with join entities
- * List<User> users = userDao.batchGet(Arrays.asList(1L, 2L, 3L), Order.class);
- *
- * // The user object now contains loaded Order entities
- * if (userWithOrders.isPresent()) {
- *     User user = userWithOrders.get();
- *     List<Order> orders = user.getOrders();   // Orders are loaded
- *
- *     // But you cannot delete join entities through this DAO — the methods are absent from the type:
- *     // userDao.deleteJoinEntities(user, Order.class);   // does not compile
+ * static void loadOrders(UserReadOnlyDao dao, User user) {
+ *     // The same DAO can load a relationship on an existing user.
+ *     dao.loadJoinEntities(user, "orders");
  * }
  * }</pre>
  *

@@ -74,9 +74,15 @@ import com.landawn.abacus.util.stream.Stream;
  * optimized SQL for both single and batch join operations. All four join plans use positional
  * parameters, so two dialects differing only in a named-parameter handler share the same plans.</p>
  *
+ * <p>Join plans preserve quoted identifiers containing SQL keywords, dots, question marks or
+ * backslashes. Only a dot outside the delimiters separates a qualifier from its column.
+ * A backslash immediately before the closing delimiter belongs to the name.</p>
+ *
  * <p>DAO batch reads can check ambiguous keys with an additional query per distinct key.
  * They also check unmatched text, temporal, binary, and custom scalar keys in groups, splitting a group only when a row matches.
- * Use consistent spellings for non-unique text keys. If a collation equates two spellings that
+ * These checks cover enum names and common collation differences such as {@code aa} and {@code å}
+ * in Danish, {@code v} and {@code w} in Finnish, and {@code i} and {@code y} in Lithuanian.
+ * Use consistent spellings for other non-unique text keys. If a collation equates two spellings that
  * both match returned groups exactly, each owner can receive only its exact group.
  * Assignments from caller-supplied collections or maps have no database to consult and require
  * text and timestamp keys to match exactly by value. Text builders and atomic booleans and numbers
@@ -92,34 +98,35 @@ import com.landawn.abacus.util.stream.Stream;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Entity with one-to-many join annotation
- * @Table("employees")
- * class Employee {
- *     @Id
- *     private Long employeeId;
- *
- *     @JoinedBy("employeeId")
- *     private List<Project> projects;
+ * @Table(name = "employees")
+ * public static class Employee {
+ *     @Id public Long employeeId;
+ *     @JoinedBy("employeeId") public List<Project> projects;
  * }
  *
- * // Entity with many-to-many join annotation
- * @Table("employees")
- * class EmployeeWithProjectLinks {
- *     @Id
- *     private Long employeeId;
+ * @Table(name = "projects")
+ * public static class Project {
+ *     @Id public Long projectId;
+ *     public Long employeeId;
+ * }
+ *
+ * public interface EmployeeDao extends CrudDao<Employee, Long, EmployeeDao> {
+ * }
+ *
+ * static void matchProjects(List<Employee> employees, List<Project> projects) {
+ *     // A direct join matches each project to its employee by employeeId.
+ *     JoinInfo join = JoinInfo.getPropJoinInfo(EmployeeDao.class, Employee.class, "employees", "projects");
+ *     join.setJoinPropEntities(employees, projects);
+ * }
+ *
+ * // For a link table, define EmployeeProject as a top-level entity in the same package.
+ * @Table(name = "employees")
+ * public static class TeamMember {
+ *     @Id public Long employeeId;
  *
  *     @JoinedBy("employeeId = EmployeeProject.employeeId, EmployeeProject.projectId = projectId")
- *     private List<Project> projects;
+ *     public List<Project> projects;
  * }
- *
- * // Get join info and load related entities (one-to-many).
- * // Direct joins accept a collection of related entities. For many-to-many joins, pass a map
- * // grouped by owner key from the junction table or use the DAO to load the relationship.
- * JoinInfo joinInfo = JoinInfo.getPropJoinInfo(EmployeeDao.class, Employee.class,
- *                                               "employees", "projects");
- * List<Employee> employees = employeeDao.list(Filters.in("employeeId", employeeIds));
- * List<Project> projects = projectDao.list(Filters.in("employeeId", employeeIds));
- * joinInfo.setJoinPropEntities(employees, projects);
  * }</pre>
  *
  * <p><b>Note:</b> this class is annotated {@code @Internal} and is intended for use by the framework rather
@@ -186,6 +193,8 @@ public final class JoinInfo {
      * Whether this join goes through an intermediate (middle) join table; {@code false} for a direct join.
      */
     final boolean isManyToManyJoin;
+    /** The junction table can lose rows through ON DELETE CASCADE even though the generated DELETE targets the referenced entity. */
+    final Class<?> middleEntityClass;
     /**
      * Whether a key needs a different equality policy for grouping than its default Java equality.
      */
@@ -195,6 +204,10 @@ public final class JoinInfo {
 
     /** Collation or reduced time precision can also make keys with different local comparison hints match. */
     private final boolean checkUnmatchedKeys;
+
+    // A scalar needs the first match. A map needs one more row to detect a duplicate, but
+    // only after the database has resolved ambiguous keys and an owner actually matches it.
+    private final int maxRowsPerGroup;
 
     /**
      * Whether join operations are permitted when a source join-key value is {@code null} or its type
@@ -303,6 +316,7 @@ public final class JoinInfo {
 
         referencedEntityClass = referencedEntityType.javaType();
         referencedBeanInfo = ParserUtil.getBeanInfo(referencedEntityClass);
+        maxRowsPerGroup = joinPropInfo.type.isCollection() ? Integer.MAX_VALUE : joinPropInfo.type.isMap() ? 2 : 1;
 
         final JoinedBy joinedByAnno = joinPropInfo.getAnnotation(JoinedBy.class);
         final String joinByVal = Strings.join(joinedByAnno.value(), ", ");
@@ -406,7 +420,6 @@ public final class JoinInfo {
 
             final String entityPackageName = ClassUtil.getPackageName(entityClass);
             final String middleEntityClassName = Strings.isEmpty(entityPackageName) ? middleEntity : entityPackageName + "." + middleEntity;
-            final Class<?> middleEntityClass;
 
             // The intermediate class lives in the entity's package, so it is resolved through the entity's class loader.
             // ClassUtil.forName used abacus-common's loader, which cannot see application classes when the library is
@@ -472,14 +485,10 @@ public final class JoinInfo {
                 final String middleSelectSql = dsl.select(middleSelectPropNames).from(middleEntityClass).where(middleEntityCond).build().query();
                 final String leftSelectSql = dsl.selectFrom(referencedEntityClass).where(cond).build().query();
 
-                final int whereIndex = leftSelectSql.lastIndexOf(" WHERE ");
+                final int whereIndex = clauseOffset(leftSelectSql, "WHERE");
                 N.checkState(whereIndex >= 0, "SQL query does not contain ' WHERE ' clause: %s", leftSelectSql);
                 final String wherePart = leftSelectSql.substring(whereIndex);
-                // WHY: verify the generated IN placeholder list appears in WHERE before substituting the middle
-                // SELECT subquery; otherwise replace() would silently leave the query malformed and fail later.
-                N.checkState(wherePart.contains(inCondToReplace), "SQL WHERE clause does not contain expected IN placeholders '%s': %s", inCondToReplace,
-                        leftSelectSql);
-                final String middleSelectSqlWhereIn = wherePart.replace(inCondToReplace, middleSelectSql);
+                final String middleSelectSqlWhereIn = withJunctionQuery(wherePart, inCondToReplace, middleSelectSql);
                 final String selectSql = leftSelectSql.substring(0, whereIndex) + middleSelectSqlWhereIn;
 
                 final Function<Collection<String>, String> sqlBuilder = selectPropNames -> {
@@ -490,7 +499,7 @@ public final class JoinInfo {
                     return partialSelect(dsl, selectPropNames, null, sb -> sb.append(middleSelectSqlWhereIn).build());
                 };
 
-                final List<String> middleSelectWords = SqlParser.tokenize(middleSelectSql);
+                final List<String> middleSelectWords = templateTokens(middleSelectSql);
                 // Anchor token extraction on SELECT/FROM/WHERE keywords rather than fixed offsets.
                 // The pre-fix code used .get(2)/.get(10)/.get(14), which assumed every column slot
                 // emits ` AS "alias"`. SqlBuilder omits AS when the column name already equals the
@@ -502,8 +511,8 @@ public final class JoinInfo {
                 // alias.column and must remain attached to the physical table in the synthesized JOIN.
                 final String middleSelectPropNameRaw = nextNonBlankToken(middleSelectWords, indexOfKeyword(middleSelectWords, "SELECT"));
                 final String middleCondPropNameRaw = nextNonBlankToken(middleSelectWords, indexOfKeyword(middleSelectWords, "WHERE"));
-                final int middleFromIndex = middleSelectSql.lastIndexOf(" FROM ");
-                final int middleWhereIndex = middleSelectSql.lastIndexOf(" WHERE ");
+                final int middleFromIndex = clauseOffset(middleSelectSql, "FROM");
+                final int middleWhereIndex = clauseOffset(middleSelectSql, "WHERE");
                 N.checkState(middleSelectPropNameRaw != null && middleCondPropNameRaw != null && middleFromIndex >= 0 && middleWhereIndex > middleFromIndex,
                         "Cannot locate SELECT/FROM/WHERE in middle SELECT SQL: %s", middleSelectSql);
                 final String middleTableReference = middleSelectSql.substring(middleFromIndex + 6, middleWhereIndex).trim();
@@ -511,14 +520,13 @@ public final class JoinInfo {
                 final String middleSelectPropName = qualify(middleTableQualifier, middleSelectPropNameRaw);
                 final String middleCondPropName = qualify(middleTableQualifier, middleCondPropNameRaw);
 
-                final int fromIndex = leftSelectSql.lastIndexOf(" FROM ");
-                N.checkState(fromIndex >= 0, "Cannot locate FROM in left SELECT SQL: %s", leftSelectSql);
-                final List<String> leftSelectLastWords = SqlParser.tokenize(leftSelectSql.substring(fromIndex + 6));
+                final int fromIndex = clauseOffset(leftSelectSql, "FROM");
+                N.checkState(fromIndex >= 0 && whereIndex > fromIndex, "Cannot locate FROM in left SELECT SQL: %s", leftSelectSql);
+                final List<String> leftSelectLastWords = templateTokens(wherePart);
                 // Keyword-anchored like the middle-SELECT extraction above (fixed offsets break when AS aliases shift token positions).
                 final String leftCondPropNameRaw = nextNonBlankToken(leftSelectLastWords, indexOfKeyword(leftSelectLastWords, "WHERE"));
-                final int leftWhereIndex = leftSelectSql.lastIndexOf(" WHERE ");
-                N.checkState(leftCondPropNameRaw != null && leftWhereIndex > fromIndex, "Cannot locate WHERE in left SELECT SQL: %s", leftSelectSql);
-                final String leftTableReference = leftSelectSql.substring(fromIndex + 6, leftWhereIndex).trim();
+                N.checkState(leftCondPropNameRaw != null, "Cannot locate WHERE in left SELECT SQL: %s", leftSelectSql);
+                final String leftTableReference = leftSelectSql.substring(fromIndex + 6, whereIndex).trim();
                 final String leftTableQualifier = N.defaultIfNull(qualifierOf(leftCondPropNameRaw), lastIdentifier(leftTableReference));
                 final String leftCondPropName = qualify(leftTableQualifier, leftCondPropNameRaw);
 
@@ -537,8 +545,8 @@ public final class JoinInfo {
                 final String batchJoinOn;
 
                 // Even a concrete enum can implement CharSequence and use a case-insensitive text column.
-                final Class<?> targetType = referencedPropInfos[0].clazz;
-                if (DaoUtil.mayHaveKeyAliases(targetType)) {
+                // An enum key bound as distinct integers (ordinal/code) cannot alias, so it keeps the lighter shape.
+                if (DaoUtil.mayHaveKeyAliasesFor(referencedPropInfos[0])) {
                     // WHY: any target key type where distinct junction values can compare equal in SQL
                     // (e.g. case-insensitive text, BigDecimal scales, temporal offsets/precision, byte[]
                     // padding, or custom scalars) must deduplicate (owner, stored target key) after
@@ -561,7 +569,7 @@ public final class JoinInfo {
                 // Always qualify the referenced entity's columns in case their names overlap the junction keys.
                 final String leftSelectSqlForBatch = dsl.select(defaultSelectPropNames).from(referencedEntityClass, leftTableQualifier).build().query();
 
-                final int fromIndexInBatch = leftSelectSqlForBatch.lastIndexOf(" FROM ");
+                final int fromIndexInBatch = clauseOffset(leftSelectSqlForBatch, "FROM");
                 N.checkState(fromIndexInBatch >= 0, "SQL query does not contain ' FROM ' clause: %s", leftSelectSqlForBatch);
                 final int fromLength = leftSelectSqlForBatch.length() - fromIndexInBatch;
 
@@ -586,14 +594,10 @@ public final class JoinInfo {
                 // entity declares @Table(alias = ...); that alias is unbound in a DELETE statement, so the delete
                 // uses an unqualified WHERE fragment built from DELETE ... WHERE.
                 final String rawDeleteSql = dsl.deleteFrom(referencedEntityClass).where(cond).build().query();
-                N.checkState(rawDeleteSql.contains(inCondToReplace), "SQL DELETE statement does not contain expected IN placeholders '%s': %s", inCondToReplace,
-                        rawDeleteSql);
-                final String deleteSql = rawDeleteSql.replace(inCondToReplace, middleSelectSql);
-                // WHY lastIndexOf and preserving trailing suffix: a quoted table/column identifier earlier in the
-                // DELETE statement may literally contain " = ?)", and dialect-specific syntax can follow the closing
-                // parenthesis of the IN subquery, so anchor on the final predicate and preserve everything after it.
-                final int eqIdx = deleteSql.lastIndexOf(" = ?)");
-                N.checkState(eqIdx >= 0, "SQL DELETE statement does not contain expected ' = ?)' predicate: %s", deleteSql);
+                final String deleteSql = withJunctionQuery(rawDeleteSql, inCondToReplace, middleSelectSql);
+                // Preserve a dialect-specific suffix such as RETURNING, including any quoted ' = ?)' text.
+                final int eqIdx = templateTokenIndex(deleteSql, "?") - 3;
+                N.checkState(deleteSql.startsWith(" = ?)", eqIdx), "SQL DELETE statement does not contain expected ' = ?)' predicate: %s", deleteSql);
                 final String batchDeleteSqlHeader = deleteSql.substring(0, eqIdx) + " IN (";
                 final String batchDeleteSqlFooter = "))" + deleteSql.substring(eqIdx + 5);
 
@@ -615,6 +619,7 @@ public final class JoinInfo {
             srcEntityKeyExtractor = entity -> getJoinPropValue(srcPropInfos[0], entity);
             referencedEntityKeyExtractor = referencedPropInfos[0]::getPropValue;
         } else {
+            middleEntityClass = null;
             srcPropInfos = new PropInfo[splitJoinPairs.length];
             referencedPropInfos = new PropInfo[splitJoinPairs.length];
 
@@ -703,8 +708,8 @@ public final class JoinInfo {
                     }
                 };
 
-                final int selectWhereIdx = selectSql.lastIndexOf(" WHERE ");
-                final int deleteWhereIdx = deleteSql.lastIndexOf(" WHERE ");
+                final int selectWhereIdx = clauseOffset(selectSql, "WHERE");
+                final int deleteWhereIdx = clauseOffset(deleteSql, "WHERE");
                 N.checkState(selectWhereIdx >= 0 && deleteWhereIdx >= 0, "SQL query does not contain ' WHERE ' clause: %s / %s", selectSql, deleteSql);
                 final String selectSingleCond = "(" + selectSql.substring(selectWhereIdx + 7) + ")";
                 final String deleteSingleCond = "(" + deleteSql.substring(deleteWhereIdx + 7) + ")";
@@ -814,8 +819,8 @@ public final class JoinInfo {
                 .anyMatch(propInfo -> propInfo.clazz.isArray() || BigDecimal.class.isAssignableFrom(propInfo.clazz)
                         || DaoUtil.hasIdentityKeyType(propInfo.clazz));
         // Decimal scales are already handled by comparisonKey without an additional SQL lookup.
-        verifyKeyAliases = Stream.of(srcPropInfos).anyMatch(p -> !BigDecimal.class.equals(p.clazz) && DaoUtil.mayHaveKeyAliases(p.clazz));
-        checkUnmatchedKeys = Stream.of(srcPropInfos).anyMatch(p -> DaoUtil.mayMatchOutsideHint(p.clazz));
+        verifyKeyAliases = Stream.of(srcPropInfos).anyMatch(p -> !BigDecimal.class.equals(p.clazz) && DaoUtil.mayHaveKeyAliasesFor(p));
+        checkUnmatchedKeys = Stream.of(srcPropInfos).anyMatch(p -> DaoUtil.mayMatchOutsideHintFor(p));
     }
 
     /**
@@ -894,6 +899,8 @@ public final class JoinInfo {
 
     /**
      * Groups rows as they are read and assigns the associations after the query completes.
+     * A scalar association retains only the first row per key. A map retains at most two
+     * rows per key so duplicate matches can be rejected after key verification.
      * Many-to-many queries must append the junction table's owner key after the entity columns.
      *
      * @param entities the owners whose join properties receive the grouped rows
@@ -1047,7 +1054,10 @@ public final class JoinInfo {
 
     private void addToGroup(final Map<Object, List<Object>> groups, final Object key, final Object row) {
         if (hasCompleteJoinKey(key)) {
-            groups.computeIfAbsent(comparisonKey(key), k -> new ArrayList<>(1)).add(row);
+            final List<Object> group = groups.computeIfAbsent(comparisonKey(key), k -> new ArrayList<>(1));
+            if (group.size() < maxRowsPerGroup) {
+                group.add(row);
+            }
         }
     }
 
@@ -1373,7 +1383,8 @@ public final class JoinInfo {
      *
      * <p>Join keys are matched with {@code equals}, except that arrays, text builders and atomic scalars are matched by content and
      * {@link BigDecimal} values by numeric value regardless of scale. For such keys, including composite keys,
-     * matching groups are combined into fresh lists in the iteration order of {@code groupedPropEntities}.
+     * matching groups are combined in the iteration order of {@code groupedPropEntities}.
+     * Scalar associations take the first match, and map associations reject a second match.
      * A map-valued association retains the original source key.</p>
      *
      * <p>A source entity whose extracted join key is {@code null}, contains a {@code null} component in a
@@ -1489,8 +1500,18 @@ public final class JoinInfo {
         final Map<Object, List<Object>> result = N.newHashMap(groupedPropEntities.size());
 
         for (final Map.Entry<Object, List<Object>> entry : groupedPropEntities.entrySet()) {
-            if (entry.getValue() != null) {
-                result.computeIfAbsent(comparisonKey(entry.getKey()), k -> new ArrayList<>()).addAll(entry.getValue());
+            final List<Object> rows = entry.getValue();
+            if (rows != null) {
+                final List<Object> group = result.computeIfAbsent(comparisonKey(entry.getKey()), k -> new ArrayList<>(Math.min(rows.size(), maxRowsPerGroup)));
+                if (maxRowsPerGroup == Integer.MAX_VALUE) {
+                    group.addAll(rows);
+                } else {
+                    // Different raw keys can merge into one group. Read only the still-needed prefix,
+                    // even when a caller supplied an unusually large or lazy list.
+                    for (int i = 0, count = Math.min(rows.size(), maxRowsPerGroup - group.size()); i < count; i++) {
+                        group.add(rows.get(i));
+                    }
+                }
             }
         }
 
@@ -1849,18 +1870,18 @@ public final class JoinInfo {
      * );
      *
      * // Use the join info to load related entities for a single employee
-     * Employee employee = employeeDao.getOrNull(123L);
-     * Tuple2<Function<Collection<String>, String>, Jdbc.BiParametersSetter<PreparedStatement, Object>>
-     *     builder = joinInfo.selectSqlPlan(PSC);
-     * String sql = builder._1.apply(null);   // Use default columns
-     * List<Project> projects = JdbcUtil.prepareQuery(dataSource, sql)
-     *                                   .setParameters(employee, builder._2)
-     *                                   .list(Project.class);
+     * Employee employee = employeeDao.get(123L).orElseThrow();
+     * var plan = joinInfo.selectSqlPlan(Dsl.PSC);
+     * String sql = plan._1.apply(null);   // Use default columns
+     * try (var query = JdbcUtil.prepareQuery(dataSource, sql)) {
+     *     List<Project> projects = query.setParameters(employee, plan._2).list(Project.class);
+     *     joinInfo.setJoinPropEntities(List.of(employee), projects);
+     * }
      *
-     * // Or assign the projects of several employees fetched in one query
+     * // For a direct one-to-many join, assign a batch of projects by employee ID
      * List<Employee> employees = employeeDao.list(Filters.in("employeeId", employeeIds));
-     * List<Project> projects = projectDao.list(Filters.in("employeeId", employeeIds));
-     * joinInfo.setJoinPropEntities(employees, projects);
+     * List<Project> batchProjects = projectDao.list(Filters.in("employeeId", employeeIds));
+     * joinInfo.setJoinPropEntities(employees, batchProjects);
      * }</pre>
      *
      * @param daoClass the DAO class associated with the entity, must not be {@code null}.
@@ -1951,6 +1972,36 @@ public final class JoinInfo {
         return joinMetadata(daoClass, entityClass, tableName).propertiesByType().getOrDefault(joinPropEntityClass, N.emptyList());
     }
 
+    // Generated templates use doubled delimiters in quoted names. The general SQL tokenizer also
+    // accepts backslash escapes, so a name ending in a backslash could hide the following WHERE.
+    // Mask only for scanning and keep every offset into the original statement.
+    private static int templateTokenIndex(final String sql, final String token) {
+        return SqlParser.indexOfToken(sql.replace('\\', '_'), token);
+    }
+
+    private static List<String> templateTokens(final String sql) {
+        final SqlParser.TokenCursor cursor = SqlParser.cursor(sql.replace('\\', '_'));
+        final List<String> tokens = new ArrayList<>();
+        while (cursor.next()) {
+            tokens.add(sql.substring(cursor.startIndex(), cursor.endIndex()));
+        }
+        return tokens;
+    }
+
+    // Generated join templates have one outer SELECT or DELETE and no subqueries at this point.
+    // Locate the space before the keyword without treating a quoted identifier as a clause.
+    private static int clauseOffset(final String sql, final String keyword) {
+        final int index = templateTokenIndex(sql, keyword);
+        return index > 0 ? index - 1 : -1;
+    }
+
+    private static String withJunctionQuery(final String sql, final String placeholders, final String subquery) {
+        // Replace only the generated IN parameters. A quoted table or column can itself contain "?, ?, ?".
+        final int index = templateTokenIndex(sql, "?");
+        N.checkState(sql.startsWith(placeholders, index), "SQL WHERE clause does not contain expected IN placeholders '%s': %s", placeholders, sql);
+        return sql.substring(0, index) + subquery + sql.substring(index + placeholders.length());
+    }
+
     /**
      * Returns the index of the first token in {@code tokens} that case-insensitively equals
      * {@code keyword}. Used to anchor token extraction on SQL keywords rather than fixed positions,
@@ -1994,12 +2045,16 @@ public final class JoinInfo {
                 index++;
             }
 
-            if (index >= tokens.size() || !".".equals(tokens.get(index))) {
+            if (index >= tokens.size() || !tokens.get(index).startsWith(".")) {
                 break;
             }
 
-            result.append('.');
-            index++;
+            // After a quoted alias the cursor can return ".column" as one token.
+            final String suffix = tokens.get(index++);
+            result.append(suffix);
+            if (suffix.length() > 1) {
+                continue;
+            }
 
             while (index < tokens.size() && Strings.isBlank(tokens.get(index))) {
                 index++;
@@ -2022,9 +2077,28 @@ public final class JoinInfo {
      * @return the text before the last dot, or {@code null} for an unqualified reference
      */
     private static String qualifierOf(final String reference) {
-        final int dotIndex = reference.lastIndexOf('.');
+        final int dotIndex = lastQualifierSeparator(reference);
 
         return dotIndex < 0 ? null : reference.substring(0, dotIndex);
+    }
+
+    // Preserve the original delimiters for the generated ON clause. Decoding first would make
+    // an embedded dot in j."owner.id" indistinguishable from the separator after the alias.
+    private static int lastQualifierSeparator(final String reference) {
+        if (reference.indexOf('.') < 0) {
+            return -1;
+        }
+        int last = -1;
+        for (int i = 0, len = reference.length(); i < len; i++) {
+            final char ch = reference.charAt(i);
+            if (ch == '.') {
+                last = i;
+            } else if (ch == '"' || ch == '`' || ch == '[') {
+                i = JdbcCodeGenerationUtil.findSqlQuoteEnd(reference, i, JdbcCodeGenerationUtil.StringEscapes.STANDARD);
+                N.checkState(i >= 0, "Unclosed delimiter in generated SQL reference: %s", reference);
+            }
+        }
+        return last;
     }
 
     /**
@@ -2034,13 +2108,13 @@ public final class JoinInfo {
      * @return the last identifier or alias usable as a column qualifier
      */
     private static String lastIdentifier(final String tableReference) {
-        final List<String> tokens = SqlParser.tokenize(tableReference);
+        final List<String> tokens = templateTokens(tableReference);
 
         for (int i = tokens.size() - 1; i >= 0; i--) {
             final String token = tokens.get(i);
 
             if (!Strings.isBlank(token) && !".".equals(token)) {
-                return token;
+                return token.substring(lastQualifierSeparator(token) + 1);
             }
         }
 
@@ -2055,7 +2129,7 @@ public final class JoinInfo {
      * @return the qualified reference
      */
     private static String qualify(final String qualifier, final String reference) {
-        return qualifierOf(reference) == null ? qualifier + "." + reference : reference;
+        return lastQualifierSeparator(reference) < 0 ? qualifier + "." + reference : reference;
     }
 
     /** Resolves join columns exactly as for a partial selection on the source DAO. */

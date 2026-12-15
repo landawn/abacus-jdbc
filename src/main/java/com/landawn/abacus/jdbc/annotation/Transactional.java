@@ -38,20 +38,16 @@ import com.landawn.abacus.jdbc.Propagation;
  *   <li>Selects, joins, starts, suspends, or rejects a transaction context on the DAO's
  *       {@code DataSource}, as required by {@link #propagation()} and {@link #isolationLevel()}.</li>
  *   <li>Runs the method body.</li>
- *   <li>Commits an invocation-owned transaction on normal return, or rolls it back if an exception
- *       or error escapes. A transaction joined through {@code REQUIRED}, {@code SUPPORTS}, or
- *       {@code MANDATORY} remains governed by its outer owner; an exception or error escaping a
- *       {@code REQUIRED}/{@code MANDATORY} invocation that joined a {@code JdbcUtil} transaction
- *       marks that transaction rollback-only, so its outermost commit rolls it back and throws
- *       {@link com.landawn.abacus.jdbc.RollbackOnlyException}, and one escaping
- *       an invocation that joined a Spring-managed transaction marks the Spring transaction
- *       rollback-only, so Spring rolls it back (a commit attempt then fails with
- *       {@code UnexpectedRollbackException}).</li>
+ *   <li>Commits a transaction it started on normal return, or attempts rollback if the method
+ *       throws an exception or error. With {@code REQUIRED} or {@code MANDATORY}, a failure that
+ *       escapes a joined scope marks the enclosing transaction rollback-only. An outermost
+ *       {@code JdbcUtil} commit then rolls back and throws
+ *       {@link com.landawn.abacus.jdbc.RollbackOnlyException}. Spring decides the outcome of a
+ *       Spring-managed transaction and can report {@code UnexpectedRollbackException} on commit.</li>
  * </ol>
- * The propagation rules follow the same semantics as the Spring equivalent: {@code REQUIRED}
- * joins an existing transaction or starts a new one, {@code REQUIRES_NEW} always starts a new
- * one (suspending any current transaction), {@code MANDATORY} requires an existing transaction,
- * etc.
+ * <p>{@code SUPPORTS} uses any current transaction without opening a scope. A failure escaping
+ * that method does not by itself mark the transaction rollback-only. A nested operation can still
+ * mark it, and the caller decides how to handle a failure.</p>
  * <p>An existing transaction is one started through {@code JdbcUtil} (for example
  * {@code JdbcUtil.beginTransaction}) on the current thread for the DAO's {@code DataSource} or,
  * when there is none and Spring transaction participation is enabled (Spring on the classpath and
@@ -64,8 +60,8 @@ import com.landawn.abacus.jdbc.Propagation;
  * {@code DataSourceTransactionManager} or {@code JdbcTransactionManager} for that {@code DataSource},
  * or by a JPA or Hibernate transaction manager that exposes its JDBC connection. A connection Spring
  * has bound only for synchronization (in a non-transactional scope such as {@code SUPPORTS}, or while
- * a transaction runs on another {@code DataSource}) is not such a transaction, so the method then runs
- * in a transaction of its own, which commits it, {@code MANDATORY} rejects the call, and {@code NEVER}
+ * a transaction runs on another {@code DataSource}) does not establish ownership. In this case
+ * {@code REQUIRED} opens its own transaction, {@code MANDATORY} rejects the call, and {@code NEVER}
  * accepts it. JTA transactions are not detected, so they are neither joined nor reported as existing
  * transactions.</p>
  * <p>Transaction handling surrounds method execution inside the cache interceptor. A result served
@@ -79,10 +75,10 @@ import com.landawn.abacus.jdbc.Propagation;
  * explicitly. A method without the annotation (a {@code default} method, or an abstract re-declaration) that overrides an
  * annotated method of a super-interface (also a generic one, such as {@code save(T)} of {@code Base<T>}) inherits the
  * annotation of the nearest overridden method that declares one, as in Spring: an override in between that declares none
- * does not stop the search. To run an override without the inherited transaction, declare
- * {@code @Transactional(propagation = Propagation.SUPPORTS)} on it. DAO creation rejects the annotation declared on a {@code @NonDBOperation}
- * method, where it would have no effect; one such a method would inherit is ignored, as it is not run as a DB
- * operation.</p>
+ * does not stop the search. Declare {@code @Transactional(propagation = Propagation.SUPPORTS)}
+ * on an override to avoid starting a transaction while still participating in a caller's transaction.
+ * A {@link NonDBOperation} method ignores inherited transaction annotations. Declaring both annotations
+ * on the same method fails DAO creation.</p>
  *
  * <p>{@link Propagation#REQUIRED},
  * {@link Propagation#REQUIRES_NEW}, {@link Propagation#NOT_SUPPORTED}, and
@@ -131,12 +127,13 @@ import com.landawn.abacus.jdbc.Propagation;
  *     @Query("UPDATE account SET balance = balance + :amount WHERE id = :id")
  *     int credit(@Bind("id") long id, @Bind("amount") BigDecimal amount) throws SQLException;
  *
- *     // Money transfer needs the strictest isolation.
+ *     // Require both updates to succeed in the same transaction.
  *     @Transactional(propagation = Propagation.REQUIRED,
  *                    isolationLevel = IsolationLevel.SERIALIZABLE)
  *     default void transfer(long from, long to, BigDecimal amount) throws SQLException {
- *         debit(from, amount);
- *         credit(to, amount);
+ *         if (debit(from, amount) != 1 || credit(to, amount) != 1) {
+ *             throw new SQLException("Expected to update one account on each side");
+ *         }
  *     }
  * }
  * }</pre>
@@ -148,7 +145,7 @@ import com.landawn.abacus.jdbc.Propagation;
  */
 @Documented
 @Retention(RetentionPolicy.RUNTIME)
-@Target(ElementType.METHOD) // Should be used on method only, not for ElementType.TYPE/CLASS
+@Target(ElementType.METHOD)
 public @interface Transactional {
 
     /**

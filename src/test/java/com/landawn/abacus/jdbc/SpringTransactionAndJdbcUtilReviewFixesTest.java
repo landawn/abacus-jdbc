@@ -15,6 +15,7 @@
  */
 package com.landawn.abacus.jdbc;
 
+import static com.landawn.abacus.jdbc.FailingLogAppender.withLoggerThrowingErrorOn;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -49,6 +50,7 @@ import java.sql.Clob;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.Driver;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
@@ -64,22 +66,15 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Supplier;
 
 import javax.sql.DataSource;
 
-import org.apache.logging.log4j.Level;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.core.LogEvent;
-import org.apache.logging.log4j.core.LoggerContext;
-import org.apache.logging.log4j.core.appender.AbstractAppender;
-import org.apache.logging.log4j.core.config.LoggerConfig;
-import org.apache.logging.log4j.core.config.Property;
-import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.Ordered;
 import org.springframework.jdbc.datasource.ConnectionHolder;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -343,6 +338,33 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
             assertNull(firstNestedItem.getId());
             assertEquals(0, countReviewItems(keeper));
         }
+    }
+
+    @Test
+    void unsynchronizedNestedRollbackKeepsRestoringIdsWhenTheWarningFails() {
+        final JdbcDataSource ds = newH2DataSource();
+        final DataSourceTransactionManager manager = SpringTestTransactions.manager(ds);
+        manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+        final AtomicInteger warnings = new AtomicInteger();
+        final List<String> calls = new ArrayList<>();
+
+        new TransactionTemplate(manager).executeWithoutResult(outer -> {
+            try (SqlTransaction participant = JdbcUtil.beginTransaction(ds)) {
+                participant.context().addRollbackAction(() -> calls.add("outer"));
+                FailingLogAppender.withLoggerFailingOn("rolled back to a savepoint", warnings, () -> nestedTemplate(manager).executeWithoutResult(nested -> {
+                    participant.context().addRollbackAction(() -> calls.add("nested"));
+                    participant.context().addRollbackAction(() -> {
+                        throw new IllegalStateException("ID setter");
+                    });
+                    nested.setRollbackOnly();
+                }));
+
+                assertEquals(1, warnings.get());
+                assertEquals(List.of("nested"), calls);
+                participant.commit();
+            }
+        });
+        assertEquals(List.of("nested"), calls);
     }
 
     @Test
@@ -1386,6 +1408,62 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
                 () -> JdbcUtil.discardRemainingResults(stmt2, true, ResultSetProxy.wrap(rs2, true)));
         assertSame(closeOom, thrown2);
         assertTrue(List.of(thrown2.getSuppressed()).contains(primarySql2));
+    }
+
+    @Test
+    void lastStreamingCursorWarningCannotReplaceTheFailedRead() throws SQLException {
+        final Statement stmt = mock(Statement.class);
+        final Connection conn = mock(Connection.class);
+        final DatabaseMetaData md = mock(DatabaseMetaData.class);
+        final ResultSet rows = mock(ResultSet.class);
+        when(stmt.getFetchSize()).thenReturn(Integer.MIN_VALUE);
+        when(stmt.getResultSetType()).thenReturn(ResultSet.TYPE_FORWARD_ONLY);
+        when(stmt.getResultSetConcurrency()).thenReturn(ResultSet.CONCUR_READ_ONLY);
+        when(stmt.getConnection()).thenReturn(conn);
+        when(conn.getMetaData()).thenReturn(md);
+        when(md.getDriverName()).thenReturn("MySQL Connector/J");
+        when(stmt.getResultSet()).thenReturn(rows);
+        final SQLException read = new SQLException("cannot get update count");
+        final SQLException close = new SQLException("last cursor");
+        final AssertionError diagnostic = new AssertionError("warning failed");
+        when(stmt.getUpdateCount()).thenThrow(read);
+        doThrow(close).when(rows).close();
+
+        final ObjIteratorEx<ResultSet> iterator = JdbcUtil.iterateAllResultSets(stmt, true);
+        iterator.next();
+        assertSame(read, assertThrows(UncheckedSQLException.class, iterator::hasNext).getCause());
+        withLoggerThrowingErrorOn(JdbcUtil.class, "Failed to close", new AtomicInteger(), () -> diagnostic, () -> {
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, iterator::closeResource);
+            assertSame(read, thrown.getCause());
+            assertEquals(List.of(diagnostic), List.of(thrown.getSuppressed()));
+            assertEquals(List.of(close), List.of(diagnostic.getSuppressed()));
+        });
+        verify(rows).close();
+    }
+
+    @Test
+    void fatalParameterClearWarningPreservesTheDriverFailure() throws SQLException {
+        for (final boolean batch : List.of(false, true)) {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final SQLException clear = new SQLException("driver clear failed");
+            final AssertionError diagnostic = new AssertionError("warning failed");
+            if (batch) {
+                doThrow(clear).when(stmt).clearBatch();
+            } else {
+                doThrow(clear).when(stmt).clearParameters();
+            }
+
+            withLoggerThrowingErrorOn(JdbcUtil.class, "Failed to clear", new AtomicInteger(), () -> diagnostic, () -> {
+                assertSame(diagnostic, assertThrows(AssertionError.class, () -> {
+                    if (batch) {
+                        JdbcUtil.executeBatch(stmt);
+                    } else {
+                        JdbcUtil.executeUpdate(stmt);
+                    }
+                }));
+                assertEquals(List.of(clear), List.of(diagnostic.getSuppressed()));
+            });
+        }
     }
 
     @Test
@@ -2502,8 +2580,9 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
         verify(conn).close();
     }
 
-    @Test
-    void failedNestedCommitRetainsTheEarlierLeakedScopeWarning() throws SQLException {
+    @ParameterizedTest
+    @ValueSource(strings = { "was never completed", "Failed to run a rollback action" })
+    void failedNestedCommitRetainsLeakAndRollbackActionDiagnostics(final String failingWarning) throws SQLException {
         final Connection conn = mockTransactionConnection();
         final DataSource ds = mockDataSource(conn);
         final SqlTransaction outer = JdbcUtil.beginTransaction(ds, IsolationLevel.READ_COMMITTED);
@@ -2511,10 +2590,15 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
         final SqlTransaction leaked = JdbcUtil.beginTransaction(ds, IsolationLevel.SERIALIZABLE);
         final SQLException restore = new SQLException("restore");
         doThrow(restore).doNothing().when(conn).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-        final AssertionError log = new AssertionError("leak warning");
-        withLoggerThrowingErrorOn(SqlTransaction.class, "was never completed", new AtomicInteger(), () -> log, () -> {
+        final IllegalStateException undo = new IllegalStateException("undo");
+        nested.context().addRollbackAction(() -> {
+            throw undo;
+        });
+        final AssertionError log = new AssertionError(failingWarning);
+        withLoggerThrowingErrorOn(SqlTransaction.class, failingWarning, new AtomicInteger(), () -> log, () -> {
             final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class, nested::commit);
             assertSame(restore, failure.getCause());
+            assertTrue(List.of(failure.getSuppressed()).contains(undo));
             assertTrue(List.of(failure.getSuppressed()).contains(log));
         });
         assertTrue(leaked.isExitedByEnclosingScope());
@@ -2665,6 +2749,61 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
         assertEquals(List.of(isolation, earlier), List.of(primary.getSuppressed()));
         assertEquals(List.of(reset), List.of(earlier.getSuppressed()));
         verify(conn).close();
+    }
+
+    @Test
+    void lookupWarningCannotStrandAnAlreadyLocatedStatement() throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final Statement stmt = mock(Statement.class);
+        final SQLException lookup = new SQLException("connection lookup");
+        final AssertionError diagnostic = new AssertionError("lookup logger");
+        final LinkageError close = new LinkageError("statement close");
+        when(rows.getStatement()).thenReturn(stmt);
+        when(stmt.getConnection()).thenThrow(lookup);
+        doThrow(close).when(stmt).close();
+
+        withLoggerThrowingErrorOn(JdbcUtil.class, "Failed to get Statement", new AtomicInteger(), () -> diagnostic,
+                () -> assertSame(diagnostic, assertThrows(AssertionError.class, () -> JdbcUtil.closeQuietly(rows, true, true))));
+
+        verify(rows).close();
+        verify(stmt).close();
+        assertEquals(List.of(lookup, close), List.of(diagnostic.getSuppressed()));
+    }
+
+    @Test
+    void resultSetCloseWarningDoesNotPreventLaterCloses() throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final Statement stmt = mock(Statement.class);
+        final Connection conn = mock(Connection.class);
+        final SQLException failure = new SQLException("cursor close");
+        final AssertionError diagnostic = new AssertionError("cursor logger");
+        doThrow(failure).when(rows).close();
+
+        withLoggerThrowingErrorOn(JdbcUtil.class, "Failed to close ResultSet", new AtomicInteger(), () -> diagnostic,
+                () -> assertSame(diagnostic, assertThrows(AssertionError.class, () -> JdbcUtil.closeQuietly(rows, stmt, conn))));
+
+        verify(stmt).close();
+        verify(conn).close();
+        assertEquals(List.of(failure), List.of(diagnostic.getSuppressed()));
+    }
+
+    @Test
+    void statementCloseWarningCannotHideAnEarlierDriverError() throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final Statement stmt = mock(Statement.class);
+        final Connection conn = mock(Connection.class);
+        final LinkageError first = new LinkageError("cursor close");
+        final SQLException second = new SQLException("statement close");
+        final AssertionError diagnostic = new AssertionError("statement logger");
+        doThrow(first).when(rows).close();
+        doThrow(second).when(stmt).close();
+
+        withLoggerThrowingErrorOn(JdbcUtil.class, "Failed to close Statement", new AtomicInteger(), () -> diagnostic,
+                () -> assertSame(first, assertThrows(LinkageError.class, () -> JdbcUtil.closeQuietly(rows, stmt, conn))));
+
+        verify(conn).close();
+        assertEquals(List.of(diagnostic), List.of(first.getSuppressed()));
+        assertEquals(List.of(second), List.of(diagnostic.getSuppressed()));
     }
 
     @Test
@@ -3312,62 +3451,6 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
     @SuppressWarnings("unchecked")
     private static <E extends Throwable, R> R sneakyThrow(final Throwable t) throws E {
         throw (E) t;
-    }
-
-    private static void withLoggerThrowingErrorOn(final Class<?> loggerClass, final String failingMessage, final AtomicInteger failures,
-            final Supplier<Error> errorSupplier, final Runnable action) {
-        final String loggerName = loggerClass.getName();
-        final Thread testThread = Thread.currentThread();
-        // Log4j2's AppenderControl wraps an Error thrown by an Appender into AppenderLoggingException
-        // (a RuntimeException), which JdbcUtil.logSafely catches. Unwrap it at logSafely so we exercise
-        // a direct non-LinkageError Error escaping logSafely (e.g. from a custom Logger implementation).
-        final ThreadLocal<Error> pendingError = new ThreadLocal<>();
-        final AbstractAppender appender = new AbstractAppender("failing-error-test-appender", null, PatternLayout.createDefaultLayout(), false,
-                Property.EMPTY_ARRAY) {
-            @Override
-            public void append(final LogEvent event) {
-                if (Thread.currentThread() == testThread && event.getMessage().getFormattedMessage().contains(failingMessage)) {
-                    failures.incrementAndGet();
-                    pendingError.set(errorSupplier.get());
-                }
-            }
-        };
-        final LoggerContext context = (LoggerContext) LogManager.getContext(false);
-        final var config = context.getConfiguration();
-        final LoggerConfig previous = config.getLoggers().get(loggerName);
-        final LoggerConfig logger = new LoggerConfig(loggerName, Level.DEBUG, false);
-        appender.start();
-        logger.addAppender(appender, Level.DEBUG, null);
-
-        if (previous != null) {
-            config.removeLogger(loggerName);
-        }
-
-        config.addLogger(loggerName, logger);
-        context.updateLoggers();
-
-        try (MockedStatic<JdbcUtil> ju = mockStatic(JdbcUtil.class, CALLS_REAL_METHODS)) {
-            ju.when(() -> JdbcUtil.logSafely(any(Runnable.class))).thenAnswer(inv -> {
-                inv.callRealMethod();
-                final Error err = pendingError.get();
-                if (err != null) {
-                    pendingError.remove();
-                    throw err;
-                }
-                return null;
-            });
-            action.run();
-        } finally {
-            pendingError.remove();
-            config.removeLogger(loggerName);
-
-            if (previous != null) {
-                config.addLogger(loggerName, previous);
-            }
-
-            context.updateLoggers();
-            appender.stop();
-        }
     }
 
     public interface ReviewItemDao extends UncheckedCrudDao<ReviewItem, Long, ReviewItemDao> {

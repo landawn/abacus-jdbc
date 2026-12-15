@@ -36,21 +36,20 @@ package com.landawn.abacus.jdbc.dao;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Define a read-only DAO with join entity support
- * public interface UserReadOnlyDao
- *         extends ReadOnlyDao<User, UserReadOnlyDao>, ReadOnlyJoinEntityHelper<User, UserReadOnlyDao> {
- *     // All load operations work normally
- *     // Delete-join operations do not compile
+ * public interface UserReadOnlyDao extends ReadOnlyDao<User, UserReadOnlyDao>,
+ *          ReadOnlyJoinEntityHelper<User, UserReadOnlyDao> {
  * }
  *
- * UserReadOnlyDao userDao = JdbcUtil.createDao(UserReadOnlyDao.class, dataSource);
+ * static User userWithOrders(DataSource dataSource, long userId) throws SQLException {
+ *     UserReadOnlyDao dao = JdbcUtil.createDao(UserReadOnlyDao.class, dataSource);
+ *     User user = dao.findFirst(Filters.eq("id", userId)).orElseThrow();
+ *     dao.loadJoinEntities(user, Order.class);
+ *     return user;
+ * }
  *
- * // Load join entities for a single user
- * User user = userDao.findFirst(Filters.eq("id", 1L)).orElseThrow();
- * userDao.loadJoinEntities(user, Order.class);   // Loads associated orders
- * userDao.loadAllJoinEntities(user);             // Loads all defined join entities
- *
- * // userDao.deleteJoinEntities(user, Order.class);   // Does not compile
+ * static void loadAll(UserReadOnlyDao dao, User user) throws SQLException {
+ *     dao.loadAllJoinEntities(user);
+ * }
  * }</pre>
  *
  * @param <T> the entity type that this helper manages

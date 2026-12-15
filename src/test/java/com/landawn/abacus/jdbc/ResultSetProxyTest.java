@@ -306,11 +306,13 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
         verify(raw, Mockito.times(2)).getMetaData();
         assertNull(metaDataField.get(wrapped), "post-close getMetaData() must not re-cache metaData");
 
-        // Post-close getObject(1) calls cachedMetaData() twice (column count + Date/Timestamp disambiguation)
-        // because metaData is intentionally not re-cached after close().
+        // One snapshot serves the column count and temporal conversion within the same read.
+        // A later read must still ask the driver again because this wrapper has been closed.
         assertSame(ts1, wrapped.getObject(1));
+        verify(raw, Mockito.times(3)).getMetaData();
+        assertSame(ts2, wrapped.getObject(2));
         verify(raw, Mockito.times(4)).getMetaData();
-        assertNull(metaDataField.get(wrapped), "post-close getObject(1) must not re-cache metaData");
+        assertNull(metaDataField.get(wrapped), "post-close getObject must not re-cache metaData");
     }
 
     @Test

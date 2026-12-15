@@ -35,10 +35,14 @@ import com.landawn.abacus.annotation.Beta;
  * public interface ReportDao extends ReadOnlyCrudDao<Report, Long, ReportDao> {
  * }
  *
- * ReportDao reports = JdbcUtil.createDao(ReportDao.class, dataSource);
- * Report report = reports.getOrNull(1L);
- * List<Report> recent = reports.batchGet(List.of(1L, 2L, 3L));
- * int refreshed = reports.batchRefresh(recent, List.of("title"));
+ * static List<Report> loadReports(DataSource dataSource, List<Long> ids) throws SQLException {
+ *     ReportDao reports = JdbcUtil.createDao(ReportDao.class, dataSource);
+ *     return reports.batchGet(ids);
+ * }
+ *
+ * static int refreshTitles(ReportDao reports, List<Report> displayed) throws SQLException {
+ *     return reports.batchRefresh(displayed, List.of("title"));
+ * }
  * }</pre>
  *
  * @param <T> the mapped entity type

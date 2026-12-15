@@ -35,7 +35,6 @@ import java.util.function.UnaryOperator;
 
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.jdbc.JdbcUtil;
-import com.landawn.abacus.jdbc.SqlTransaction;
 import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
@@ -105,23 +104,9 @@ final class BatchUpsert<T> {
 
         static <T> ValidatedBatchList<T> copyAndValidate(final Collection<? extends T> entities) {
             final ValidatedBatchList<T> list = new ValidatedBatchList<>(entities.size());
-            boolean first = true;
-
-            for (final T entity : entities) {
-                if (entity == null) {
-                    throw new IllegalArgumentException(
-                            first ? "The first element in the specified collection 'entities' cannot be null" : "An element of 'entities' cannot be null");
-                }
-
-                first = false;
-                list.addValidated(entity);
-            }
-
+            copyNonNullEntities(entities, list);
+            list.modified = false; // Only mutations after handing the validated snapshot to an override invalidate it.
             return list;
-        }
-
-        private void addValidated(final T element) {
-            super.add(element);
         }
 
         boolean isUnmodified() {
@@ -286,21 +271,15 @@ final class BatchUpsert<T> {
         }
     }
 
-    private static <T> ArrayList<T> copyAndValidateToArrayList(final Collection<? extends T> entities) {
-        final ArrayList<T> list = new ArrayList<>(entities.size());
-        boolean first = true;
-
+    private static <T> void copyNonNullEntities(final Collection<? extends T> entities, final ArrayList<T> list) {
         for (final T entity : entities) {
             if (entity == null) {
                 throw new IllegalArgumentException(
-                        first ? "The first element in the specified collection 'entities' cannot be null" : "An element of 'entities' cannot be null");
+                        list.isEmpty() ? "The first element in the specified collection 'entities' cannot be null" : "An element of 'entities' cannot be null");
             }
 
-            first = false;
             list.add(entity);
         }
-
-        return list;
     }
 
     @SuppressWarnings("deprecation")
@@ -325,7 +304,8 @@ final class BatchUpsert<T> {
         } else {
             // The three-argument batchUpsert override can observe the hand-off list. Revalidate a
             // modified or reused list into a plain ArrayList before passing it to batchInsert or returning it.
-            final ArrayList<T> copied = copyAndValidateToArrayList(entities);
+            final ArrayList<T> copied = new ArrayList<>(entities.size());
+            copyNonNullEntities(entities, copied);
             input = copied;
             first = copied.isEmpty() ? null : copied.getFirst();
         }
@@ -345,28 +325,7 @@ final class BatchUpsert<T> {
         }
 
         final BatchUpsert<T> operation = new BatchUpsert<>(dao, batchSize, target != null ? target : first.getClass(), matchPropNames);
-        return input.isEmpty() ? new ArrayList<>() : operation.run(input);
-    }
-
-    private List<T> run(final List<T> input) throws SQLException {
-        // A failure of a lookup must mark an enclosing transaction rollback-only just like a failed write.
-        // A single row outside a transaction keeps the ordinary upsert semantics, including on JTA connections.
-        final javax.sql.DataSource ds = dao.dataSource();
-        final SqlTransaction transaction = input.size() > 1 || JdbcUtil.isInTransaction(ds) ? JdbcUtil.beginTransaction(ds) : null;
-        Throwable failure = null;
-
-        try {
-            final List<T> saved = write(input, match(input));
-            if (transaction != null) {
-                transaction.commit();
-            }
-            return saved;
-        } catch (final Throwable ex) {
-            failure = ex;
-            throw ex;
-        } finally {
-            DaoUtil.rollbackIfNotCommitted(transaction, failure);
-        }
+        return input.isEmpty() ? new ArrayList<>() : DaoUtil.executeUpsert(dao, input.size() > 1, () -> operation.write(input, operation.match(input)));
     }
 
     // Count actual stored rows before verification adds alternate lookup keys for the same row.
@@ -582,7 +541,7 @@ final class BatchUpsert<T> {
 
     private boolean mayMatchOutsideHint() {
         for (final PropInfo property : matchProperties) {
-            if (DaoUtil.mayMatchOutsideHint(property.clazz)) {
+            if (DaoUtil.mayMatchOutsideHintFor(property)) {
                 return true;
             }
         }
@@ -626,6 +585,9 @@ final class BatchUpsert<T> {
                 inserts.add(input.get(i));
             }
         }
+        // An overridden batchInsert may resize its argument. Count matches before handing the list
+        // off, or the changed size could disable duplicate suppression for the updates below.
+        final int updateCount = paired.size() - inserts.size();
         if (!inserts.isEmpty()) {
             dao.batchInsert(inserts, batchSize);
         }
@@ -633,7 +595,6 @@ final class BatchUpsert<T> {
         // Aliases share the same loaded instance. Merge every input in order, but queue each instance
         // once so database triggers see one final update. Mutable beans can change their hash code on
         // every merge. Only repeated matches need the extra identity table.
-        final int updateCount = input.size() - inserts.size();
         final IdentityHashMap<T, Boolean> queued = updateCount > matches.storedRows ? new IdentityHashMap<>(matches.storedRows) : null;
         final List<T> updates = new ArrayList<>(Math.min(updateCount, matches.storedRows));
         final List<T> nullableIds = new ArrayList<>();

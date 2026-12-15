@@ -83,9 +83,9 @@ import java.lang.annotation.Target;
  * <p><b>Single-table prefix, simple one-to-one nesting:</b></p>
  * <pre>{@code
  * public class User {
- *     long      id;
- *     String    name;
- *     Address   address;     // nested target
+ *     public long id;
+ *     public String name;
+ *     public Address address;     // nested target
  * }
  *
  * public interface UserDao extends Dao<User, UserDao> {
@@ -119,14 +119,11 @@ import java.lang.annotation.Target;
 public @interface PrefixFieldMapping {
 
     /**
-     * Specifies the mapping between column prefixes and object field paths.
-     * The format is a comma-separated list of prefix=fieldPath pairs.
+     * Associates each column prefix with a property name, for example
+     * {@code "bill=billing, ship=shipping"}. A missing {@code =} separator causes DAO initialization
+     * to fail with {@code IllegalArgumentException}.
      *
-     * <p>Format: {@code "prefix1=fieldPath1, prefix2=fieldPath2, ..."}. The value is parsed at DAO
-     * initialization time; an entry that carries no {@code =} separator (for example {@code "addr"})
-     * cannot be parsed into a prefix/path pair and fails with {@code IllegalArgumentException}.</p>
-     *
-     * <p>Two distinct syntaxes are involved &mdash; do not confuse them:</p>
+     * <p>The annotation and the SQL alias specify different parts of a property path.</p>
      * <ul>
      *   <li><b>Mapping syntax (this element's value):</b> a comma-separated list of {@code prefix=fieldName}
      *       pairs. The left side ({@code prefix}) is the alias prefix; the right side ({@code fieldName}) must name a

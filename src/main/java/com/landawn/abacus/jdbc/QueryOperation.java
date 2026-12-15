@@ -139,11 +139,11 @@ public enum QueryOperation {
     query,
 
     /**
-     * Returns query results as a {@link com.landawn.abacus.util.stream.Stream} for lazy evaluation and processing.
-     * Useful for handling large result sets without loading all data into memory.
+     * Returns a {@link com.landawn.abacus.util.stream.Stream} that maps rows as they are consumed.
+     * The JDBC driver may still buffer rows according to its fetch settings.
      *
-     * <p>The stream should be properly closed after use, preferably in a try-with-resources block.
-     * This operation enables processing of large datasets with minimal memory footprint.</p>
+     * <p>Close the stream with try-with-resources to release JDBC resources even when iteration
+     * stops early. Consume the stream before closing the connection or ending its transaction.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

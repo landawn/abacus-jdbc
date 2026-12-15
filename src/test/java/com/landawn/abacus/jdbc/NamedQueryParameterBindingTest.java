@@ -1617,6 +1617,24 @@ class NamedQueryParameterBindingTest extends NamedQueryBindingTestSupport {
         verify(nestedStmt).setString(1, "Nested");
     }
 
+    @Test
+    void generatedIdBindingsAndOrdinaryBindingsUseTheirOwnPropertyNames() throws SQLException {
+        final CountingBean bean = new CountingBean();
+        final List<String> properties = List.of("p", "p");
+        try (NamedQuery query = new NamedQuery(mockPreparedStatement, ParsedSql.parse("UPDATE t SET a = :p WHERE a = :q"))) {
+            // A DAO may bind both positions from p even when the generated name q is also a real property.
+            query.setBeanParameters(bean, properties);
+            query.setParameters(bean);
+            query.setBeanParameters(bean, properties);
+        }
+
+        assertEquals(3, bean.pReads);
+        assertEquals(1, bean.qReads);
+        verify(mockPreparedStatement).setString(2, "p1");
+        verify(mockPreparedStatement).setString(2, "q1");
+        verify(mockPreparedStatement).setString(2, "p3");
+    }
+
     // 32 placeholders or more are indexed with a map (JdbcUtil.firstIndexesOfRepeatedNames): each distinct name is still
     // read once per bean and every occurrence binds that value.
     @Test

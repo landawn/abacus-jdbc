@@ -110,8 +110,8 @@ public @interface SqlSource {
      * {@link SqlScript} fields declared on the same DAO; a collision fails DAO initialization with
      * {@code IllegalArgumentException}.</p>
      *
-     * @return the SQL-mapper location passed to {@code SqlMapper.loadFrom}; empty (default) means
-     *         no external mapper is associated with this DAO
+     * @return the mapper location passed to {@code SqlMapper.loadFrom}. An empty value adds no
+     *         resource here. Mappers from superinterfaces and DAO creation still apply.
      */
     String value() default "";
 }

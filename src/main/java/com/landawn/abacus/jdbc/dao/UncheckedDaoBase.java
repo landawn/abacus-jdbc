@@ -66,7 +66,7 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, or the DAO cannot resolve a literal or comment boundary
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection or preparing or configuring the statement
      */
     @Override
@@ -79,8 +79,8 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, the DAO cannot resolve a literal or comment boundary,
+     *         or {@code selectPropNames} contains a {@code null}, blank or commented expression
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection or preparing or configuring the statement
      */
     @Override
@@ -106,7 +106,7 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, or the DAO cannot resolve a literal or comment boundary
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection or preparing or configuring the statement
      */
     @Override
@@ -119,8 +119,8 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, the DAO cannot resolve a literal or comment boundary,
+     *         or {@code selectPropNames} contains a {@code null}, blank or commented expression
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection or preparing or configuring the statement
      */
     @Override
@@ -167,8 +167,9 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code cond} is {@code null}, or if the generated SQL mixes parameter styles,
-     *                                  contains a malformed parameter placeholder, or contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, the DAO cannot resolve a literal or comment boundary,
+     *         or the generated SQL mixes parameter styles, contains a malformed parameter placeholder, or contains positional
+     *         (unnamed) parameters
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection or preparing or configuring the statement
      */
     @Override
@@ -181,9 +182,9 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code cond} is {@code null}, if {@code selectPropNames} contains a {@code null}, empty
-     *                                  or blank element, or if the generated SQL mixes parameter styles, contains a malformed
-     *                                  parameter placeholder, or contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, the DAO cannot resolve a literal or comment boundary,
+     *         or {@code selectPropNames} contains a {@code null}, blank or commented expression. Also thrown if the generated SQL
+     *         mixes parameter styles, contains a malformed placeholder or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection or preparing or configuring the statement
      */
     @Override
@@ -229,8 +230,9 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code cond} is {@code null}, or if the generated SQL mixes parameter styles,
-     *                                  contains a malformed parameter placeholder, or contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, the DAO cannot resolve a literal or comment boundary,
+     *         or the generated SQL mixes parameter styles, contains a malformed parameter placeholder, or contains positional
+     *         (unnamed) parameters
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection or preparing or configuring the statement
      */
     @Override
@@ -243,9 +245,9 @@ sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code cond} is {@code null}, if {@code selectPropNames} contains a {@code null}, empty
-     *                                  or blank element, or if the generated SQL mixes parameter styles, contains a malformed
-     *                                  parameter placeholder, or contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, the DAO cannot resolve a literal or comment boundary,
+     *         or {@code selectPropNames} contains a {@code null}, blank or commented expression. Also thrown if the generated SQL
+     *         mixes parameter styles, contains a malformed placeholder or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection or preparing or configuring the statement
      */
     @Override

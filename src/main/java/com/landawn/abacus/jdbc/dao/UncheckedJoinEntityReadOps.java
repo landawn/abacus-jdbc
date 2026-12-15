@@ -44,6 +44,14 @@ import com.landawn.abacus.util.u.Optional;
  * a {@code @JoinedBy} property. A conditional load requires an existing property and checks its join
  * mapping only when at least one entity needs the association.</p>
  *
+ * <p>Join loads apply the same column expression rules as ordinary reads. The loader rejects SQL
+ * comments outside quoted text when it builds a query. A load that needs no query checks for
+ * blank names without connecting to the database to interpret dialect-specific syntax.</p>
+ *
+ * <p>When joins are requested, the built-in find and list methods bypass result caches for the
+ * parent lookup and the assembled result. An explicit load into an existing entity still modifies
+ * the supplied instance. See {@link com.landawn.abacus.jdbc.JdbcUtil#openDaoCacheScope()}.</p>
+ *
  * <p>When a load targets multiple properties by name or by class, it checks all required
  * keys before populating any of them. Materialized reads check the complete parent list. A stream checks
  * one batch at a time. Database or mapping failures can still leave earlier associations
@@ -54,7 +62,8 @@ import com.landawn.abacus.util.u.Optional;
  * <p>Batch reads normally load a property with one query per batch. The loader can query individual
  * keys to confirm matches when Java and SQL comparisons differ. Examples include text that differs
  * in case, accents, character width, spaces or dashes, times and timestamps with different offsets
- * or fractional seconds, and signed zero.
+ * or fractional seconds, and signed zero. The same text checks apply to enum names.
+ * With Danish primary collation, for example, both {@code aa} and {@code å} can match the same children.
  * For other collation rules, use a consistent spelling on both sides of the join.
  * Otherwise a returned key that exactly matches one parent can hide a match to another parent.</p>
  *
@@ -403,6 +412,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      *         required join-key properties are included automatically
      * @throws IllegalArgumentException if {@code entity} or {@code joinEntityClass} is {@code null}, or if no join property of the
      *         specified type is found in the entity class,
+     *         or a column expression in a requested join query contains a SQL comment,
      *         or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
      *         also when no join entities are to be loaded),
      *         or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
@@ -456,6 +466,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      *         required join-key properties are included automatically
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null},
      *         or if {@code entities} is not empty and no join property of the specified type is found in the entity class,
+     *         or a column expression in a requested join query contains a SQL comment,
      *         or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
      *         also when no join entities are to be loaded),
      *         or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
@@ -518,6 +529,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      *         specific fields are needed
      * @throws IllegalArgumentException if {@code entity} is {@code null}, if {@code joinEntityPropName} is {@code null} or empty, or if the
      *         {@code joinEntityPropName} does not exist or is not properly annotated with {@code @JoinedBy},
+     *         or a column expression in a requested join query contains a SQL comment,
      *         or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
      *         also when no join entities are to be loaded),
      *         or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
@@ -582,6 +594,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      *         performance and reduce memory usage
      * @throws IllegalArgumentException if {@code joinEntityPropName} is {@code null} or empty, or if the {@code joinEntityPropName} does not exist or is not
      *         properly annotated with {@code @JoinedBy},
+     *         or a column expression in a requested join query contains a SQL comment,
      *         or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
      *         also when no join entities are to be loaded),
      *         or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
@@ -975,6 +988,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      *         required join-key properties are included automatically
      * @throws IllegalArgumentException if {@code entity} or {@code joinEntityClass} is {@code null}, or if no join property of the
      *         specified type is found in the entity class,
+     *         or a column expression in a requested join query contains a SQL comment,
      *         or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
      *         also when no join entities are to be loaded),
      *         or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
@@ -1028,6 +1042,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      *         required join-key properties are included automatically
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null},
      *         or if {@code entities} is not empty and no join property of the specified type is found in the entity class,
+     *         or a column expression in a requested join query contains a SQL comment,
      *         or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
      *         also when no join entities are to be loaded),
      *         or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
@@ -1084,6 +1099,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      *         as is a property declared only by a subclass of the DAO's entity class),
      *         or names a property that is currently {@code null}
      *         and is not annotated with {@code @JoinedBy},
+     *         or a column expression in a requested join query contains a SQL comment,
      *         or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
      *         also when no join entities are to be loaded),
      *         or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
@@ -1141,6 +1157,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      *         (names are case- and underscore-sensitive, so a variant such as {@code "ORDERS"} for {@code "orders"} is rejected,
      *         as is a property declared only by a subclass of the DAO's entity class),
      *         or that property is {@code null} on at least one entity and is not annotated with {@code @JoinedBy},
+     *         or a column expression in a requested join query contains a SQL comment,
      *         or {@code joinSelectPropNames} contains a {@code null}, empty or blank property name (checked up front,
      *         also when no join entities are to be loaded),
      *         or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property

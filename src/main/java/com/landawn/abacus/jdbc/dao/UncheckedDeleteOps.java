@@ -37,7 +37,7 @@ sealed interface UncheckedDeleteOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      *
      * @param cond the condition to match records for deletion
      * @return the number of records deleted, or {@code 0} if none match
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null} or the DAO cannot resolve a literal or comment boundary
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, preparing, binding, or executing the statement
      * @see <a href="Dao.html#delete(com.landawn.abacus.query.condition.Condition)">Example for Dao.delete</a>
      */

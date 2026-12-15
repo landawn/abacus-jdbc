@@ -1,6 +1,7 @@
 package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -15,10 +16,13 @@ import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.StringWriter;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Date;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.util.ArrayList;
@@ -32,8 +36,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.stubbing.Answer;
 
 /**
- * Up-front validation of the export column names, and the date/time values bound by the default {@code copy(...)} parameter
- * setter.
+ * Covers projection validation, copy parameter binding and resource ownership when metadata is missing.
  */
 class DataTransferUtilExportColumnsAndCopySetterTest extends DataTransferUtilTestSupport {
 
@@ -98,6 +101,106 @@ class DataTransferUtilExportColumnsAndCopySetterTest extends DataTransferUtilTes
         assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.exportCsv(mockResultSet, COLUMNS_WITH_NULL, output));
 
         assertEquals("", output.toString());
+    }
+
+    @Test
+    void missingMetadataLeavesExistingCsvAndBorrowedCursorUntouched(@TempDir final Path directory) throws Exception {
+        final Path output = Files.writeString(directory.resolve("users.csv"), "existing data");
+        when(mockResultSet.getMetaData()).thenReturn(null);
+
+        assertThrows(SQLException.class, () -> DataTransferUtil.exportCsvFrom(mockResultSet).to(output.toFile()));
+
+        assertEquals("existing data", Files.readString(output));
+        verify(mockResultSet, never()).next();
+        verify(mockResultSet, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void missingMetadataCannotQueuePreviouslyBoundValues(final boolean useColumnGetter) throws SQLException {
+        final PreparedStatement target = mock(PreparedStatement.class);
+        target.setInt(1, 999);
+        when(mockResultSet.next()).thenReturn(true, true, false);
+        when(mockResultSet.getMetaData()).thenReturn(null);
+        final var copy = DataTransferUtil.copyFrom(mockPreparedStatement);
+        if (useColumnGetter) {
+            copy.parameterSetter(DataTransferUtil.newResultSetParameterSetter(ResultSet::getInt));
+        }
+
+        // Treating missing metadata as zero columns would submit the old parameter once for each source row.
+        assertThrows(SQLException.class, () -> copy.to(target));
+
+        verify(target, never()).addBatch();
+        verify(target, never()).executeBatch();
+        verify(target, never()).clearBatch();
+        verify(target, never()).close();
+        verify(mockPreparedStatement, never()).close();
+        verify(mockResultSet).close();
+    }
+
+    @Test
+    void setterRetriesMetadataAfterAFailedLookupOnTheSameCursor() throws SQLException {
+        final PreparedQuery query = mock(PreparedQuery.class);
+        final var setter = DataTransferUtil.newResultSetParameterSetter(ResultSet::getInt);
+        when(mockResultSet.getMetaData()).thenReturn(null, mockResultSetMetaData);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSet.getInt(1)).thenReturn(42);
+
+        assertThrows(SQLException.class, () -> setter.accept(query, mockResultSet));
+        verifyNoInteractions(query);
+        setter.accept(query, mockResultSet);
+
+        verify(query).setObject(1, 42);
+        verify(mockResultSet, times(2)).getMetaData();
+    }
+
+    // Xerial SQLite implements both JDBC interfaces on a single object and reuses it across executions.
+    private interface SelfDescribingCursor extends ResultSet, ResultSetMetaData {
+    }
+
+    @Test
+    void setterTracksWidthChangesWhenTheCursorIsItsOwnMetadata() throws SQLException {
+        final SelfDescribingCursor cursor = mock(SelfDescribingCursor.class);
+        when(cursor.getMetaData()).thenReturn(cursor);
+        when(cursor.getColumnCount()).thenReturn(1, 2, 1);
+        when(cursor.getInt(1)).thenReturn(11);
+        when(cursor.getInt(2)).thenReturn(22);
+        final PreparedQuery query = mock(PreparedQuery.class);
+        final var setter = DataTransferUtil.newResultSetParameterSetter(ResultSet::getInt);
+
+        setter.accept(query, cursor);
+        setter.accept(query, cursor);
+        setter.accept(query, cursor);
+
+        verify(query, times(3)).setObject(1, 11);
+        verify(query).setObject(2, 22);
+        verify(cursor).getMetaData();
+        verify(cursor, never()).getRow();
+
+        // Switching back to an ordinary cursor restores the one-lookup-per-result-set path.
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        setter.accept(query, mockResultSet);
+        setter.accept(query, mockResultSet);
+        verify(mockResultSetMetaData).getColumnCount();
+    }
+
+    @Test
+    void failedWidthRefreshCannotBindThePreviousRowAndIsRetried() throws SQLException {
+        final SelfDescribingCursor cursor = mock(SelfDescribingCursor.class);
+        final SQLException failure = new SQLException("column count unavailable");
+        when(cursor.getMetaData()).thenReturn(cursor);
+        when(cursor.getColumnCount()).thenReturn(1).thenThrow(failure).thenReturn(2);
+        when(cursor.getInt(1)).thenReturn(11);
+        when(cursor.getInt(2)).thenReturn(22);
+        final PreparedQuery query = mock(PreparedQuery.class);
+        final var setter = DataTransferUtil.newResultSetParameterSetter(ResultSet::getInt);
+
+        setter.accept(query, cursor);
+        assertSame(failure, assertThrows(SQLException.class, () -> setter.accept(query, cursor)));
+        setter.accept(query, cursor);
+
+        verify(query, times(2)).setObject(1, 11);
+        verify(query).setObject(2, 22);
     }
 
     // ---- default copy parameter setter

@@ -1,7 +1,10 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -16,9 +19,15 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.Reader;
 import java.io.StringReader;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -36,6 +45,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.type.Type;
@@ -46,6 +56,86 @@ import com.landawn.abacus.util.RowDataset;
 import com.landawn.abacus.util.Throwables;
 
 class DataTransferImportTest extends DataTransferUtilTestSupport {
+
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void repeatedReadersSupplyEveryParameterToAnEagerDriver(final boolean typed) throws Exception {
+        // H2 reads the text in the setter. Checking the stored values also catches sharing a
+        // cursor between parameters or accidentally replaying the previous row's text.
+        try (Connection connection = DriverManager.getConnection("jdbc:h2:mem:");
+             var sql = connection.createStatement()) {
+            sql.execute("CREATE TABLE imported (id INT PRIMARY KEY, a VARCHAR, b VARCHAR)");
+            final StringReader first = new StringReader("first");
+            final StringReader second = new StringReader("second");
+            final Dataset rows = Dataset.rows(List.of("id", "text", "other"), new Object[][] { { 1, first, first }, { 2, second, second } });
+            final var transfer = DataTransferUtil.importFrom(rows).batchSize(2);
+            if (typed) {
+                transfer.columnTypes(Map.of("text", Type.of(Reader.class), "other", Type.of(Object.class)));
+            } else {
+                transfer.columns(List.of("id", "text", "text"));
+            }
+
+            assertEquals(2, transfer.to(connection, "INSERT INTO imported VALUES (?, ?, ?)"));
+            try (ResultSet result = sql.executeQuery("SELECT a, b FROM imported ORDER BY id")) {
+                for (final String expected : List.of("first", "second")) {
+                    assertTrue(result.next());
+                    assertEquals(expected, result.getString(1));
+                    assertEquals(expected, result.getString(2));
+                }
+                assertFalse(result.next());
+            }
+        }
+    }
+
+    @Test
+    void importData_repeatedStreams_replayWithinEachRowAndResetAcrossBatches() throws Exception {
+        final byte[] bytes = { 2, 3, 5 };
+        final InputStream shared = new ByteArrayInputStream(bytes);
+        final InputStream single = new ByteArrayInputStream(bytes);
+        final Dataset rows = Dataset.rows(List.of("first", "id", "second"), new Object[][] { { shared, 1, shared }, { single, 2, null } });
+
+        assertEquals(2, DataTransferUtil.importFrom(rows).batchSize(1).to(mockPreparedStatement));
+        final ArgumentCaptor<InputStream> inputs = ArgumentCaptor.forClass(InputStream.class);
+        verify(mockPreparedStatement, times(3)).setBinaryStream(anyInt(), inputs.capture());
+        final List<InputStream> bound = inputs.getAllValues();
+        assertNotSame(bound.get(0), bound.get(1));
+        assertSame(single, bound.get(2));
+        for (final InputStream stream : bound) {
+            assertArrayEquals(bytes, stream.readAllBytes());
+        }
+        verify(mockPreparedStatement).setInt(2, 1);
+        verify(mockPreparedStatement).setInt(2, 2);
+        verify(mockPreparedStatement).setObject(3, null);
+        verify(mockPreparedStatement, times(2)).executeBatch();
+        verify(mockPreparedStatement, never()).close();
+    }
+
+    @Test
+    void importData_replayFails_clearsPendingBatchAndLeavesBorrowedResourcesOpen() throws Exception {
+        final IOException failure = new IOException("cannot buffer the input");
+        final InputStream broken = new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw failure;
+            }
+
+            @Override
+            public void close() {
+                throw new AssertionError("the input belongs to the caller");
+            }
+        };
+        final Dataset rows = Dataset.rows(List.of("payload"), new Object[][] { { "first" }, { broken } });
+
+        final SQLException thrown = assertThrows(SQLException.class,
+                () -> DataTransferUtil.importData(rows, List.of("payload", "payload"), mockPreparedStatement));
+        assertSame(failure, thrown.getCause());
+        assertEquals(0, thrown.getSuppressed().length);
+        verify(mockPreparedStatement).addBatch();
+        verify(mockPreparedStatement).clearBatch();
+        verify(mockPreparedStatement, never()).executeBatch();
+        verify(mockPreparedStatement, never()).close();
+    }
 
     @Test
     void importDataset_validatesEveryColumnTypeBeforeBindingTheFirstRow() throws SQLException {

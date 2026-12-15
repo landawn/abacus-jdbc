@@ -24,9 +24,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * Transforms query results into a Map structure where each result row is keyed by a specified field.
- * This annotation is useful when you need to quickly lookup entities by a unique identifier
- * or when you want to group results by a specific field value.
+ * Indexes the merged entities from a query by a readable property such as an ID or email address.
  *
  * <p>The annotation extracts the value of the specified key from each result row and
  * uses it as the map key. The key must be a property (a getter or a public field) of the DAO's <i>target entity
@@ -63,9 +61,10 @@ import java.util.Map;
  *     Map<Long, User> findUsersByDepartment(@Bind("dept") String dept) throws SQLException;
  * }
  *
- * // Usage example
- * Map<Long, User> usersById = userDao.findUsersByStatus("ACTIVE");
- * User user = usersById.get(123L);   // Quick lookup by ID
+ * static User activeUser(UserDao dao, long id) throws SQLException {
+ *     Map<Long, User> active = dao.findUsersByStatus("ACTIVE");
+ *     return active.get(id);
+ * }
  * }</pre>
  *
  * <p>Important considerations:</p>
@@ -125,7 +124,7 @@ public @interface MappedByKey {
      *
      * <p>Common implementations:</p>
      * <ul>
-     *   <li>{@link HashMap} (default) - No ordering, best performance</li>
+     *   <li>{@link HashMap} (default) - Unspecified iteration order</li>
      *   <li>{@link java.util.LinkedHashMap} - Maintains insertion order</li>
      *   <li>{@link java.util.TreeMap} - Sorted by key</li>
      *   <li>{@link java.util.concurrent.ConcurrentHashMap} - Thread-safe</li>

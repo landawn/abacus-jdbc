@@ -25,6 +25,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -227,6 +228,64 @@ class JdbcCodeGenerationFieldTypeQualificationTest extends JdbcCodeGenerationUti
         assertTrue(cls.getDeclaredField("id").getAnnotatedType().isAnnotationPresent(TypeUseOnly.class));
         assertEquals("String x.String", cls.getDeclaredField("createdAt").getAnnotatedType().getAnnotation(TypeUseOnly.class).value());
         assertEquals(String[].class, cls.getDeclaredField("status").getType());
+    }
+
+    @Tag("integration")
+    @Test
+    void staticallyImportedMemberAnnotationsKeepTheirTargets(@TempDir final Path directory) throws Exception {
+        final EntityCodeConfig config = builder("public static class String { }")
+                .classNamesToImport(List.of("static " + Q + ".TypeUseOnly", "static " + Q + ".FieldOnly"))
+                .fieldTypeConverter((entity, field, column, type) -> "status".equals(field) ? "@FieldOnly @TypeUseOnly String" : type)
+                .build();
+
+        final String code = generate(config);
+        assertTrue(code.contains("private @FieldOnly java.lang.@TypeUseOnly String status;"), code);
+        final Class<?> cls = compileAndLoad(directory, "com/landawn/abacus/jdbc/OrderHistory", code);
+        assertTrue(cls.getDeclaredField("status").isAnnotationPresent(FieldOnly.class));
+        assertTrue(cls.getDeclaredField("status").getAnnotatedType().isAnnotationPresent(TypeUseOnly.class));
+    }
+
+    /** Static members named like the annotations above: a static import of them does not import a type. */
+    public static final class Checks {
+        public static final int FieldOnly = 0;
+
+        private Checks() {
+        }
+
+        public static void TypeUseOnly() {
+        }
+    }
+
+    // A static import of a method or field with the annotation's simple name made the annotation "ambiguous", leaving it
+    // before the qualifier ("@TypeUseOnly java.lang.String"), which javac rejects for a TYPE_USE-only annotation.
+    @Tag("integration")
+    @Test
+    void aStaticImportOfAMemberDoesNotHideTheImportedAnnotationType(@TempDir final Path directory) throws Exception {
+        final List<List<String>> importLists = List.of(List.of(Q + ".TypeUseOnly", "static " + Q + ".Checks.TypeUseOnly", Q + ".FieldOnly"),
+                List.of("static " + Q + ".Checks.TypeUseOnly", "static " + Q + ".Checks.FieldOnly", Q + ".TypeUseOnly", Q + ".FieldOnly"),
+                List.of("static " + Q + ".Checks.TypeUseOnly", "static " + Q + ".TypeUseOnly", "static " + Q + ".FieldOnly"));
+
+        for (int i = 0; i < importLists.size(); i++) {
+            final EntityCodeConfig config = builder("public static class String { }").classNamesToImport(importLists.get(i))
+                    .fieldTypeConverter((entity, field, column, type) -> "status".equals(field) ? "@FieldOnly @TypeUseOnly String" : type)
+                    .build();
+
+            final String code = generate(config);
+            assertTrue(code.contains("private @FieldOnly java.lang.@TypeUseOnly String status;"), code);
+            final Class<?> cls = compileAndLoad(Files.createDirectories(directory.resolve("imports" + i)), "com/landawn/abacus/jdbc/OrderHistory", code);
+            assertTrue(cls.getDeclaredField("status").isAnnotationPresent(FieldOnly.class));
+            assertTrue(cls.getDeclaredField("status").getAnnotatedType().isAnnotationPresent(TypeUseOnly.class));
+        }
+    }
+
+    @Test
+    void staticImportsOfMembersOnlyLeaveTheAnnotationUnresolved() {
+        // Neither static import names a type, so nothing is guessed.
+        final String code = generate(builder("public static class String { }")
+                .classNamesToImport(List.of("static " + Q + ".Checks.TypeUseOnly", "static com.nowhere.Other.TypeUseOnly"))
+                .fieldTypeConverter((entity, field, column, type) -> "status".equals(field) ? "@TypeUseOnly String" : type)
+                .build());
+        assertTrue(code.contains("private @TypeUseOnly java.lang.String status;"), code);
     }
 
     @Test

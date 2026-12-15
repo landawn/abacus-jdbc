@@ -31,11 +31,10 @@ import java.lang.annotation.Target;
  * annotations programmatically).</p>
  *
  * <p>The DAO proxy registers each contained {@code @OutParameter} on the underlying
- * {@link java.sql.CallableStatement} in declaration order; the registered values are then
- * exposed to the caller only through a {@code Jdbc.OutParamResult} return value (with
- * {@code op = QueryOperation.executeAndGetOutParameters}) or a {@code Tuple2<T, Jdbc.OutParamResult>}
- * return value (with {@code op} {@code DEFAULT}, {@code list}, {@code query}, {@code listAll} or
- * {@code queryAll}).</p>
+ * {@link java.sql.CallableStatement} in declaration order. A method returning {@code Jdbc.OutParamResult}
+ * retrieves the outputs with {@code QueryOperation.executeAndGetOutParameters} or {@code QueryOperation.DEFAULT}.
+ * To return rows as well, declare {@code Tuple2<T, Jdbc.OutParamResult>} with {@code DEFAULT}, {@code list},
+ * {@code query}, {@code listAll} or {@code queryAll} as appropriate for the result type.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code

@@ -82,6 +82,47 @@ class JoinEntityHelperRoutingTest {
     }
 
     @Test
+    void loadIfAbsentByType_pinsBothMissingRelationshipsForTheBatch() throws SQLException {
+        doReturn(source).when(dao).dataSource();
+        for (final String name : names) {
+            doAnswer(invocation -> {
+                assertSame(source, DaoUtil.pinnedDataSource(dao));
+                return null;
+            }).when(dao).loadJoinEntitiesIfAbsent(parents, name, null);
+        }
+
+        dao.loadJoinEntitiesIfAbsent(parents, Task.class, null);
+
+        verify(dao).loadJoinEntitiesIfAbsent(parents, "created", null);
+        verify(dao).loadJoinEntitiesIfAbsent(parents, "assigned", null);
+        verify(dao).dataSource();
+        assertNull(DaoUtil.pinnedDataSource(dao));
+    }
+
+    @Test
+    void uncheckedLoadByType_pinsBothRelationshipsForTheSameEntity() {
+        final UncheckedParentDao unchecked = mock(UncheckedParentDao.class, CALLS_REAL_METHODS);
+        doReturn(Parent.class).when(unchecked).targetEntityClass();
+        doReturn(UncheckedParentDao.class).when(unchecked).targetDaoInterface();
+        doReturn("parent").when(unchecked).targetTableName();
+        doReturn(source).when(unchecked).dataSource();
+        final List<String> selection = List.of("id");
+        for (final String name : names) {
+            doAnswer(invocation -> {
+                assertSame(source, DaoUtil.pinnedDataSource(unchecked));
+                return null;
+            }).when(unchecked).loadJoinEntities(parent, name, selection);
+        }
+
+        unchecked.loadJoinEntities(parent, Task.class, selection);
+
+        verify(unchecked).loadJoinEntities(parent, "created", selection);
+        verify(unchecked).loadJoinEntities(parent, "assigned", selection);
+        verify(unchecked).dataSource();
+        assertNull(DaoUtil.pinnedDataSource(unchecked));
+    }
+
+    @Test
     void loadIfAbsentByType_singleRelationshipDelegatesWithoutLookingUpARoute() throws SQLException {
         final List<String> selection = List.of("parentId");
         doNothing().when(dao).loadJoinEntitiesIfAbsent(parents, "details", selection);

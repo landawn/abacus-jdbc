@@ -33,7 +33,6 @@ import com.landawn.abacus.jdbc.IsolationLevel;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.NamedQuery;
 import com.landawn.abacus.jdbc.PreparedQuery;
-import com.landawn.abacus.jdbc.SqlTransaction;
 import com.landawn.abacus.jdbc.annotation.NonDBOperation;
 import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.parser.ParserUtil;
@@ -61,7 +60,7 @@ import com.landawn.abacus.util.Throwables;
  *
  * <p><b>Usage examples</b></p>
  * <pre>{@code
- * public interface UserDao extends CrudDao<User, Long, UserDao> {
+ * public interface UserDao extends Dao<User, UserDao> {
  *     @Query("INSERT INTO users (id, first_name, last_name, email) VALUES (:id, :firstName, :lastName, :email)")
  *     void insertWithId(User user) throws SQLException;
  *
@@ -77,18 +76,22 @@ import com.landawn.abacus.util.Throwables;
  *     com.landawn.abacus.util.stream.Stream<User> allUsers(); // Must not declare 'throws SQLException'
  * }
  *
- * // Usage
- * UserDao userDao = JdbcUtil.createDao(UserDao.class, dataSource);
- * User user = userDao.getFirstAndLastNameBy(123L);
+ * static User lookup(DataSource dataSource, long id) throws SQLException {
+ *     UserDao users = JdbcUtil.createDao(UserDao.class, dataSource);
+ *     return users.getFirstAndLastNameBy(id);
+ * }
  * }</pre>
  *
- * <p><b>Transaction Example:</b></p>
+ * <p><b>Updating the name in a transaction</b></p>
  * <pre>{@code
- * try (SqlTransaction tran = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
- *     User existing = userDao.get(id).orElseThrow();
- *     existing.setFirstName("Ana");
- *     userDao.update(existing);
- *     tran.commit();
+ * static void renameUser(DataSource dataSource, long id) throws SQLException {
+ *     UserDao users = JdbcUtil.createDao(UserDao.class, dataSource);
+ *     try (var tran = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED)) {
+ *         if (users.updateFirstAndLastName("Ana", "Smith", id) != 1) {
+ *             throw new SQLException("Expected to update one user");
+ *         }
+ *         tran.commit();
+ *     }
  * }
  * }</pre>
  *
@@ -411,6 +414,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
 
     /**
      * Inserts the entity if no row matches the given properties. Otherwise, updates the matching row.
+     * Repeated names and column aliases for the same property produce a single match predicate.
      *
      * <p>A {@code null} match value is matched with {@code IS NULL}, so an existing row holding {@code NULL} in that
      * column is found and updated; the by-id lookups never match a {@code null} id component (see
@@ -516,13 +520,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotNull(cond, cs.cond);
 
-        // A failure during the lookup must also mark an enclosing transaction rollback-only. Keep a
-        // single upsert outside a transaction usable on externally managed connections, including JTA.
-        final DataSource ds = dataSource();
-        final SqlTransaction transaction = JdbcUtil.isInTransaction(ds) ? JdbcUtil.beginTransaction(ds) : null;
-        Throwable failure = null;
-
-        try {
+        return DaoUtil.executeUpsert(this, false, () -> {
             final T row = findOnlyOne(cond).orElseNull();
             final CrudDao<T, ?, ?> crud = this instanceof final CrudDao<T, ?, ?> typed ? typed : null;
             if (row == null) {
@@ -535,16 +533,8 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
                 mergeAndUpdate(entity, row, cond, crud, DaoUtil.upsertMatchPropNames(this, cond));
             }
 
-            if (transaction != null) {
-                transaction.commit();
-            }
             return row == null ? entity : row;
-        } catch (final Throwable ex) {
-            failure = ex;
-            throw ex;
-        } finally {
-            DaoUtil.rollbackIfNotCommitted(transaction, failure);
-        }
+        });
     }
 
     @SuppressWarnings("deprecation")

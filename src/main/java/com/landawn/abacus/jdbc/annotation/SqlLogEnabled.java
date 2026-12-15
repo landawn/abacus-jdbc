@@ -49,13 +49,13 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * expression. The filter is ignored entirely for method-level usage. Typical patterns:</p>
  * <ul>
  *   <li>{@code ".*"} (default) — every method.</li>
- *   <li>{@code "insert", "update", "delete"} — only write methods.</li>
+ *   <li>{@code "insert", "update", "delete"} match method-name prefixes, including a read named {@code updateCount}.</li>
  *   <li>{@code "find.*"} — methods whose name starts with {@code find}.</li>
  * </ul>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Method-level: suppress statement logging for a sensitive payment-data path.
+ * // Disable standard SQL logging for the lookup only.
  * public interface PaymentDao extends CrudDao<Payment, Long, PaymentDao> {
  *     @SqlLogEnabled(false)
  *     @Query("SELECT * FROM payment_card WHERE id = :id")
@@ -65,10 +65,11 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  *     int updateStatus(@Bind("id") Long id, @Bind("status") String status) throws SQLException;
  * }
  *
- * // Type-level: log only the write methods, truncated to 2 KB.
+ * // Enable logging for names matching the filter and cap statement text at 2,048 characters.
  * @SqlLogEnabled(value = true, maxSqlLogLength = 2048,
  *                filter = { "insert", "update", "delete", "save", "remove" })
- * public interface UserDao extends CrudDao<User, Long, UserDao> { ... }
+ * public interface UserDao extends CrudDao<User, Long, UserDao> {
+ * }
  * }</pre>
  *
  * @see PerfLog

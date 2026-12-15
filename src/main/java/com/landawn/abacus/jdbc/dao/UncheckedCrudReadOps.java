@@ -839,7 +839,9 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * For time and timestamp IDs the driver can also round or truncate fractional seconds.
      * The DAO can combine unresolved text and temporal IDs from several batches and recheck them in groups.
      * It can also query individual IDs to confirm matches under the database collation, for example
-     * {@code Y} and {@code Ü} under Swedish primary collation.
+     * {@code Y} and {@code Ü} under Swedish primary collation or {@code aa} and {@code å} under
+     * Danish primary collation. This also applies to enum IDs stored by name. Use IDs that are
+     * unique under the column's comparison rules.
      * All lookups finish before any entity is changed. Each matching input counts once,
      * including repeated IDs across batches. Only requested properties are changed, so
      * selecting just non-ID properties preserves the original spelling of each ID.</p>

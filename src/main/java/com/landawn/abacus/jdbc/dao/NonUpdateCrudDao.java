@@ -35,11 +35,11 @@ import com.landawn.abacus.annotation.Beta;
  * public interface AuditLogDao extends NonUpdateCrudDao<AuditLog, Long, AuditLogDao> {
  * }
  *
- * AuditLogDao events = JdbcUtil.createDao(AuditLogDao.class, dataSource);
- * Long id = events.insert(new AuditLog("LOGIN", userId));
- * AuditLog event = events.getOrNull(id);
- * List<Long> ids = events.batchInsert(newEvents);
- * List<AuditLog> recorded = events.batchGet(ids);
+ * static List<AuditLog> record(DataSource dataSource, List<AuditLog> events) throws SQLException {
+ *     AuditLogDao logs = JdbcUtil.createDao(AuditLogDao.class, dataSource);
+ *     List<Long> ids = logs.batchInsert(events);
+ *     return logs.batchGet(ids);
+ * }
  * }</pre>
  *
  * @param <T> the mapped entity type

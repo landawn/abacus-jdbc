@@ -51,6 +51,9 @@ import com.landawn.abacus.util.u.OptionalShort;
  * {@code prepareQuery}/{@code prepareNamedQuery} builders are inherited from {@link DaoBase}.
  * Selections use the same property and column mappings as {@link DaoBase#prepareQuery(Collection, Condition)}.
  * Recognized alternate spellings select the mapped column under the requested label, including in partial entity reads.
+ * Keep comments out of selected expressions and join sources. If their interpretation requires JDBC
+ * metadata, a row stream defers that lookup until traversal. Pagination can resolve the dialect while
+ * checking the required ordering before returning a page stream.
  *
  * <p>Contains no data-modifying operations, so it is the root capability mixed into read-only DAOs
  * ({@link ReadOnlyDao}).</p>
@@ -114,17 +117,23 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     }
 
     /**
-     * Counts the number of records that match the specified condition.
-     * A {@code Limit} or {@code OrderBy} clause carried by {@code cond}, on its own or inside a {@code Criteria}, is ignored
-     * (unless that {@code Criteria} also has a {@code GROUP BY}, in which case the condition is used as-is and the count of
-     * the first group is returned). Likewise, an outer {@code ORDER BY}, {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause
-     * ending a literal expression condition (e.g. {@code Filters.expr(...)}, also wrapped in a {@code Where} or as the
-     * {@code WHERE} of a {@code Criteria}) is removed, together with anything after it, unless the literal has its own outer
-     * {@code GROUP BY} or set operation. Such keywords
-     * inside a subquery, a quoted literal or a comment are kept, and so is a literal whose quoting or nesting cannot be
-     * read unambiguously. When the DAO dialect specifies MySQL or MariaDB, the check recognizes
-     * backslash escapes and {@code #} line comments. Two adjacent minus signs followed by a digit
-     * are arithmetic in these dialects.
+     * Counts records matching the condition, ignoring a standalone {@code Limit} or {@code OrderBy}
+     * and those clauses in an ungrouped {@code Criteria}.
+     *
+     * <p>For a {@code Criteria} with {@code GROUP BY}, the query retains the grouping, ordering and
+     * limits. The result is the count of the first group returned, or zero if there is none.
+     * The clauses must be valid with a projection of {@code COUNT(*)}. For example, a database
+     * may reject {@code DISTINCT} with an {@code ORDER BY} on a column outside that projection.</p>
+     *
+     * <p>For a literal predicate, including one in {@code Where} or {@code Criteria.where},
+     * the DAO removes a trailing outer {@code ORDER BY}, {@code LIMIT}, {@code OFFSET} or {@code FETCH}
+     * and anything after it, unless the literal has its own outer {@code GROUP BY} or set operation.
+     * Keywords in subqueries, quoted values, comments and array
+     * elements do not mark clause boundaries. A generated DAO uses the database's syntax to
+     * distinguish bracketed identifiers from standalone arrays on DuckDB and Snowflake.
+     * For example, MySQL and MariaDB accept {@code #} comments and treat {@code id--1} as
+     * subtraction of a negative number. On HSQLDB, a {@code --} comment ends at the next carriage
+     * return if present, otherwise at the next line feed.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -133,8 +142,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * }</pre>
      *
      * @param cond the condition for counting
-     * @return the number of matching records, or {@code 0} if none match
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @return the matching row count (the first group's count for a grouped query), or {@code 0} for no results
+     * @throws IllegalArgumentException if {@code cond} is {@code null} or contains an unsupported literal or comment
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or executing the SELECT statement, binding its parameters, or reading its result fails
@@ -1438,14 +1447,19 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     }
 
     /**
-     * Returns a lazy Stream of entities matching the condition.
-     * The stream uses lazy evaluation — no database connection or query execution occurs until a terminal operation is called.
-     * During stream consumption, direct (non-Spring) connection acquisition failures and any {@link SQLException} raised
-     * are thrown/wrapped as {@link UncheckedSQLException}. A Spring connection acquisition failure propagates as
-     * {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao})
-     * translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. Mapping selected columns to the entity type can also raise
-     * {@link IllegalArgumentException} during consumption. The stream must be closed
-     * (e.g. via try-with-resources) to release the underlying JDBC resources.
+     * Returns a lazy stream of entities matching the condition. The generated DAO retains any data
+     * source selected by an enclosing scope. Otherwise it selects a source during consumption.
+     * Even when a literal predicate needs JDBC metadata to resolve its comment syntax, creating
+     * and closing the stream without reading it opens no connection.
+     * In that case a projection ({@code selectPropNames} of the overloads that take one) that the query
+     * builder rejects still fails when the stream is created, unless one of its expressions itself
+     * needs the database's comment syntax; such a projection fails on the first read.
+     *
+     * <p>During consumption, direct connection failures and SQL exceptions surface as
+     * {@link UncheckedSQLException}. A checked DAO propagates Spring's {@code CannotGetJdbcConnectionException}.
+     * An unchecked DAO translates a Spring acquisition failure caused by an {@link SQLException}
+     * to {@link UncheckedSQLException}. Invalid column mappings can cause {@link IllegalArgumentException}.
+     * Close the stream with try-with-resources to release its JDBC resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1521,15 +1535,9 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     <R> Stream<R> stream(final Condition cond, final Jdbc.BiRowFilter rowFilter, final Jdbc.BiRowMapper<? extends R> rowMapper) throws IllegalArgumentException;
 
     /**
-     * Returns a lazy Stream of entities with selected properties.
-     * Only specified properties are loaded for each entity.
-     * The stream uses lazy evaluation — no database connection or query execution occurs until a terminal operation is called.
-     * During stream consumption, direct (non-Spring) connection acquisition failures and any {@link SQLException} raised
-     * are thrown/wrapped as {@link UncheckedSQLException}. A Spring connection acquisition failure propagates as
-     * {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao})
-     * translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. Mapping selected columns to the entity type can also raise
-     * {@link IllegalArgumentException} during consumption. The stream must be closed
-     * (e.g. via try-with-resources) to release the underlying JDBC resources.
+     * Returns a lazy stream of entities with the selected properties. Column selection, including
+     * the projection order, is fixed when the stream is created. The same routing, resource and
+     * exception handling rules as {@link #stream(Condition)} apply.
      *
      * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
@@ -1698,6 +1706,14 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * are arithmetic in these dialects.
      * The parameter setter must advance the query. No offset is added automatically. Each query is closed
      * before its page is delivered, and the first empty {@code Dataset} ends the stream without being emitted.
+     * Closing the page stream from the setter skips that execution. Closing it during extraction
+     * discards the page, and an iterator obtained earlier cannot fetch another page.
+     *
+     * <p>A generated DAO reuses one data source for all pages in this stream. It keeps any source
+     * already selected by an enclosing scope or by dialect detection. Checking a literal's ordering
+     * can require a metadata connection when the database product is unspecified. Otherwise a dynamic
+     * source is selected when preparing the first page. Each page opens its own query.
+     * Keep an enclosing transaction active throughout consumption if all pages must participate in it.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1709,7 +1725,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * }
      * }</pre>
      *
-     * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
+     * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
      * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
      * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
@@ -1731,7 +1747,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a paginated Stream with custom result extraction.
-     * Uses the same outer {@code ORDER BY} and literal-predicate rules as
+     * Uses the same ordering, literal-predicate and data source selection rules as
      * {@link #paginate(Condition, int, Jdbc.BiParametersSetter)}.
      * The parameter setter must advance the query. Each query is closed before its page is delivered,
      * so extracted results must be usable after the result set closes. The first {@code null}, empty array
@@ -1740,7 +1756,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * when no rows remain. The setter receives the same page instance as the caller. Keep cursor state
      * separately if the caller may consume or change that page, for example by exhausting an iterator.
      *
-     * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
+     * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
      * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
      * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
@@ -1765,7 +1781,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a paginated Stream with bi-function result extraction.
-     * Uses the same outer {@code ORDER BY} and literal-predicate rules as
+     * Uses the same ordering, literal-predicate and data source selection rules as
      * {@link #paginate(Condition, int, Jdbc.BiParametersSetter)}.
      * The extractor receives both ResultSet and column labels for each page.
      * The parameter setter must advance the query. Each query is closed before its page is delivered,
@@ -1775,7 +1791,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * when no rows remain. The setter receives the same page instance as the caller. Keep cursor state
      * separately if the caller may consume or change that page, for example by exhausting an iterator.
      *
-     * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
+     * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
      * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
      * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
@@ -1800,13 +1816,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a paginated Stream with selected properties as Dataset pages.
-     * Uses the same outer {@code ORDER BY} and literal-predicate rules as
+     * Uses the same ordering, literal-predicate and data source selection rules as
      * {@link #paginate(Condition, int, Jdbc.BiParametersSetter)}.
      * Only specified properties are included in each page.
      * The parameter setter must advance the query. No offset is added automatically. Each query is closed
      * before its page is delivered, and the first empty {@code Dataset} ends the stream without being emitted.
      *
-     * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
+     * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
      * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
      * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
@@ -1831,7 +1847,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a paginated Stream of selected properties with custom extraction.
-     * Uses the same outer {@code ORDER BY} and literal-predicate rules as
+     * Uses the same ordering, literal-predicate and data source selection rules as
      * {@link #paginate(Condition, int, Jdbc.BiParametersSetter)}.
      * The parameter setter must advance the query. Each query is closed before its page is delivered,
      * so extracted results must be usable after the result set closes. The first {@code null}, empty array
@@ -1840,7 +1856,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * when no rows remain. The setter receives the same page instance as the caller. Keep cursor state
      * separately if the caller may consume or change that page, for example by exhausting an iterator.
      *
-     * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
+     * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
      * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
      * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
@@ -1869,7 +1885,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a paginated Stream with bi-function extraction for selected properties.
-     * Uses the same outer {@code ORDER BY} and literal-predicate rules as
+     * Uses the same ordering, literal-predicate and data source selection rules as
      * {@link #paginate(Condition, int, Jdbc.BiParametersSetter)}.
      * The parameter setter must advance the query. Each query is closed before its page is delivered,
      * so extracted results must be usable after the result set closes. The first {@code null}, empty array
@@ -1878,7 +1894,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * when no rows remain. The setter receives the same page instance as the caller. Keep cursor state
      * separately if the caller may consume or change that page, for example by exhausting an iterator.
      *
-     * <p>Database access and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
+     * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
      * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
      * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an

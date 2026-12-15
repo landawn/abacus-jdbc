@@ -204,7 +204,7 @@ public @interface OutParameter {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * @OutParameter(name = "discount", sqlType = Types.DECIMAL, scale = 2)
-     * @OutParameter(position = 3, sqlType = Types.NUMERIC, scale = 4)
+     * @OutParameter(name = "rate", sqlType = Types.NUMERIC, scale = 4)
      * }</pre>
      *
      * @return the non-negative decimal scale ({@code >= 0}) for {@code DECIMAL}/{@code NUMERIC}
@@ -232,7 +232,7 @@ public @interface OutParameter {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * @OutParameter(name = "address", sqlType = Types.STRUCT, typeName = "SCHEMA.ADDRESS_TYPE")
-     * @OutParameter(position = 2, sqlType = Types.ARRAY, typeName = "SCHEMA.ID_ARRAY")
+     * @OutParameter(name = "customerIds", sqlType = Types.ARRAY, typeName = "SCHEMA.ID_ARRAY")
      * }</pre>
      *
      * @return the SQL type name for user-defined types ({@code STRUCT}/{@code ARRAY}/{@code REF}),

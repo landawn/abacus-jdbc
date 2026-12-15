@@ -2,7 +2,6 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
@@ -61,11 +60,9 @@ class DaoImplHelperTest extends TestBase {
     }
 
     @Test
-    void dollarQuoteTagRejectsPunctuationInTag() throws Exception {
-        final Method method = DaoImpl.class.getDeclaredMethod("isDollarQuoteTag", String.class, int.class);
-        method.setAccessible(true);
-
-        assertFalse((boolean) method.invoke(null, "$bad-tag$", 0));
+    void dollarQuoteTagRejectsPunctuationInTag() {
+        assertEquals(0, JdbcCodeGenerationUtil.skipDollarQuotedString("$bad-tag$", 0, JdbcCodeGenerationUtil.DollarQuoteMode.FULL,
+                JdbcCodeGenerationUtil.SqlCommentStyle.NESTED_BLOCKS));
     }
 
     @Test

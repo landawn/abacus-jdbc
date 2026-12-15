@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.invoke.MethodHandles;
 import java.lang.management.ManagementFactory;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
@@ -24,6 +25,8 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+
+import com.landawn.abacus.util.ImmutableCollection;
 
 /**
  * Class-loader lifecycle of DAO cache keys, cache copies, and the layouts for immutable containers and JDK views.
@@ -75,10 +78,8 @@ class DaoImplKryoCopyLayoutLifecycleTest {
         }
     }
 
-    // The three cache paths of ImmutableContainerCopySerializer.layoutOf: a class of the serializer's loader or one of its
-    // ancestors (a JDK view) is cached in the strong map, which cannot outlive the serializer; a class of a descendant loader
-    // (e.g. an application subclass of a wrapper) is cached in the ClassValue, which lives on that class and so cannot pin
-    // it; a class of an unrelated loader is not cached at all, as either cache would keep one loader reachable from the other.
+    // Ordinary classes in the same or a parent loader use the strong map. Hidden classes and
+    // descendant classes can disappear first and use ClassValue. Unrelated classes are uncached.
     @Test
     @SuppressWarnings("unchecked")
     void layoutOf_cachesByClassLoaderRelation() throws Exception {
@@ -96,6 +97,14 @@ class DaoImplKryoCopyLayoutLifecycleTest {
         final Object jdkLayout = layoutOf.invoke(serializer, jdkView);
         assertSame(jdkLayout, layoutOf.invoke(serializer, jdkView));
         assertSame(jdkLayout, layouts.get(jdkView));
+
+        try (var bytes = KryoHiddenContainer.class.getResourceAsStream("KryoHiddenContainer.class")) {
+            final Class<?> hidden = MethodHandles.lookup().defineHiddenClass(bytes.readAllBytes(), false).lookupClass();
+            assertTrue(hidden.isHidden());
+            assertSame(DaoImpl.class.getClassLoader(), hidden.getClassLoader());
+            assertSame(layoutOf.invoke(serializer, hidden), layoutOf.invoke(serializer, hidden));
+            assertFalse(layouts.containsKey(hidden), "A hidden wrapper can unload while its loader stays alive");
+        }
 
         try (ProbeClassLoader descendant = new ProbeClassLoader(DaoImpl.class.getClassLoader());
              ProbeClassLoader unrelated = new ProbeClassLoader(null)) {
@@ -276,4 +285,11 @@ class DaoImplKryoCopyLayoutLifecycleTest {
 // Use a top-level class so Kryo can inspect it without resolving an enclosing class from a different loader.
 final class KryoProbeContainer {
     Object value;
+}
+
+// The serializer supports application subclasses of immutable wrappers.
+final class KryoHiddenContainer extends ImmutableCollection<Object> {
+    KryoHiddenContainer() {
+        super(List.of());
+    }
 }

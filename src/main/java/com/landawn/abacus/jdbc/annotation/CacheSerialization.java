@@ -59,6 +59,15 @@ public enum CacheSerialization {
      * adapted the same way, so they are copied as views over their copied backing containers rather than
      * handed to Kryo's field serializer.</p>
      *
+     * <p>Repeated references to a {@code List.of}, {@code Set.of}, {@code Map.of} or
+     * {@code Collections.singleton*} result share the finished immutable copy, including inside other
+     * collections and arrays. Lists produced by {@link java.util.stream.Stream#toList()} retain their
+     * support for nulls even when all elements are non-null. A cycle that requires an immutable
+     * factory result before its elements are copied fails with {@code UnsupportedOperationException},
+     * which Kryo may wrap when copying a bean field. Common mutable maps such as {@link java.util.LinkedHashMap}
+     * and {@link java.util.TreeMap} support references back to the map from its entries and views.
+     * These factory and map adapters use public JDK APIs.</p>
+     *
      * <p>The immutable-wrapper adapter requires Kryo's {@code sun.misc.Unsafe} support, without additional
      * module-open flags. Both Kryo's Unsafe setting and the JVM's permission to perform Unsafe memory-access
      * operations are required. Disabling Kryo's support or denying those operations, for example with
@@ -76,7 +85,8 @@ public enum CacheSerialization {
      *
      * <p>The DAO's default record copier calls the record accessors, copies the components in the same
      * object graph, and invokes the canonical constructor. This isolates mutable components and retains
-     * shared references. The accessors and constructor must be accessible and support reconstruction from
+     * shared references. For example, a map and its adapted view still share one backing map within each
+     * cache snapshot. The accessors and constructor must be accessible and support reconstruction from
      * the copied values. A cycle requiring a reference to a record before its constructor can run fails
      * with {@code UnsupportedOperationException}. Explicit record registrations retain their configured
      * serializer. Kryo's own stock record serializer shares the record unchanged, so a record registered

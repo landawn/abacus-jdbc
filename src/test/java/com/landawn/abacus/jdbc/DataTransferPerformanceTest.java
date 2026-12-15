@@ -3,31 +3,84 @@ package com.landawn.abacus.jdbc;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.RowDataset;
 
 @org.junit.jupiter.api.Tag("2025")
 class DataTransferPerformanceTest {
+
+    @Test
+    void unfilteredImportsStopReadingTheRowOnTheFirstBindingFailure() throws Exception {
+        final Dataset dataset = mock(RowDataset.class);
+        when(dataset.columnNames()).thenReturn(ImmutableList.of("id", "payload"));
+        when(dataset.size()).thenReturn(2);
+        when(dataset.get(0, 0)).thenReturn(1);
+        when(dataset.get(1, 0)).thenReturn(2);
+        final SQLException failure = new SQLException("cannot bind id");
+
+        for (final String mapping : List.of("all", "columns", "types")) {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            doThrow(failure).when(stmt).setInt(1, 2);
+            assertSame(failure, assertThrows(SQLException.class, () -> {
+                switch (mapping) {
+                    case "columns" -> DataTransferUtil.importFrom(dataset).columns(List.of("id", "payload")).to(stmt);
+                    case "types" -> DataTransferUtil.importFrom(dataset).columnTypes(Map.of("id", Type.of(Integer.class))).to(stmt);
+                    default -> DataTransferUtil.importData(dataset, stmt);
+                }
+            }));
+            verify(stmt).addBatch();
+            verify(stmt).clearBatch();
+            verify(stmt, never()).executeBatch();
+            verify(stmt, never()).close();
+        }
+
+        verify(dataset, times(3)).get(0, 1);
+        verify(dataset, never()).get(1, 1);
+    }
+
+    @Test
+    void filteredProjectionBindsModifiedValuesInRequestedOrderIncludingRepeats() throws Exception {
+        final Dataset dataset = Dataset.rows(List.of("id", "label", "rank"), new Object[][] { { 1, "first", 10 }, { 2, "second", 20 } });
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        assertEquals(1, DataTransferUtil.importFrom(dataset).columns(List.of("rank", "id", "rank")).filter(row -> {
+            assertEquals(3, row.length);
+            row[2] = (Integer) row[2] + 1;
+            return "second".equals(row[1]);
+        }).to(stmt));
+
+        verify(stmt).setInt(1, 21);
+        verify(stmt).setInt(2, 2);
+        verify(stmt).setInt(3, 21);
+        verify(stmt).addBatch();
+    }
 
     @Test
     void unfilteredProjectionReadsOnlySelectedColumnsForBuilderAndLegacyOverload() throws Exception {

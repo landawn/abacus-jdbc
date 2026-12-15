@@ -19,6 +19,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
@@ -189,6 +190,19 @@ class DaoUtilTypedParameterTest extends TestBase {
         assertFalse(DaoUtil.isJoinEntityDeleteOps(CrudDao.class));
         assertFalse(DaoUtil.isJoinEntityDeleteOps(Object.class));
         assertThrows(IllegalArgumentException.class, () -> DaoUtil.isJoinEntityDeleteOps(null));
+    }
+
+    @Test
+    void upsertBindsEachMatchPropertyOnceAcrossAliases() {
+        final Row row = new Row();
+        row.setCode("first");
+        row.setId(7L);
+        final LinkedHashSet<String> matched = new LinkedHashSet<>();
+
+        final Condition condition = DaoUtil.typedAllEqual(row, List.of("CODE", "id", "code", "id"), Row.class, matched);
+
+        assertEquals(List.of("code", "id"), List.copyOf(matched));
+        assertEquals(List.of("first", 7L), condition.parameters().stream().map(parameter -> ((DaoUtil.TypedParameter) parameter).value()).toList());
     }
 
     // The three-argument form resolves the names against the given (DAO entity) class: a lenient spelling is canonicalized,

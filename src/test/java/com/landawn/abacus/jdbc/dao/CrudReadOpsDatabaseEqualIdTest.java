@@ -100,6 +100,67 @@ class CrudReadOpsDatabaseEqualIdTest extends TestBase {
     public interface UncheckedDeiRowDao extends UncheckedCrudDao<DeiRow, String, UncheckedDeiRowDao> {
     }
 
+    public enum Code {
+        abc, ABC {
+            @Override
+            public String toString() {
+                return "alternate";
+            }
+        }
+    }
+
+    @Table("dei_row")
+    public static class EnumRow {
+        @Id
+        public Code id;
+        public String name;
+
+        public EnumRow() {
+        }
+
+        EnumRow(final Code id, final String name) {
+            this.id = id;
+            this.name = name;
+        }
+    }
+
+    public interface EnumRowDao extends CrudDao<EnumRow, Code, EnumRowDao> {
+    }
+
+    @Test
+    void batchRefreshMatchesBothEnumNamesOnACaseInsensitiveColumn() throws SQLException {
+        final EnumRowDao dao = JdbcUtil.createDao(EnumRowDao.class, ds);
+        final EnumRow alias = new EnumRow(Code.ABC, "stale");
+        final EnumRow exact = new EnumRow(Code.abc, "stale");
+
+        assertEquals(2, dao.batchRefresh(List.of(alias, exact), List.of("name")));
+        assertEquals("first", alias.name);
+        assertEquals("first", exact.name);
+        assertSame(Code.ABC, alias.id);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void batchUpsertUsesColumnCollationToResolveEnumNames(final boolean caseSensitive) throws SQLException {
+        if (caseSensitive) {
+            try (Statement stmt = keeper.createStatement()) {
+                stmt.execute("ALTER TABLE dei_row ALTER COLUMN id VARCHAR(10)");
+            }
+        }
+
+        final EnumRowDao dao = JdbcUtil.createDao(EnumRowDao.class, ds);
+        final List<EnumRow> rows = dao.batchUpsert(List.of(new EnumRow(Code.abc, "exact"), new EnumRow(Code.ABC, "alias")));
+
+        assertEquals(caseSensitive ? "exact" : "alias", dao.get(Code.abc).orElseThrow().name);
+        assertEquals("alias", dao.get(Code.ABC).orElseThrow().name);
+        if (caseSensitive) {
+            assertSame(Code.ABC, rows.getLast().id);
+        } else {
+            assertSame(rows.getFirst(), rows.getLast());
+            assertSame(Code.abc, rows.getLast().id);
+        }
+    }
+
     public interface DirectLookupDao extends CrudDao<DeiRow, String, DirectLookupDao> {
         @Override
         default List<DeiRow> batchGet(final Collection<? extends String> ids, final Collection<String> columns, final int batchSize) throws SQLException {
@@ -218,16 +279,18 @@ class CrudReadOpsDatabaseEqualIdTest extends TestBase {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = { false, true })
-    void twoExactMatchesMustNotHideADuplicateUnderTheColumnCollation(final boolean unchecked) throws SQLException {
+    @CsvSource({ "false, SWEDISH, Y, Ü", "true, SWEDISH, Y, Ü", "false, DANISH, aa, å", "true, DANISH, æ, ä", "true, NORWEGIAN, aa, å", "true, FINNISH, v, w",
+            "false, LITHUANIAN, i, y", "false, FINNISH, y, ű", "true, DANISH, aa, Ǻ" })
+    void twoExactMatchesMustNotHideADuplicateUnderTheColumnCollation(final boolean unchecked, final String collation, final String first, final String second)
+            throws SQLException {
         try (Statement stmt = keeper.createStatement()) {
             stmt.execute("DROP TABLE dei_row");
-            stmt.execute("SET COLLATION SWEDISH STRENGTH PRIMARY");
+            stmt.execute("SET COLLATION " + collation + " STRENGTH PRIMARY");
             stmt.execute("CREATE TABLE dei_row(id VARCHAR(20), name VARCHAR(20))");
-            stmt.execute("INSERT INTO dei_row VALUES('Y', 'first'), ('\u00dc', 'second')");
+            stmt.execute("INSERT INTO dei_row VALUES('" + first + "', 'first'), ('" + second + "', 'second')");
         }
 
-        final List<DeiRow> targets = List.of(stale("Y"), stale("\u00dc"));
+        final List<DeiRow> targets = List.of(stale(first), stale(second));
         assertThrows(DuplicateResultException.class, () -> dao(unchecked).batchRefresh(targets, List.of("name"), 10));
         assertEquals(List.of("stale", "stale"), targets.stream().map(DeiRow::getName).toList());
     }
@@ -310,8 +373,9 @@ class CrudReadOpsDatabaseEqualIdTest extends TestBase {
     }
 
     private static long refreshQueryCount(final Statement stmt) throws SQLException {
+        // H2's locale-sensitive UPPER can change the i in dei_row, which hides the queries we are counting.
         try (ResultSet stats = stmt.executeQuery("SELECT SUM(execution_count) FROM INFORMATION_SCHEMA.QUERY_STATISTICS "
-                + "WHERE UPPER(sql_statement) LIKE 'SELECT%DEI_ROW%' AND UPPER(sql_statement) NOT LIKE '%INFORMATION_SCHEMA%'")) {
+                + "WHERE sql_statement ILIKE 'SELECT%DEI_ROW%' AND sql_statement NOT ILIKE '%INFORMATION_SCHEMA%'")) {
             assertTrue(stats.next());
             final long queries = stats.getLong(1);
             assertTrue(queries > 0);

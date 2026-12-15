@@ -112,9 +112,9 @@ final class RollbackActionLog {
      * Records the position of a savepoint created now: {@link #runNewestFirstSince(Object, Consumer)} runs the actions added
      * after this point for a manual savepoint, while a mark bound to a tracked {@code PROPAGATION_NESTED} scope runs its
      * actions in {@link #completeNestedRollback(Object, Consumer)} once the database savepoint rollback succeeds. A mark takes
-     * no part in {@link #size()}. It holds the savepoint weakly and is purged (with the obsolete ID snapshots, see
-     * {@link #add(Object, Runnable)}) once the savepoint object has been garbage collected or the enclosing nested status has
-     * reported its release. A manual savepoint has no release callback, so a retained manual savepoint keeps its mark.
+     * no part in {@link #size()}. A confirmed boundary is held weakly and can be purged after release or when neither
+     * the savepoint nor its associated Spring transaction status is reachable. A retained manual savepoint keeps
+     * its mark because it has no release callback.
      *
      * @param savepoint the savepoint, compared by identity; must not be {@code null}
      * @return this log's mark, which can be transferred to the actual owner of a nested transaction
@@ -264,11 +264,10 @@ final class RollbackActionLog {
 
         for (int i = entries.size() - 1; i >= 0; i--) {
             if (entries.get(i).action() instanceof final SavepointMark mark && (mark.isFor(scope) || (mark.isActive() && mark.belongsTo(scope)))) {
-                try {
-                    detachAndRunAfter(i, failureHandler);
-                } finally {
-                    mark.discard();
-                }
+                // Spring has already released this savepoint. A setter can re-enter the log, so it
+                // must see the enclosing boundary even while the rolled-back IDs are being restored.
+                mark.discard();
+                detachAndRunAfter(i, failureHandler);
 
                 return;
             }
@@ -276,6 +275,10 @@ final class RollbackActionLog {
     }
 
     private void detachAndRunAfter(final int markIndex, final Consumer<? super Throwable> failureHandler) {
+        if (markIndex + 1 == entries.size()) {
+            return;
+        }
+
         final List<Entry> since = entries.subList(markIndex + 1, entries.size());
         // Detach the suffix before invoking callbacks, which may append actions or roll back again.
         // Copy and count marks in one pass, avoiding the intermediate array of a sublist copy.
@@ -296,10 +299,9 @@ final class RollbackActionLog {
      * Runs the actions with {@code tag} (compared by identity) that were added after the newest savepoint mark (see
      * {@link #mark(Object)}) newest first and removes them from the log; the other actions stay, those with {@code tag} added
      * before the mark included, for the transaction's outcome or a later rollback to a savepoint, and so does every mark.
-     * Without a mark, every action with {@code tag} runs, as with {@link #runNewestFirst(Object, Consumer)}. A mark whose
-     * savepoint object has been garbage collected does not count: the transaction can't roll back to it any more, so the work
-     * since it is not confined to a savepoint. A failing action does not stop the remaining ones: its failure is passed to
-     * {@code failureHandler}.
+     * Without a live mark, every action with {@code tag} runs, as with {@link #runNewestFirst(Object, Consumer)}.
+     * A nested status can still identify a confirmed mark after its JDBC savepoint has been collected.
+     * A failing action passes its failure to {@code failureHandler} and the remaining actions continue.
      *
      * <p>For a participating transaction rolled back inside an open savepoint scope: the savepoint scope is doomed, so the
      * work since the savepoint is undone right away, while the enclosing transaction may still commit the work before the
@@ -468,9 +470,8 @@ final class RollbackActionLog {
     }
 
     /**
-     * The position of a savepoint among the actions (see {@link #mark(Object)}); running it does nothing. The savepoint is
-     * held weakly: Spring's transaction status drops it when the savepoint is released or rolled back to, and the JDBC
-     * drivers do not retain their savepoint objects, so a collected savepoint is one no rollback can name any more.
+     * Records a savepoint's position in the log. A JDBC rollback identifies it by the savepoint,
+     * while Spring can report completion by the nested transaction status alone.
      */
     static final class SavepointMark implements Runnable {
         private final WeakReference<Object> savepointRef;
@@ -578,8 +579,7 @@ final class RollbackActionLog {
         }
 
         /**
-         * Returns whether the savepoint has been collected, its provisional scope has been
-         * abandoned, or its mark was explicitly discarded.
+         * Checks whether the mark was discarded or can no longer be identified or confirmed.
          *
          * @return {@code true} if this mark can be dropped
          */
@@ -590,22 +590,27 @@ final class RollbackActionLog {
             if (reservation != null) {
                 return reservation.isObsolete();
             }
-            // A provisional cross-manager reservation cannot be confirmed after its begin
-            // status has been collected. A confirmed savepoint still follows its JDBC identity.
-            return savepointRef.refersTo(null) || (!active && nestedScope != null && nestedScope.refersTo(null));
+            // Spring can drop its JDBC savepoint before afterRollback identifies the nested status.
+            // A confirmed boundary remains usable through either identity. A pending reservation
+            // still needs both the savepoint and the status to be confirmed.
+            if (active) {
+                return savepointRef.refersTo(null) && (nestedScope == null || nestedScope.refersTo(null));
+            }
+            return savepointRef.refersTo(null) || (nestedScope != null && nestedScope.refersTo(null));
         }
     }
 
     /**
-     * Captures the current ID property values of {@code entities} and returns an action that puts back every captured value
-     * that has changed since: an insert writes generated IDs onto its entities as soon as its statements run, and if the
-     * transaction it runs in rolls back, those rows no longer exist. Register the action with the transaction before the
-     * insert first writes an ID (a generated one before the statement runs, or the database's keys after it), and record the
-     * values each write leaves ({@link IdSnapshot#recordWrittenValues()}). The entities are only weakly referenced: an entity
-     * that nothing references any more needs no restore. Both snapshots copy arrays recursively and copy supported mutable ID
-     * types ({@link java.util.Date}, including JDBC dates, times and timestamps; {@link Calendar}; {@link StringBuilder};
-     * {@link StringBuffer}; exact {@link AtomicInteger}, {@link AtomicLong} and {@link AtomicBoolean}). Arrays must be acyclic.
-     * Other ID values, including elements of object arrays that are not among those copied types, must be immutable.
+     * Captures IDs before an insert. Register this action before generating or assigning an ID,
+     * then call {@link IdSnapshot#recordWrittenValues()} after each write. A rollback restores the
+     * original ID only while the entity still holds all recorded values. A later application edit
+     * to any component preserves the entire key, including a change to an array's component type.
+     * Entities are referenced weakly so a transaction can release otherwise unreachable rows.
+     *
+     * <p>Both snapshots copy acyclic arrays recursively and copy {@link java.util.Date} (including
+     * JDBC dates, times and timestamps), {@link Calendar}, {@link StringBuilder}, {@link StringBuffer}
+     * and exact instances of {@link AtomicInteger}, {@link AtomicLong} and {@link AtomicBoolean}.
+     * Other ID values, including array elements, must be immutable.</p>
      *
      * @param entities the entities whose ID values are captured
      * @param idPropNameList the ID property names of the entity class
@@ -631,6 +636,7 @@ final class RollbackActionLog {
          * The ID values the insert wrote, per entity, once recorded (see {@link #recordWrittenValues()}); {@code null} before.
          */
         private Object[] writtenValues;
+        private boolean consumed;
 
         /**
          * Marks, in {@link #writtenValues}, an entity whose ID values could not be read when they were recorded: {@link #run()}
@@ -685,6 +691,10 @@ final class RollbackActionLog {
                 copiedValues[i] = copyIdValue(idValues[i]);
             }
             return new IdSnapshot(idPropInfos, entityRefs.clone(), copiedValues);
+        }
+
+        boolean wasConsumed() {
+            return consumed;
         }
 
         private void readIdValues(final Object entity, final Object[] target, final int offset) {
@@ -753,7 +763,9 @@ final class RollbackActionLog {
             } else if (saved.getClass() == AtomicBoolean.class && current.getClass() == AtomicBoolean.class) {
                 return ((AtomicBoolean) saved).get() == ((AtomicBoolean) current).get();
             } else if (saved instanceof final Object[] parts && current instanceof final Object[] other) {
-                if (parts.length != other.length) {
+                // A replacement String[] and Object[] can have identical contents but expose
+                // different ID types. Preserve such application edits, including nested arrays.
+                if (parts.getClass() != other.getClass() || parts.length != other.length) {
                     return false;
                 }
                 for (int i = 0; i < parts.length; i++) {
@@ -844,6 +856,8 @@ final class RollbackActionLog {
          */
         @Override
         public void run() {
+            // The action has already been removed from the log, even if an accessor fails below.
+            consumed = true;
             Throwable firstFailure = null;
 
             for (int i = 0; i < entityRefs.length; i++) {

@@ -40,6 +40,10 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  * they delete as the sequential overloads do, on the calling thread, in the transaction, stopping at the first failure.
  * A join property name listed more than once in a collection is deleted once.</p>
  *
+ * <p>Within a {@link com.landawn.abacus.jdbc.JdbcUtil#openDaoCacheScope() cache scope}, a join
+ * delete invalidates entries for the source and referenced tables, including any junction tables
+ * mapped to that target by the source DAO. The database handles any cascading deletes.</p>
+ *
  * <p><b>Connection acquisition failures:</b> join entities are deleted through a DAO extending {@link Dao} created for the
  * join entity class on the same data source, or through this DAO if there is none. As described for
  * {@link UncheckedJoinEntityReadOps}, an unchecked DAO translates a Spring connection-acquisition failure caused by
@@ -167,18 +171,10 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
      * The property name must correspond to a field annotated with {@code @JoinedBy}.
      * This is an abstract method whose implementation is provided by the generated DAO.
      *
-     * <p>This method efficiently deletes all related entities for multiple parent entities in a batch operation.
-     * The implementation typically uses an IN clause to delete all related records in one or more SQL statements,
-     * avoiding the N+1 delete problem. For large collections, the deletion may be automatically batched to
-     * prevent SQL statement size limits from being exceeded. When more than one entity is given, all of these
-     * DELETE statements are executed within a single transaction.</p>
-     *
-     * <p>Performance characteristics:</p>
-     * <ul>
-     *   <li>For N parent entities, executes O(1) or O(N / batch size) DELETE statements instead of O(N)</li>
-     *   <li>Much more efficient than deleting join entities one parent at a time</li>
-     *   <li>The actual number of deleted records may be less than or greater than the number of parent entities</li>
-     * </ul>
+     * <p>The generated DAO issues one DELETE per group of up to
+     * {@link com.landawn.abacus.jdbc.JdbcUtil#DEFAULT_BATCH_SIZE} parents. When the input contains more than
+     * one parent, all groups share a transaction. A single parent needs no additional transaction scope.
+     * The row count depends on how many related records match, which can differ from the parent count.</p>
      *
      * <p>Important notes:</p>
      * <ul>
@@ -217,7 +213,7 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
 
     /**
      * Deletes multiple join entities for a single entity by property names.
-     * This operation is performed within a transaction when multiple properties are specified.
+     * Multiple distinct properties share one transaction. Repeated names are processed once.
      *
      * @param entity the entity for which to delete join entities
      * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned
@@ -342,7 +338,7 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
 
     /**
      * Deletes multiple join entities for a collection of entities by property names.
-     * This operation is performed within a transaction when multiple properties are specified.
+     * All statements share a transaction when there are multiple parents or multiple distinct properties.
      *
      * @param entities the collection of entities for which to delete join entities. If {@code null} or empty, 0 is returned once
      *         {@code joinEntityPropNames} is checked
@@ -472,7 +468,7 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
      * Deletes all join entities for a single entity.
      * This deletes the rows referenced by every property annotated with {@code @JoinedBy};
      * the in-memory join properties of {@code entity} are left unchanged.
-     * All of these deletions are performed within a single transaction.
+     * Multiple properties share one transaction. A single property needs no additional transaction scope.
      *
      * @param entity the entity for which to delete all join entities
      * @return the total number of deleted records
@@ -589,7 +585,7 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
      * Deletes all join entities for a collection of entities.
      * This deletes the rows referenced by every property annotated with {@code @JoinedBy} for each entity;
      * the in-memory join properties of the entities are left unchanged.
-     * All of these deletions are performed within a single transaction.
+     * All statements share a transaction when there are multiple parents or multiple properties.
      * If {@code entities} is {@code null} or empty, this method returns 0 without executing a DELETE statement.
      *
      * @param entities the collection of entities for which to delete all join entities.

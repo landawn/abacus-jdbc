@@ -13,6 +13,7 @@ import static org.mockito.Mockito.when;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
+import java.lang.reflect.UndeclaredThrowableException;
 import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -30,6 +31,7 @@ import javax.sql.DataSource;
 
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.CannotGetJdbcConnectionException;
 
 import com.landawn.abacus.TestBase;
@@ -50,6 +52,29 @@ class UncheckedDaoPreparationTest extends TestBase {
     private static final String SQL = "select ?";
     private static final String NAMED_SQL = "select :value";
     private static final String CALL_SQL = "call sample(?)";
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void dialectLookupAndPreparationPreserveTheSameSqlFailure(final boolean wrapped) throws SQLException {
+        final SQLException sql = new SQLException("connection unavailable", "08001");
+        final var acquisition = new CannotGetJdbcConnectionException("connection failed", sql);
+        final var cleanup = new IllegalStateException("cleanup");
+        acquisition.addSuppressed(cleanup);
+        final RuntimeException failure = wrapped ? new UndeclaredThrowableException(acquisition) : acquisition;
+        final DataSource source = mock(DataSource.class);
+        final AcquisitionDao dao = JdbcUtil.createDao(AcquisitionDao.class, source);
+        when(source.getConnection()).thenThrow(failure);
+
+        // A pool can return the same stored failure for multiple requests. Translating it twice
+        // must neither duplicate its cleanup failure nor leave it on a discarded Spring wrapper.
+        final var predicate = Filters.expr("id > 0 // note\n AND id = 2");
+        assertSame(sql, assertThrows(UncheckedSQLException.class, () -> dao.list(predicate)).getCause());
+        assertEquals(List.of(cleanup), List.of(sql.getSuppressed()));
+        assertSame(sql, assertThrows(UncheckedSQLException.class, () -> dao.count(predicate)).getCause());
+        assertEquals(List.of(cleanup), List.of(sql.getSuppressed()));
+        assertSame(sql, assertThrows(UncheckedSQLException.class, () -> dao.prepareQuery(SQL)).getCause());
+        assertEquals(List.of(cleanup), List.of(sql.getSuppressed()));
+    }
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("preparations")
@@ -275,7 +300,13 @@ class UncheckedDaoPreparationTest extends TestBase {
 
     private static Stream<DaoOperation> daoOperations() {
         return Stream.of(new DaoOperation("list", dao -> dao.list(Filters.eq("name", "a")), true),
-                new DaoOperation("update property", dao -> dao.update("name", "b", Filters.eq("id", 1L)), true),
+                new DaoOperation("list with dialect lookup", dao -> dao.list(Filters.expr("id > 0 // note\n AND id = 2")), true),
+                new DaoOperation("stream with dialect lookup", dao -> dao.stream(Filters.expr("id > 0 // note\n AND id = 2")).count(), true),
+                new DaoOperation("update with dialect lookup", dao -> dao.update("name", "b", Filters.expr("id > 0 // note\n AND id = 2")), true),
+                new DaoOperation("delete with dialect lookup", dao -> dao.delete(Filters.expr("id > 0 // note\n AND id = 2")), true),
+                new DaoOperation("count with dialect lookup", dao -> dao.count(Filters.expr("id > 0 // note\n AND id = 2")), true),
+                new DaoOperation("paginate with dialect lookup", dao -> dao.paginate(Filters.expr("id > 0 // note\n ORDER BY id"), 2, (q, page) -> {
+                }).first(), true), new DaoOperation("update property", dao -> dao.update("name", "b", Filters.eq("id", 1L)), true),
                 new DaoOperation("update by ID", dao -> dao.update("name", "b", 1L), true),
                 new DaoOperation("save", dao -> dao.save(acquisitionEntity(null)), true),
                 // The multi-element batchSave/batchDelete/batchDeleteByIds @throws documentation names these untranslated cases.
@@ -504,6 +535,8 @@ class UncheckedDaoPreparationTest extends TestBase {
                 assertInstanceOf(cause, assertThrows(CannotGetJdbcConnectionException.class, () -> parent.get(1L, OwnChild.class)).getCause());
                 // A checked DAO's lazy stream/paginate let it through while being consumed (see ReadOps#stream(Condition)).
                 assertInstanceOf(cause, assertThrows(CannotGetJdbcConnectionException.class, () -> dao.stream(Filters.eq("name", "a")).count()).getCause());
+                assertInstanceOf(cause,
+                        assertThrows(CannotGetJdbcConnectionException.class, () -> dao.stream(Filters.expr("id > 0 // note\n AND id = 2")).count()).getCause());
                 assertInstanceOf(cause,
                         assertThrows(CannotGetJdbcConnectionException.class, () -> dao.paginate(Filters.expr("1 = 1 ORDER BY id"), 10, (q, page) -> {
                         }).first()).getCause());

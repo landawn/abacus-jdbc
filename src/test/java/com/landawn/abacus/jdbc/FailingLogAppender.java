@@ -1,6 +1,12 @@
 package com.landawn.abacus.jdbc;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
+
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -21,6 +27,33 @@ final class FailingLogAppender {
     }
 
     static void withLoggerFailingOn(final Class<?> loggerClass, final String failingMessage, final AtomicInteger failures, final Runnable action) {
+        withAppender(loggerClass, failingMessage, failures, () -> {
+            throw new IllegalStateException("logger failure: " + failingMessage);
+        }, action);
+    }
+
+    static void withLoggerThrowingErrorOn(final Class<?> loggerClass, final String failingMessage, final AtomicInteger failures,
+            final Supplier<Error> errorSupplier, final Runnable action) {
+        // Log4j wraps an appender Error in a RuntimeException. Deliver it at the logSafely boundary
+        // to model a logger that throws the original Error directly.
+        final AtomicReference<Error> pending = new AtomicReference<>();
+        withAppender(loggerClass, failingMessage, failures, () -> pending.set(errorSupplier.get()), () -> {
+            try (var jdbc = mockStatic(JdbcUtil.class, CALLS_REAL_METHODS)) {
+                jdbc.when(() -> JdbcUtil.logSafely(any(Runnable.class))).thenAnswer(inv -> {
+                    inv.callRealMethod();
+                    final Error error = pending.getAndSet(null);
+                    if (error != null) {
+                        throw error;
+                    }
+                    return null;
+                });
+                action.run();
+            }
+        });
+    }
+
+    static void withAppender(final Class<?> loggerClass, final String failingMessage, final AtomicInteger failures, final Runnable onMatch,
+            final Runnable action) {
         final String loggerName = loggerClass.getName();
         final Thread testThread = Thread.currentThread();
         final AbstractAppender appender = new AbstractAppender("failing-test-appender", null, PatternLayout.createDefaultLayout(), false,
@@ -29,7 +62,7 @@ final class FailingLogAppender {
             public void append(final LogEvent event) {
                 if (Thread.currentThread() == testThread && event.getMessage().getFormattedMessage().contains(failingMessage)) {
                     failures.incrementAndGet();
-                    throw new IllegalStateException("logger failure: " + failingMessage);
+                    onMatch.run();
                 }
             }
         };

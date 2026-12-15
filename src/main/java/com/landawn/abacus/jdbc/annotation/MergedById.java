@@ -32,8 +32,8 @@ import com.landawn.abacus.annotation.JoinedBy;
  * one-to-many relationships), this annotation automatically merges those rows
  * into a single entity with nested collections.</p>
  *
- * <p>The merging is performed based on the entity's ID field(s). Rows with the
- * same ID are combined into one entity, with collection properties populated from the multiple rows.</p>
+ * <p>The default merge key is the entity's ID or, when combined with {@link MappedByKey},
+ * the map key. Use {@link #value()} to select the properties that identify a group of rows.</p>
  *
  * <p>Per its {@code @Target}, this annotation applies only to abstract query {@link Query @Query}
  * methods; declaring it on an {@code INSERT}/{@code UPDATE}/{@code DELETE} statement, a {@code default}
@@ -53,37 +53,32 @@ import com.landawn.abacus.annotation.JoinedBy;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Entity classes
- * public class User {
- *     private Long id;
- *     private String firstName;
- *     private String lastName;
- *     private List<Device> devices;  // One-to-many relationship
- *     // getters and setters
+ * @Table(name = "users")
+ * public static class User {
+ *     @Id public Long id;
+ *     public String firstName;
+ *     public String lastName;
+ *     public List<Device> devices;
  * }
  *
- * public class Device {
- *     private Long id;
- *     private String model;
- *     // getters and setters
+ * public static class Device {
+ *     @Id public Long id;
+ *     public String model;
  * }
  *
- * // DAO interface
  * public interface UserDao extends CrudDao<User, Long, UserDao> {
- *     // Query returns multiple rows per user (one per device)
- *     @Query("SELECT u.id, u.first_name as firstName, u.last_name as lastName, " +
- *             "d.id as \"devices.id\", d.model as \"devices.model\" " +
- *             "FROM users u LEFT JOIN devices d ON u.id = d.user_id " +
- *             "WHERE u.id IN ({ids})")
+ *     @Query("SELECT u.id, u.first_name, u.last_name, " +
+ *             "d.id AS \"devices.id\", d.model AS \"devices.model\" " +
+ *             "FROM users u JOIN devices d ON u.id = d.user_id " +
+ *             "WHERE u.id IN ({ids}) ORDER BY u.id, d.id")
  *     @MergedById
  *     List<User> findUsersWithDevices(@BindList("ids") List<Long> ids) throws SQLException;
- *
- *     // Result: Each User object will have its devices list populated
  * }
  *
- * // Usage
- * List<User> users = userDao.findUsersWithDevices(Arrays.asList(1L, 2L, 3L));
- * // Each user will have all their devices in the devices list
+ * static List<User> loadUsers(UserDao dao) throws SQLException {
+ *     // Multiple device rows for a user populate a single User.devices list.
+ *     return dao.findUsersWithDevices(List.of(1L, 2L, 3L));
+ * }
  * }</pre>
  *
  * <p>Column naming conventions for nested properties:</p>
@@ -104,7 +99,7 @@ import com.landawn.abacus.annotation.JoinedBy;
  *
  * <p>Important notes:</p>
  * <ul>
- *   <li>The query must include the ID field(s) in the SELECT clause</li>
+ *   <li>The query must select all properties of the merge key</li>
  *   <li>Rows whose merge-key value(s) are all {@code null} are skipped and do not appear in the result</li>
  *   <li>Input row order determines the encounter order of the merged entities and their nested values</li>
  *   <li>Collection properties need not be initialized: a {@code null} collection property is created
@@ -123,14 +118,12 @@ public @interface MergedById {
      * Specifies the property name(s) whose values identify rows to merge.
      * For a composite key, provide a comma-separated list of property names.
      *
-     * <p>This is optional when merging by the entity's declared id: left empty, the framework falls
-     * back to {@link MappedByKey}'s key when the two are combined, and otherwise to the target entity's id
-     * property names (those annotated with {@code @Id}, or, when none is, a conventional property named
-     * {@code id}). Specify it explicitly to merge by
-     * properties that are not the entity's id — e.g. {@code @MergedById("ID, firstName")}. On a DAO whose
-     * entity class has no id property there is nothing to fall back to, so an empty {@code value} fails
-     * DAO initialization with {@code IllegalArgumentException}; so does any resolved name that is not a
-     * readable property of the target entity class.</p>
+     * <p>When this value is empty, the proxy uses the resolved {@link MappedByKey} property
+     * if present. Otherwise it uses the target entity's ID properties, including a conventional
+     * {@code id} property when no property carries {@code @Id}. To merge by other properties,
+     * specify them explicitly, for example {@code @MergedById("orderId, productId")}.
+     * If no key can be resolved or a named property cannot be read, DAO initialization fails
+     * with {@code IllegalArgumentException}.</p>
      *
      * <p>When {@code @MergedById} and {@link MappedByKey} are combined, an explicit {@code @MergedById}
      * value must name exactly the single property that {@code @MappedByKey} resolves to (its explicit
@@ -150,8 +143,7 @@ public @interface MergedById {
      * List<OrderItem> findByDateByKey(@Bind("date") Date date) throws SQLException;
      * }</pre>
      *
-     * @return comma-separated list of property names to merge by, or empty string to use the
-     *         entity's id property(ies)
+     * @return comma-separated property names, or an empty string to use the map key or entity ID
      */
     String value() default "";
 }

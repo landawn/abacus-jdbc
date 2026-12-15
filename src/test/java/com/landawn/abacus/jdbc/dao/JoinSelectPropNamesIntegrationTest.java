@@ -372,6 +372,38 @@ public class JoinSelectPropNamesIntegrationTest extends TestBase {
         }
     }
 
+    @Test
+    public void joinProjectionsRejectDatabaseCommentsBeforeReplacingAssociations() {
+        final List<String> select = List.of("id // note");
+        for (final Loader loader : loaders()) {
+            final JspUser one = new JspUser(1L);
+            final JspUser two = new JspUser(2L);
+            assertThrows(IllegalArgumentException.class, () -> loader.load(one, "orders", select));
+            assertThrows(IllegalArgumentException.class, () -> loader.load(List.of(one), JspOrder.class, select));
+            assertThrows(IllegalArgumentException.class, () -> loader.load(List.of(one, two), "roles", select));
+            assertNull(one.getOrders());
+            assertNull(one.getRoles());
+            assertNull(two.getRoles());
+        }
+    }
+
+    @Test
+    public void joinProjectionsPreserveQuotedCommentMarkersAndH2Backslashes() throws Exception {
+        final List<String> select = List.of("E'//dir\\' AS note", "id");
+        for (final Loader loader : loaders()) {
+            final JspUser one = new JspUser(1L);
+            final JspUser two = new JspUser(2L);
+            loader.load(one, "orders", select);
+            assertEquals(2, one.getOrders().size());
+            assertEquals("//dir\\", one.getOrders().getFirst().getNote());
+            loader.load(List.of(one, two), "roles", select);
+            assertEquals(2, one.getRoles().size());
+            assertEquals(101L, two.getRoles().getFirst().getId());
+            assertEquals("//dir\\", two.getRoles().getFirst().getNote());
+            assertEquals("E'//dir\\' AS note", select.getFirst());
+        }
+    }
+
     // Two parents (the batch plan): the same shape as for one parent.
     @Test
     public void testTwoParents_PartialSelection_PopulatesTheReferencedKey_OneToMany() throws Exception {

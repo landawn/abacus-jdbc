@@ -46,41 +46,35 @@ import com.landawn.abacus.util.u.Optional;
  * a {@code null} or empty collection results in no join entities being loaded, and a class listed more than once is
  * loaded once. All requested keys are checked before loading the first batch of associations.</p>
  *
+ * <p>When joins are requested, the helper bypasses result caches for the parent lookup and the
+ * assembled result. This keeps the in-place changes isolated from a cached parent and lets the
+ * next call see changes in the related tables. See {@link JdbcUtil#openDaoCacheScope()}.</p>
+ *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * @jakarta.persistence.Entity
- * public class User {
- *     @jakarta.persistence.Id
- *     private Long id;
- *     private String name;
+ * @Table(name = "users")
+ * public static class User {
+ *     @Id public Long id;
+ *     public String name;
  *
- *     @com.landawn.abacus.annotation.JoinedBy("id=Order.userId")
- *     private List<Order> orders;
- *
- *     @com.landawn.abacus.annotation.JoinedBy("id=UserProfile.userId")
- *     private UserProfile profile;
- *
- *     // many-to-many through join table
- *     @com.landawn.abacus.annotation.JoinedBy({"id=UserRole.userId", "UserRole.roleId=id"})
- *     private List<Role> roles;
+ *     @JoinedBy("id=userId") public List<Order> orders;
+ *     @JoinedBy("id=userId") public UserProfile profile;
+ *     // UserRole is a top-level entity in the same package with userId and roleId properties.
+ *     @JoinedBy("id=UserRole.userId, UserRole.roleId=id") public List<Role> roles;
  * }
  *
- * public interface UserDao extends CrudDao<User, Long, UserDao>, CrudJoinEntityHelper<User, Long, UserDao> {
- *     // Inherits methods for loading joined entities
+ * public interface UserDao extends CrudDao<User, Long, UserDao>,
+ *         CrudJoinEntityHelper<User, Long, UserDao> {
  * }
  *
- * // Usage examples:
- * UserDao userDao = JdbcUtil.createDao(UserDao.class, dataSource);
+ * static User loadUser(UserDao dao, long id) throws SQLException {
+ *     // Project the user's name and load both requested relationships.
+ *     return dao.get(id, List.of("id", "name"), List.of(Order.class, UserProfile.class)).orElseThrow();
+ * }
  *
- * // Get user with orders loaded
- * Optional<User> userWithOrders = userDao.get(userId, Order.class);
- *
- * // Get user with multiple join entities loaded
- * Optional<User> userWithAll = userDao.get(userId, Arrays.asList("id", "name"),
- *                                         Arrays.asList(Order.class, UserProfile.class));
- *
- * // Batch get with join entities
- * List<User> users = userDao.batchGet(userIds, Order.class);
+ * static List<User> loadOrders(UserDao dao, List<Long> ids) throws SQLException {
+ *     return dao.batchGet(ids, Order.class);
+ * }
  * }</pre>
  *
  * @param <T> the entity type managed by this DAO
@@ -791,8 +785,8 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *                       otherwise, any required source join key properties are included automatically
      * @param joinEntityClass the class of the join entities to load for each entity
-     * @param batchSize the number of entities to process in each batch. The operation will split
-     *                     large collections into chunks of this size for optimal performance.
+     * @param batchSize maximum number of distinct, matchable IDs per parent query and maximum number
+     *         of returned parents passed to a join loader at once
      * @return a list of entities with selected properties and join entities loaded (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
      *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
      *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
@@ -860,8 +854,8 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *                       otherwise, any required source join key properties are included automatically
      * @param joinEntityClasses the collection of join entity classes to load for each entity
-     * @param batchSize the number of entities to process in each batch. The operation will split
-     *                     large collections into chunks of this size for optimal performance.
+     * @param batchSize maximum number of distinct, matchable IDs per parent query and maximum number
+     *         of returned parents passed to a join loader at once
      * @return a list of entities with selected properties and specified join entities loaded (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
      *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
      *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
@@ -938,8 +932,8 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                       are included automatically
      * @param includeAllJoinEntities if {@code true}, all join entities will be loaded;
      *                                  if {@code false}, no join entities are loaded
-     * @param batchSize the number of entities to process in each batch. The operation will split
-     *                     large collections into chunks of this size for optimal performance.
+     * @param batchSize maximum number of distinct, matchable IDs per parent query and maximum number
+     *         of returned parents passed to a join loader at once
      * @return a list of entities with selected properties and join entities as specified (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
      *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
      *         if the id properties are selected; otherwise that row is returned once per query batch matching it)

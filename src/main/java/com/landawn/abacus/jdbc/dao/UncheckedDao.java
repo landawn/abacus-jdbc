@@ -51,11 +51,11 @@ import com.landawn.abacus.util.Throwables;
  * public interface UserDao extends UncheckedDao<User, UserDao> {
  * }
  *
- * UserDao userDao = JdbcUtil.createDao(UserDao.class, dataSource);
- * User user = new User("John", "Doe");
- * userDao.save(user);
- *
- * com.landawn.abacus.util.u.Optional<User> foundUser = userDao.findFirst(Filters.eq("firstName", "John"));
+ * static List<User> saveAndFindByFirstName(DataSource dataSource, User user) {
+ *     UserDao dao = JdbcUtil.createDao(UserDao.class, dataSource);
+ *     dao.save(user);
+ *     return dao.list(Filters.eq("firstName", user.getFirstName()));
+ * }
  * }</pre>
  *
  * @param <T> the entity type managed by this DAO

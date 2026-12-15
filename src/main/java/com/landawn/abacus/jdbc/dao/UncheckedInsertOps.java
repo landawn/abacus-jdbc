@@ -85,7 +85,7 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
 
     /**
      * Batch saves (inserts) multiple entities using the default batch size.
-     * More efficient than saving entities one by one.
+     * The DAO does not retrieve database-generated keys.
      * As with {@link #save(Object)}, an unset ID is omitted unless it is the only insertable column.
      * Does nothing if {@code entities} is {@code null} or empty.
      *
@@ -108,7 +108,7 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
 
     /**
      * Batch saves (inserts) multiple entities with a specified batch size.
-     * The entities are inserted in batches of the specified size for optimal performance.
+     * Rows with explicit and unset IDs can require different INSERT statements within a batch.
      * As with {@link #save(Object)}, an unset ID is omitted unless it is the only insertable column.
      * Writes nothing if {@code entities} is {@code null} or empty (the other arguments are still validated).
      *
@@ -159,7 +159,7 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
 
     /**
      * Batch saves entities with only the specified properties and custom batch size.
-     * Combines property selection with batch processing for optimal performance.
+     * Each statement binds the same selected columns in the supplied order.
      * Writes nothing if {@code entities} is {@code null} or empty (the other arguments are still validated).
      *
      * @param entities the collection of entities to insert

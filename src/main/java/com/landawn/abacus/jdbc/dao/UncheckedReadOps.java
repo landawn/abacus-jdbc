@@ -45,6 +45,9 @@ import com.landawn.abacus.util.u.OptionalShort;
  * Unchecked-exception read capability: the {@link ReadOps} operations re-declared to throw
  * {@link UncheckedSQLException} instead of {@link SQLException}.
  * Selections use the same property mappings and result labels as {@link ReadOps}.
+ * A generated DAO uses one data source for all pages of a {@code paginate} stream.
+ * Dialect detection or an enclosing scope can select that source before the first page is read.
+ * Closing the page stream from the setter skips that execution. Closing it during extraction discards the page.
  *
  * <p><b>&#9888; Warning:</b> The caller owns streams returned by this API and must close them. Fetch
  * size is a driver hint, not a portable guarantee of cursor streaming or bounded memory use.
@@ -96,21 +99,17 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
     }
 
     /**
-     * Counts the number of records that match the specified condition.
-     * A {@code Limit} or {@code OrderBy} clause carried by {@code cond}, on its own or inside a {@code Criteria}, is ignored
-     * (unless that {@code Criteria} also has a {@code GROUP BY}, in which case the condition is used as-is and the count of
-     * the first group is returned). Likewise, an outer {@code ORDER BY}, {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause
-     * ending a literal expression condition (e.g. {@code Filters.expr(...)}, also wrapped in a {@code Where} or as the
-     * {@code WHERE} of a {@code Criteria}) is removed, together with anything after it, unless the literal has its own outer
-     * {@code GROUP BY} or set operation. Such keywords
-     * inside a subquery, a quoted literal or a comment are kept, and so is a literal whose quoting or nesting cannot be
-     * read unambiguously. When the DAO dialect specifies MySQL or MariaDB, the check recognizes
-     * backslash escapes and {@code #} line comments. Two adjacent minus signs followed by a digit
-     * are arithmetic in these dialects.
+     * Counts records matching the condition. A standalone {@code Limit} or {@code OrderBy}
+     * and those clauses in an ungrouped {@code Criteria} are ignored. The DAO also removes
+     * trailing order and paging clauses from literal predicates as described in
+     * <a href="Dao.html#count(com.landawn.abacus.query.condition.Condition)">{@code Dao.count(Condition)}</a>.
+     *
+     * <p>For a grouped {@code Criteria}, the database applies the ordering and limits to the groups.
+     * These clauses must be valid with the {@code COUNT(*)} projection.</p>
      *
      * @param cond the condition for counting
-     * @return the number of matching records, or {@code 0} if none match
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @return the matching row count (the first group's count for a grouped query), or {@code 0} for no results
+     * @throws IllegalArgumentException if {@code cond} is {@code null} or contains an unsupported literal or comment
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
      *         or reading the result
      * @throws ArithmeticException if the matching row count exceeds the range of an {@code int}

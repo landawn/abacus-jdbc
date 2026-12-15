@@ -76,6 +76,11 @@ import com.landawn.abacus.util.Throwables;
  * inter-batch pause is uninterruptible (an interruption during the pause does not abort the transfer,
  * and the thread's interrupt status is restored once the pause completes).</p>
  *
+ * <p>When importing a {@link Dataset} with the built-in bindings, a {@link java.io.InputStream} or
+ * {@link Reader} used at several positions in one row is buffered once in memory. Each position gets
+ * its own cursor. A single use passes the original input to the driver. Supply fresh inputs for each
+ * row and close them after the import. A custom parameter setter controls its own bindings.</p>
+ *
  * <p>Exports and copies that open their own source statement request forward fetching. Automatic fetch sizes
  * respect a positive statement row limit and retain larger sizes. Drivers can decline these optional hints,
  * including by reporting SQLState class {@code 0A}, {@code HYC00} or {@code S1C00}.
@@ -179,10 +184,15 @@ import com.landawn.abacus.util.Throwables;
  * same failure again on close, the original exception propagates unchanged. An interruption suppressed
  * during cleanup restores the current thread's interrupt flag.</p>
  *
- * <p>Import and copy operations reuse a single {@link PreparedQuery} for parameter binding. Use it only
- * inside the setter callback. The transfer closes this wrapper on success or failure, restoring temporary
+ * <p>Import and copy operations that invoke a parameter setter reuse a single {@link PreparedQuery}
+ * across callbacks. Use it only inside the setter. The transfer closes this wrapper on success or failure, restoring temporary
  * statement settings and running any registered close handlers. The wrapper borrows the target statement,
  * so even a binding failure that closes the wrapper leaves a caller-supplied statement open.</p>
+ *
+ * <p>CSV export requires result-set metadata before writing the header. The default copy setter and
+ * {@link #newResultSetParameterSetter(ColumnGetter)} require it when binding the first source row.
+ * If the driver returns no metadata, these operations throw {@link SQLException} before writing output
+ * or queuing a row.</p>
  *
  * <p>Data-source connections are acquired through {@link JdbcUtil#getConnection(javax.sql.DataSource)}, which does not
  * look up this library's current {@link SqlTransaction}. Pass {@link SqlTransaction#connection()} explicitly to enlist a
@@ -590,19 +600,15 @@ public final class DataTransferUtil {
             final String insertSql, final int batchSize, final long batchIntervalInMillis) throws IllegalArgumentException, SQLException {
         N.checkArgNotNull(dataset, cs.dataset);
         N.checkArgNotNull(columnNames, cs.columnNames);
-        // WHY defer empty columnNames: an empty selection cannot name an unknown column, so deferring avoids touching
-        // dataset.columnNames() before validating filter/conn/insertSql/batchSize (including calls from importData(dataset, conn, sql)).
-        final int[] selectedColumnIndices = columnNames.isEmpty() ? null : resolveImportColumnIndices(dataset, columnNames);
+        final int[] selectedColumnIndices = resolveImportColumnIndices(dataset, columnNames);
         N.checkArgNotNull(filter, cs.filter);
         N.checkArgNotNull(conn, cs.conn);
         N.checkArgNotBlank(insertSql, cs.insertSql);
         N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0, "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative",
                 batchSize, batchIntervalInMillis);
 
-        final int[] resolvedColumnIndices = selectedColumnIndices != null ? selectedColumnIndices : resolveImportColumnIndices(dataset, columnNames);
-
         return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql),
-                stmt -> importSelectedColumns(dataset, resolvedColumnIndices, filter, stmt, batchSize, batchIntervalInMillis));
+                stmt -> importDatasetRows(dataset, filter, stmt, batchSize, batchIntervalInMillis, null, selectedColumnIndices, null));
     }
 
     /**
@@ -989,46 +995,13 @@ public final class DataTransferUtil {
             final PreparedStatement stmt, final int batchSize, final long batchIntervalInMillis) throws IllegalArgumentException, SQLException {
         N.checkArgNotNull(dataset, cs.dataset);
         N.checkArgNotNull(columnNames, cs.columnNames);
-        // WHY defer empty columnNames: an empty selection cannot name an unknown column, so deferring avoids touching
-        // dataset.columnNames() before validating filter/stmt/batchSize (including calls from importData(dataset, stmt)).
-        final int[] selectedColumnIndices = columnNames.isEmpty() ? null : resolveImportColumnIndices(dataset, columnNames);
+        final int[] selectedColumnIndices = resolveImportColumnIndices(dataset, columnNames);
         N.checkArgNotNull(filter, cs.filter);
         N.checkArgNotNull(stmt, cs.stmt);
         N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0, "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative",
                 batchSize, batchIntervalInMillis);
 
-        final int[] resolvedColumnIndices = selectedColumnIndices != null ? selectedColumnIndices : resolveImportColumnIndices(dataset, columnNames);
-
-        return importSelectedColumns(dataset, resolvedColumnIndices, filter, stmt, batchSize, batchIntervalInMillis);
-    }
-
-    /**
-     * Imports the selected columns of every accepted row, binding the k-th selected column to the k-th parameter.
-     * Arguments have already been validated by the caller.
-     *
-     * <p>Only the library's own accept-all filter, recognized by identity, lets the import read just the selected
-     * columns. A caller-supplied filter is documented to receive every column of the row, so it keeps the full-width
-     * row and the selected values are bound from it.</p>
-     *
-     * @param dataset the source dataset
-     * @param selectedColumnIndices the dataset column indices to bind, in parameter order; duplicates allowed
-     * @param filter the row filter; {@link #ACCEPT_ALL_DATASET_ROWS} when the caller configured none
-     * @param stmt the insert statement (not closed by this method)
-     * @param batchSize the number of rows per batch, greater than 0
-     * @param batchIntervalInMillis the pause between batches in milliseconds, {@code >= 0}
-     * @return the number of source rows submitted after filtering
-     * @throws SQLException if binding a row or adding or executing a batch fails
-     */
-    private static int importSelectedColumns(final Dataset dataset, final int[] selectedColumnIndices, final Predicate<? super Object[]> filter,
-            final PreparedStatement stmt, final int batchSize, final long batchIntervalInMillis) throws SQLException {
-        final boolean projectRow = filter == ACCEPT_ALL_DATASET_ROWS;
-        final Throwables.BiConsumer<PreparedQuery, Object[], SQLException> parameterSetter = (t, row) -> {
-            for (int i = 0; i < selectedColumnIndices.length; i++) {
-                t.setObject(i + 1, row[projectRow ? i : selectedColumnIndices[i]]);
-            }
-        };
-
-        return importDatasetRows(dataset, filter, stmt, batchSize, batchIntervalInMillis, parameterSetter, projectRow ? selectedColumnIndices : null);
+        return importDatasetRows(dataset, filter, stmt, batchSize, batchIntervalInMillis, null, selectedColumnIndices, null);
     }
 
     /**
@@ -1078,27 +1051,20 @@ public final class DataTransferUtil {
     }
 
     /**
-     * Resolves the requested columns before opening resources or importing any rows.
-     * The dataset and column collection have already been checked for {@code null} by the caller.
+     * Resolves explicit column selections before opening resources or importing any rows.
      *
      * @param dataset the source dataset
-     * @param columnNames the columns to import, in binding order; empty selects every dataset column in dataset order
-     * @return the dataset index for each requested column
+     * @param columnNames the columns to import in binding order, or {@code null} or empty for all columns
+     * @return the requested indices, or {@code null} for the dataset's original order
      * @throws IllegalArgumentException if a requested name is not a dataset column
      */
     private static int[] resolveImportColumnIndices(final Dataset dataset, final Collection<String> columnNames) throws IllegalArgumentException {
-        final List<String> allColumnNames = dataset.columnNames();
-
-        if (columnNames.isEmpty()) {
-            // Same as importFrom(dataset).columns(emptyList): an empty selection imports all columns, rather than binding none.
-            final int[] allColumnIndices = new int[allColumnNames.size()];
-
-            for (int i = 0; i < allColumnIndices.length; i++) {
-                allColumnIndices[i] = i;
-            }
-
-            return allColumnIndices;
+        // The default mapping needs no index array or dataset access before the remaining arguments are validated.
+        if (N.isEmpty(columnNames)) {
+            return null;
         }
+
+        final List<String> allColumnNames = dataset.columnNames();
 
         final int[] selectedColumnIndices = new int[columnNames.size()];
 
@@ -1114,8 +1080,9 @@ public final class DataTransferUtil {
         }
 
         final Map<String, Integer> columnIndices = N.newHashMap(allColumnNames.size());
-        for (int i = 0; i < allColumnNames.size(); i++) {
-            columnIndices.putIfAbsent(allColumnNames.get(i), i);
+        int index = 0;
+        for (final String name : allColumnNames) {
+            columnIndices.putIfAbsent(name, index++);
         }
 
         int i = 0;
@@ -1236,7 +1203,7 @@ public final class DataTransferUtil {
      * @throws SQLException if binding a row or adding or executing a batch fails
      * @deprecated use {@link #importFrom(Dataset)} instead: {@code importFrom(dataset).columnTypes(columnTypeMap).filter(filter).batchSize(batchSize).batchInterval(...).to(stmt)}.
      */
-    @SuppressWarnings({ "rawtypes", "null" })
+    @SuppressWarnings("rawtypes")
     @Deprecated
     public static int importData(final Dataset dataset, final Predicate<? super Object[]> filter, final PreparedStatement stmt, final int batchSize,
             final long batchIntervalInMillis, final Map<String, ? extends Type> columnTypeMap) throws IllegalArgumentException, SQLException {
@@ -1244,7 +1211,6 @@ public final class DataTransferUtil {
         N.checkArgNotNull(filter, cs.filter);
         N.checkArgNotNull(stmt, cs.stmt);
         N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0, "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative",
-                //NOSONAR
                 batchSize, batchIntervalInMillis);
 
         checkImportColumnTypes(dataset, columnTypeMap);
@@ -1255,48 +1221,18 @@ public final class DataTransferUtil {
     @SuppressWarnings("rawtypes")
     private static int importDataWithValidatedColumnTypes(final Dataset dataset, final Predicate<? super Object[]> filter, final PreparedStatement stmt,
             final int batchSize, final long batchIntervalInMillis, final Map<String, ? extends Type> columnTypeMap) throws SQLException {
-        final Throwables.BiConsumer<PreparedQuery, Object[], SQLException> parameterSetter;
-
         if (N.isEmpty(columnTypeMap)) {
-            parameterSetter = (t, u) -> {
-                for (int i = 0; i < u.length; i++) {
-                    // Bind through the passed query (not the captured outer stmt) so the setter stays
-                    // correct if it is ever reused against a different statement.
-                    t.setObject(i + 1, u[i]);
-                }
-            };
-        } else {
-            final List<String> columnNameList = dataset.columnNames();
-            final int columnCount = columnNameList.size();
-            final Type<?>[] columnTypes = new Type<?>[columnCount];
-
-            for (int i = 0; i < columnCount; i++) {
-                // checkImportColumnTypes already rejected null mapped values, so a null result here simply means unmapped.
-                columnTypes[i] = columnTypeMap.get(columnNameList.get(i));
-            }
-
-            parameterSetter = (t, u) -> {
-                for (int i = 0; i < columnCount; i++) {
-                    // Bind through the passed query (not the captured outer stmt) so the setter stays
-                    // correct if it is ever reused against a different statement.
-                    if (columnTypes[i] == null) {
-                        // An unmapped column is bound by its value's runtime type, exactly as the map-less overloads
-                        // bind it. The Object type would hand the raw value to PreparedStatement.setObject, which a
-                        // driver may reject or store differently (e.g. an enum serialized as a Java object).
-                        t.setObject(i + 1, u[i]);
-                    } else {
-                        // The caller supplies a handler compatible with this column's values. The
-                        // dataset exposes a heterogeneous row as Object[], erasing that pairing.
-                        @SuppressWarnings("unchecked")
-                        final Type<Object> type = (Type<Object>) columnTypes[i];
-                        t.setObject(i + 1, u[i], type);
-                    }
-                }
-            };
+            return importDatasetRows(dataset, filter, stmt, batchSize, batchIntervalInMillis, null, null, null);
         }
 
-        // WHY importDatasetRows directly: callers already validated dataset, filter, stmt, batchSize, and batchIntervalInMillis.
-        return importDatasetRows(dataset, filter, stmt, batchSize, batchIntervalInMillis, parameterSetter, null);
+        final List<String> columnNameList = dataset.columnNames();
+        final Type<?>[] columnTypes = new Type<?>[columnNameList.size()];
+        int index = 0;
+        for (final String name : columnNameList) {
+            columnTypes[index++] = columnTypeMap.get(name);
+        }
+
+        return importDatasetRows(dataset, filter, stmt, batchSize, batchIntervalInMillis, null, null, columnTypes);
     }
 
     /**
@@ -1405,33 +1341,37 @@ public final class DataTransferUtil {
                 batchSize, batchIntervalInMillis);
         N.checkArgNotNull(parameterSetter, cs.parameterSetter);
 
-        return importDatasetRows(dataset, filter, stmt, batchSize, batchIntervalInMillis, parameterSetter, null);
+        return importDatasetRows(dataset, filter, stmt, batchSize, batchIntervalInMillis, parameterSetter, null, null);
     }
 
     /**
-     * Reads each dataset row into one reusable array, passes it to {@code filter} and then to {@code parameterSetter},
-     * and adds every accepted row to the statement's batch. Arguments have already been validated by the caller.
+     * Binds each accepted row to the statement's batch. Only a filter or a custom setter requires a
+     * full row in dataset order. All arguments have already been validated.
      *
      * @param dataset the source dataset
      * @param filter the non-null row filter, or {@link #ACCEPT_ALL_DATASET_ROWS} to accept every row
      * @param stmt the insert statement (not closed by this method)
      * @param batchSize the number of rows per batch, greater than 0
      * @param batchIntervalInMillis the pause between batches in milliseconds, {@code >= 0}
-     * @param parameterSetter binds one row onto the statement
-     * @param selectedColumnIndices {@code null} to read every column in dataset order; otherwise the only columns read,
-     *        so {@code filter} and {@code parameterSetter} receive a row holding just those values in this order. Pass a
-     *        projection only when neither callback is documented to receive the full row.
+     * @param parameterSetter binds the full row, or {@code null} for ordinary positional binding
+     * @param selectedColumnIndices dataset indices in parameter order for positional binding, including repeats,
+     *        or {@code null} to bind all columns in dataset order
+     * @param columnTypes handlers in dataset order, or {@code null} for runtime types. A null entry also uses the runtime type.
      * @return the number of source rows submitted after filtering
      * @throws SQLException if binding a row or adding or executing a batch fails; a pending batch is then cleared
      *         best-effort
      */
     private static int importDatasetRows(final Dataset dataset, final Predicate<? super Object[]> filter, final PreparedStatement stmt, final int batchSize,
             final long batchIntervalInMillis, final Throwables.BiConsumer<? super PreparedQuery, ? super Object[], SQLException> parameterSetter,
-            final int[] selectedColumnIndices) throws SQLException {
-        final int columnCount = selectedColumnIndices == null ? dataset.columnNames().size() : selectedColumnIndices.length;
+            final int[] selectedColumnIndices, final Type<?>[] columnTypes) throws SQLException {
+        final boolean needsRow = filter != ACCEPT_ALL_DATASET_ROWS || parameterSetter != null;
+        final int columnCount = columnTypes != null ? columnTypes.length
+                : needsRow || selectedColumnIndices == null ? dataset.columnNames().size() : selectedColumnIndices.length;
+        final int parameterCount = selectedColumnIndices == null ? columnCount : selectedColumnIndices.length;
         final int rowCount = dataset.size();
-        final Object[] row = new Object[columnCount];
+        final Object[] row = needsRow && rowCount > 0 ? new Object[columnCount] : null;
         final TransferBatch batch = new TransferBatch(stmt, batchSize, batchIntervalInMillis);
+        final PositionalBindings bindings = parameterSetter == null ? new PositionalBindings(stmt) : null;
 
         JdbcUtil.logSafely(() -> logger.debug("Importing Dataset(rows={}, columns={}, batchSize={}, batchIntervalInMillis={})", rowCount, columnCount,
                 batchSize, batchIntervalInMillis));
@@ -1440,15 +1380,33 @@ public final class DataTransferUtil {
             for (int i = 0; i < rowCount; i++) {
                 // Read by (row, column) instead of moveToRow + get(column): moving the cursor would change the caller's
                 // Dataset state and let concurrent imports of one shared (e.g. frozen) Dataset read each other's rows.
-                for (int j = 0; j < columnCount; j++) {
-                    row[j] = dataset.get(i, selectedColumnIndices == null ? j : selectedColumnIndices[j]);
+                if (row != null) {
+                    for (int j = 0; j < columnCount; j++) {
+                        row[j] = dataset.get(i, j);
+                    }
+
+                    if (filter != ACCEPT_ALL_DATASET_ROWS && !filter.test(row)) {
+                        continue;
+                    }
                 }
 
-                if (filter != ACCEPT_ALL_DATASET_ROWS && !filter.test(row)) {
-                    continue;
+                if (parameterSetter != null) {
+                    parameterSetter.accept(batch.query(), row);
+                } else {
+                    // A projection or filter can reuse the same stream at several positions. An eager
+                    // driver would consume it in the first setter. Share the query binder's per-row replay.
+                    for (int j = 0; j < parameterCount; j++) {
+                        final int column = selectedColumnIndices == null ? j : selectedColumnIndices[j];
+                        final Object value = row == null ? dataset.get(i, column) : row[column];
+                        if (columnTypes == null || columnTypes[column] == null) {
+                            bindings.add(value);
+                        } else {
+                            bindings.add(value, columnTypes[column]);
+                        }
+                    }
+                    bindings.finishRow();
                 }
 
-                parameterSetter.accept(batch.query, row);
                 batch.add();
             }
 
@@ -1533,15 +1491,13 @@ public final class DataTransferUtil {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Import large dataset with custom batch settings
      * Iterator<Product> products = loadProductsIterator();
-     * Connection conn = dataSource.getConnection();
      * String insertSql = "INSERT INTO products (sku, name, price, stock) VALUES (?, ?, ?, ?)";
      *
-     * try {
+     * try (Connection conn = dataSource.getConnection()) {
      *     long rowsImported = DataTransferUtil.importData(products, conn, insertSql,
-     *         5000,  // larger batch size for better performance
-     *         100,   // 100ms pause between batches to avoid overwhelming the DB
+     *         5000,  // rows per batch
+     *         100,   // milliseconds between batches
      *         (stmt, product) -> {
      *             stmt.setString(1, product.getSku());
      *             stmt.setString(2, product.getName());
@@ -1550,8 +1506,6 @@ public final class DataTransferUtil {
      *         });
      *
      *     System.out.println("Successfully imported " + rowsImported + " products");
-     * } finally {
-     *     conn.close();
      * }
      * }</pre>
      *
@@ -1602,42 +1556,25 @@ public final class DataTransferUtil {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Import with transaction control and prepared statement reuse
-     * Connection conn = dataSource.getConnection();
-     * conn.setAutoCommit(false);
-     *
-     * PreparedStatement stmt = conn.prepareStatement(
-     *     "INSERT INTO orders (order_id, customer_id, total, status) VALUES (?, ?, ?, ?)");
-     *
-     * try {
-     *     // Import pending orders
-     *     Iterator<Order> pendingOrders = getPendingOrders();
-     *     long pending = DataTransferUtil.importData(pendingOrders, stmt, 1000, 0,
-     *         (query, order) -> {
+     * String sql = "INSERT INTO orders (order_id, customer_id, total, status) VALUES (?, ?, ?, ?)";
+     * try (SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource)) {
+     *     // The transaction owns the connection. Both imports borrow the same statement.
+     *     try (PreparedStatement stmt = transaction.connection().prepareStatement(sql)) {
+     *         DataTransferUtil.importData(getPendingOrders(), stmt, 1000, 0, (query, order) -> {
      *             query.setLong(1, order.getId());
      *             query.setLong(2, order.getCustomerId());
      *             query.setBigDecimal(3, order.getTotal());
      *             query.setString(4, "PENDING");
      *         });
      *
-     *     // Reuse statement for completed orders
-     *     Iterator<Order> completedOrders = getCompletedOrders();
-     *     long completed = DataTransferUtil.importData(completedOrders, stmt, 1000, 0,
-     *         (query, order) -> {
+     *         DataTransferUtil.importData(getCompletedOrders(), stmt, 1000, 0, (query, order) -> {
      *             query.setLong(1, order.getId());
      *             query.setLong(2, order.getCustomerId());
      *             query.setBigDecimal(3, order.getTotal());
      *             query.setString(4, "COMPLETED");
      *         });
-     *
-     *     conn.commit();
-     *     System.out.println("Imported " + pending + " pending and " + completed + " completed orders");
-     * } catch (Exception e) {
-     *     conn.rollback();
-     *     throw e;
-     * } finally {
-     *     stmt.close();
-     *     conn.close();
+     *     }
+     *     transaction.commit();
      * }
      * }</pre>
      *
@@ -1699,7 +1636,7 @@ public final class DataTransferUtil {
                     continue;
                 }
 
-                parameterSetter.accept(batch.query, next);
+                parameterSetter.accept(batch.query(), next);
                 batch.add();
             }
 
@@ -1778,12 +1715,10 @@ public final class DataTransferUtil {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Import large product catalog with optimized batch settings
      * File csvFile = new File("product_catalog.csv");
-     * Connection conn = dataSource.getConnection();
      * String insertSql = "INSERT INTO products (sku, name, category, price) VALUES (?, ?, ?, ?)";
      *
-     * try {
+     * try (Connection conn = dataSource.getConnection()) {
      *     long rowsImported = DataTransferUtil.importCsv(csvFile, conn, insertSql,
      *         2000,  // batch size
      *         50,    // 50ms pause between batches
@@ -1795,8 +1730,6 @@ public final class DataTransferUtil {
      *         });
      *
      *     System.out.println("Successfully imported " + rowsImported + " products");
-     * } finally {
-     *     conn.close();
      * }
      * }</pre>
      *
@@ -2066,8 +1999,8 @@ public final class DataTransferUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Import CSV data from an HTTP response
-     * URL url = new URL("https://example.com/data.csv");
-     * try (Reader reader = new InputStreamReader(url.openStream());
+     * URL url = URI.create("https://example.com/data.csv").toURL();
+     * try (Reader reader = new InputStreamReader(url.openStream(), StandardCharsets.UTF_8);
      *      PreparedStatement stmt = conn.prepareStatement(
      *          "INSERT INTO data (col1, col2, col3) VALUES (?, ?, ?)")) {
      *     long rowsImported = DataTransferUtil.importCsv(reader, stmt,
@@ -2110,7 +2043,7 @@ public final class DataTransferUtil {
      * <pre>{@code
      * // Import large CSV data with batch optimization
      * long startTime = System.nanoTime();
-     * try (Reader reader = new InputStreamReader(largeInputStream);
+     * try (Reader reader = new InputStreamReader(largeInputStream, StandardCharsets.UTF_8);
      *      PreparedStatement stmt = conn.prepareStatement(
      *          "INSERT INTO large_table (id, data, timestamp) VALUES (?, ?, ?)")) {
      *     long rowsImported = DataTransferUtil.importCsv(reader, stmt, 10000, 200,
@@ -2161,31 +2094,28 @@ public final class DataTransferUtil {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Import CSV data with complex filtering and validation
-     * // Complex filter: valid email, age >= 18, allowed countries
+     * // The header has four columns. Short records may contain null fields.
      * Set<String> allowedCountries = Set.of("US", "CA", "UK", "AU");
      * Predicate<String[]> complexFilter = row -> {
-     *     // Validate email format (simple check)
-     *     if (!row[1].contains("@")) return false;
-     *
-     *     // Check age >= 18
-     *     try {
-     *         if (Integer.parseInt(row[2]) < 18) return false;
-     *     } catch (NumberFormatException e) {
+     *     if (row.length != 4 || row[1] == null || !row[1].contains("@") || row[3] == null) {
      *         return false;
      *     }
      *
-     *     // Check allowed countries
-     *     return allowedCountries.contains(row[3]);
+     *     try {
+     *         Long.parseLong(row[0]);
+     *         return Integer.parseInt(row[2]) >= 18 && allowedCountries.contains(row[3]);
+     *     } catch (NumberFormatException e) {
+     *         return false;
+     *     }
      * };
      *
-     * try (Reader reader = new FileReader("user_data.csv");
+     * try (Reader reader = new FileReader("user_data.csv", StandardCharsets.UTF_8);
      *      PreparedStatement stmt = conn.prepareStatement(
      *          "INSERT INTO users (id, email, age, country) VALUES (?, ?, ?, ?)")) {
      *     long rowsImported = DataTransferUtil.importCsv(reader, complexFilter, stmt, 2000, 0,
      *         (query, row) -> {
      *             query.setLong(1, Long.parseLong(row[0]));
-     *             query.setString(2, row[1].toLowerCase());   // normalize email
+     *             query.setString(2, row[1]);
      *             query.setInt(3, Integer.parseInt(row[2]));
      *             query.setString(4, row[3]);
      *         });
@@ -2243,7 +2173,7 @@ public final class DataTransferUtil {
                 parseCsvRow(lineParser, line, output);
 
                 if (filter == ACCEPT_ALL_CSV_ROWS || filter.test(output)) {
-                    parameterSetter.accept(batch.query, output);
+                    parameterSetter.accept(batch.query(), output);
                     batch.add();
                 }
 
@@ -2507,18 +2437,13 @@ public final class DataTransferUtil {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Export data with transaction isolation
-     * Connection conn = dataSource.getConnection();
-     * conn.setTransactionIsolation(Connection.TRANSACTION_READ_UNCOMMITTED);
+     * String query = "SELECT id, name FROM customers WHERE active = true";
+     * File outputFile = new File("active_customers.csv");
      *
-     * try {
-     *     String query = "SELECT * FROM large_table WHERE created_date >= '2023-01-01'";
-     *     File outputFile = new File("export_2023.csv");
-     *
-     *     long rowsExported = DataTransferUtil.exportCsv(conn, query, outputFile);
-     *     System.out.println("Successfully exported " + rowsExported + " rows");
-     * } finally {
-     *     conn.close();
+     * try (Connection conn = dataSource.getConnection()) {
+     *     conn.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+     *     long rows = DataTransferUtil.exportCsv(conn, query, outputFile);
+     *     System.out.println("Exported " + rows + " customers");
      * }
      * }</pre>
      *
@@ -2553,19 +2478,15 @@ public final class DataTransferUtil {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Export only specific columns from a query result
-     * Connection conn = dataSource.getConnection();
-     * String query = "SELECT id, name, email, ssn, salary, department FROM employees";
+     * String query = "SELECT id, name, email, department FROM employees";
      * File outputFile = new File("employee_list.csv");
      *
-     * // Only export non-sensitive columns
+     * // Leave email out of the file
      * Set<String> columnsToExport = Set.of("id", "name", "department");
      *
-     * try {
+     * try (Connection conn = dataSource.getConnection()) {
      *     long rowsExported = DataTransferUtil.exportCsv(conn, query, columnsToExport, outputFile);
      *     System.out.println("Exported " + rowsExported + " employees (filtered columns)");
-     * } finally {
-     *     conn.close();
      * }
      * }</pre>
      *
@@ -2797,18 +2718,15 @@ public final class DataTransferUtil {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Export to HTTP response
-     * DataSource dataSource = getDataSource();
      * HttpServletResponse response = getResponse();
-     * response.setContentType("text/csv");
+     * response.setContentType("text/csv; charset=UTF-8");
      * response.setHeader("Content-Disposition", "attachment; filename=\"report.csv\"");
      *
-     * Writer writer = new OutputStreamWriter(response.getOutputStream());
-     * String query = "SELECT * FROM monthly_report WHERE month = CURRENT_MONTH()";
-     *
-     * long rowsExported = DataTransferUtil.exportCsv(dataSource, query, writer);
-     *
-     * logger.info("Streamed " + rowsExported + " rows to client");
+     * Writer writer = new OutputStreamWriter(response.getOutputStream(), StandardCharsets.UTF_8);
+     * String query = "SELECT id, total FROM monthly_report ORDER BY id";
+     * long rows = DataTransferUtil.exportCsv(dataSource, query, writer);
+     * writer.flush();   // The servlet container owns the response stream.
+     * logger.info("Streamed {} rows to the client", rows);
      * }</pre>
      *
      * @param sourceDataSource the DataSource to obtain database connections from
@@ -2860,21 +2778,13 @@ public final class DataTransferUtil {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Export to string for further processing
-     * Connection conn = dataSource.getConnection();
      * StringWriter stringWriter = new StringWriter();
-     * String query = "SELECT id, name, value FROM metrics WHERE date = CURRENT_DATE";
+     * String query = "SELECT id, name, reading FROM metrics WHERE sample_date = CURRENT_DATE";
      *
-     * try {
-     *     long rowsExported = DataTransferUtil.exportCsv(conn, query, stringWriter);
-     *     String csvData = stringWriter.toString();
-     *
-     *     // Process CSV data (e.g., send via email, store in cache, etc.)
-     *     emailService.sendCsvReport(csvData);
-     *
-     * } finally {
-     *     conn.close();
+     * try (Connection conn = dataSource.getConnection()) {
+     *     DataTransferUtil.exportCsv(conn, query, stringWriter);
      * }
+     * emailService.sendCsvReport(stringWriter.toString());
      * }</pre>
      *
      * @param conn the Connection to the database (will not be closed by this method)
@@ -2967,7 +2877,7 @@ public final class DataTransferUtil {
      * Set<String> columns = Set.of("name", "email", "created_date");
      *
      * try (ResultSet rs = stmt.executeQuery("SELECT * FROM users");
-     *      Writer writer = new FileWriter("users_export.csv")) {
+     *      Writer writer = new FileWriter("users_export.csv", StandardCharsets.UTF_8)) {
      *     long exported = DataTransferUtil.exportCsv(rs, columns, writer);
      *     System.out.println("Exported " + exported + " rows");
      * }
@@ -3135,14 +3045,14 @@ public final class DataTransferUtil {
      * @param rs the source result set, already checked for null
      * @param columnNames optional column names; {@code null} or empty selects all columns
      * @return the exported labels and their one-based result-set indexes
-     * @throws SQLException if reading column metadata fails
+     * @throws SQLException if column metadata is missing or reading it fails
      * @throws IllegalArgumentException if {@code columnNames} contains {@code null} or a requested column is absent from the result set
      */
     private static ExportColumns resolveExportColumns(final ResultSet rs, final Collection<String> columnNames) throws SQLException, IllegalArgumentException {
         // Kept for the PreparedStatement/ResultSet overloads; the SQL-running overloads and the builder check it before any database work.
         checkNoNullColumnNames(columnNames);
 
-        final ResultSetMetaData rsmd = rs.getMetaData();
+        final ResultSetMetaData rsmd = JdbcUtil.requireColumnMetadata(rs);
         final int columnCount = rsmd.getColumnCount();
         if (N.isEmpty(columnNames)) {
             final String[] labels = new String[columnCount];
@@ -3193,7 +3103,7 @@ public final class DataTransferUtil {
         @Override
         public void accept(final PreparedQuery stmt, final ResultSet rs) throws SQLException {
             if (columnCount < 0) {
-                columnCount = rs.getMetaData().getColumnCount();
+                columnCount = JdbcUtil.requireColumnMetadata(rs).getColumnCount();
             }
 
             for (int columnIndex = 1; columnIndex <= columnCount; columnIndex++) {
@@ -3824,7 +3734,7 @@ public final class DataTransferUtil {
             }
 
             final String selectSql = Strings.join(selectColumns, ", ", "SELECT ", " FROM " + renderedSourceTable);
-            final String insertSql = buildInsertSql(renderedTargetTable, insertColumns);
+            final String insertSql = buildInsertSql(renderedTargetTable, insertColumns, Function.identity());
 
             return new String[] { selectSql, insertSql };
         } catch (final SQLException e) {
@@ -3978,6 +3888,10 @@ public final class DataTransferUtil {
      *         non-simple, or a common reserved name while identifier quoting is disabled
      */
     private static void checkCopyTableName(final String tableName, final String argName) throws IllegalArgumentException {
+        if (SqlIdentifierUtil.isUnquotedIdentifier(tableName)) {
+            return;
+        }
+
         JdbcUtil.splitQualifiedSqlIdentifier(tableName, argName);
 
         if (!SqlIdentifierUtil.isIdentifierQuotingEnabled()) {
@@ -4059,64 +3973,26 @@ public final class DataTransferUtil {
         // Rendered first: it validates tableName (IllegalArgumentException for null) before its length sizes the buffer.
         final String renderedTableName = SqlIdentifierUtil.renderTableNameWithQuote(tableName, identifierQuote);
         N.checkArgNotEmpty(columnNames, cs.columnNames);
-        final int columnCount = columnNames.size();
-        final StringBuilder sb = new StringBuilder(24 + renderedTableName.length() + columnCount * 19);
 
-        sb.append(SK.INSERT).append(SK._SPACE).append(SK.INTO).append(SK._SPACE).append(renderedTableName).append(SK._PARENTHESIS_L);
+        return buildInsertSql(renderedTableName, columnNames, name -> SqlIdentifierUtil.renderColumnNameWithQuote(name, identifierQuote));
+    }
+
+    /** Both copy paths supply at least one column. Metadata names have already been rendered for the target dialect. */
+    private static String buildInsertSql(final String renderedTableName, final Collection<String> columns, final Function<String, String> renderColumn) {
+        final int columnCount = columns.size();
+        final StringBuilder sb = new StringBuilder(24 + renderedTableName.length() + columnCount * 19);
+        sb.append("INSERT INTO ").append(renderedTableName).append('(');
 
         int i = 0;
-
-        for (final String columnName : columnNames) {
+        for (final String column : columns) {
             if (i++ > 0) {
                 sb.append(SK.COMMA_SPACE);
             }
 
-            sb.append(SqlIdentifierUtil.renderColumnNameWithQuote(columnName, identifierQuote));
+            sb.append(renderColumn.apply(column));
         }
 
-        sb.append(SK._PARENTHESIS_R).append(SK._SPACE).append(SK.VALUES).append(SK._SPACE).append(SK._PARENTHESIS_L);
-
-        for (int j = 0; j < columnCount; j++) {
-            if (j > 0) {
-                sb.append(SK.COMMA_SPACE);
-            }
-
-            sb.append(SK._QUESTION_MARK);
-        }
-
-        sb.append(SK._PARENTHESIS_R);
-
-        return sb.toString();
-    }
-
-    /** Assembles an {@code INSERT INTO <table>(<cols>) VALUES (?, ...)} statement from already-rendered identifiers. */
-    private static String buildInsertSql(final String renderedTableName, final List<String> renderedColumns) {
-        final int columnCount = renderedColumns.size();
-        final StringBuilder sb = new StringBuilder(24 + renderedTableName.length() + columnCount * 19);
-
-        sb.append(SK.INSERT).append(SK._SPACE).append(SK.INTO).append(SK._SPACE).append(renderedTableName).append(SK._PARENTHESIS_L);
-
-        for (int i = 0; i < columnCount; i++) {
-            if (i > 0) {
-                sb.append(SK.COMMA_SPACE);
-            }
-
-            sb.append(renderedColumns.get(i));
-        }
-
-        sb.append(SK._PARENTHESIS_R).append(SK._SPACE).append(SK.VALUES).append(SK._SPACE).append(SK._PARENTHESIS_L);
-
-        for (int i = 0; i < columnCount; i++) {
-            if (i > 0) {
-                sb.append(SK.COMMA_SPACE);
-            }
-
-            sb.append(SK._QUESTION_MARK);
-        }
-
-        sb.append(SK._PARENTHESIS_R);
-
-        return sb.toString();
+        return sb.append(") VALUES (?").repeat(", ?", columnCount - 1).append(')').toString();
     }
 
     /**
@@ -4403,7 +4279,7 @@ public final class DataTransferUtil {
         try {
             return JdbcFailures.useAndClose(JdbcUtil.executeQuery(selectStmt), rs -> {
                 while (rs.next()) {
-                    parameterSetter.accept(batch.query, rs);
+                    parameterSetter.accept(batch.query(), rs);
                     batch.add();
                 }
 
@@ -4421,22 +4297,32 @@ public final class DataTransferUtil {
 
     /** Shared by all transfer sources. The caller retains ownership of the statement. */
     private static final class TransferBatch {
-        private final PreparedQuery query;
+        private final PreparedStatement stmt;
+        private PreparedQuery query;
         private final int batchSize;
         private final long intervalMillis;
         private int pending;
         private long count;
 
         TransferBatch(final PreparedStatement stmt, final int batchSize, final long intervalMillis) {
-            query = PreparedQuery.borrow(stmt);
+            this.stmt = stmt;
             this.batchSize = batchSize;
             this.intervalMillis = intervalMillis;
+        }
+
+        // Built-in dataset bindings use the statement directly. Only a callback needs the
+        // borrowing query, and only once a row passes the filter.
+        PreparedQuery query() {
+            if (query == null) {
+                query = PreparedQuery.borrow(stmt);
+            }
+            return query;
         }
 
         void add() throws SQLException {
             // Some drivers enqueue before throwing. Mark the row pending before calling the driver.
             pending++;
-            query.stmt.addBatch();
+            stmt.addBatch();
             count++;
             if (pending == batchSize) {
                 flush();
@@ -4452,26 +4338,30 @@ public final class DataTransferUtil {
                 N.sleepUninterruptibly(intervalMillis);
             }
 
-            JdbcUtil.executeBatch(query.stmt);
+            JdbcUtil.executeBatch(stmt);
             pending = 0;
         }
 
         void finish() throws SQLException {
             flush();
-            query.close();
+            if (query != null) {
+                query.close();
+            }
         }
 
         void closeAfterFailure(final Throwable failure) {
             // Retry even after executeBatch fails since its own cleanup may also have failed.
             if (pending > 0) {
                 try {
-                    query.stmt.clearBatch();
+                    stmt.clearBatch();
                 } catch (final Throwable cleanupFailure) {
                     JdbcFailures.addSuppressed(failure, cleanupFailure);
                 }
             }
 
-            query.closeSuppressingFailure(failure);
+            if (query != null) {
+                query.closeSuppressingFailure(failure);
+            }
         }
     }
 
@@ -4582,14 +4472,16 @@ public final class DataTransferUtil {
     /**
      * Creates a parameter setter for a {@link PreparedQuery} using the provided {@link ColumnGetter}.
      *
-     * <p>The returned {@link Throwables.BiConsumer} calls {@link JdbcUtil#getColumnCount(ResultSet)}
-     * when the result set changes and caches that count for subsequent rows of the same result set.
+     * <p>The returned {@link Throwables.BiConsumer} caches the column count for each result set.
+     * When a result set is also its own metadata, as with SQLite JDBC, the setter reads the current
+     * count on each call because the driver can reuse that object for a different query.
      * For each column index {@code 1..columnCount}, it calls
      * {@link PreparedQuery#setObject(int, Object)} with the value from
      * {@code columnGetter.get(resultSet, index)}.</p>
      *
-     * <p>The setter may be reused sequentially with result sets of different widths. It is stateful
-     * and should not be shared across threads.</p>
+     * <p>The setter may be reused sequentially with result sets of different widths. If a driver
+     * reuses a result-set object but supplies separate metadata, use a fresh setter when the query
+     * changes width. The setter is stateful and should not be shared across threads.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4601,8 +4493,8 @@ public final class DataTransferUtil {
      * long copied = DataTransferUtil.copyFrom(sourceConn, selectSql).parameterSetter(setter).to(targetConn, insertSql);
      * }</pre>
      *
-     * <p>The returned setter propagates {@link SQLException} from result-set metadata, the column getter,
-     * or parameter binding when it is invoked. It rejects a {@code null} statement or result set with
+     * <p>The setter throws {@link SQLException} if result-set metadata is missing and propagates SQL failures
+     * from the metadata, column getter or parameter binding. It rejects a {@code null} statement or result set with
      * {@link IllegalArgumentException} before reading metadata or binding parameters. Binding through a query
      * whose underlying statement has been closed is not detected by the setter itself; the driver reports it as
      * a {@link SQLException} when the first column is bound.</p>
@@ -4623,6 +4515,7 @@ public final class DataTransferUtil {
             // A retained setter must not keep the last result set, its statement or its connection alive.
             private WeakReference<ResultSet> lastResultSet;
             private int columnCount;
+            private boolean selfDescribing;
 
             /**
              * Binds the current result-set row to the supplied query.
@@ -4637,12 +4530,21 @@ public final class DataTransferUtil {
                 N.checkArgNotNull(stmt, cs.stmt);
                 N.checkArgNotNull(rs, cs.rs);
 
+                final int count;
                 if (lastResultSet == null || !lastResultSet.refersTo(rs)) {
-                    columnCount = JdbcUtil.getColumnCount(rs);
+                    // A missing description must not leave stale target parameters in place for addBatch().
+                    final ResultSetMetaData metadata = JdbcUtil.requireColumnMetadata(rs);
+                    count = metadata.getColumnCount();
+                    columnCount = count;
+                    selfDescribing = metadata == rs;
                     lastResultSet = new WeakReference<>(rs);
+                } else {
+                    // Xerial reuses both identities across executions. The first bound row may follow
+                    // skipped rows, so checking getRow() == 1 would still miss a change in width.
+                    count = selfDescribing ? ((ResultSetMetaData) rs).getColumnCount() : columnCount;
                 }
 
-                for (int i = 1, count = columnCount; i <= count; i++) {
+                for (int i = 1; i <= count; i++) {
                     stmt.setObject(i, columnGetter.get(rs, i));
                 }
             }
@@ -4745,7 +4647,9 @@ public final class DataTransferUtil {
 
         /**
          * Restricts the import to the specified columns, in the given order. The order must match the
-         * parameter placeholders of the insert SQL. Mutually exclusive with {@link #columnTypes(Map)}
+         * parameter placeholders of the insert SQL. A repeated name binds the same value at each position.
+         * The built-in binding buffers a repeated stream or reader once per row for independent reads.
+         * Mutually exclusive with {@link #columnTypes(Map)}
          * and {@link #parameterSetter(Throwables.BiConsumer)}.
          *
          * @param columns the column names to import; {@code null} or empty imports all columns. The supplied collection is copied.
@@ -4759,7 +4663,8 @@ public final class DataTransferUtil {
 
         /**
          * Imports only the rows for which the given predicate returns {@code true}. The predicate receives
-         * the row as an {@code Object[]} of all dataset column values, in dataset column order.
+         * the row as an {@code Object[]} of all dataset column values, in dataset column order, even when
+         * {@link #columns(Collection)} selects a subset. The next row reuses the array, so copy it before retaining it.
          *
          * @param filter the row filter; must not be {@code null}
          * @return this builder
@@ -4819,7 +4724,8 @@ public final class DataTransferUtil {
         /**
          * Supplies a custom setter that maps each row to the statement parameters, giving full control over
          * how values are bound. Mutually exclusive with {@link #columns(Collection)} and
-         * {@link #columnTypes(Map)}.
+         * {@link #columnTypes(Map)}. The setter receives the full row in dataset column order, including
+         * changes made by the filter. Copy the row array before retaining it, since later rows reuse it.
          *
          * @param parameterSetter a BiConsumer that sets the parameters of the {@link PreparedQuery} for each row; must not be {@code null}
          * @return this builder
@@ -4930,22 +4836,19 @@ public final class DataTransferUtil {
          * @throws SQLException if reading or binding rows, or adding or executing a batch, fails
          */
         private int importToStatement(final PreparedStatement stmt, final int[] selectedColumnIndices) throws SQLException {
-            if (parameterSetter != null) {
-                return importData(dataset, filter, stmt, batchSize, batchIntervalInMillis, parameterSetter);
-            } else if (N.notEmpty(columnTypeMap)) {
+            if (N.notEmpty(columnTypeMap)) {
                 return importDataWithValidatedColumnTypes(dataset, filter, stmt, batchSize, batchIntervalInMillis, columnTypeMap);
-            } else {
-                return importSelectedColumns(dataset, selectedColumnIndices, filter, stmt, batchSize, batchIntervalInMillis);
             }
+
+            return importDatasetRows(dataset, filter, stmt, batchSize, batchIntervalInMillis, parameterSetter, selectedColumnIndices, null);
         }
 
         /**
          * Validates the builder configuration before a terminal {@code to(...)} runs, and resolves the columns to
          * import once for that run.
          *
-         * @return the dataset indices of the configured columns (all columns when none are configured), in
-         *         parameter order; {@code null} when a {@code columnTypes} or {@code parameterSetter} strategy is
-         *         configured instead
+         * @return the dataset indices of explicitly selected columns in parameter order, or {@code null}
+         *         for all columns, a type map or a custom setter
          * @throws IllegalArgumentException if more than one value-mapping strategy ({@code columns}, {@code columnTypes}, {@code parameterSetter})
          *         is configured, {@code batchSize <= 0}, {@code batchIntervalInMillis < 0}, a selected column or type-map key is absent from the
          *         dataset, or a mapped type is {@code null}
@@ -4974,9 +4877,7 @@ public final class DataTransferUtil {
 
             checkImportColumnTypes(dataset, columnTypeMap);
 
-            return parameterSetter == null && N.isEmpty(columnTypeMap)
-                    ? resolveImportColumnIndices(dataset, N.isEmpty(columnNames) ? N.emptyList() : columnNames)
-                    : null;
+            return resolveImportColumnIndices(dataset, columnNames);
         }
     }
 

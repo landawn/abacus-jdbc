@@ -37,7 +37,8 @@ import com.landawn.abacus.annotation.Internal;
  * Register this bridge as a Spring bean in each application context that should provide handlers.
  *
  * <p>All bridge instances, including the one created by the framework, consult the most recently registered
- * context that is still active. Registering the same context again keeps its original position. A close event
+ * context that has not been released. Bean lookup can still fail if the context has not finished refreshing
+ * or closes during lookup. Registering the same context again keeps its original position. A close event
  * removes that context immediately. For example, closing a child context restores lookups in its parent if
  * both registered a bridge. If no close event arrives, destroying the last bridge also removes the context.</p>
  *

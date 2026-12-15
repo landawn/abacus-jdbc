@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -104,44 +105,23 @@ class JdbcUtilDaoCacheTest extends JdbcUtilTestSupport {
         assertThrows(IllegalArgumentException.class, () -> JdbcUtil.openDaoCacheScope(null));
     }
 
-    //    @Test
-    //    public void testCreateDao() {
-    //        interface TestDao extends Dao {
-    //        }
-    //
-    //        TestDao dao = JdbcUtil.createDao(TestDao.class, mockDataSource);
-    //        assertNotNull(dao);
-    //    }
-    //
-    //    @Test
-    //    public void testCreateDaoWithSqlMapper() {
-    //        interface TestDao extends Dao {}
-    //        SqlMapper sqlMapper = mock(SqlMapper.class);
-    //
-    //        TestDao dao = JdbcUtil.createDao(TestDao.class, mockDataSource, PSC, sqlMapper);
-    //        assertNotNull(dao);
-    //    }
-    //
-    //    @Test
-    //    public void testCreateDaoWithExecutor() {
-    //        interface TestDao extends Dao {}
-    //        ExecutorService executor = Executors.newSingleThreadExecutor();
-    //
-    //        try {
-    //            TestDao dao = JdbcUtil.createDao(TestDao.class, mockDataSource, PSC, executor);
-    //            assertNotNull(dao);
-    //        } finally {
-    //            executor.shutdown();
-    //        }
-    //    }
-    //
-    //    @Test
-    //    public void testCreateDaoWithTableName() {
-    //        interface TestDao extends Dao {}
-    //
-    //        TestDao dao = JdbcUtil.createDao(TestDao.class, "custom_table", mockDataSource, PSC);
-    //        assertNotNull(dao);
-    //    }
+    @Test
+    void closeDaoCacheScope_releasesThreadAndEnclosingBindings() throws IllegalAccessException {
+        final Jdbc.DaoCache own = Jdbc.DaoCache.createByMap();
+        try (JdbcUtil.DaoCacheScope outer = JdbcUtil.openDaoCacheScope()) {
+            final JdbcUtil.DaoCacheScope inner = JdbcUtil.openDaoCacheScope(own);
+            inner.close();
+            assertSame(own, inner.cache());
+
+            for (final java.lang.reflect.Field field : JdbcUtil.DaoCacheScope.class.getDeclaredFields()) {
+                field.setAccessible(true);
+                final Object value = field.get(inner);
+                assertNotSame(outer.cache(), value);
+                assertNotSame(outer, value);
+                assertNotSame(Thread.currentThread(), value);
+            }
+        }
+    }
 
     @Test
     @SuppressWarnings("deprecation")

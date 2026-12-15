@@ -28,6 +28,7 @@ import java.util.Arrays;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Tag;
@@ -45,6 +46,8 @@ import com.landawn.abacus.jdbc.annotation.SqlFragment;
 import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.ParsedSql;
+import com.landawn.abacus.type.Type;
+import com.landawn.abacus.util.Dataset;
 
 /** A positional row can reuse an input just as a named row can. Drivers may consume it during binding or execution. */
 class PositionalStreamBindingTest extends TestBase {
@@ -57,6 +60,58 @@ class PositionalStreamBindingTest extends TestBase {
         public Object a;
         public Object b;
         public int score;
+    }
+
+    @Table("reader_keys")
+    @Id("id")
+    public static class ReaderKey {
+        // Use a different backing name so the binder must call the getter.
+        private Reader key;
+        private int reads;
+        public Object payload;
+
+        public Reader getId() {
+            reads++;
+            return key;
+        }
+
+        public void setId(final Reader id) {
+            key = id;
+        }
+    }
+
+    interface ReaderKeyDao extends CrudDao<ReaderKey, Reader, ReaderKeyDao> {
+    }
+
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 1, 2 })
+    void selectedIdAndPayloadReplayOneReaderInTheWhereClause(final int batchSize) throws SQLException {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:reader_keys_" + System.nanoTime());
+        try (Connection conn = ds.getConnection();
+             Statement statement = conn.createStatement()) {
+            statement.execute("CREATE TABLE reader_keys (id VARCHAR PRIMARY KEY, payload VARCHAR)");
+            statement.execute("INSERT INTO reader_keys VALUES ('one', NULL), ('two', NULL)");
+            final ReaderKeyDao dao = JdbcUtil.createDao(ReaderKeyDao.class, ds);
+            final ReaderKey one = new ReaderKey();
+            final ReaderKey two = new ReaderKey();
+            one.payload = one.key = new StringReader("one");
+            two.payload = two.key = new StringReader("two");
+            final List<String> columns = List.of("payload", "id");
+            if (batchSize == 0) {
+                assertEquals(1, dao.update(one, columns));
+                assertEquals(1, dao.update(two, columns));
+            } else {
+                assertEquals(2, dao.batchUpdate(List.of(one, two), columns, batchSize));
+            }
+            assertEquals(1, one.reads);
+            assertEquals(1, two.reads);
+            try (ResultSet rows = statement.executeQuery("SELECT COUNT(*) FROM reader_keys WHERE payload = id")) {
+                assertTrue(rows.next());
+                assertEquals(2, rows.getInt(1));
+            }
+        }
     }
 
     interface InputDao extends CrudDao<Row, Long, InputDao> {
@@ -86,7 +141,7 @@ class PositionalStreamBindingTest extends TestBase {
     @Tag("integration")
     @ParameterizedTest
     @ValueSource(strings = { "jdbc", "array", "list", "fixed", "dao", "fragment", "expand", "expandLast", "multiple", "daoArray", "daoList", "bean", "map",
-            "where", "whereMap" })
+            "where", "whereMap", "dataset", "datasetColumns", "datasetFilter", "datasetTypes" })
     void sharedReaderSurvivesAnEagerDriver(final String path) throws Exception {
         final JdbcDataSource ds = new JdbcDataSource();
         ds.setURL("jdbc:h2:mem:positional_" + System.nanoTime());
@@ -117,6 +172,19 @@ class PositionalStreamBindingTest extends TestBase {
                 case "map" -> dao.update(Map.of("a", input, "b", input, "score", 7), Filters.eq("id", 1L));
                 case "where" -> dao.update(row, List.of("a", "score"), Filters.eq("b", input));
                 case "whereMap" -> dao.update(Map.of("a", input, "score", 7), Filters.eq("b", input));
+                case "dataset" -> DataTransferUtil.importData(Dataset.rows(List.of("a", "score", "b"), new Object[][] { values }), conn, UPDATE);
+                case "datasetColumns" -> DataTransferUtil.importFrom(Dataset.rows(List.of("text", "score"), new Object[][] { { input, 7 } }))
+                        .columns(List.of("text", "score", "text"))
+                        .to(conn, UPDATE);
+                case "datasetFilter" -> DataTransferUtil.importFrom(Dataset.rows(List.of("a", "score", "b"), new Object[][] { { input, 7, null } }))
+                        .filter(fields -> {
+                            fields[2] = fields[0];
+                            return true;
+                        })
+                        .to(conn, UPDATE);
+                case "datasetTypes" -> DataTransferUtil.importFrom(Dataset.rows(List.of("a", "score", "b"), new Object[][] { values }))
+                        .columnTypes(Map.of("a", Type.of(Reader.class)))
+                        .to(conn, UPDATE);
                 default -> throw new AssertionError(path);
             };
             assertEquals(1, changed);
@@ -128,6 +196,26 @@ class PositionalStreamBindingTest extends TestBase {
                 assertEquals("shared", rs.getString(1));
                 assertEquals("shared", rs.getString(2));
                 assertEquals(7, rs.getInt(3));
+            }
+        }
+    }
+
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void singleBindingPreservesPropertyAndHolderConversions(final boolean named) throws SQLException {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:single_input_" + System.nanoTime());
+        try (Connection conn = ds.getConnection();
+             Statement statement = conn.createStatement()) {
+            statement.execute("CREATE TABLE inputs (id BIGINT PRIMARY KEY, a VARCHAR)");
+            statement.execute("INSERT INTO inputs VALUES (1, NULL), (2, NULL)");
+            final InputDao dao = JdbcUtil.createDao(InputDao.class, ds);
+            assertEquals(1, dao.update("a", new StringReader("one"), Filters.expr("id = 1")));
+
+            final var condition = Filters.eq("a", Optional.of(new StringReader("one")));
+            try (AbstractQuery<?, ?> query = named ? dao.prepareNamedQuery(List.of("id"), condition) : dao.prepareQuery(List.of("id"), condition)) {
+                assertEquals(1L, query.queryForLong().get());
             }
         }
     }

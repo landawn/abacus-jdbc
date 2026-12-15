@@ -45,6 +45,48 @@ import com.landawn.abacus.query.SqlDialect.ProductInfo;
 @Tag("integration")
 class JdbcUtilIdentifierMetadataIntegrationTest extends TestBase {
 
+    @ParameterizedTest
+    @ValueSource(strings = { "hsqldb", "h2" })
+    void literalMetadataEscapesDistinguishNamesWithAndWithoutWildcards(final String engine) throws SQLException {
+        final String url = "jdbc:" + engine + ":mem:literalEscapes" + UUID.randomUUID();
+        try (Connection conn = DriverManager.getConnection(url);
+             Statement stmt = conn.createStatement()) {
+            try {
+                final String schema = "\"a\\b\"";
+                stmt.execute("CREATE SCHEMA " + schema + (engine.equals("h2") ? "" : " AUTHORIZATION DBA"));
+                final List<String> tables = List.of("a\\b", "a\\\\b", "a\\_b", "a_b", "a\\%b", "a%b", "\\");
+                for (int i = 0; i < tables.size(); i++) {
+                    stmt.execute("CREATE TABLE " + schema + ".\"" + tables.get(i) + "\" (C" + i + " INTEGER)");
+                }
+                for (int i = 0; i < tables.size(); i++) {
+                    final String qualified = schema + ".\"" + tables.get(i) + "\"";
+                    assertTrue(JdbcUtil.tableExists(conn, qualified), qualified);
+                    assertEquals(List.of("C" + i), JdbcUtil.getColumnNames(conn, qualified), qualified);
+                }
+                assertFalse(JdbcUtil.tableExists(conn, schema + ".\"a\\\\\\b\""));
+            } finally {
+                if (engine.equals("hsqldb")) {
+                    stmt.execute("SHUTDOWN");
+                }
+            }
+        }
+    }
+
+    @Test
+    void hsqlMetadataPatternEscapesBackslashesOnlyWithWildcards() throws SQLException {
+        try (Connection conn = DriverManager.getConnection("jdbc:hsqldb:mem:keyEscapes" + UUID.randomUUID());
+             Statement stmt = conn.createStatement()) {
+            try {
+                final DatabaseMetaData metadata = conn.getMetaData();
+                assertEquals("a\\b", JdbcUtil.escapeMetadataPattern(metadata, "a\\b"));
+                assertEquals("a\\\\\\_b", JdbcUtil.escapeMetadataPattern(metadata, "a\\_b"));
+                assertEquals("a\\\\\\%b", JdbcUtil.escapeMetadataPattern(metadata, "a\\%b"));
+            } finally {
+                stmt.execute("SHUTDOWN");
+            }
+        }
+    }
+
     @Nested
     class QuoteMetadata {
         private static Connection dialect(Connection real, String product, String quote, List<String> statements) throws Exception {

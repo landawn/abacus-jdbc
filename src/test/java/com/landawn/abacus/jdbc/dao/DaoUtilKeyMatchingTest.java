@@ -16,6 +16,7 @@ import java.time.DayOfWeek;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.time.Month;
 import java.time.OffsetTime;
 import java.time.ZoneId;
 import java.util.GregorianCalendar;
@@ -175,19 +176,54 @@ class DaoUtilKeyMatchingTest {
     }
 
     @Test
-    void charSequenceEnum_usesThePersistedNameForTextHints() {
-        final Function<Object, Object> hint = DaoUtil.matchHintForBatch(List.of(Label.GRÜN), false);
-        assertTrue(DaoUtil.mayHaveKeyAliases(Label.class));
+    void enumKeys_useTheirDeclaredNamesEvenWithOverriddenToString() {
+        for (final Enum<?> key : List.of(Label.GRÜN, Color.GRÜN)) {
+            final Function<Object, Object> hint = DaoUtil.matchHintForBatch(List.of(key), false);
+            assertTrue(DaoUtil.mayMatchOutsideHint(key.getDeclaringClass()));
+            assertTrue(DaoUtil.mayHaveKeyAliases(key.getClass()));
+            assertEquals(hint.apply("GRYN"), hint.apply(key));
+            assertNotEquals(hint.apply(key.toString()), hint.apply(key));
+        }
+
         assertTrue(DaoUtil.mayHaveKeyAliases(Enum.class));
-        assertFalse(DaoUtil.mayHaveKeyAliases(DayOfWeek.class));
-        assertEquals(hint.apply("GRYN"), hint.apply(Label.GRÜN));
-        assertEquals(DayOfWeek.MONDAY, DaoUtil.normalizedMatchCandidate(DayOfWeek.MONDAY));
+        assertEquals(DaoUtil.normalizedMatchCandidate("monday"), DaoUtil.normalizedMatchCandidate(DayOfWeek.MONDAY));
+        assertEquals(DaoUtil.normalizedMatchCandidate("april"), DaoUtil.normalizedMatchCandidate(Month.APRIL));
+    }
+
+    @Test
+    void diaeresisFolding_appliesOnlyWhenPresentInTheKeys() {
         final var character = DaoUtil.matchHintForBatch(List.of('Ü'), false);
         assertEquals(character.apply('Y'), character.apply('U'));
         final Function<Object, Object> plain = DaoUtil.matchHintForBatch(List.of(DayOfWeek.MONDAY), false);
         assertNotEquals(plain.apply("GRYN"), plain.apply(Label.GRÜN));
         final var nonComposite = DaoUtil.matchHintForBatch(List.of(Wrapper.of("Ü"), 1L), true);
         assertNotEquals(nonComposite.apply("Y"), nonComposite.apply("U"));
+    }
+
+    @Test
+    void nordicHintsHandleOverlappingSpellingsOnlyForTheAffectedKeys() {
+        final var plain = DaoUtil.matchHintForBatch(List.of("aa", "ae", "a"), false);
+        assertNotEquals(plain.apply("a"), plain.apply("aa"));
+        assertNotEquals(plain.apply("a"), plain.apply("ae"));
+
+        final var ring = DaoUtil.matchHintForBatch(List.of(List.of("A\u030a", 3)), true);
+        assertEquals(ring.apply("Åalborg"), ring.apply("Aaalborg"));
+        assertNotEquals(ring.apply("a"), ring.apply("ae"));
+        assertNotEquals(ring.apply("Y"), ring.apply("U"));
+
+        final var diaeresis = DaoUtil.matchHintForBatch(List.of('Ä'), false);
+        assertEquals(diaeresis.apply("a\u0308"), diaeresis.apply('Æ'));
+        assertNotEquals(diaeresis.apply("a"), diaeresis.apply("aa"));
+        final var both = DaoUtil.matchHintForBatch(List.of("Ä", "Å", "Ü"), false);
+        assertEquals(both.apply("Æ Å Y"), both.apply("Ä AA Ü"));
+
+        // Both decomposed and precomposed spellings can occur in the same batch.
+        for (final String spelling : List.of("Ű", "u\u030b")) {
+            final var doubleAcute = DaoUtil.matchHintForBatch(List.of(spelling), false);
+            assertEquals(doubleAcute.apply("Y"), doubleAcute.apply(spelling));
+        }
+        final var accented = DaoUtil.matchHintForBatch(List.of("Ǻ"), false);
+        assertEquals(accented.apply("aa"), accented.apply("Ǻ"));
     }
 
     @Test
@@ -201,7 +237,8 @@ class DaoUtilKeyMatchingTest {
     private static Stream<Arguments> equivalentCandidates() {
         final Instant time = Instant.parse("2025-05-09T01:23:45.123Z");
         return Stream.of(Arguments.of("Œuf", "oeuf"), Arguments.of("α\u0345", "α"), Arguments.of("L·L", "ll"), Arguments.of("カタカナ", "かたかな"),
-                Arguments.of("ヵヶ", "かけ"), Arguments.of("Ａ−٤", "a4"), Arguments.of("1\u20DD", "1"), Arguments.of("क\u093E", "क"), Arguments.of('A', "a"),
+                Arguments.of("Vienas", "Wienas"), Arguments.of('i', "Y"), Arguments.of("V", "ŵ"), Arguments.of("ȳ", 'I'), Arguments.of("ヵヶ", "かけ"),
+                Arguments.of("Ａ−٤", "a4"), Arguments.of("1\u20DD", "1"), Arguments.of("क\u093E", "क"), Arguments.of('A', "a"),
                 Arguments.of("\uD83D\uDDD3\uFE0F", "\uD83D\uDDD3"), Arguments.of(Label.GRÜN, "grun"), Arguments.of(new AtomicInteger(4), 4),
                 Arguments.of(new AtomicLong(4L), 4L), Arguments.of(new AtomicBoolean(true), true), Arguments.of(new BigDecimal("14.00"), new BigDecimal("14")),
                 Arguments.of(-0.0d, 0.0d), Arguments.of(-0.0f, 0.0f), Arguments.of(OffsetTime.parse("01:15:00+03:00"), LocalTime.of(22, 15)),
@@ -239,6 +276,15 @@ class DaoUtilKeyMatchingTest {
         private String code;
         @Transient
         private String computed;
+    }
+
+    private enum Color {
+        GRÜN {
+            @Override
+            public String toString() {
+                return "green";
+            }
+        }
     }
 
     private enum Label implements CharSequence {

@@ -1802,6 +1802,8 @@ public class JoinEntityHelperTest extends TestBase {
         when(dao.targetTableName()).thenReturn("test");
 
         try (MockedStatic<DaoUtil> daoUtil = Mockito.mockStatic(DaoUtil.class)) {
+            // Keep the routing callback live while stubbing the join metadata.
+            daoUtil.when(() -> DaoUtil.callPinned(ArgumentMatchers.same(dao), ArgumentMatchers.any())).thenCallRealMethod();
             daoUtil.when(
                     () -> DaoUtil.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
                     .thenReturn(List.of("orders", "addresses"));

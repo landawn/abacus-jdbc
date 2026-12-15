@@ -92,14 +92,13 @@ import com.landawn.abacus.util.N;
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * public interface UserDao extends CrudDao<User, Long, UserDao> {
- *     // Custom query methods can be added here
  * }
  *
- * // Usage
- * UserDao userDao = JdbcUtil.createDao(UserDao.class, dataSource);
- * User user = new User("John", "Doe");
- * Long id = userDao.insert(user);
- * com.landawn.abacus.util.u.Optional<User> retrieved = userDao.get(id);
+ * static User insertAndRead(DataSource dataSource, User user) throws SQLException {
+ *     UserDao dao = JdbcUtil.createDao(UserDao.class, dataSource);
+ *     Long id = dao.insert(user);
+ *     return dao.get(id).orElseThrow();
+ * }
  * }</pre>
  *
  * @param <T> the entity type managed by this DAO
@@ -166,6 +165,7 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
     /**
      * Inserts {@code entity} if no row matches the specified properties. Otherwise, updates the matched row
      * with the non-null values of the entity's non-ID properties.
+     * Repeated names and column aliases for the same property produce a single match predicate.
      *
      * <p>A {@code null} match value is matched with {@code IS NULL}, so an existing row holding {@code NULL} in that
      * column is found and updated; the by-id lookups never match a {@code null} id component (see
@@ -397,8 +397,11 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * the sign of zero, or when the driver rounds or truncates fractional seconds.
      * Examples include {@code æ} and {@code ae} in English primary-strength
      * comparisons, {@code Y} and {@code Ü} in Swedish primary-strength comparisons,
+     * {@code aa} and {@code å} in Danish or Norwegian primary-strength comparisons,
      * {@code O} and {@code Ø} under MySQL's {@code utf8mb4_0900_ai_ci} collation,
      * and equivalent {@code OffsetTime} values in a {@code TIME WITH TIME ZONE} column.
+     * Enum names can also compare equal on a case-insensitive column. The lookup uses
+     * the property's configured binding even if the enum overrides {@code toString()}.
      * For {@code TIMESTAMP} without a time zone, this includes two instants in a repeated local hour
      * when the driver converts using the JVM default time zone.</p>
      *

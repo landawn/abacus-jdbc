@@ -28,6 +28,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
@@ -75,9 +76,10 @@ class JoinInfoTextKeyTest extends TestBase {
     }
 
     private static long itemQueryCount(final Connection connection) throws SQLException {
+        // UPPER uses the JVM locale in H2 and can turn the i in text_item into a dotted capital I.
         try (Statement statement = connection.createStatement();
              ResultSet rows = statement.executeQuery("SELECT SUM(execution_count) FROM INFORMATION_SCHEMA.QUERY_STATISTICS "
-                     + "WHERE UPPER(sql_statement) LIKE 'SELECT%TEXT_ITEM%' AND UPPER(sql_statement) NOT LIKE '%INFORMATION_SCHEMA%'")) {
+                     + "WHERE sql_statement ILIKE 'SELECT%TEXT_ITEM%' AND sql_statement NOT ILIKE '%INFORMATION_SCHEMA%'")) {
             assertTrue(rows.next());
             return rows.getLong(1);
         }
@@ -183,6 +185,38 @@ class JoinInfoTextKeyTest extends TestBase {
                 assertEquals(List.of(11L, 12L), owner.getLinkedItems().stream().map(Item::getId).sorted().toList());
             }
             assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntities(pair, "byCode", List.of("id")));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "DANISH, aa, å", "DANISH, æ, ä", "NORWEGIAN, aa, å", "FINNISH, vuosi, wuosi", "LITHUANIAN, i, y", "SWEDISH, y, ű", "DANISH, aa, ǻ",
+            "OFF, aa, å", "OFF, æ, ä", "OFF, vuosi, wuosi", "OFF, i, y", "OFF, y, ű", "OFF, aa, ǻ" })
+    void twoExactSpellingsStillUseTheJoinColumnCollation(final String collation, final String first, final String second) throws SQLException {
+        final JdbcDataSource source = new JdbcDataSource();
+        source.setURL("jdbc:h2:mem:grouped_join_" + System.nanoTime());
+        try (Connection keep = source.getConnection();
+             Statement stmt = keep.createStatement()) {
+            final boolean equivalent = !"OFF".equals(collation);
+            if (equivalent) {
+                stmt.execute("SET COLLATION " + collation + " STRENGTH PRIMARY");
+            }
+            stmt.execute("CREATE TABLE text_item (id BIGINT PRIMARY KEY, owner_code VARCHAR(12), amount DECIMAL(10, 3))");
+            stmt.execute("INSERT INTO text_item VALUES (11, '" + first + "', 1.5), (22, '" + second + "', 1.5)");
+            stmt.execute("CREATE TABLE text_link (owner_code VARCHAR(12), item_id BIGINT)");
+            stmt.execute("INSERT INTO text_link SELECT owner_code, id FROM text_item");
+            JdbcUtil.createDao(ItemDao.class, source);
+            final OwnerDao dao = JdbcUtil.createDao(OwnerDao.class, source);
+            final List<Owner> pair = List.of(owner(first), owner(second));
+            pair.forEach(owner -> owner.setAmount(new BigDecimal("1.5")));
+            dao.loadJoinEntities(pair, "items", List.of("id"));
+            dao.loadJoinEntities(pair, "byAmount", List.of("id"));
+            dao.loadJoinEntities(pair, "linkedItems", List.of("id"));
+            for (final Owner owner : pair) {
+                final List<Long> expected = equivalent ? List.of(11L, 22L) : List.of(owner == pair.getFirst() ? 11L : 22L);
+                assertEquals(expected, owner.getItems().stream().map(Item::getId).sorted().toList());
+                assertEquals(expected, owner.getByAmount().stream().map(Item::getId).sorted().toList());
+                assertEquals(expected, owner.getLinkedItems().stream().map(Item::getId).sorted().toList());
+            }
         }
     }
 

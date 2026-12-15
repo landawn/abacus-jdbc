@@ -163,7 +163,12 @@ final class SqlIdentifierUtil {
         return identifier;
     }
 
-    private static boolean isMismatchedUnquotedCase(final String identifier, final int unquotedIdentifierCase) {
+    /** Returns 1 for upper-case storage, -1 for lower-case storage, and 0 for preserved or unknown case. */
+    static int unquotedIdentifierCase(final DatabaseMetaData metadata) throws SQLException {
+        return metadata.storesUpperCaseIdentifiers() ? 1 : (metadata.storesLowerCaseIdentifiers() ? -1 : 0);
+    }
+
+    static boolean isMismatchedUnquotedCase(final String identifier, final int unquotedIdentifierCase) {
         return (unquotedIdentifierCase > 0 && !identifier.equals(identifier.toUpperCase(Locale.ROOT)))
                 || (unquotedIdentifierCase < 0 && !identifier.equals(identifier.toLowerCase(Locale.ROOT)));
     }
@@ -441,55 +446,122 @@ final class SqlIdentifierUtil {
     }
 
     /**
-     * Returns which parts of a validated qualified identifier were explicitly delimited in the
-     * caller's text. {@link JdbcUtil#splitQualifiedSqlIdentifier(String, String)} deliberately
-     * returns decoded names only, so this companion scan retains the case-sensitivity signal needed
-     * when the names are re-rendered for another database dialect.
-     *
-     * @param qualifiedName the raw, caller-supplied qualified identifier
-     * @param partCount the number of parts {@code splitQualifiedSqlIdentifier} produced for it
-     * @return one flag per part, in order
-     * @throws NegativeArraySizeException if {@code partCount} is negative
+     * A parsed name owns both arrays. Initially only explicitly delimited parts require exact matches.
+     * After folding, canonical names also require exact matches, since trying a different spelling
+     * could resolve a different, explicitly quoted table or schema.
      */
-    static boolean[] explicitlyDelimitedIdentifierParts(final String qualifiedName, final int partCount) throws NegativeArraySizeException {
-        final boolean[] result = new boolean[partCount];
-        final String trimmed = stripAsParsed(qualifiedName);
-        int partIndex = 0;
+    record QualifiedName(String[] parts, boolean[] exact) {
+        boolean foldUnquotedParts(final DatabaseMetaData metadata) throws SQLException {
+            // Fully delimited names work even with a driver that cannot report unquoted case rules.
+            return N.contains(exact, false) && foldUnquotedParts(unquotedIdentifierCase(metadata));
+        }
+
+        boolean foldUnquotedParts(final int storageCase) {
+            if (storageCase == 0) {
+                return false;
+            }
+
+            for (int i = 0; i < parts.length; i++) {
+                if (!exact[i]) {
+                    parts[i] = storageCase > 0 ? parts[i].toUpperCase(Locale.ROOT) : parts[i].toLowerCase(Locale.ROOT);
+                    exact[i] = true;
+                }
+            }
+
+            return true;
+        }
+    }
+
+    /**
+     * Splits a one-, two- or three-part identifier. Record the delimiter while finding each part's end,
+     * before decoding removes it. A quoted dot or doubled closing delimiter stays inside its component.
+     * As with {@link JdbcUtil#splitQualifiedSqlIdentifier(String, String)}, callers generating SQL must
+     * also validate the resulting names against the rendering policy.
+     */
+    static QualifiedName parseQualifiedName(final String qualifiedName, final String argName) throws IllegalArgumentException {
+        N.checkArgNotBlank(qualifiedName, argName);
+
+        final String trimmed = qualifiedName.trim();
+        String first = null;
+        String second = null;
+        boolean firstDelimited = false;
+        boolean secondDelimited = false;
+        int start = 0;
         char closingQuote = 0;
+        boolean quotedPartClosed = false;
+        // Remember whether the component has started instead of rescanning its leading whitespace for every character.
         boolean atPartStart = true;
-        boolean explicitlyDelimited = false;
 
         for (int i = 0, len = trimmed.length(); i < len; i++) {
             final char ch = trimmed.charAt(i);
-
-            if (closingQuote == 0) {
-                if (ch == '.') {
-                    if (partIndex < partCount) {
-                        result[partIndex] = explicitlyDelimited;
+            if (closingQuote != 0) {
+                if (ch == closingQuote) {
+                    if (i + 1 < len && trimmed.charAt(i + 1) == closingQuote) {
+                        i++;
+                    } else {
+                        closingQuote = 0;
+                        quotedPartClosed = true;
                     }
-
-                    partIndex++;
-                    atPartStart = true;
-                    explicitlyDelimited = false;
-                } else if (atPartStart && !Character.isWhitespace(ch)) {
-                    closingQuote = closingDelimiter(ch);
-                    explicitlyDelimited = closingQuote != 0;
-                    atPartStart = false;
                 }
-            } else if (ch == closingQuote) {
-                if (i + 1 < len && trimmed.charAt(i + 1) == closingQuote) {
-                    i++;
+            } else if (ch == '.') {
+                if (second != null) {
+                    throw new IllegalArgumentException("Invalid " + argName + ": " + qualifiedName);
+                }
+
+                final String part = decodeIdentifierPart(trimmed.substring(start, i), qualifiedName, argName);
+                if (first == null) {
+                    first = part;
+                    firstDelimited = quotedPartClosed;
                 } else {
-                    closingQuote = 0;
+                    second = part;
+                    secondDelimited = quotedPartClosed;
+                }
+
+                start = i + 1;
+                atPartStart = true;
+                quotedPartClosed = false;
+            } else if (!Character.isWhitespace(ch)) {
+                if (quotedPartClosed) {
+                    throw new IllegalArgumentException("Invalid " + argName + ": " + qualifiedName);
+                }
+
+                if (atPartStart) {
+                    closingQuote = closingDelimiter(ch);
+                    atPartStart = false;
                 }
             }
         }
 
-        if (partIndex < partCount) {
-            result[partIndex] = explicitlyDelimited;
+        if (closingQuote != 0) {
+            throw new IllegalArgumentException("Invalid " + argName + ": " + qualifiedName);
         }
 
-        return result;
+        final String last = decodeIdentifierPart(trimmed.substring(start), qualifiedName, argName);
+        if (first == null) {
+            return new QualifiedName(new String[] { last }, new boolean[] { quotedPartClosed });
+        }
+
+        return second == null ? new QualifiedName(new String[] { first, last }, new boolean[] { firstDelimited, quotedPartClosed })
+                : new QualifiedName(new String[] { first, second, last }, new boolean[] { firstDelimited, secondDelimited, quotedPartClosed });
+    }
+
+    private static String decodeIdentifierPart(final String text, final String qualifiedName, final String argName) {
+        final String part = stripIdentifierDelimiters(text);
+        if (Strings.isEmpty(part)) {
+            throw new IllegalArgumentException("Invalid " + argName + ": " + qualifiedName);
+        }
+
+        return part;
+    }
+
+    /** Returns delimiter flags for a validated name, truncating or padding to the requested number of parts. */
+    static boolean[] explicitlyDelimitedIdentifierParts(final String qualifiedName, final int partCount) throws NegativeArraySizeException {
+        if (partCount <= 0 || Strings.isBlank(qualifiedName)) {
+            return new boolean[partCount];
+        }
+
+        final boolean[] flags = parseQualifiedName(qualifiedName, cs.tableName).exact();
+        return flags.length == partCount ? flags : java.util.Arrays.copyOf(flags, partCount);
     }
 
     /**
@@ -520,8 +592,9 @@ final class SqlIdentifierUtil {
             return tableName;
         }
 
-        final String[] parts = JdbcUtil.splitQualifiedSqlIdentifier(tableName, cs.tableName);
-        final boolean[] explicitlyDelimitedParts = explicitlyDelimitedIdentifierParts(tableName, parts.length);
+        final QualifiedName name = parseQualifiedName(tableName, cs.tableName);
+        final String[] parts = name.parts();
+        final boolean[] explicitlyDelimitedParts = name.exact();
 
         if (!isIdentifierQuotingEnabled()) {
             for (int i = 0; i < parts.length; i++) {
@@ -581,21 +654,22 @@ final class SqlIdentifierUtil {
             return columnName;
         }
 
-        final String[] parts = JdbcUtil.splitQualifiedSqlIdentifier(columnName, cs.columnName);
+        final QualifiedName name = parseQualifiedName(columnName, cs.columnName);
+        final String[] parts = name.parts();
 
         if (parts.length != 1) {
             throw new IllegalArgumentException("'columnName' must be a single identifier: " + columnName);
         }
 
         if (!isIdentifierQuotingEnabled()) {
-            checkExplicitDelimiters(parts[0], startsWithIdentifierDelimiter(columnName));
+            checkExplicitDelimiters(parts[0], name.exact()[0]);
             return checkUnquotedIdentifier(parts[0]);
         }
 
         // Parse every input, not just explicitly delimited names: this strips insignificant outer
         // whitespace consistently and prevents an unquoted qualified name from being silently
         // reinterpreted as one literal column containing a dot. See the keyword letter-case caveat in renderTableNameWithQuote.
-        return !startsWithIdentifierDelimiter(columnName) && isUnquotedIdentifier(parts[0]) ? parts[0] : renderStoredIdentifier(parts[0], quote);
+        return !name.exact()[0] && isUnquotedIdentifier(parts[0]) ? parts[0] : renderStoredIdentifier(parts[0], quote);
     }
 
     /**

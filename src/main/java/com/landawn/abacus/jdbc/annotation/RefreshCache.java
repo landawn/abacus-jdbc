@@ -29,34 +29,38 @@ import com.landawn.abacus.annotation.Beta;
  * {@code INSERT} queries) so that subsequent read-side calls marked with {@link CacheResult}
  * re-issue the SQL instead of returning stale results.
  *
- * <p>The DAO proxy ({@code DaoImpl}) collects {@code @RefreshCache} annotations at build time. At
- * runtime, after a matching method finishes (success or failure), the proxy invokes the
- * {@code Jdbc.DaoCache.update(...)} invalidation hook. The built-in caches invalidate the entries of
- * the DAO's own table, the table name embedded in the cache keys (or clear the cache when no table
- * can be determined); the table a custom {@code INSERT} actually writes to is not inspected. A custom
- * cache controls its own invalidation policy. If an immediate invalidation fails and the caller cannot
+ * <p>After a matching method finishes, including when it throws, the proxy calls the
+ * {@code Jdbc.DaoCache.update(...)} invalidation hook. A refresh takes precedence over a matching
+ * {@link CacheResult} policy so that a cached result cannot skip the method. Each distinct cache in
+ * the active thread scopes and the DAO cache receives one update per invalidation. Built-in caches
+ * invalidate entries for the DAO's own table, regardless of the table a custom query writes to, and
+ * clear all their entries when the invalidation key has no table name.
+ * The built-in join delete helpers also invalidate scoped entries for the referenced table and
+ * known junction tables, as described by {@link com.landawn.abacus.jdbc.JdbcUtil#openDaoCacheScope()}.
+ * A custom cache controls its own invalidation policy. If an immediate invalidation fails and the caller cannot
  * receive the method's result, the proxy closes a live result under the same rules as {@link Handler#impl()}.
- * A method-level {@code @RefreshCache} can override the
- * type-level one — most importantly, {@code @RefreshCache(enabled = false)} <em>opts a single
- * method back out</em> of the cache-invalidation set declared at the type level.</p>
+ * A method-level {@code @RefreshCache(enabled = false)} overrides a type-level policy for the DAO cache.
+ * Writes still invalidate active thread scopes independently of this annotation.</p>
  *
- * <p><b>Transactions:</b> inside a transaction on the DAO's data source (a {@code JdbcUtil} transaction, or a
- * Spring-managed transaction that owns its connection), the cache is invalidated once the transaction has committed (or its
- * commit failed, as it may have committed): a built-in cache once per transaction and table. In a {@code JdbcUtil}
- * transaction of its own, whose commit this library observes exactly, a write that joins it (a built-in method, or a
- * {@code @Query} one, whose {@code @Transactional} propagation, if any, is {@code REQUIRED}, {@code SUPPORTS} or
- * {@code MANDATORY}) invalidates then only, as it is not visible to other threads before; a {@code RuntimeException} from a
- * custom cache's {@code update} is then logged instead of thrown from the write (an {@code Error} propagates from the
- * commit). A {@link Transactional @Transactional} method whose propagation leaves any enclosing transaction
- * ({@code REQUIRES_NEW}, {@code NOT_SUPPORTED} or {@code NEVER}) runs independently of the enclosing transaction and
- * invalidates immediately upon completion without registering a spurious post-commit invalidation on the enclosing
- * transaction. Every other write inside a transaction invalidates right away and also registers the after-commit
- * invalidation — specifically, a write in a Spring-managed transaction (whose commit is observed through Spring's
- * transaction synchronization, which reports the completion of the innermost transaction only; while such a transaction
- * runs, the results of a table it wrote are kept out of the caches, see {@link CacheResult}) and an application
- * {@code default} method that may both write through the transaction and commit independently. For those writes, even
- * if an immediate invalidation fails, the proxy still registers the after-commit invalidation because the caller can
- * catch that failure and commit the write.</p>
+ * <p>Inside a transaction on the DAO's data source, the proxy registers invalidation after
+ * commit or a failed commit of uncertain outcome. The built-in caches coalesce these requests
+ * once per transaction and table. A built-in or {@code @Query} write that joins a transaction
+ * owned by {@code JdbcUtil} waits until commit to invalidate. This includes methods with
+ * {@code REQUIRED}, {@code SUPPORTS} or {@code MANDATORY} propagation. If a custom cache's
+ * {@code update} then throws a {@code RuntimeException}, the proxy logs it. An {@code Error}
+ * propagates from the commit.</p>
+ *
+ * <p>A {@link Transactional @Transactional} method using {@code REQUIRES_NEW} or
+ * {@code NOT_SUPPORTED} runs independently of the enclosing transaction and invalidates immediately
+ * upon completion. A {@code NEVER} method rejects an existing transaction before executing the write.
+ * None of these policies registers a post-commit invalidation on the enclosing transaction.</p>
+ *
+ * <p>Other writes inside a transaction invalidate immediately and register invalidation after
+ * commit. These include writes in Spring-managed transactions and application {@code default}
+ * methods that can also commit independent work. The proxy registers the callback even if
+ * immediate invalidation fails because the caller can catch the failure and commit the write.
+ * Spring synchronization reports completion of the innermost transaction only. See {@link CacheResult}
+ * for how pending writes affect reads.</p>
  *
  * <p>Database work in Spring's {@code afterCommit} and {@code afterCompletion} callbacks must use an independent
  * transaction, such as Spring's {@code PROPAGATION_REQUIRES_NEW} or DAO {@code REQUIRES_NEW}. Statement execution does not

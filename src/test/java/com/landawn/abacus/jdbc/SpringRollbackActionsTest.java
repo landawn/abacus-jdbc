@@ -5,20 +5,25 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.mockStatic;
 
 import java.lang.ref.Reference;
 import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 import org.springframework.jdbc.datasource.ConnectionHolder;
 import org.springframework.transaction.support.AbstractTransactionStatus;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -73,6 +78,33 @@ class SpringRollbackActionsTest extends TestBase {
 
         actions.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK);
         assertEquals(List.of("after manual", "before manual", "outer"), calls);
+    }
+
+    @Test
+    void nestedRollbackDefersAWarningErrorUntilCompletion() {
+        final Object held = new Object();
+        final var scope = holding(held);
+        final var actionFailure = new IllegalStateException("ID setter");
+        onRollback("outer");
+        SpringRollbackActions.preparingNestedScope(owner, scope);
+        actions.savepoint(held);
+        onRollback("first");
+        assertTrue(SpringRollbackActions.register(source, () -> {
+            throw actionFailure;
+        }));
+        SpringRollbackActions.nestedScopeStarted(owner, scope, true);
+        actions.savepointRollback(held);
+
+        final AtomicInteger warnings = new AtomicInteger();
+        final var diagnostic = new AssertionError("warning");
+        FailingLogAppender.withLoggerThrowingErrorOn(JdbcUtil.class, "rolled back to a savepoint", warnings, () -> diagnostic,
+                () -> actions.nestedScopeRolledBack(scope));
+
+        assertEquals(1, warnings.get());
+        assertEquals(List.of("first"), calls);
+        assertSame(diagnostic, assertThrows(AssertionError.class, () -> actions.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK)));
+        assertEquals(List.of(actionFailure), List.of(diagnostic.getSuppressed()));
+        assertEquals(List.of("first", "outer"), calls);
     }
 
     @Test
@@ -408,6 +440,83 @@ class SpringRollbackActionsTest extends TestBase {
         assertEquals(List.of("first", "second"), calls);
         actions.afterCompletion(TransactionSynchronization.STATUS_COMMITTED);
         assertEquals(List.of("first", "second"), calls);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void warningFailureCannotSkipCacheInvalidationsOrReplaceACommitActionError(final boolean committed) {
+        final IllegalStateException action = new IllegalStateException("first invalidation");
+        final AssertionError diagnostic = new AssertionError("failed appender");
+        final AssertionError later = new AssertionError("later invalidation");
+        assertTrue(SpringRollbackActions.registerCommitAction(source, null, () -> {
+            throw action;
+        }));
+        assertTrue(SpringRollbackActions.registerCommitAction(source, null, () -> {
+            calls.add("second");
+            throw later;
+        }));
+        assertTrue(SpringRollbackActions.registerCommitAction(source, null, () -> calls.add("last")));
+
+        try (MockedStatic<JdbcUtil> util = mockStatic(JdbcUtil.class, CALLS_REAL_METHODS)) {
+            util.when(() -> JdbcUtil.logSafely(any(Runnable.class))).thenThrow(diagnostic);
+            if (committed) {
+                actions.afterCommit(); // Spring does not catch failures here and would skip later synchronizations.
+            }
+            final int status = committed ? TransactionSynchronization.STATUS_COMMITTED : TransactionSynchronization.STATUS_UNKNOWN;
+            assertSame(later, assertThrows(AssertionError.class, () -> actions.afterCompletion(status)));
+        }
+
+        assertEquals(List.of("second", "last"), calls);
+        assertEquals(List.of(diagnostic), List.of(later.getSuppressed()));
+        assertEquals(List.of(action), List.of(diagnostic.getSuppressed()));
+    }
+
+    @Test
+    void warningFailureAfterMarkingRollbackOnlyIsReportedAsAnActionFailure() {
+        final ConnectionHolder holder = new ConnectionHolder(mock(Connection.class), true);
+        final IllegalStateException action = new IllegalStateException("ID setter");
+        final AssertionError diagnostic = new AssertionError("failed appender");
+        TransactionSynchronizationManager.bindResource(source, holder);
+        try {
+            onRollback("remaining");
+            assertTrue(SpringRollbackActions.register(source, () -> {
+                throw action;
+            }));
+            try (MockedStatic<JdbcUtil> util = mockStatic(JdbcUtil.class, CALLS_REAL_METHODS)) {
+                util.when(() -> JdbcUtil.logSafely(any(Runnable.class))).thenThrow(diagnostic);
+                // A thrown failure here means the holder was not marked. A returned error is propagated after scope cleanup.
+                assertSame(diagnostic, SpringRollbackActions.markRollbackOnly(source));
+            }
+            assertTrue(holder.isRollbackOnly());
+            assertEquals(List.of(action), List.of(diagnostic.getSuppressed()));
+            actions.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK);
+            assertEquals(List.of("remaining"), calls);
+        } finally {
+            TransactionSynchronizationManager.unbindResource(source);
+        }
+    }
+
+    @Test
+    void manualSavepointWarningFailureIsDeferredUntilAfterTheActualRollback() {
+        final Object savepoint = new Object();
+        final IllegalStateException action = new IllegalStateException("ID setter");
+        final AssertionError diagnostic = new AssertionError("failed appender");
+        onRollback("outer");
+        actions.savepoint(savepoint);
+        onRollback("inner");
+        assertTrue(SpringRollbackActions.register(source, () -> {
+            throw action;
+        }));
+
+        try (MockedStatic<JdbcUtil> util = mockStatic(JdbcUtil.class, CALLS_REAL_METHODS)) {
+            util.when(() -> JdbcUtil.logSafely(any(Runnable.class))).thenThrow(diagnostic);
+            // Spring dispatches this callback before asking the driver to roll back the savepoint.
+            actions.savepointRollback(savepoint);
+        }
+        assertEquals(List.of("inner"), calls);
+        assertSame(diagnostic, assertThrows(AssertionError.class, () -> actions.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK)));
+        assertEquals(List.of("inner", "outer"), calls);
+        assertEquals(List.of(action), List.of(diagnostic.getSuppressed()));
     }
 
     @Test

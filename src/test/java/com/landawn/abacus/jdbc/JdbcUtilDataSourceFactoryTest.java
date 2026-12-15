@@ -1,5 +1,6 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -9,6 +10,7 @@ import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.sql.DataSource;
@@ -70,6 +72,51 @@ class JdbcUtilDataSourceFactoryTest {
                 (pool, context) -> doThrow(failure).when(pool).setJdbcUrl(URL))) {
             assertSame(failure, assertThrows(IllegalStateException.class, () -> createPool(sized)));
             verify(pools.constructed().getFirst(), never()).setUser("user");
+            verify(pools.constructed().getFirst()).close();
+        }
+    }
+
+    @Test
+    void c3p0Factory_setupAndCleanupFailures_keepSetupPrimary() {
+        final IllegalArgumentException setup = new IllegalArgumentException("invalid size");
+        final IllegalStateException cleanup = new IllegalStateException("close failed");
+        final AssertionError log = new AssertionError("logger failed");
+        try (var pools = mockConstruction(ComboPooledDataSource.class, (pool, context) -> {
+            doThrow(setup).when(pool).setMaxPoolSize(7);
+            doThrow(cleanup).when(pool).close();
+        })) {
+            FailingLogAppender.withLoggerThrowingErrorOn(JdbcUtil.class, "Failed to create C3P0", new AtomicInteger(), () -> log,
+                    () -> assertSame(setup, assertThrows(IllegalArgumentException.class, () -> createPool(true))));
+            assertEquals(1, pools.constructed().size());
+            assertArrayEquals(new Throwable[] { cleanup, log }, setup.getSuppressed());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void hikariFactory_successLoggingFails_closesUndeliveredPool(final boolean sized) {
+        final AssertionError failure = new AssertionError("appender");
+        try (var pools = mockConstruction(HikariDataSource.class)) {
+            FailingLogAppender.withLoggerThrowingErrorOn(JdbcUtil.class, "Created HikariDataSource", new AtomicInteger(), () -> failure,
+                    () -> assertSame(failure, assertThrows(AssertionError.class, () -> {
+                        if (sized) {
+                            JdbcUtil.createHikariDataSource(URL, "user", "pass", 2, 7);
+                        } else {
+                            JdbcUtil.createHikariDataSource(URL, "user", "pass");
+                        }
+                    })));
+            verify(pools.constructed().getFirst()).close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void c3p0Factory_successLoggingFails_closesUndeliveredPool(final boolean sized) {
+        final AssertionError failure = new AssertionError("appender");
+        try (var pools = mockConstruction(ComboPooledDataSource.class)) {
+            FailingLogAppender.withLoggerThrowingErrorOn(JdbcUtil.class, "Created C3P0", new AtomicInteger(), () -> failure,
+                    () -> assertSame(failure, assertThrows(AssertionError.class, () -> createPool(sized))));
+            verify(pools.constructed().getFirst()).close();
         }
     }
 

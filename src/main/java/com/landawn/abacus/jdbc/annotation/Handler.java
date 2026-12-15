@@ -74,7 +74,7 @@ import com.landawn.abacus.jdbc.Jdbc;
  * // Apply handler to entire DAO
  * @Handler(impl = LoggingHandler.class)
  * public interface UserDao extends CrudDao<User, Long, UserDao> {
- *     // All methods will be intercepted by LoggingHandler
+ *     // LoggingHandler intercepts the DAO's database operations
  * }
  *
  * // Apply handler to specific method
@@ -163,10 +163,10 @@ public @interface Handler {
      * <ol>
      *   <li>{@code beforeInvoke()} - Before the actual method invocation</li>
      *   <li>Actual DAO method execution</li>
-     *   <li>{@code afterInvoke()} - After the method completes (whether successfully or with an exception);
-     *       it can observe the result but cannot replace the returned reference. It runs only if
-     *       this handler's {@code beforeInvoke()} completed normally, including when a later
-     *       handler's {@code beforeInvoke()} fails.</li>
+     *   <li>{@code afterInvoke()} runs for each handler whose {@code beforeInvoke()} completed normally,
+     *       even when a later handler prevents the method from running. Its result argument is
+     *       {@code null} if the invocation failed, was skipped, returned {@code null} or returned
+     *       {@code void}. The callback can inspect the result but cannot replace its reference.</li>
      * </ol>
      * <p>When the invocation or a {@code beforeInvoke()} call fails, that failure remains primary
      * while distinct {@code afterInvoke()} failures are attached as suppressed exceptions, unless an
@@ -247,13 +247,15 @@ public @interface Handler {
      *     User findById(@Bind("id") Long id) throws SQLException;
      *
      *     default User findActiveById(Long id) throws SQLException {
-     *         User user = findById(id);   // TracingHandler NOT applied here
+     *         User user = findById(id);   // Internal call skips TracingHandler
      *         return user != null && user.isActive() ? user : null;
      *     }
      * }
      *
-     * // External call
-     * User user = userDao.findById(123L);   // TracingHandler IS applied here
+     * static User lookup(UserDao dao, long id) throws SQLException {
+     *     // The external call runs TracingHandler once.
+     *     return dao.findActiveById(id);
+     * }
      * }</pre>
      *
      * @return {@code true} if handler only applies to external calls, {@code false} (default) otherwise

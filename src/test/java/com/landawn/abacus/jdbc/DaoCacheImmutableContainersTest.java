@@ -12,11 +12,13 @@ import static org.junit.jupiter.api.DynamicTest.dynamicTest;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Supplier;
@@ -29,6 +31,9 @@ import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.jdbc.annotation.CacheResult;
@@ -610,10 +615,12 @@ class DaoCacheImmutableContainersTest {
         assertEquals("one", cached.iterator().next().name);
     }
 
-    @Test
-    void preservesExplicitStockSerializerImmutableSettingsAndRegistrationIds() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void preservesExplicitStockSerializerImmutableSettingsAndRegistrationIds(final boolean requireRegistration) throws Exception {
         final com.esotericsoftware.kryo.Kryo kryo = new com.esotericsoftware.kryo.Kryo();
-        kryo.setRegistrationRequired(false);
+        kryo.setRegistrationRequired(requireRegistration);
+        kryo.register(ArrayList.class);
         final com.esotericsoftware.kryo.serializers.CollectionSerializer<Collection<?>> collectionSerializer = new com.esotericsoftware.kryo.serializers.CollectionSerializer<>();
         collectionSerializer.setImmutable(true);
         final com.esotericsoftware.kryo.serializers.MapSerializer<Map<?, ?>> mapSerializer = new com.esotericsoftware.kryo.serializers.MapSerializer<>();
@@ -625,6 +632,12 @@ class DaoCacheImmutableContainersTest {
         final com.esotericsoftware.kryo.Registration timestampRegistration = kryo.register(java.sql.Timestamp.class, timestampSerializer, 2000004);
         final var recordSerializer = new com.esotericsoftware.kryo.serializers.RecordSerializer<>(Label.class);
         final var recordRegistration = kryo.register(Label.class, recordSerializer, 2000005);
+        final var jdkList = kryo.register(List.of().getClass(), collectionSerializer, 2000006);
+        final var jdkMap = kryo.register(LinkedHashMap.class, mapSerializer, 2000007);
+        final var custom = new com.esotericsoftware.kryo.serializers.CollectionSerializer<Collection<?>>() {
+        };
+        final var singleton = kryo.register(Collections.singletonList(1).getClass(), custom, 2000008);
+        final var registeredFactory = kryo.register(List.of(1).getClass(), 2000009);
 
         // Install DAO defaults in an isolated Kryo without altering ParserFactory's global registrations.
         // The probe copies an ordinary list: stock collection/map copy overrides need not honor isImmutable.
@@ -640,6 +653,16 @@ class DaoCacheImmutableContainersTest {
         assertSame(mapSerializer, mapRegistration.getSerializer());
         assertSame(timestampSerializer, timestampRegistration.getSerializer());
         assertSame(recordSerializer, recordRegistration.getSerializer());
+        assertSame(collectionSerializer, jdkList.getSerializer());
+        assertSame(mapSerializer, jdkMap.getSerializer());
+        assertSame(custom, singleton.getSerializer());
+        assertEquals(2000009, registeredFactory.getId());
+        final List<Integer> child = List.of(1);
+        final ArrayList<?> pair = (ArrayList<?>) kryo.copy(envelope.newInstance(new ArrayList<>(List.of(child, child))));
+        assertSame(pair.getFirst(), pair.getLast());
+        if (requireRegistration) {
+            assertThrows(IllegalArgumentException.class, () -> kryo.getRegistration(Set.of(1).getClass()));
+        }
         assertEquals(2000005, recordRegistration.getId());
         final Label label = new Label(5, "registered");
         assertSame(label, kryo.copy(envelope.newInstance(label)));
@@ -654,6 +677,206 @@ class DaoCacheImmutableContainersTest {
     }
 
     private record Group(List<Object> items) {
+    }
+
+    private record SharedMaps(Map<String, Integer> first, Map<String, Integer> backing, Map<String, Integer> last) {
+    }
+
+    private record SharedItems(Collection<Integer> first, Collection<Integer> second) {
+    }
+
+    private static List<Collection<Integer>> immutableItems() {
+        return List.of(List.of(), List.of(1), Set.of(), Set.of(1));
+    }
+
+    @ParameterizedTest
+    @MethodSource("immutableItems")
+    void aliasesInOrdinaryListsKeepTheImmutableFactoryResult(final Collection<Integer> items) {
+        final String key = "nested-items-" + (items instanceof Set ? "set-" : "list-") + items.size();
+        final List<?> original = List.of(items, items);
+        values.put(key, original);
+        assertSame(original, dao.getAnyValue(key));
+
+        final List<?> copy = (List<?>) dao.getAnyValue(key);
+        assertNotSame(original, copy);
+        assertEquals(items, copy.getFirst());
+        assertSame(copy.getFirst(), copy.getLast());
+        assertThrows(UnsupportedOperationException.class, ((Collection<?>) copy.getLast())::clear);
+    }
+
+    @Test
+    void streamListsRetainNullElementsAndAliases() {
+        final List<String> source = java.util.stream.Stream.of("one", null, "three").toList();
+        values.put("nullable-list", new Object[] { source, source });
+        dao.getAnyValue("nullable-list");
+
+        final Object[] copy = (Object[]) dao.getAnyValue("nullable-list");
+        assertEquals(source, copy[0]);
+        assertSame(copy[0], copy[1]);
+        assertThrows(UnsupportedOperationException.class, ((List<?>) copy[1])::clear);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 1, 2, 3 })
+    void typedArraysOfImmutableListsKeepTheirElementTypeAndNullPolicy(final int size) {
+        final List<Integer> stream = java.util.stream.IntStream.range(0, size).boxed().toList();
+        final List<Integer> factory = List.copyOf(stream);
+        assertTypedListCopy("typed-stream-list-" + size, stream, true);
+        assertTypedListCopy("typed-factory-list-" + size, factory, false);
+        assertTypedListCopy("typed-stream-sublist-" + size, stream.subList(0, size), true);
+        assertTypedListCopy("typed-factory-sublist-" + size, factory.subList(0, size), false);
+    }
+
+    private static void assertTypedListCopy(final String key, final List<Integer> source, final boolean permitsNulls) {
+        final Object[] array = (Object[]) java.lang.reflect.Array.newInstance(source.getClass(), 2);
+        array[0] = source;
+        array[1] = source;
+        values.put(key, array);
+        dao.getAnyValue(key);
+
+        final Object[] copy = (Object[]) dao.getAnyValue(key);
+        assertEquals(array.getClass(), copy.getClass());
+        assertSame(copy[0], copy[1]);
+        assertEquals(source, copy[0]);
+        if (permitsNulls) {
+            assertFalse(((List<?>) copy[0]).contains(null));
+        } else {
+            assertThrows(NullPointerException.class, () -> ((List<?>) copy[0]).contains(null));
+        }
+    }
+
+    private static List<?> singletons() {
+        return List.of(Collections.singleton(1), Collections.singletonList(1), Collections.singleton(null), Collections.singletonList(null),
+                Collections.singletonMap(null, "value"), Collections.singletonMap("key", null));
+    }
+
+    @ParameterizedTest
+    @MethodSource("singletons")
+    void repeatedSingletonsKeepTheirShapeAndNulls(final Object singleton) {
+        final String key = singleton.getClass().getName() + singleton;
+        values.put(key, new Object[] { singleton, singleton });
+        dao.getAnyValue(key);
+        final Object[] copy = (Object[]) dao.getAnyValue(key);
+        assertEquals(singleton.getClass(), copy[0].getClass());
+        assertSame(copy[0], copy[1]);
+        assertEquals(singleton, copy[0]);
+    }
+
+    @Test
+    void repeatedFactoryMapsInArraysShareTheirCopiedValues() {
+        final Value value = new Value(1, "original");
+        final Map<String, Value> map = Map.of("item", value);
+        values.put("factory-map", new Object[] { map, map });
+        dao.getAnyValue("factory-map");
+        value.name = "changed";
+
+        final Object[] copy = (Object[]) dao.getAnyValue("factory-map");
+        assertSame(copy[0], copy[1]);
+        final Map<?, ?> copiedMap = (Map<?, ?>) copy[0];
+        assertThrows(UnsupportedOperationException.class, copiedMap::clear);
+        assertEquals("original", ((Value) copiedMap.get("item")).name);
+    }
+
+    private static List<Map<String, Integer>> backingMaps() {
+        return List.of(new LinkedHashMap<>(), new TreeMap<>(String.CASE_INSENSITIVE_ORDER),
+                new java.util.concurrent.ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER));
+    }
+
+    @ParameterizedTest
+    @MethodSource("backingMaps")
+    void aMapCopiedBeforeItsViewRemainsTheOnlyBackingMap(final Map<String, Integer> backing) {
+        final String key = "backing-first-" + backing.getClass().getName();
+        backing.put("item", 1);
+        values.put(key, new ArrayList<>(List.of(backing, Collections.unmodifiableMap(backing), backing)));
+        dao.getAnyValue(key);
+
+        final List<?> copy = (List<?>) dao.getAnyValue(key);
+        assertSame(copy.getFirst(), copy.getLast());
+        if (backing instanceof final java.util.SortedMap<?, ?> sorted) {
+            assertSame(sorted.comparator(), ((java.util.SortedMap<?, ?>) copy.getFirst()).comparator());
+            assertEquals(1, ((Map<?, ?>) copy.get(1)).get("ITEM"));
+        }
+        ((Map<?, ?>) copy.getFirst()).clear();
+        assertEquals(Map.of(), copy.get(1));
+        assertEquals(Map.of("item", 1), backing);
+        assertEquals(Map.of("item", 1), ((List<?>) dao.getAnyValue(key)).getFirst());
+    }
+
+    @Test
+    void aMutableMapCanReferBackToItselfThroughAnEntry() {
+        final Map<String, Object> source = new LinkedHashMap<>();
+        source.put("self", source);
+        values.put("mutable-map-cycle", source);
+        dao.getAnyValue("mutable-map-cycle");
+        final Map<?, ?> copy = (Map<?, ?>) dao.getAnyValue("mutable-map-cycle");
+        assertNotSame(source, copy);
+        assertSame(copy, copy.get("self"));
+    }
+
+    @Test
+    void cycleThroughAnImmutableFactoryFailsWithoutPublishingATemporaryList() {
+        final Value value = new Value(1, "item");
+        final List<Value> source = List.of(value);
+        value.link = source;
+        values.put("factory-cycle", source);
+        // Kryo adds the bean field's name to the failure while preserving the adapter's cause.
+        final var failure = assertThrows(com.esotericsoftware.kryo.KryoException.class, () -> dao.getAnyValue("factory-cycle"));
+        assertTrue(failure.getCause() instanceof UnsupportedOperationException);
+        value.link = null;
+        assertSame(source, dao.getAnyValue("factory-cycle"));
+        assertNotSame(source, dao.getAnyValue("factory-cycle"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("immutableItems")
+    void repeatedRecordComponentsUseTheFinishedCollection(final Collection<Integer> items) {
+        final String key = "record-items-" + (items instanceof Set ? "set-" : "list-") + items.size();
+        final SharedItems original = new SharedItems(items, items);
+        values.put(key, original);
+        assertSame(original, dao.getAnyValue(key));
+
+        final SharedItems copy = (SharedItems) dao.getAnyValue(key);
+        assertEquals(items, copy.first());
+        assertSame(copy.first(), copy.second());
+        assertThrows(UnsupportedOperationException.class, () -> copy.second().add(2));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void recordCopiesPreserveAliasesBetweenMapsAndViewsInEitherOrder(final boolean viewFirst) {
+        // A nonempty map makes Kryo copy a child before it has registered the map itself.
+        final Map<String, Integer> backing = new LinkedHashMap<>(Map.of("item", 1));
+        final Map<String, Integer> view = Collections.unmodifiableMap(backing);
+        final SharedMaps original = viewFirst ? new SharedMaps(view, backing, backing) : new SharedMaps(backing, backing, view);
+        final String key = "record-map-view-" + viewFirst;
+        values.put(key, original);
+        assertSame(original, dao.getAnyValue(key));
+        backing.clear();
+
+        final SharedMaps copy = (SharedMaps) dao.getAnyValue(key);
+        assertEquals(Map.of("item", 1), copy.backing());
+        assertSame(copy.backing(), viewFirst ? copy.last() : copy.first());
+        final Map<String, Integer> copiedView = viewFirst ? copy.first() : copy.last();
+        assertThrows(UnsupportedOperationException.class, copiedView::clear);
+        copy.backing().put("item", 2);
+        assertEquals(Map.of("item", 2), copiedView);
+        assertTrue(backing.isEmpty());
+        assertEquals(Map.of("item", 1), ((SharedMaps) dao.getAnyValue(key)).backing());
+    }
+
+    @Test
+    void adaptedMapViewsRetainOneSharedBackingWithinEachCacheCopy() {
+        final Map<String, Integer> backing = new LinkedHashMap<>(Map.of("item", 1));
+        values.put("shared-map-views", ImmutableList.of(ImmutableMap.wrap(backing), Collections.unmodifiableMap(backing), backing));
+        dao.getObjects("shared-map-views");
+        backing.clear();
+
+        final List<?> copy = dao.getObjects("shared-map-views");
+        assertEquals(Map.of("item", 1), copy.get(2));
+        ((Map<?, ?>) copy.get(2)).clear();
+        assertEquals(Map.of(), copy.get(0));
+        assertEquals(Map.of(), copy.get(1));
+        assertEquals(Map.of("item", 1), dao.getObjects("shared-map-views").getFirst());
     }
 
     @Test

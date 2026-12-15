@@ -41,12 +41,28 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * whereas an explicit method-level {@code @CacheResult(enabled = true)} on a write method or on built-in
  * {@code CrudReadOps}/{@code UncheckedCrudReadOps} {@code refresh}/{@code batchRefresh} fails DAO creation with {@link UnsupportedOperationException}.
  * For a custom {@link Query}, the execution operation determines whether the method writes. A SELECT
- * named {@code executeLookup} or {@code updateCount} can still be cached.</p>
+ * named {@code executeLookup} or {@code updateCount} can still be cached. An enabled {@link RefreshCache}
+ * takes precedence when both policies match a method. The method executes on every call and its result
+ * is neither read from nor written to a cache.</p>
  *
  * <p>An eligible result is reused until expiration or invalidation. A {@code null} result is never
  * stored. To cache an empty result, return a non-null empty optional or collection. Choose a
  * {@link #serialization()} strategy appropriate to the result's mutability. The default shares the
  * same instance with every caller.</p>
+ *
+ * <p>Built-in reads that request join entities bypass both caches, including the nested lookup of
+ * the parent. The helper populates the parent in place, and a write to a related table can change
+ * the assembled result without changing the parent row. Passing {@code false} or an empty collection
+ * of join classes keeps ordinary caching available. The same rules apply to default methods that
+ * override these helpers. A redeclaration with an explicit {@code @Query} uses its own query and
+ * cache policy. Explicitly loading associations into a caller-supplied entity still modifies that
+ * instance, including any copies of the reference held in a cache.</p>
+ *
+ * <p>A separate application method that delegates to a join helper keeps its own cache policy.
+ * The helper protects the parent lookup even when entered through {@code Interface.super}, but
+ * caching the wrapper's return value can keep an outdated association after a child changes.
+ * Exclude such wrappers from result caching. With a thread-local cache scope, also choose a
+ * method name outside the query prefixes listed below.</p>
  *
  * <h2>Cache keys</h2>
  * <p>A key identifies the method and overload, table, DAO proxy, and {@code DataSource} selected for
@@ -97,7 +113,8 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  *
  * <h3>Spring transaction tracking</h3>
  * <p>While a Spring transaction that wrote a table is pending, outside reads of that table bypass
- * the caches when the connection holder records transaction completion. This includes
+ * the caches when the connection holder records transaction completion. Distinct holders are
+ * tracked independently even if their {@code equals} methods say they are equal. This includes
  * {@code DataSourceTransactionManager} and {@code JdbcTransactionManager}, even while Spring runs
  * another transaction's synchronizations. A holder flag alone cannot detect failed cleanup. For
  * example, a failed commit can leave pending work on a pre-bound connection with auto-commit disabled,
@@ -172,26 +189,25 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * }
  * }</pre>
  *
- * <p>Cache invalidation strategies:</p>
- * <ul>
- *   <li>Time-based: Entries expire after {@code maxLiveTimeMillis} milliseconds</li>
- *   <li>Idle-based: Entries expire if not accessed for {@code maxIdleTimeMillis} milliseconds</li>
- *   <li>Size-based: Only cache results within size bounds (for collections, object arrays, maps and datasets)</li>
- *   <li>Manual: Use {@link RefreshCache} annotation on update methods</li>
- * </ul>
+ * <p>The default cache expires an entry when either its live time or its idle time elapses.
+ * A cache created by {@link com.landawn.abacus.jdbc.Jdbc.DaoCache#createByMap()} ignores both
+ * time limits. Arrange invalidation with {@link RefreshCache} when writes can change cached results.
+ * The proxy checks {@link #minSize()} and {@link #maxSize()} before storing a collection,
+ * object array, map or dataset in either DAO cache.</p>
  *
- * <p>Note: while a thread-local DAO cache scope opened by {@code JdbcUtil.openDaoCacheScope()}
- * is active, it takes precedence on that thread for query-named methods whose names start with any
+ * <p>When DAO cache scopes are nested, the innermost active scope handles reads and each distinct
+ * cache receives write invalidations. A scope opened by {@code JdbcUtil.openDaoCacheScope()}
+ * takes precedence on that thread for query-named methods whose names start with any
  * of the framework's query prefixes ({@code query}, {@code list}, {@code get}, {@code batchGet},
  * {@code find}, {@code load}, {@code exist}, {@code notExist}, {@code count} — which also cover
  * names such as {@code queryFor*}, {@code findFirst*}, {@code findOnlyOne*}, {@code exists*}, and
  * {@code notExists*}) — for those methods this annotation's DAO-level cache is neither read from nor
- * written to until the scope is closed. Declaring {@code @CacheResult(enabled = false)} does
- * <em>not</em> opt a query-named method out of an active thread-local cache scope. In addition, an
- * enabled {@code @CacheResult(enabled = true)} that keeps the default
- * {@code serialization = CacheSerialization.NONE} also skips deep copying inside a thread-local cache
- * scope (whereas unannotated methods or methods with {@code @CacheResult(enabled = false)} select Kryo
- * when available and JSON otherwise).</p>
+ * written to until the scope is closed. The thread-local cache uses its own lifetime and
+ * admission rules. Neither {@code enabled = false} nor this annotation's time or size limits
+ * exclude a result from that cache. An enabled {@code @CacheResult} still selects how results
+ * are copied, and the default {@code serialization = CacheSerialization.NONE} shares the instance.
+ * Unannotated methods and methods with {@code enabled = false} use Kryo when available and JSON
+ * otherwise.</p>
  *
  * @see Cache
  * @see RefreshCache
@@ -224,9 +240,8 @@ public @interface CacheResult {
     boolean enabled() default false;
 
     /**
-     * Specifies the maximum time (in milliseconds) a cached entry can live.
-     * After this time expires, the entry is removed from cache and the next
-     * request will execute the query again.
+     * Specifies the maximum lifetime in milliseconds for a DAO cache entry.
+     * The default cache expires the entry after this interval. A map-backed DAO cache ignores it.
      *
      * <p>The default is {@link JdbcUtil#DEFAULT_CACHE_LIVE_TIME} (30 minutes). The built-in
      * {@link com.landawn.abacus.jdbc.Jdbc.DefaultDaoCache} requires a positive value at DAO creation.
@@ -254,12 +269,9 @@ public @interface CacheResult {
     long maxLiveTimeMillis() default JdbcUtil.DEFAULT_CACHE_LIVE_TIME;
 
     /**
-     * Specifies the maximum idle time (in milliseconds) for a cached entry.
-     * If an entry is not accessed within this time, it expires and is removed.
-     * This is useful for frequently accessed data that should expire if unused.
-     *
-     * <p>The entry expires when either {@code maxLiveTimeMillis} or {@code maxIdleTimeMillis}
-     * is exceeded, whichever comes first.</p>
+     * Specifies the maximum idle time in milliseconds for a DAO cache entry.
+     * The default cache expires an entry when either this interval since its last access or
+     * {@link #maxLiveTimeMillis()} since its creation elapses. A map-backed DAO cache ignores both.
      *
      * <p>The default is {@link JdbcUtil#DEFAULT_CACHE_MAX_IDLE_TIME} (3 minutes). The built-in
      * {@link com.landawn.abacus.jdbc.Jdbc.DefaultDaoCache} requires a positive value at DAO creation.

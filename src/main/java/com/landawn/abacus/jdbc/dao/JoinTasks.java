@@ -45,6 +45,7 @@ import com.landawn.abacus.util.stream.Stream;
  * @param <R> the result type of one property operation
  */
 final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
+    private static final ThreadLocal<DaoBase<?, ?>> READING_PARENT = new ThreadLocal<>();
     private final long callerId = Thread.currentThread().threadId();
     private final Executor executor;
     private final Throwables.Function<String, R, SQLException> action;
@@ -129,14 +130,38 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
     static int delete(final JoinEntityBase<?, ?> dao, final TransactionState txState, final Collection<String> names, final Executor executor,
             final Throwables.Function<String, Integer, SQLException> action) throws SQLException {
         final JoinTasks<Integer> tasks = new JoinTasks<>(executor, action, txState);
+        int count = 0;
+        Throwable failure = null;
         try {
             final List<ContinuableFuture<Integer>> futures = submit(names, tasks);
-            return dao instanceof UncheckedJoinEntityDeleteOps<?, ?> ? DaoUtil.completeSum(futures, tasks, DaoUtil.throwUncheckedSQLException)
+            count = dao instanceof UncheckedJoinEntityDeleteOps<?, ?> ? DaoUtil.completeSum(futures, tasks, DaoUtil.throwUncheckedSQLException)
                     : DaoUtil.completeSum(futures, tasks, DaoUtil.throwSQLExceptionAction);
-        } catch (final Throwable failure) {
-            tasks.finish(failure);
-            throw failure;
+            return count;
+        } catch (final Throwable ex) {
+            failure = ex;
+            try {
+                tasks.finish(ex);
+            } catch (final Throwable primary) {
+                failure = primary;
+                throw primary;
+            }
+            throw ex;
+        } finally {
+            // A task can finish its DELETE even if execute() throws. Wait for it before allowing
+            // the caller's next read to refill the cache. Inline transactional deletes skip this path.
+            if (!tasks.submitted.isEmpty()) {
+                DaoUtil.completedJoinDeletes(dao, tasks::submittedNames, count, tasks.dataSource, failure);
+            }
         }
+    }
+
+    private Collection<String> submittedNames() {
+        // An executor can edit the input collection or reject a task before later names are submitted.
+        final List<String> names = new ArrayList<>(submitted.size());
+        for (final JoinAction task : submitted) {
+            names.add(task.name);
+        }
+        return names;
     }
 
     @Override
@@ -299,10 +324,18 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
      * so sequential multi-property join loads on a dynamically routed DAO stay on a single database.
      */
     static void runPinned(final JoinEntityBase<?, ?> dao, final Throwables.Runnable<SQLException> action) throws SQLException {
-        callPinned(dao, () -> {
+        if (!(dao instanceof final DaoBase<?, ?> base)) {
+            action.run();
+            return;
+        }
+        DaoUtil.callPinned(base, () -> {
             action.run();
             return null;
         });
+    }
+
+    static boolean isReadingParent(final DaoBase<?, ?> dao) {
+        return READING_PARENT.get() == dao;
     }
 
     /**
@@ -310,29 +343,39 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
      * returning {@code action}'s result so a parent query and its join loads stay on a single database.
      */
     static <R> R callPinned(final JoinEntityBase<?, ?> dao, final Throwables.Supplier<R, SQLException> action) throws SQLException {
-        // WHY: check whether a pin is already active before calling dataSource() so a nested call
-        // never re-queries a dynamically routed DAO or overrides an outer pin on a custom DaoBase.
-        if (dao instanceof final DaoBase<?, ?> daoBase && DaoUtil.pinnedDataSource(daoBase) == null) {
-            final DataSource ds = daoBase.dataSource();
-            if (ds != null) {
-                return DaoUtil.withPinnedDataSource(daoBase, ds, action);
-            }
+        if (!(dao instanceof final DaoBase<?, ?> base)) {
+            return action.get();
         }
 
-        return action.get();
+        // A direct Interface.super call bypasses the proxy's join-method interceptor. Mark
+        // only this DAO while fetching the parent that is about to be modified in place.
+        final DaoBase<?, ?> previous = READING_PARENT.get();
+        READING_PARENT.set(base);
+        try {
+            return DaoUtil.callPinned(base, action);
+        } finally {
+            if (previous == null) {
+                READING_PARENT.remove();
+            } else {
+                READING_PARENT.set(previous);
+            }
+        }
     }
 
     /**
-     * Resolves the route on first traversal and pins it during parent stream construction, batch reads
-     * and join loads. Caller code sees its original route between batches.
+     * Keeps the route pinned at stream creation. If none is pinned, selects one on first traversal.
+     * Parent stream construction, batch reads and join loads use that route. Downstream callbacks
+     * see the consumer's own route, even when it differs from the route captured here.
      */
     @SuppressWarnings("resource")
     static <T> Stream<T> streamPinned(final ReadOps<T, ?> dao, final Collection<String> names, final Condition cond,
             final Throwables.Consumer<List<T>, SQLException> batchLoader) {
         // The caller may mutate the projection before traversal. Keep the original selection, including null for defaults.
         final List<String> selection = names == null ? null : List.copyOf(names);
+        // A MANDATORY method verifies the transaction on this source, then releases the pin before traversal.
+        final DataSource creationSource = DaoUtil.pinnedDataSource(dao);
         return Stream.defer(() -> {
-            final DataSource pinned = DaoUtil.pinnedDataSource(dao);
+            final DataSource pinned = creationSource != null ? creationSource : DaoUtil.pinnedDataSource(dao);
             final DataSource ds = pinned != null ? pinned : dao.dataSource();
 
             // A stream override can capture dataSource() immediately even when the query itself is lazy.

@@ -675,6 +675,39 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
     // --- 1. DaoUtil.withPinnedDataSource / pinnedDataSource ---
 
     @Test
+    public void nestedJoinDeletesRestoreTheCallingObserverAfterFailure() throws SQLException {
+        final RevParentDao first = mock(RevParentDao.class);
+        final RevParentDao other = mock(RevParentDao.class);
+        final List<String> outer = new ArrayList<>();
+        final List<String> inner = new ArrayList<>();
+        final SQLException failure = new SQLException("worker failed");
+
+        final DataSource route = mock(DataSource.class);
+        final int result = DaoUtil.withJoinDeleteObserver(first, (names, count, source) -> {
+            assertSame(route, source);
+            assertEquals(1, count);
+            outer.addAll(names);
+        }, () -> {
+            DaoUtil.completedJoinDeletes(first, () -> List.of("before"), 1, route, null);
+            DaoUtil.completedJoinDeletes(other, () -> List.of("ignored"), 1, route, null);
+            assertSame(failure, assertThrows(SQLException.class, () -> DaoUtil.withJoinDeleteObserver(first, (names, count, source) -> {
+                assertNull(count);
+                inner.addAll(names);
+            }, () -> {
+                DaoUtil.completedJoinDeletes(first, () -> List.of("inside"), 0, route, failure);
+                throw failure;
+            })));
+            DaoUtil.completedJoinDeletes(first, () -> List.of("after"), 1, route, null);
+            return 2;
+        });
+        DaoUtil.completedJoinDeletes(first, () -> List.of("outside"), 1, route, null);
+
+        assertEquals(2, result);
+        assertEquals(List.of("before", "after"), outer);
+        assertEquals(List.of("inside"), inner);
+    }
+
+    @Test
     public void testPinnedDataSourceNestedAndExceptionHygiene() throws Exception {
         final SimpleDao dao1 = mock(SimpleDao.class);
         final SimpleDao dao2 = mock(SimpleDao.class);
@@ -792,14 +825,13 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
     public void testMayHaveKeyAliasesScalarAccessorsDeclaringClassAndSelectedProperty() {
         // Standard exact types -> false
         for (final Class<?> exact : List.of(boolean.class, Boolean.class, byte.class, Byte.class, short.class, Short.class, int.class, Integer.class,
-                long.class, Long.class, BigInteger.class, UUID.class, LocalDate.class, AtomicInteger.class, AtomicLong.class, AtomicBoolean.class,
-                SampleEnum.class)) {
+                long.class, Long.class, BigInteger.class, UUID.class, LocalDate.class, AtomicInteger.class, AtomicLong.class, AtomicBoolean.class)) {
             assertFalse(DaoUtil.mayHaveKeyAliases(exact), "Expected exact (no aliases) for " + exact);
         }
 
-        // Aliasable / custom / binary / BigDecimal subclass / Enum base / null -> true
+        // Enum names, like other text keys, are compared using the column's collation.
         for (final Class<?> aliasable : Arrays.<Class<?>> asList(byte[].class, BigDecimal.class, CustomBigDecimal.class, CustomScalarId.class, Enum.class,
-                String.class, OffsetDateTime.class, null)) {
+                SampleEnum.class, String.class, OffsetDateTime.class, null)) {
             assertTrue(DaoUtil.mayHaveKeyAliases(aliasable), "Expected aliasable for " + aliasable);
         }
 
@@ -1360,6 +1392,20 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
             assertThrows(IllegalArgumentException.class, () -> unchecked.loadJoinEntitiesIfAbsent(withNull, emptyNames));
             assertThrows(IllegalArgumentException.class, () -> unchecked.loadJoinEntitiesIfAbsent(withNull, emptyNames, Runnable::run));
         }
+    }
+
+    @Test
+    void aStandaloneJoinHelperCanDelegateEachDistinctPropertyWithoutADataSource() {
+        final UncheckedJoinOnly helper = mock(UncheckedJoinOnly.class, CALLS_REAL_METHODS);
+        doReturn(RevParentUncheckedDao.class).when(helper).targetDaoInterface();
+        doReturn(RevParent.class).when(helper).targetEntityClass();
+        doReturn("rev_parent").when(helper).targetTableName();
+        final RevParent parent = new RevParent(1L);
+
+        helper.loadJoinEntities(parent, List.of("ones", "twos", "ones"));
+
+        verify(helper).loadJoinEntities(parent, "ones", null);
+        verify(helper).loadJoinEntities(parent, "twos", null);
     }
 
     @Test
@@ -2113,6 +2159,8 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         final DataSource ds1 = mock(DataSource.class);
         final DataSource ds2 = mock(DataSource.class);
         final RevParentDao customDao = mock(RevParentDao.class, CALLS_REAL_METHODS);
+        final RevParentDao nested = mock(RevParentDao.class);
+        doReturn(ds2).when(nested).dataSource();
         final AtomicInteger customDsCalls = new AtomicInteger();
         doAnswer(inv -> {
             customDsCalls.incrementAndGet();
@@ -2122,10 +2170,20 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         DaoUtil.withPinnedDataSource(customDao, ds1, () -> {
             JoinTasks.runPinned(customDao, () -> assertSame(ds1, DaoUtil.pinnedDataSource(customDao)));
             final String v = JoinTasks.callPinned(customDao, () -> {
+                // A failed nested lookup must not let the outer helper populate a cached parent.
+                final SQLException failure = new SQLException("nested lookup failed");
+                assertSame(failure, assertThrows(SQLException.class, () -> JoinTasks.callPinned(nested, () -> {
+                    assertTrue(DaoUtil.isReadingJoinParent(nested));
+                    assertSame(ds2, DaoUtil.pinnedDataSource(nested));
+                    throw failure;
+                })));
+                assertTrue(DaoUtil.isReadingJoinParent(customDao));
+                assertFalse(DaoUtil.isReadingJoinParent(nested));
                 assertSame(ds1, DaoUtil.pinnedDataSource(customDao));
                 return "pinned";
             });
             assertEquals("pinned", v);
+            assertFalse(DaoUtil.isReadingJoinParent(customDao));
             return null;
         });
         assertEquals(0, customDsCalls.get(), "nested runPinned/callPinned must not re-query dataSource() when an outer pin is active");

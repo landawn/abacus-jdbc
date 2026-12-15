@@ -53,6 +53,7 @@ import javax.sql.DataSource;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -65,7 +66,6 @@ import org.mockito.MockedStatic;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.query.ParsedSql;
-import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.function.TriConsumer;
@@ -174,16 +174,7 @@ public class JdbcUtilDeepReviewTest extends TestBase {
     }
 
     @Test
-    void testSkipIsolatesPostAbsoluteErrorsAndSkipsProxyBlacklist() throws Exception {
-
-        final ResultSet postAbsoluteFailRs = (ResultSet) Proxy.newProxyInstance(ResultSet.class.getClassLoader(), new Class<?>[] { ResultSet.class },
-                (proxy, method, args) -> switch (method.getName()) {
-                    case "getType" -> ResultSet.TYPE_SCROLL_INSENSITIVE;
-                    case "getRow" -> 1;
-                    case "absolute" -> true;
-                    default -> throw new SQLException(" unexpected call: " + method.getName());
-                });
-        // First verify a scrollable ResultSet whose post-absolute getRow() throws propagates directly without blacklisting.
+    void testSkipPropagatesPositionFailureAfterSuccessfulAbsolute() {
         final AtomicInteger getRowCount = new AtomicInteger();
         final ResultSet postGetRowThrows = (ResultSet) Proxy.newProxyInstance(ResultSet.class.getClassLoader(), new Class<?>[] { ResultSet.class },
                 (proxy, method, args) -> switch (method.getName()) {
@@ -195,28 +186,47 @@ public class JdbcUtilDeepReviewTest extends TestBase {
                         throw new SQLException("post-absolute getRow failed");
                     }
                     case "absolute" -> true;
-                    default -> false;
+                    case "unwrap" -> proxy;
+                    default -> throw new AssertionError(method.getName());
                 });
 
         final SQLException thrown = assertThrows(SQLException.class, () -> JdbcUtil.skip(postGetRowThrows, 3L));
         assertEquals("post-absolute getRow failed", thrown.getMessage());
         assertFalse(JdbcUtil.isRecordedAsAbsoluteNotSupported(postGetRowThrows.getClass()));
-        assertEquals(3, JdbcUtil.skip(postAbsoluteFailRs, 4L) + 3); // exercise normal path: newRow(1) - currentRow(1) == 0
+    }
 
-        // Dynamic Proxy whose absolute() fails falls back to next() without polluting resultSetClassNotSupportAbsolute.
+    @Test
+    void skipKeepsAbsoluteAvailableForOtherDriversSharingAnOpaqueProxyClass() throws SQLException {
+        // A pool may wrap unrelated drivers in the same proxy class without exposing the driver via unwrap().
         final AtomicInteger nextCalls = new AtomicInteger();
         final ResultSet proxyAbsoluteFails = (ResultSet) Proxy.newProxyInstance(ResultSet.class.getClassLoader(), new Class<?>[] { ResultSet.class },
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getType" -> ResultSet.TYPE_SCROLL_INSENSITIVE;
                     case "getRow" -> 0;
                     case "isAfterLast" -> false;
-                    case "absolute" -> throw new SQLException("absolute unsupported");
+                    case "absolute" -> throw new SQLFeatureNotSupportedException("absolute unsupported");
                     case "next" -> nextCalls.incrementAndGet() <= 2;
-                    default -> false;
+                    case "unwrap" -> proxy;
+                    default -> throw new AssertionError(method.getName());
                 });
 
         assertEquals(2L, JdbcUtil.skip(proxyAbsoluteFails, 5L));
-        assertFalse(JdbcUtil.isRecordedAsAbsoluteNotSupported(proxyAbsoluteFails.getClass()));
+        final AtomicInteger position = new AtomicInteger(1);
+        final ResultSet scrollable = (ResultSet) Proxy.newProxyInstance(ResultSet.class.getClassLoader(), new Class<?>[] { ResultSet.class },
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getType" -> ResultSet.TYPE_SCROLL_INSENSITIVE;
+                    case "getRow" -> position.get();
+                    case "absolute" -> {
+                        position.set((int) args[0]);
+                        yield true;
+                    }
+                    case "unwrap" -> proxy;
+                    default -> throw new AssertionError(method.getName());
+                });
+
+        assertSame(proxyAbsoluteFails.getClass(), scrollable.getClass());
+        assertEquals(4L, JdbcUtil.skip(scrollable, 4L));
+        assertEquals(5, position.get());
     }
 
     @Test
@@ -490,6 +500,97 @@ public class JdbcUtilDeepReviewTest extends TestBase {
         return java.util.stream.Stream.of(Arguments.of(true, true), Arguments.of(false, true), Arguments.of(false, false));
     }
 
+    @ParameterizedTest
+    @MethodSource("executeQueryCleanupFailures")
+    void executeReleasesUndeliveredResultsAndPreservesTheReusableStatement(final boolean handlerFails, final boolean sqlLogHandling) throws Exception {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        final AssertionError failure = new AssertionError("after execute");
+        when(stmt.execute()).thenReturn(true, false);
+        when(stmt.getResultSet()).thenReturn(rows);
+        when(stmt.getUpdateCount()).thenReturn(-1);
+        if (!handlerFails) {
+            doThrow(failure).doNothing().when(stmt).clearParameters();
+        }
+
+        try (PreparedQuery query = new PreparedQuery(stmt).closeAfterExecution(false)) {
+            withSqlLogHandling(sqlLogHandling ? (sql, start, end) -> {
+                if (handlerFails) {
+                    throw failure;
+                }
+            } : null, () -> assertSame(failure, assertThrows(AssertionError.class, query::execute)));
+
+            verify(rows).close();
+            verify(stmt).getMoreResults();
+            verify(stmt, never()).close();
+            assertFalse(query.execute());
+        }
+        verify(stmt).close();
+    }
+
+    @Test
+    void executeKeepsTheCleanupErrorPrimaryWhenClosingTheCursorFails() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        final AssertionError cleanup = new AssertionError("clear");
+        final AssertionError close = new AssertionError("cursor");
+        when(stmt.execute()).thenReturn(true);
+        when(stmt.getResultSet()).thenReturn(rows);
+        doThrow(cleanup).when(stmt).clearParameters();
+        doThrow(close).when(rows).close();
+
+        assertSame(cleanup, assertThrows(AssertionError.class, () -> JdbcUtil.execute(stmt)));
+        assertArrayEquals(new Throwable[] { close }, cleanup.getSuppressed());
+        verify(stmt, never()).getMoreResults();
+        verify(stmt, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { -1, 0, 7 })
+    void executeCleanupRecoversAnUnreadUpdateCountOnAReusableStatement(final int count) throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final AssertionError primary = new AssertionError("clear");
+        final SQLException lookup = new SQLException("lookup");
+        when(stmt.execute()).thenReturn(false);
+        when(stmt.getUpdateCount()).thenThrow(lookup).thenReturn(count, -1);
+        doThrow(primary).doNothing().when(stmt).clearParameters();
+        try (PreparedQuery query = new PreparedQuery(stmt).closeAfterExecution(false)) {
+            assertSame(primary, assertThrows(AssertionError.class, query::execute));
+            assertArrayEquals(new Throwable[] { lookup }, primary.getSuppressed());
+            verify(stmt, times(count < 0 ? 2 : 3)).getUpdateCount();
+            verify(stmt, times(count < 0 ? 0 : 1)).getMoreResults();
+            verify(stmt, never()).close();
+            assertFalse(query.execute());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void executeDoesNotAdvanceAfterTheEndOrADriverFailure(final boolean failedExecution) throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final SQLException execution = new SQLException("execute");
+        final AssertionError cleanup = new AssertionError("clear");
+        if (failedExecution) {
+            when(stmt.execute()).thenThrow(execution);
+        } else {
+            when(stmt.execute()).thenReturn(false);
+            when(stmt.getUpdateCount()).thenReturn(-1);
+        }
+        doThrow(cleanup).when(stmt).clearParameters();
+
+        try (PreparedQuery query = new PreparedQuery(stmt).closeAfterExecution(false)) {
+            if (failedExecution) {
+                assertSame(execution, assertThrows(SQLException.class, query::execute));
+                assertArrayEquals(new Throwable[] { cleanup }, execution.getSuppressed());
+                verify(stmt, never()).getUpdateCount();
+            } else {
+                assertSame(cleanup, assertThrows(AssertionError.class, query::execute));
+            }
+            verify(stmt, never()).getResultSet();
+            verify(stmt, never()).getMoreResults();
+        }
+    }
+
     // The close of that result set is quiet: its Error is attached to the cleanup failure that propagates, an exception is
     // logged, and the interrupt flag is re-set for an undeclared InterruptedException.
     @ParameterizedTest(name = "sqlLogHandling={0}")
@@ -683,6 +784,8 @@ public class JdbcUtilDeepReviewTest extends TestBase {
     }
 
     private static final String PAGE_SQL = "SELECT id FROM dr_ju_item WHERE id > :lastId ORDER BY id LIMIT 2";
+    // A distinct empty list lets the retention check identify the terminating page by identity.
+    private static final List<Integer> EMPTY_PAGE = Collections.unmodifiableList(new ArrayList<>());
 
     /** The four {@code queryByPage} overloads taking an extractor (the two {@code Dataset} overloads delegate to them). */
     enum PageQueryOverload {
@@ -700,7 +803,7 @@ public class JdbcUtilDeepReviewTest extends TestBase {
                 while (rs.next()) {
                     ids.add(rs.getInt(1));
                 }
-                return ids;
+                return ids.isEmpty() ? EMPTY_PAGE : ids;
             };
             final Jdbc.BiResultExtractor<List<Integer>> biExtractor = (rs, columnLabels) -> extractor.apply(rs);
 
@@ -718,18 +821,13 @@ public class JdbcUtilDeepReviewTest extends TestBase {
         JdbcUtil.executeUpdate(ds, "INSERT INTO dr_ju_item (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')");
     }
 
-    /**
-     * Returns the holder through which a {@code queryByPage} stream hands each page to the parameter setter of the next one:
-     * the only {@link Holder} that the stream's pipeline (its iterators, lambdas and close handlers) references. WHY found
-     * by walking the pipeline: the release of the last page cannot be observed from outside (the page stays reachable from
-     * the stream's own {@code takeWhile} iterator, so a weak reference to it tells nothing), and a check that relies on the
-     * garbage collector would pass or fail by luck. Only objects of this library's packages, arrays and collections are walked.
-     */
-    private static Holder<?> pageHolderOf(final Stream<?> pages) throws IllegalAccessException {
+    // Inspect reachability by identity so the check covers both a retained iterator and a retained stream,
+    // without depending on garbage collection timing or the particular container used for traversal state.
+    private static boolean retains(final Stream<?> stream, final Iterator<?> iterator, final Object target) throws IllegalAccessException {
         final Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        final Set<Object> holders = Collections.newSetFromMap(new IdentityHashMap<>());
         final List<Object> pending = new ArrayList<>();
-        pending.add(pages);
+        pending.add(stream);
+        pending.add(iterator);
 
         while (!pending.isEmpty()) {
             final Object obj = pending.remove(pending.size() - 1);
@@ -738,8 +836,8 @@ public class JdbcUtilDeepReviewTest extends TestBase {
                 continue;
             }
 
-            if (obj instanceof Holder) {
-                holders.add(obj);
+            if (obj == target) {
+                return true;
             } else if (obj instanceof Object[] array) {
                 pending.addAll(Arrays.asList(array));
             } else if (obj instanceof Collection<?> collection) {
@@ -756,57 +854,107 @@ public class JdbcUtilDeepReviewTest extends TestBase {
             }
         }
 
-        assertEquals(1, holders.size(), "the page holder of the stream");
+        return false;
+    }
 
-        return (Holder<?>) holders.iterator().next();
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void rowStreamReleasesItsBorrowedCursorAndMapper(final boolean closeEarly) throws Exception {
+        final Jdbc.BiRowMapper<Integer> mapper = (rs, labels) -> rs.getInt(1);
+        try (Connection conn = ds.getConnection();
+             Statement stmt = conn.createStatement();
+             ResultSet cursor = stmt.executeQuery("SELECT 1");
+             Stream<Integer> rows = JdbcUtil.stream(cursor, mapper)) {
+            final Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(rows);
+            assertTrue(retains(rows, iterator, cursor));
+            assertTrue(retains(rows, iterator, mapper));
+            assertEquals(1, iterator.next());
+
+            if (closeEarly) {
+                rows.close();
+            } else {
+                assertFalse(iterator.hasNext());
+            }
+
+            assertFalse(retains(rows, iterator, cursor));
+            assertFalse(retains(rows, iterator, mapper));
+            assertFalse(cursor.isClosed());
+        }
     }
 
     // Closing the stream before it is exhausted releases the page held for the next page's parameter setter: a closed
     // stream that is still referenced (a field, a captured variable) kept the last page it had produced.
+    @Tag("integration")
     @ParameterizedTest
     @EnumSource(PageQueryOverload.class)
-    @SuppressWarnings("deprecation")
-    void testQueryByPageReleasesPageHolderOnEarlyClose(final PageQueryOverload overload) throws Exception {
+    void testQueryByPageReleasesPageOnEarlyClose(final PageQueryOverload overload) throws Exception {
         resetPagedItems();
 
         try (Connection conn = ds.getConnection();
              Stream<List<Integer>> pages = overload.open(ds, conn, new AtomicInteger())) {
-            final Holder<?> holder = pageHolderOf(pages);
-            assertNull(holder.value());
-
-            final Iterator<List<Integer>> iter = pages.iterator();
+            final Iterator<List<Integer>> iter = Stream.iteratorWithoutCloseWarning(pages);
             final List<Integer> first = iter.next();
             assertEquals(List.of(1, 2), first);
-            assertSame(first, holder.value(), "held for the parameter setter of the next page");
+            assertTrue(retains(pages, iter, first), "held for the parameter setter of the next page");
 
             pages.close();
-            assertNull(holder.value(), "close() releases the last page");
+            assertFalse(retains(pages, iter, first), "close() releases the last page");
         }
     }
 
-    // A stream run to exhaustion releases the holder with the empty page that ends it, before (and without) close().
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void closedMultiResultStreamReleasesItsStatementAndExtractor(final boolean withLabels) throws Exception {
+        try (Connection conn = ds.getConnection();
+             Statement stmt = conn.createStatement()) {
+            assertTrue(stmt.execute("SELECT 1"));
+            final Jdbc.ResultExtractor<Integer> plain = rs -> rs.next() ? rs.getInt(1) : 0;
+            final Jdbc.BiResultExtractor<Integer> labeled = (rs, labels) -> plain.apply(rs);
+            try (Stream<Integer> rows = withLabels ? JdbcUtil.streamAllResultSets(stmt, labeled) : JdbcUtil.streamAllResultSets(stmt, plain)) {
+                final Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(rows);
+                final Object extractor = withLabels ? labeled : plain;
+                assertTrue(iterator.hasNext());
+                assertTrue(retains(rows, iterator, stmt));
+                assertTrue(retains(rows, iterator, extractor));
+
+                rows.close();
+
+                assertFalse(iterator.hasNext());
+                assertThrows(java.util.NoSuchElementException.class, iterator::next);
+                assertFalse(retains(rows, iterator, stmt));
+                assertFalse(retains(rows, iterator, extractor));
+                assertFalse(stmt.isClosed());
+            }
+        }
+    }
+
+    // Exhaustion releases the previous and terminating pages before close().
+    @Tag("integration")
     @ParameterizedTest
     @EnumSource(PageQueryOverload.class)
-    @SuppressWarnings("deprecation")
-    void testQueryByPageReleasesPageHolderOnExhaustion(final PageQueryOverload overload) throws Exception {
+    void testQueryByPageReleasesPageOnExhaustion(final PageQueryOverload overload) throws Exception {
         resetPagedItems();
         final AtomicInteger pageQueries = new AtomicInteger();
 
         try (Connection conn = ds.getConnection();
              Stream<List<Integer>> pages = overload.open(ds, conn, pageQueries)) {
-            final Holder<?> holder = pageHolderOf(pages);
-            final Iterator<List<Integer>> iter = pages.iterator();
+            final Iterator<List<Integer>> iter = Stream.iteratorWithoutCloseWarning(pages);
             final List<List<Integer>> all = new ArrayList<>();
 
             while (iter.hasNext()) {
                 final List<Integer> page = iter.next();
-                assertSame(page, holder.value(), "held for the parameter setter of the next page");
+                assertTrue(retains(pages, iter, page), "held for the parameter setter of the next page");
                 all.add(page);
             }
 
             assertEquals(List.of(List.of(1, 2), List.of(3)), all);
             assertEquals(3, pageQueries.get(), "two pages and the empty one that ends the stream");
-            assertNull(holder.value(), "the page that ends the stream is not kept");
+            for (final List<Integer> page : all) {
+                assertFalse(retains(pages, iter, page), "exhaustion releases every emitted page");
+            }
+            assertFalse(retains(pages, iter, EMPTY_PAGE), "the page that ends the stream is not kept");
         }
     }
 

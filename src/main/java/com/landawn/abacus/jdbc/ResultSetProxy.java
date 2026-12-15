@@ -167,7 +167,7 @@ final class ResultSetProxy implements ResultSet {
 
     /**
      * Whether {@link #close()} has been invoked on this proxy (kept separate from {@link #closed} so plain proxies
-     * still delegate {@link #isClosed()} to {@code delegate.isClosed()}). Prevents re-caching {@link #metaData} after close.
+     * still delegate {@link #isClosed()} to {@code delegate.isClosed()}). Prevents rebuilding lookup caches after close.
      */
     private boolean closeCalled;
 
@@ -213,8 +213,8 @@ final class ResultSetProxy implements ResultSet {
      * it rejects every later statement on the connection until all streamed results are read.
      *
      * <p>When enabled, the first {@link #close()} call marks this wrapper closed and, if the delegate is still open,
-     * advances it to the end without reading column values, but leaves the delegate open: the iteration releases it by
-     * advancing the statement, and closes the last one through {@link #closeDelegate()} once no results remain.
+     * advances it to the end without reading column values. The iterator releases the delegate by
+     * advancing the statement. Once no results remain, it closes the final driver cursor.
      * A failure while reading is propagated, and later {@code close()} calls do nothing.
      * {@link #isClosed()} reports {@code true} after the first call; other methods keep delegating.</p>
      *
@@ -333,11 +333,13 @@ final class ResultSetProxy implements ResultSet {
     }
 
     /**
-     * Releases this ResultSet object's database and JDBC resources immediately.
-     * Delegates to the underlying ResultSet, except for a MySQL streaming multiple-result wrapper
+     * Releases cached metadata, column indexes and getter strategies. If the underlying result set
+     * remains readable, subsequent {@code getObject} calls perform conversions without caching them.
+     *
+     * <p>Closing delegates to the underlying result set except for a MySQL streaming multiple-result wrapper
      * (see {@link #wrap(ResultSet, boolean)}), which reads the unread rows and leaves releasing the delegate to its statement,
      * and a wrapper with a close handler (see {@link #wrap(ResultSet, boolean, Throwables.Runnable)}), whose first call runs
-     * the handler instead of closing the delegate; later calls of either do nothing, also after a failed first call.
+     * the handler. Both special wrappers ignore subsequent close calls even if the first call failed.</p>
      *
      * @throws SQLException if reading unread streaming rows, running the close handler or closing the wrapped result set fails
      */
@@ -402,17 +404,6 @@ final class ResultSetProxy implements ResultSet {
      */
     ResultSet delegate() {
         return delegate;
-    }
-
-    /**
-     * Closes the wrapped result set even if {@link #close()} leaves it open (see {@link #wrap(ResultSet, boolean)}).
-     * The multiple-result iteration calls this for its last streamed result once the statement has no more results:
-     * nothing streams any longer, and closing restores the session setting Connector/J changes while streaming.
-     *
-     * @throws SQLException if closing the wrapped result set fails
-     */
-    void closeDelegate() throws SQLException {
-        delegate.close();
     }
 
     /**
@@ -952,18 +943,7 @@ final class ResultSetProxy implements ResultSet {
     }
 
     private ResultSetMetaData cachedMetaData() throws SQLException {
-        ResultSetMetaData result = metaData;
-
-        if (result == null) {
-            result = delegate.getMetaData();
-            // WHY: Guard with !closeCalled so post-close lookups on plain, readToEndOnClose, or closeHandler
-            // wrappers never re-populate metaData after close() cleared it.
-            if (result != null && !closeCalled) {
-                metaData = result;
-            }
-        }
-
-        return result;
+        return metaData == null ? getMetaData() : metaData;
     }
 
     /**
@@ -1011,7 +991,13 @@ final class ResultSetProxy implements ResultSet {
                 return JdbcUtil.getColumnValue(delegate, columnIndex, false);
             }
 
-            columnGetters = new ColumnGetter<?>[metadata.getColumnCount() + 1];
+            final int columnCount = metadata.getColumnCount();
+            if (closeCalled) {
+                // A close handler can leave the cursor usable. Preserve the driver's read and conversion
+                // behavior without rebuilding caches that may never get another close() to clear them.
+                return columnIndex <= 0 || columnIndex > columnCount ? delegate.getObject(columnIndex) : readUncached(columnIndex, null, metadata);
+            }
+            columnGetters = new ColumnGetter<?>[columnCount + 1];
         }
 
         if (columnIndex <= 0 || columnIndex >= columnGetters.length) {
@@ -1019,7 +1005,7 @@ final class ResultSetProxy implements ResultSet {
         }
 
         final ColumnGetter<?> getter = columnGetters[columnIndex];
-        return getter != null ? getter.get(delegate, columnIndex) : readUncached(columnIndex, null);
+        return getter != null ? getter.get(delegate, columnIndex) : readUncached(columnIndex, null, metaData);
     }
 
     /**
@@ -1060,14 +1046,18 @@ final class ResultSetProxy implements ResultSet {
      */
     @Override
     public Object getObject(String columnLabel) throws SQLException {
-        if (columnGettersByLabel == null) {
-            columnGettersByLabel = columnGetters != null ? N.newHashMap(columnGetters.length - 1) : new HashMap<>();
-        }
-
-        LabelGetter label = columnGettersByLabel.get(columnLabel);
+        LabelGetter label = columnGettersByLabel == null ? null : columnGettersByLabel.get(columnLabel);
 
         if (label == null) {
-            label = new LabelGetter(delegate.findColumn(columnLabel));
+            final int index = delegate.findColumn(columnLabel);
+            // A driver callback can close the wrapper while resolving the label.
+            if (closeCalled) {
+                return readUncached(index, null, null);
+            }
+            if (columnGettersByLabel == null) {
+                columnGettersByLabel = columnGetters != null ? N.newHashMap(columnGetters.length - 1) : new HashMap<>();
+            }
+            label = new LabelGetter(index);
             columnGettersByLabel.put(columnLabel, label);
         }
 
@@ -1077,10 +1067,10 @@ final class ResultSetProxy implements ResultSet {
             label.getter = columnGetters[columnIndex];
         }
 
-        return label.getter != null ? label.getter.get(delegate, columnIndex) : readUncached(columnIndex, label);
+        return label.getter != null ? label.getter.get(delegate, columnIndex) : readUncached(columnIndex, label, metaData);
     }
 
-    private Object readUncached(final int columnIndex, final LabelGetter label) throws SQLException {
+    private Object readUncached(final int columnIndex, final LabelGetter label, final ResultSetMetaData knownMetadata) throws SQLException {
         // Materialize and release a LOB before any further metadata access. A failed metadata lookup
         // after getObject() used to leave the driver handle unfreed, even though LOBs need no metadata.
         Object value = JdbcUtil.getColumnValue(delegate, columnIndex, false);
@@ -1098,7 +1088,8 @@ final class ResultSetProxy implements ResultSet {
             final boolean oracleDate = className.startsWith("oracle.sql.DATE");
 
             if (oracleTimestamp || zonedTimestamp || oracleDate || value instanceof Date) {
-                final ResultSetMetaData metadata = cachedMetaData();
+                // The index lookup may already have metadata that a closed wrapper cannot retain.
+                final ResultSetMetaData metadata = knownMetadata != null ? knownMetadata : cachedMetaData();
 
                 if (metadata == null) {
                     // Match the index fallback. A date in one row cannot establish the type of all later rows.
@@ -3289,8 +3280,8 @@ final class ResultSetProxy implements ResultSet {
     }
 
     /**
-     * Updates the designated column using the given {@link Reader} object, intended for an NCHAR, NVARCHAR or
-     * LONGNVARCHAR column. The database is not changed until {@link #updateRow} or {@link #insertRow} is called.
+     * Updates the designated column with an NCLOB value read from the given {@link Reader}.
+     * The database is not changed until {@link #updateRow} or {@link #insertRow} is called.
      * Delegates to the underlying {@link ResultSet}.
      *
      * @param columnIndex the first column is 1, the second is 2, ...
@@ -3305,8 +3296,8 @@ final class ResultSetProxy implements ResultSet {
     }
 
     /**
-     * Updates the designated column using the given {@link Reader} object, intended for an NCHAR, NVARCHAR or
-     * LONGNVARCHAR column. The database is not changed until {@link #updateRow} or {@link #insertRow} is called.
+     * Updates the designated column with an NCLOB value read from the given {@link Reader}.
+     * The database is not changed until {@link #updateRow} or {@link #insertRow} is called.
      * Delegates to the underlying {@link ResultSet}.
      *
      * @param columnLabel the label for the column specified with the SQL AS clause. If the SQL AS clause was not specified, then the label is the name of the column

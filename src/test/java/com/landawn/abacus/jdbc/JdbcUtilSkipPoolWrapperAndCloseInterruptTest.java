@@ -20,8 +20,12 @@ import java.sql.SQLFeatureNotSupportedException;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.util.stream.ObjIteratorEx;
+import com.landawn.abacus.util.stream.Stream;
 
 /**
  * {@link JdbcUtil#skip(ResultSet, long)} records a rejected {@code absolute()} by the driver result set a pool wrapper
@@ -57,6 +61,40 @@ class JdbcUtilSkipPoolWrapperAndCloseInterruptTest extends TestBase {
         assertSame(failure, assertThrows(OutOfMemoryError.class, () -> JdbcUtil.skip(wrapper, 2L)));
         assertFalse(JdbcUtil.isRecordedAsAbsoluteNotSupported(wrapper.getClass()));
         verify(wrapper).absolute(2);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "true,false", "true,true" })
+    void closingDuringASkipPositionCheckLeavesTheBorrowedCursorAlone(final boolean absoluteFails, final boolean closeInAfterLast) throws SQLException {
+        final PoolResultSet cursor = scrollable(PoolResultSet.class);
+        try (var rows = JdbcUtil.stream(cursor, rs -> rs.getInt(1))) {
+            // Row zero after absolute() normally needs more driver calls to locate the cursor.
+            when(cursor.getRow()).thenReturn(1).thenAnswer(invocation -> {
+                if (!closeInAfterLast) {
+                    rows.close();
+                }
+                return 0;
+            });
+            if (absoluteFails) {
+                when(cursor.absolute(4)).thenThrow(new SQLException("scroll failed"));
+            }
+            if (closeInAfterLast) {
+                when(cursor.isAfterLast()).thenAnswer(invocation -> {
+                    rows.close();
+                    return false;
+                });
+            }
+            final ObjIteratorEx<Integer> iterator = (ObjIteratorEx<Integer>) Stream.iteratorWithoutCloseWarning(rows);
+            iterator.advance(3);
+            assertFalse(iterator.hasNext());
+        }
+
+        verify(cursor).absolute(4);
+        verify(cursor, times(closeInAfterLast ? 1 : 0)).isAfterLast();
+        verify(cursor, never()).isBeforeFirst();
+        verify(cursor, never()).last();
+        verify(cursor, never()).next();
+        verify(cursor, never()).close();
     }
 
     private static <T extends ResultSet> T scrollable(final Class<T> type) throws SQLException {
@@ -100,6 +138,22 @@ class JdbcUtilSkipPoolWrapperAndCloseInterruptTest extends TestBase {
         assertEquals(3L, JdbcUtil.skip(scrolling, 3L));
         verify(scrolling).absolute(3);
         verify(scrolling, never()).next();
+    }
+
+    @Test
+    void aNewlyRejectedDriverIsUnwrappedOnlyOncePerSkip() throws SQLException {
+        final PoolResultSet first = rejectingPoolWrapper();
+        final NoAbsoluteDriverResultSet firstDriver = mock(NoAbsoluteDriverResultSet.class);
+        when(first.unwrap(ResultSet.class)).thenReturn(firstDriver);
+        assertEquals(2L, JdbcUtil.skip(first, 2L));
+
+        // After one rejection the next wrapper is unwrapped before the call to absolute().
+        final PoolResultSet second = rejectingPoolWrapper();
+        when(second.unwrap(ResultSet.class)).thenReturn(second);
+        assertEquals(2L, JdbcUtil.skip(second, 2L));
+        verify(second).unwrap(ResultSet.class);
+        verify(second).absolute(2);
+        assertTrue(JdbcUtil.isRecordedAsAbsoluteNotSupported(second.getClass()));
     }
 
     @Test

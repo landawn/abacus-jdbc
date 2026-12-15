@@ -40,7 +40,7 @@ sealed interface DeleteOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      *
      * @param cond the condition to match records for deletion
      * @return the number of records deleted, or {@code 0} if none match
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null} or the DAO cannot resolve a literal or comment boundary
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing a DELETE statement fails

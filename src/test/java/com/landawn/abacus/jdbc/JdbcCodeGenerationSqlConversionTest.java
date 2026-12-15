@@ -36,7 +36,7 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
 
     @ParameterizedTest
     @ValueSource(strings = { "col[", "col[1", "col[1)]", "col[fn(1]", "col[1 /* unterminated ]", "col[$tag$open]", "col[1]]", "col[1 -- ignored ]",
-            "col['open]", "col[nested[1]" })
+            "col['open]", "col[nested[1]", "col[#{a]" })
     void startsArrayExpression_requiresACompleteBalancedSubscript(final String sql) {
         assertFalse(JdbcCodeGenerationUtil.startsArrayExpression(sql, 3, 0, 3, SqlCommentStyle.FLAT_BLOCKS, false));
     }
@@ -59,14 +59,110 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
     }
 
     @Test
-    void standardAndEscapeStringsUseTheirOwnQuotingRulesInsideSubscripts() throws SQLException {
-        final String expression = "items[length('a]\\') + length(E'b\\'c,]')]";
+    void sqliteColumnNamedEDoesNotEscapeTheClosingQuoteOfItsAlias() throws SQLException {
+        final String expression = "(SELECT e'path\\' FROM records)";
+        assertEquals("UPDATE history SET score = " + expression + ", id = 1", JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting("SQLite"),
+                "INSERT INTO history(score, id) VALUES (" + expression + ", 1)"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { " -- note\r  \n", " -- note\r ) ,\n", " -- note\r /* \n", " -- note\r\n" })
+    void sqliteLineCommentsContinueThroughCarriageReturns(final String comment) throws SQLException {
+        // Losing the LF lets SQLite treat the second assignment and WHERE as part of the comment.
+        assertEquals("UPDATE records SET a = 1" + comment + ", b = 2 WHERE id = 1", JdbcCodeGenerationUtil
+                .convertInsertSqlToUpdateSql(dataSourceReporting("SQLite"), "INSERT INTO records(a, b) VALUES (1" + comment + ", 2)", "id = 1"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "MySQL", "MariaDB", "CockroachDB" })
+    void conversionPreservesTheLineFeedAfterABareCarriageReturn(final String product) throws SQLException {
+        for (final String marker : "CockroachDB".equals(product) ? List.of("--") : List.of("--", "#")) {
+            // The first close parenthesis and comma are still part of the comment.
+            final String comment = " " + marker + " note\r ) ,\n";
+            assertEquals("UPDATE records SET a = 1" + comment + ", b = 2 WHERE id = 1", JdbcCodeGenerationUtil
+                    .convertInsertSqlToUpdateSql(dataSourceReporting(product), "INSERT INTO records(a, b) VALUES (1" + comment + ", 2)", "id = 1"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "$a$", "$a\u0301$", "$price$col" })
+    void sqliteDollarParametersStaySeparate(final String marker) throws SQLException {
+        assertEquals("UPDATE records SET a = " + marker + ", b = " + marker, JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting("SQLite"),
+                "INSERT INTO records(a, b) VALUES (" + marker + ", " + marker + ")"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "$x\u3000", ":x\u2003", "@x\u2028", "#x\u3000" })
+    void sqliteParametersKeepSignificantNonAsciiSpaces(final String marker) throws SQLException {
+        // SQLite assigns separate parameter indexes to these names. Stripping both would bind the same value twice.
+        final String other = marker.substring(0, marker.length() - 1);
+        assertEquals("UPDATE records SET a = " + marker + ", b = " + other, JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting("SQLite"),
+                "INSERT INTO records(a, b) VALUES ( " + marker + "  , " + other + " )"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "$ns::name(o'neil)", ":v(a[b)", "@v(foo--)", "#v(foo/*)", "$::v(a(b)", "$name(a,b)", "$v(x\u3000')" })
+    void sqliteParameterSuffixesCanContainSqlPunctuation(final String marker) throws SQLException {
+        assertEquals("UPDATE records SET a = " + marker + ", b = ? WHERE id = ?", JdbcCodeGenerationUtil
+                .convertInsertSqlToUpdateSql(dataSourceReporting("SQLite"), "INSERT INTO records(a, b) VALUES (" + marker + ", ?)", "id = ?"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "#1((a)", "$arg((first second)", ":arg((a\tb)", "@arg((x\ny)" })
+    void sqliteInvalidParameterSuffixesCannotHideAnUnbalancedExpression(final String expression) throws SQLException {
+        // An extra '(' belongs to a parameter name only inside a valid suffix. SQLite reserves # followed by digits.
+        final DataSource sqlite = dataSourceReporting("SQLite");
+        final String sql = "INSERT INTO records(a, b) VALUES (" + expression + ", ?)";
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(sqlite, sql));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "records(a\u3000)", "records(/* name */ \u3000b)", "\u3000records(a)", "records\u3000(a)", "main.\u3000records(a)" })
+    void sqliteIdentifiersCannotLoseSignificantSpaces(final String target) throws SQLException {
+        final DataSource sqlite = dataSourceReporting("SQLite");
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(sqlite, "INSERT INTO " + target + " VALUES (1)"));
+    }
+
+    @Test
+    void sqliteValueExpressionsRetainSignificantSpacesAtBothEnds() throws SQLException {
+        final String sql = "INSERT INTO records(a /* \u3000 */, b) VALUES ( \u3000fn(), 34 COLLATE nocase\u3000 )";
+        assertEquals("UPDATE records SET a = \u3000fn(), b = 34 COLLATE nocase\u3000",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting("SQLite"), sql));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "x\u3000$x", "\uD801\uDC00$x" })
+    void sqliteDollarInsideAFunctionNameDoesNotStartAParameter(final String name) throws SQLException {
+        final String expression = name + "(')')";
+        assertEquals("UPDATE records SET a = " + expression + ", b = 2",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting("SQLite"), "INSERT INTO records(a, b) VALUES (" + expression + ", 2)"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "DuckDB", "Snowflake" })
+    void standaloneArrayLiteralsKeepTheirInternalDelimiters(final String product) throws SQLException {
+        final String array = "[['], )', 'item'], [']', ',']]";
+        assertEquals("UPDATE records SET a = " + array + ", b = 2",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting(product), "INSERT INTO records(a, b) VALUES (" + array + ", 2)"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "$𐐀$),$𐐀$", "$e\u0301$),$e\u0301$", "items[length($𐐀$]),$𐐀$)]", "𐐀$tag$name", "$名$名字$),$名$" })
+    void postgresqlDollarTagsAndIdentifiersMayContainNonAsciiCharacters(final String expression) throws SQLException {
+        assertEquals("UPDATE history SET score = " + expression + ", id = 1", JdbcCodeGenerationUtil
+                .convertInsertSqlToUpdateSql(dataSourceReporting("PostgreSQL"), "INSERT INTO history(score, id) VALUES (" + expression + ", 1)"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "E", "e" })
+    void standardAndEscapeStringsUseTheirOwnQuotingRulesInsideSubscripts(final String prefix) throws SQLException {
+        final String expression = "items[length('a]\\') + length(" + prefix + "'b\\'c,]')]";
         assertEquals("UPDATE records SET score = " + expression + ", id = 1", JdbcCodeGenerationUtil
                 .convertInsertSqlToUpdateSql(dataSourceReporting("PostgreSQL"), "INSERT INTO records(score, id) VALUES (" + expression + ", 1)"));
     }
 
     @Test
-    void slashCommentsAreRecognizedOnlyOnH2() throws SQLException {
+    void slashCommentsAreRecognizedOnH2ButNotOnPostgreSql() throws SQLException {
         final String insert = "INSERT INTO records(score // ignored ) ,\r\n, id) VALUES (10 // also ignored ) ,\n, 1)";
         assertEquals("UPDATE records SET score = 10 // also ignored ) ,\n, id = 1 WHERE id = 1",
                 JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting("H2"), insert, "id = 1"));
@@ -233,6 +329,25 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
                 .convertInsertSqlToUpdateSql(dataSource, "INSERT INTO order_history(id, status) VALUES (1 -- first value\n, 2 -- last value\n)", "id = 42"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "\n", "\r", "\r\n" })
+    void conversionKeepsTheOriginalLineBreakAfterTrailingComments(final String eol) throws SQLException {
+        final String insert = "INSERT INTO t(a, b) VALUES (1 -- first" + eol + "    , 2 -- second" + eol + "  )";
+        final String expected = "UPDATE t SET a = 1 -- first" + eol + ", b = 2 -- second" + eol + " WHERE id = 3";
+        assertEquals(expected, JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting("HSQL Database Engine"), insert, "id = 3"));
+    }
+
+    @Test
+    void hsqldbLineEndingAdjustmentLeavesLiteralAndBlockCommentTextAlone() throws SQLException {
+        final String expression = "CONCAT('a --\nb', /* --\n */ 'c')";
+        final String insert = "INSERT INTO t(a, b) VALUES (" + expression + " -- first\n, 2 -- second\n + 3)";
+        final String where = "id = 3\r\n AND active = 1";
+        assertEquals("UPDATE t SET a = " + expression + " -- first\r\n, b = 2 -- second\r\n + 3 WHERE " + where,
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting("HSQL Database Engine"), insert, where));
+        assertEquals("UPDATE t SET a = " + expression + " -- first\n, b = 2 -- second\n + 3 WHERE " + where,
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting("H2"), insert, where));
+    }
+
     @Test
     public void testConvertInsertSqlToUpdateSql_IgnoresPunctuationInsideValueComments() throws SQLException {
         final DataSource dataSource = Mockito.mock(DataSource.class);
@@ -340,6 +455,39 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "MySQL", "PostgreSQL", "H2", "SQLite" })
+    void conversionPreservesNamedParameterAttributes(final String product) throws SQLException {
+        final String sql = "INSERT INTO records(a, b) VALUES (#{ a, jdbcType=BIGINT }, #{b:INTEGER})";
+        final String update = JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting(product), sql, "id = #{id}");
+        assertEquals("UPDATE records SET a = #{ a, jdbcType=BIGINT }, b = #{b:INTEGER} WHERE id = #{id}", update);
+        assertEquals(List.of("a", "b", "id"), com.landawn.abacus.query.ParsedSql.parse(update).namedParameters());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "#{map['}'], jdbcType=INTEGER}", "#{a /* } */ , jdbcType=INTEGER}", "#{a -- }\n, jdbcType=INTEGER}", "#{a/b-c, jdbcType=INTEGER}",
+            "items[#{map['}'], jdbcType=INTEGER}]" })
+    void parameterEndSkipsQuotedKeysAndComments(final String expression) throws SQLException {
+        final DataSource source = dataSourceReporting("PostgreSQL");
+        assertEquals("UPDATE records SET a = " + expression + ", b = 2",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(source, "INSERT INTO records(a, b) VALUES (" + expression + ", 2)"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "#{a", "#{a #{b}", "#{a['key]}", "#{a /* }", "ARRAY[#{a]" })
+    void conversionRejectsIncompleteNamedValues(final String expression) throws SQLException {
+        final DataSource source = dataSourceReporting("MySQL");
+        assertThrows(IllegalArgumentException.class,
+                () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(source, "INSERT INTO records(a, b) VALUES (" + expression + ", 2)", "id = 1"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "#{}", "#{ }", "#{\t}" })
+    void mysqlBlankHashMarkersKeepTheTerminatingLineFeed(final String comment) throws SQLException {
+        assertEquals("UPDATE records SET a = 1 " + comment + "\n WHERE id = 2", JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting("MySQL"),
+                "INSERT INTO records(a) VALUES (1 " + comment + "\n)", "id = 2"));
+    }
+
     @Test
     public void testConvertInsertSqlToUpdateSql_RemovesColumnListComments() throws SQLException {
         final DataSource dataSource = Mockito.mock(DataSource.class);
@@ -397,6 +545,23 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
         assertTrue(failure.getMessage().contains("audit(log)"), failure.getMessage());
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "q'[it's ), /* text */]'", "NQ'{he said 'x', )}'", "Q'!don't, -- split!'", "nq'<it's a (test), too>'", "q'(it's, ) here)'",
+            "q'\uD83D\uDE00it's a comma, )\uD83D\uDE00'" })
+    void oracleAlternativeQuotedValuesRemainIntact(final String literal) throws SQLException {
+        final DataSource oracle = dataSourceReporting("Oracle");
+        assertEquals("UPDATE t SET note = trim(" + literal + "), id = 1 WHERE flag = 0",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(oracle, "INSERT INTO t(note, id) VALUES (trim(" + literal + "), 1)", "flag = 0"));
+    }
+
+    @Test
+    void oracleAlternativeQuotesRequireAnEndingDelimiter() throws SQLException {
+        final DataSource oracle = dataSourceReporting("Oracle");
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(oracle, "INSERT INTO t(a) VALUES (q'[missing')"));
+        // A q at the end of a longer identifier does not begin an alternative quote.
+        assertEquals("UPDATE t SET a = seq'abc'", JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(oracle, "INSERT INTO t(a) VALUES (seq'abc')"));
+    }
+
     @Test
     public void testConvertInsertSqlToUpdateSql_PreservesDialectQuotedValues() throws SQLException {
         final DataSource dataSource = Mockito.mock(DataSource.class);
@@ -428,13 +593,7 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
                 JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(postgreSql, "INSERT INTO t(a, b) VALUES ('p'||$q$,)$q$,($q$)$q$))"));
     }
 
-    /**
-     * Regression test: convertInsertSqlToUpdateSql must escape single quotes in string values
-     * to avoid generating malformed SQL.  Before the fix, string values containing a
-     * single quote were inserted verbatim, producing broken SQL literals.
-     * This test verifies that a string value is correctly single-quoted in the output,
-     * and that the output does not contain unescaped embedded quotes.
-     */
+    // The input already contains SQL-escaped quotes. Preserve both quotes in the output.
     @Test
     public void testConvertInsertSqlToUpdateSql_EscapesSingleQuotesInStringValues() throws SQLException {
         final DataSource ds = Mockito.mock(DataSource.class);
@@ -477,9 +636,7 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
         assertTrue(ex.getMessage().contains("Missing VALUES list in SQL"), ex.getMessage());
     }
 
-    // A double-quote-delimited identifier with an escaped (doubled) quote exercises the quote-doubling
-    // branches in findClosingParenthesis (L2005-2006) and splitSqlList (L2052-2053), and the
-    // doubled-quote unescape in stripIdentifierDelimiters (L2122).
+    // The disabled quoting policy should report the decoded identifier, including the embedded quote.
     @Test
     public void testConvertInsertSqlToUpdateSql_DoubledQuoteIdentifier() throws SQLException {
         final DataSource ds = dataSourceReturningConnection();
@@ -489,9 +646,7 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
         assertTrue(failure.getMessage().contains("a\"b"), failure.getMessage());
     }
 
-    // A bracket-delimited identifier with an escaped (doubled) bracket exercises the bracket-identifier
-    // branches in findClosingParenthesis (L2011-2017) and splitSqlList (L2058-2066), and the
-    // "]]" -> "]" unescape in stripIdentifierDelimiters (L2124).
+    // The doubled closing bracket belongs to the delimited identifier.
     @Test
     public void testConvertInsertSqlToUpdateSql_BracketIdentifier() throws SQLException {
         final DataSource ds = dataSourceReturningConnection();
@@ -501,8 +656,7 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
         assertTrue(failure.getMessage().contains("a]b"), failure.getMessage());
     }
 
-    // An escaped single quote inside a string VALUE is copied verbatim; exercises the quote-doubling
-    // branches for the single-quote literal path (L2005-2006 / L2052-2053).
+    // An escaped quote and a comma inside the literal belong to one value.
     @Test
     public void testConvertInsertSqlToUpdateSql_EscapedSingleQuoteInValue() throws SQLException {
         final DataSource ds = dataSourceReturningConnection();
@@ -615,8 +769,7 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
         assertTrue(ex.getMessage().contains("Column count"), "Should preserve the specific column/value count mismatch message: " + ex.getMessage());
     }
 
-    // An opening parenthesis with no matching close -> findClosingParenthesis scans to the end and
-    // Reports an unclosed parenthesis without echoing the full SQL text.
+    // Report an unclosed parenthesis without echoing the full SQL text.
     @Test
     public void testConvertInsertSqlToUpdateSql_UnclosedParenthesis() throws SQLException {
         final DataSource ds = dataSourceReturningConnection();
@@ -625,30 +778,22 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
         assertTrue(ex.getMessage().contains("unclosed parenthesis"), ex.getMessage());
     }
 
-    @Test
-    public void testSplitSqlList_UnmatchedClosingParenthesis_Reflection() throws Exception {
-        final java.lang.reflect.Method m = JdbcCodeGenerationUtil.class.getDeclaredMethod("splitSqlList", String.class, String.class, commentStyleClass(),
-                boolean.class, boolean.class);
-        m.setAccessible(true);
-
-        final java.lang.reflect.InvocationTargetException ex = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                () -> m.invoke(null, "a)", "INSERT INTO t(a)) VALUES (1)", flatCommentStyle(), false, true));
-        assertTrue(ex.getCause() instanceof IllegalArgumentException);
-        assertTrue(ex.getCause().getMessage().contains("Unmatched closing parenthesis in SQL"), ex.getCause().getMessage());
+    @ParameterizedTest
+    @ValueSource(strings = { "INSERT INTO t(a)) VALUES (1)", "INSERT INTO t(a) VALUES (1))", "INSERT INTO t(a) VALUES ('abc)",
+            "INSERT INTO t(a) VALUES (fn(1, 2)", "INSERT INTO t(a) VALUES (ARRAY[1, 2)", "INSERT INTO t(a) VALUES ($tag$abc)",
+            "INSERT INTO t(a, b) VALUES (1, /* missing */)", "INSERT INTO t(a, b) VALUES (-- missing\n, 2)" })
+    void conversionRejectsUnbalancedTokensAndMissingExpressions(final String sql) throws SQLException {
+        final DataSource ds = dataSourceReporting("PostgreSQL");
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(ds, sql));
     }
 
-    // The outer INSERT parser rejects unbalanced input before it reaches the list parser.
-    @ParameterizedTest
-    @ValueSource(strings = { "'abc", "fn(1, 2", "ARRAY[1, 2", "$tag$abc" })
-    void splitSqlList_rejectsUnclosedTokens(final String token) throws Exception {
-        final java.lang.reflect.Method m = JdbcCodeGenerationUtil.class.getDeclaredMethod("splitSqlList", String.class, String.class, commentStyleClass(),
-                boolean.class, boolean.class);
-        m.setAccessible(true);
-
-        final java.lang.reflect.InvocationTargetException ex = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                () -> m.invoke(null, token, "INSERT INTO t(a) VALUES (" + token + ")", flatCommentStyle(), false, true));
-        assertTrue(ex.getCause() instanceof IllegalArgumentException);
-        assertTrue(ex.getCause().getMessage().contains("Unclosed SQL token in SQL"), ex.getCause().getMessage());
+    @Test
+    void mysqlExecutableCommentsCanSupplyAValue() throws SQLException {
+        final DataSource mysql = dataSourceReporting("MySQL");
+        assertEquals("UPDATE t SET a = /*!80000 42 */, b = 2",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(mysql, "INSERT INTO t(a, b) VALUES (/*!80000 42 */, 2)"));
+        assertEquals("UPDATE t SET a = /*M!100100 42 */, b = 2",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting("MariaDB"), "INSERT INTO t(a, b) VALUES (/*M!100100 42 */, 2)"));
     }
 
     // isSimpleSqlIdentifier returns false for empty/null input. Every public caller guards against
@@ -683,17 +828,5 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
         final DataSource ds = Mockito.mock(DataSource.class);
         when(ds.getConnection()).thenReturn(connection); // setUp() makes `connection` report MySQL 8.0
         return ds;
-    }
-
-    // The defensive "Unmatched closing parenthesis" branch in splitSqlList (L2079) cannot be reached
-    // through convertInsertSqlToUpdateSql (findClosingParenthesis only ever hands splitSqlList a
-    // balanced substring), so it is exercised directly via reflection.
-    private static Class<?> commentStyleClass() throws ClassNotFoundException {
-        return Class.forName(JdbcCodeGenerationUtil.class.getName() + "$SqlCommentStyle");
-    }
-
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    private static Object flatCommentStyle() throws ClassNotFoundException {
-        return Enum.valueOf((Class) commentStyleClass(), "FLAT_BLOCKS");
     }
 }

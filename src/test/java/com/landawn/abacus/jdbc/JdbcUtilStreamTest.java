@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -23,10 +24,12 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.sql.DataSource;
 
@@ -624,6 +627,298 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void closingFromFilterStopsLookaheadWithoutMappingOrAdvancingAgain(final boolean accept) throws SQLException {
+        when(mockResultSet.next()).thenReturn(true, false);
+        final AtomicReference<Stream<Integer>> current = new AtomicReference<>();
+        try (Stream<Integer> rows = JdbcUtil.stream(mockResultSet, row -> {
+            current.get().close();
+            return accept;
+        }, row -> row.getInt(1))) {
+            current.set(rows);
+            final java.util.Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(rows);
+            assertFalse(iterator.hasNext());
+            assertThrows(NoSuchElementException.class, iterator::next);
+        }
+        verify(mockResultSet).next();
+        verify(mockResultSet, never()).getInt(1);
+        verify(mockResultSet, never()).close();
+    }
+
+    @Test
+    void closingDuringLabelLookupPreventsMappingAPrefetchedRow() throws SQLException {
+        when(mockResultSet.next()).thenReturn(true, false);
+        try (Stream<Integer> rows = JdbcUtil.stream(mockResultSet, (row, labels) -> row.getInt(1))) {
+            when(mockResultSet.getMetaData()).thenAnswer(invocation -> {
+                rows.close();
+                return null;
+            });
+            final java.util.Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(rows);
+            assertTrue(iterator.hasNext());
+            assertThrows(NoSuchElementException.class, iterator::next);
+            assertFalse(iterator.hasNext());
+        }
+        verify(mockResultSet, never()).getInt(1);
+        verify(mockResultSet, never()).close();
+    }
+
+    @Test
+    void closeDuringFilterMetadataLookupLeavesNoPrefetchedRowOrLabels() throws ReflectiveOperationException, SQLException {
+        when(mockResultSet.next()).thenReturn(true);
+        final AtomicInteger filters = new AtomicInteger();
+        try (Stream<Integer> rows = JdbcUtil.stream(mockResultSet, (row, labels) -> filters.incrementAndGet() == 1, (row, labels) -> row.getInt(1))) {
+            when(mockResultSet.getMetaData()).thenAnswer(invocation -> {
+                rows.close();
+                return null;
+            });
+            final java.util.Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(rows);
+            assertFalse(iterator.hasNext());
+            assertThrows(NoSuchElementException.class, iterator::next);
+            final var labels = iterator.getClass().getDeclaredField("columnLabels");
+            labels.setAccessible(true);
+            assertNull(labels.get(iterator));
+        }
+        assertEquals(0, filters.get());
+        verify(mockResultSet, never()).getInt(1);
+        verify(mockResultSet, never()).close();
+    }
+
+    @Test
+    void closeInNextDoesNotInvokeTheFilterWithAReleasedResultSet() throws SQLException {
+        final AtomicInteger filters = new AtomicInteger();
+        try (Stream<Integer> rows = JdbcUtil.stream(mockResultSet, row -> filters.incrementAndGet() == 1, row -> row.getInt(1))) {
+            when(mockResultSet.next()).thenAnswer(invocation -> {
+                rows.close();
+                return true;
+            }).thenReturn(false);
+            assertFalse(Stream.iteratorWithoutCloseWarning(rows).hasNext());
+        }
+        assertEquals(0, filters.get());
+        verify(mockResultSet).next();
+        verify(mockResultSet, never()).close();
+    }
+
+    @Test
+    void closeDuringAdvanceStopsSkippingTheBorrowedCursor() throws SQLException {
+        when(mockResultSet.getType()).thenReturn(ResultSet.TYPE_FORWARD_ONLY);
+        try (Stream<Integer> rows = JdbcUtil.stream(mockResultSet, row -> row.getInt(1))) {
+            when(mockResultSet.next()).thenAnswer(invocation -> {
+                rows.close();
+                return true;
+            }).thenReturn(true, true, false);
+            final ObjIteratorEx<Integer> iterator = (ObjIteratorEx<Integer>) Stream.iteratorWithoutCloseWarning(rows);
+            iterator.advance(3);
+            assertFalse(iterator.hasNext());
+            assertThrows(NoSuchElementException.class, iterator::next);
+        }
+        verify(mockResultSet).next();
+        verify(mockResultSet, never()).getInt(1);
+        verify(mockResultSet, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "getRow", "type", "absolute", "failedAbsolute", "last", "lastRow", "failedPosition", "beforeFirst", "forward", "manual",
+            "overshoot" })
+    void cancelledAdvanceDoesNotMoveTheCursorAfterTheClosingCallback(final String stage) throws SQLException {
+        when(mockResultSet.getType()).thenReturn(ResultSet.TYPE_SCROLL_INSENSITIVE);
+        try (Stream<Integer> rows = JdbcUtil.stream(mockResultSet, row -> row.getInt(1))) {
+            switch (stage) {
+                case "getRow" -> when(mockResultSet.getRow()).thenAnswer(invocation -> {
+                    rows.close();
+                    return 0;
+                });
+                case "type" -> when(mockResultSet.getType()).thenAnswer(invocation -> {
+                    rows.close();
+                    return ResultSet.TYPE_SCROLL_INSENSITIVE;
+                });
+                case "absolute", "failedAbsolute" -> when(mockResultSet.absolute(3)).thenAnswer(invocation -> {
+                    rows.close();
+                    if (stage.equals("failedAbsolute")) {
+                        throw new SQLException("scroll failed");
+                    }
+                    return false;
+                });
+                case "last" -> when(mockResultSet.last()).thenAnswer(invocation -> {
+                    rows.close();
+                    return true;
+                });
+                case "lastRow" -> {
+                    when(mockResultSet.last()).thenReturn(true);
+                    when(mockResultSet.getRow()).thenReturn(0, 0).thenAnswer(invocation -> {
+                        rows.close();
+                        return 1;
+                    });
+                }
+                case "failedPosition" -> {
+                    when(mockResultSet.absolute(3)).thenThrow(new SQLFeatureNotSupportedException());
+                    when(mockResultSet.getRow()).thenReturn(0).thenAnswer(invocation -> {
+                        rows.close();
+                        return 4;
+                    });
+                }
+                case "beforeFirst" -> {
+                    when(mockResultSet.absolute(4)).thenThrow(new SQLFeatureNotSupportedException());
+                    when(mockResultSet.getRow()).thenReturn(1, 0);
+                    when(mockResultSet.isBeforeFirst()).thenAnswer(invocation -> {
+                        rows.close();
+                        return true;
+                    });
+                }
+                case "forward" -> when(mockResultSet.getRow()).thenThrow(new SQLException("no position"));
+                case "manual" -> when(mockResultSet.absolute(3)).thenThrow(new SQLException("unsupported"));
+                case "overshoot" -> {
+                    when(mockResultSet.absolute(3)).thenThrow(new SQLException("overshot"));
+                    when(mockResultSet.getRow()).thenReturn(0, 4);
+                }
+                default -> throw new AssertionError(stage);
+            }
+            when(mockResultSet.next()).thenAnswer(invocation -> {
+                rows.close();
+                return true;
+            }).thenThrow(new AssertionError("advanced again after close"));
+            final ObjIteratorEx<Integer> iterator = (ObjIteratorEx<Integer>) Stream.iteratorWithoutCloseWarning(rows);
+            iterator.advance(3);
+            assertFalse(iterator.hasNext());
+            assertThrows(NoSuchElementException.class, iterator::next);
+        }
+
+        if (stage.equals("getRow")) {
+            verify(mockResultSet, never()).isAfterLast();
+            verify(mockResultSet, never()).getType();
+        }
+        if (stage.equals("type") || stage.equals("getRow")) {
+            verify(mockResultSet, never()).absolute(3);
+        }
+        if (stage.equals("last")) {
+            verify(mockResultSet, org.mockito.Mockito.times(2)).getRow();
+        }
+        if (stage.equals("lastRow")) {
+            verify(mockResultSet, org.mockito.Mockito.times(3)).getRow();
+        }
+        if (stage.equals("beforeFirst")) {
+            verify(mockResultSet).isBeforeFirst();
+        }
+        if (stage.equals("absolute") || stage.equals("failedAbsolute")) {
+            verify(mockResultSet).getRow();
+        }
+        if (stage.equals("forward") || stage.equals("manual") || stage.equals("overshoot")) {
+            verify(mockResultSet).next();
+        } else {
+            verify(mockResultSet, never()).next();
+        }
+        if (!stage.equals("overshoot")) {
+            verify(mockResultSet, never()).beforeFirst();
+        }
+        verify(mockResultSet, never()).unwrap(ResultSet.class);
+        verify(mockResultSet, never()).afterLast();
+        verify(mockResultSet, never()).close();
+    }
+
+    @Test
+    void closeFromGetTypeSkipsEvenAPreviouslyEnabledDriverProbe() throws SQLException {
+        // A previous driver's rejection enables the per-driver support check on subsequent skips.
+        final ResultSet previous = mock(ResultSet.class);
+        when(previous.getType()).thenReturn(ResultSet.TYPE_SCROLL_INSENSITIVE);
+        when(previous.absolute(2)).thenThrow(new SQLFeatureNotSupportedException());
+        try (Stream<Integer> rows = JdbcUtil.stream(mockResultSet, row -> row.getInt(1))) {
+            JdbcUtil.skip(previous, 2);
+            assertTrue(JdbcUtil.isRecordedAsAbsoluteNotSupported(previous.getClass()));
+            when(mockResultSet.getType()).thenAnswer(invocation -> {
+                rows.close();
+                return ResultSet.TYPE_SCROLL_INSENSITIVE;
+            });
+
+            final ObjIteratorEx<Integer> iterator = (ObjIteratorEx<Integer>) Stream.iteratorWithoutCloseWarning(rows);
+            iterator.advance(3);
+            assertFalse(iterator.hasNext());
+            verify(mockResultSet, never()).unwrap(ResultSet.class);
+            verify(mockResultSet, never()).next();
+        } finally {
+            JdbcUtil.clearAbsoluteNotSupportedRecords();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "findColumn", "fallback", "statement", "index", "object", "labels" })
+    void closingDuringColumnResolutionDiscardsTheValue(final String stage) throws SQLException {
+        when(mockResultSet.next()).thenReturn(true, false);
+        try (Stream<Integer> rows = stage.equals("index") ? JdbcUtil.stream(mockResultSet, 1) : JdbcUtil.stream(mockResultSet, "id")) {
+            when(mockResultSet.findColumn("id")).thenAnswer(invocation -> {
+                if (stage.equals("findColumn") || stage.equals("fallback")) {
+                    rows.close();
+                }
+                return stage.equals("fallback") || stage.equals("labels") ? 0 : 1;
+            });
+            when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+            when(mockResultSetMetaData.getColumnLabel(1)).thenAnswer(invocation -> {
+                rows.close();
+                return "other";
+            });
+            when(mockResultSet.getStatement()).thenAnswer(invocation -> {
+                if (!stage.equals("object")) {
+                    rows.close();
+                }
+                return null;
+            });
+            when(mockResultSet.getObject(1)).thenAnswer(invocation -> {
+                rows.close();
+                return 42;
+            });
+            final java.util.Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(rows);
+            assertThrows(NoSuchElementException.class, iterator::next);
+            assertFalse(iterator.hasNext());
+            if (stage.equals("findColumn") || stage.equals("fallback")) {
+                verify(mockResultSet, never()).getStatement();
+                verify(mockResultSet, never()).getMetaData();
+            }
+            if (stage.equals("labels")) {
+                verify(mockResultSetMetaData, never()).getColumnLabel(2);
+                verify(mockResultSetMetaData, never()).getColumnName(1);
+            }
+        }
+        verify(mockResultSet).next();
+        verify(mockResultSet, org.mockito.Mockito.times(stage.equals("object") ? 1 : 0)).getObject(1);
+        verify(mockResultSet, never()).close();
+    }
+
+    @Test
+    void closeDuringCountStopsReadingTheBorrowedCursor() throws SQLException {
+        try (Stream<Integer> rows = JdbcUtil.stream(mockResultSet, row -> row.getInt(1))) {
+            when(mockResultSet.next()).thenAnswer(invocation -> {
+                rows.close();
+                return true;
+            }).thenReturn(false);
+            assertEquals(0L, rows.count());
+        }
+        verify(mockResultSet).next();
+        verify(mockResultSet, never()).getInt(1);
+        verify(mockResultSet, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 1, 2, 3 })
+    void closingRowStreamDiscardsLookaheadWithoutClosingTheBorrowedCursor(final int variant) throws SQLException {
+        when(mockResultSet.next()).thenReturn(true, true, false);
+        final Stream<Integer> rows = switch (variant) {
+            case 0 -> JdbcUtil.stream(mockResultSet, row -> row.getInt(1));
+            case 1 -> JdbcUtil.stream(mockResultSet, row -> true, row -> row.getInt(1));
+            case 2 -> JdbcUtil.stream(mockResultSet, (row, labels) -> row.getInt(1));
+            default -> JdbcUtil.stream(mockResultSet, (row, labels) -> true, (row, labels) -> row.getInt(1));
+        };
+        final java.util.Iterator<Integer> iterator;
+        try (rows) {
+            iterator = Stream.iteratorWithoutCloseWarning(rows);
+            assertTrue(iterator.hasNext());
+        }
+
+        assertFalse(iterator.hasNext());
+        assertThrows(NoSuchElementException.class, iterator::next);
+        verify(mockResultSet).next();
+        verify(mockResultSet, never()).getInt(1);
+        verify(mockResultSet, never()).close();
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = { 0, 1, 2 })
     void rowIteratorCloseCallbackRunsOnceWithoutClosingBorrowedResultSet(final int variant) throws SQLException {
         final AtomicInteger closes = new AtomicInteger();
@@ -663,6 +958,10 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         assertDoesNotThrow(iterator::closeResource);
 
         assertEquals(1, closes.get());
+        assertFalse(iterator.hasNext());
+        assertEquals(0, iterator.count());
+        iterator.advance(1);
+        verify(mockResultSet, never()).next();
         verify(mockResultSet, never()).close();
     }
 

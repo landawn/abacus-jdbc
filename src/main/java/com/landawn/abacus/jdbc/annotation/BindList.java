@@ -139,11 +139,11 @@ public @interface BindList {
      * <pre>{@code
      * // Explicit name
      * @Query("SELECT * FROM users WHERE id IN ({userIds})")
-     * List<User> find(@BindList("userIds") List<Long> ids) throws SQLException;
+     * List<User> findByUserIds(@BindList("userIds") List<Long> ids) throws SQLException;
      *
      * // Falls back to method parameter name (requires '-parameters')
      * @Query("SELECT * FROM users WHERE id IN ({ids})")
-     * List<User> find(@BindList List<Long> ids) throws SQLException;
+     * List<User> findByIds(@BindList List<Long> ids) throws SQLException;
      * }</pre>
      *
      * @return the template-variable name; empty means use the method parameter name (requires {@code -parameters})

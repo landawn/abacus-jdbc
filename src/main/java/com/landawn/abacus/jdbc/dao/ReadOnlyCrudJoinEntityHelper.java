@@ -29,27 +29,23 @@ package com.landawn.abacus.jdbc.dao;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Define a read-only CRUD DAO with join entity support
- * public interface UserReadOnlyDao
- *         extends ReadOnlyCrudDao<User, Long, UserReadOnlyDao>, ReadOnlyCrudJoinEntityHelper<User, Long, UserReadOnlyDao> {
- *     // Inherits both CRUD read operations and join entity loading
+ * public interface UserReadOnlyDao extends ReadOnlyCrudDao<User, Long, UserReadOnlyDao>,
+ *          ReadOnlyCrudJoinEntityHelper<User, Long, UserReadOnlyDao> {
  * }
  *
- * UserReadOnlyDao userDao = JdbcUtil.createDao(UserReadOnlyDao.class, dataSource);
+ * static List<User> usersWithOrders(DataSource dataSource, List<Long> ids) throws SQLException {
+ *     UserReadOnlyDao dao = JdbcUtil.createDao(UserReadOnlyDao.class, dataSource);
+ *     return dao.batchGet(ids, Order.class);
+ * }
  *
- * // Get user by ID with join entities loaded
- * com.landawn.abacus.util.u.Optional<User> user = userDao.get(1L, Order.class);
- * User userWithAll = userDao.getOrNull(1L, true);   // Load all join entities
+ * static User userWithAllJoins(UserReadOnlyDao dao, long id) throws SQLException {
+ *     return dao.getOrNull(id, true);
+ * }
  *
- * // Batch get with join entities
- * List<User> users = userDao.batchGet(Arrays.asList(1L, 2L, 3L), Order.class);
- *
- * // Load join entities for existing entities
- * User existingUser = userDao.get(1L).orElseThrow();
- * userDao.loadJoinEntities(existingUser, "orders");
- *
- * // Delete-join operations are absent from the type and do not compile
- * // userDao.deleteJoinEntities(existingUser, Order.class);   // does not compile
+ * static void loadOrders(UserReadOnlyDao dao, User user) throws SQLException {
+ *     // The same DAO can load a relationship on an existing user.
+ *     dao.loadJoinEntities(user, "orders");
+ * }
  * }</pre>
  *
  * @param <T> the entity type that this helper manages

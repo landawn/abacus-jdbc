@@ -34,10 +34,17 @@ import com.landawn.abacus.annotation.Beta;
  * public interface CustomerViewDao extends ReadOnlyDao<Customer, CustomerViewDao> {
  * }
  *
- * CustomerViewDao customers = JdbcUtil.createDao(CustomerViewDao.class, dataSource);
- * List<Customer> active = customers.list(Filters.eq("status", "ACTIVE"));
- * try (var query = customers.prepareQuery("SELECT * FROM customers WHERE status = ?")) {
- *     List<Customer> selected = query.setString(1, "ACTIVE").list(Customer.class);
+ * static List<Customer> activeCustomers(DataSource dataSource) throws SQLException {
+ *     CustomerViewDao customers = JdbcUtil.createDao(CustomerViewDao.class, dataSource);
+ *     return customers.list(Filters.eq("status", "ACTIVE"));
+ * }
+ *
+ * // A prepared query also lets the caller specify the projection and order.
+ * static List<Customer> customerNames(CustomerViewDao customers, String status) throws SQLException {
+ *     String sql = "SELECT id, name FROM customers WHERE status = ? ORDER BY name";
+ *     try (PreparedQuery query = customers.prepareQuery(sql)) {
+ *         return query.setString(1, status).list(Customer.class);
+ *     }
  * }
  * }</pre>
  *

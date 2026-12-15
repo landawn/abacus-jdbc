@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.invoke.MethodHandles;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -211,6 +212,9 @@ class JdbcUtilColumnConverterLifecycleTest {
             // A loader unrelated to JdbcUtil's (here: with the bootstrap loader as parent) must not be retained either.
             awaitCollection(readDisposableValue(new ClassLoader(null) {
             }), "The column converter cache retains a discarded unrelated value class loader");
+            // A hidden class can unload independently of its defining loader. Its array class holds it alive too.
+            awaitCollection(readHiddenValue(false), "The column converter cache retains a discarded hidden class");
+            awaitCollection(readHiddenValue(true), "The column converter cache retains a discarded hidden array component");
 
             System.out.println("COLUMN CONVERTER RETENTION PROBE PASSED");
         }
@@ -227,6 +231,23 @@ class JdbcUtilColumnConverterLifecycleTest {
 
             return new WeakReference<>(loader);
         }
+
+        private static WeakReference<Class<?>> readHiddenValue(final boolean array) throws Exception {
+            final Class<?> type;
+            try (var bytes = RetentionProbe.class.getResourceAsStream("JdbcUtilColumnConverterLifecycleTest$HiddenValue.class")) {
+                type = MethodHandles.lookup().defineHiddenClass(bytes.readAllBytes(), true).lookupClass();
+            }
+            final Object value = array ? java.lang.reflect.Array.newInstance(type, 0, 0) : type.getDeclaredConstructor().newInstance();
+            try (ResultSet rows = resultSetReturning(value)) {
+                if (JdbcUtil.getColumnValue(rows, 1) != value) {
+                    throw new AssertionError("The hidden class value must be returned by identity");
+                }
+            }
+            return new WeakReference<>(type);
+        }
+    }
+
+    static final class HiddenValue {
     }
 
     public static final class ChildLoadedJdbcUtilProbe {

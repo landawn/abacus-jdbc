@@ -90,9 +90,9 @@ class CrudReadOpsRefreshMatchingTest {
         final Row aliasCopy = new Row("aa", "copy");
         final Row anotherCopy = new Row("aa", "another copy");
         final Row missing = new Row("missing", "keep");
-        final Row stored = new Row("Å", "matched");
+        final Row stored = new Row("a.a", "matched");
         final Row updated = new Row("x", "verified");
-        // This collation treats Å and aa as equal. Only the database can confirm that match.
+        // A collation that ignores periods can match outside the built-in text hints.
         doReturn(List.of(stored, new Row("x", "initial")), List.of(updated), List.of(stored), List.of(stored), List.of()).when(dao)
                 .list(anyCollection(), any(Condition.class));
 
@@ -106,10 +106,27 @@ class CrudReadOpsRefreshMatchingTest {
     }
 
     @Test
+    void batchRefresh_nordicSpelling_rechecksOnlyTheAliasAndTheUnmatchedId() throws SQLException {
+        final Row exact = new Row("x", "old");
+        final Row alias = new Row("aa", "old");
+        final Row copy = new Row("aa", "copy");
+        final Row missing = new Row("missing", "keep");
+        final Row stored = new Row("Å", "matched");
+        doReturn(List.of(stored, new Row("x", "initial")), List.of(stored), List.of()).when(dao).list(anyCollection(), any(Condition.class));
+
+        assertEquals(3, dao.batchRefresh(List.of(exact, alias, missing, copy), selection, 3));
+        assertEquals(new Row("x", "initial"), exact);
+        assertEquals(new Row("aa", "matched"), alias);
+        assertEquals(alias, copy);
+        assertEquals(new Row("missing", "keep"), missing);
+        verify(dao, times(3)).list(anyCollection(), any(Condition.class));
+    }
+
+    @Test
     void batchRefresh_allIdsNeedVerification_skipsRepeatingTheWholeBatch() throws SQLException {
         final Row alias = new Row("aa", "old");
         final Row missing = new Row("missing", "keep");
-        final Row stored = new Row("Å", "matched");
+        final Row stored = new Row("a.a", "matched");
         doReturn(List.of(stored), List.of(stored), List.of()).when(dao).list(anyCollection(), any(Condition.class));
 
         assertEquals(1, dao.batchRefresh(List.of(alias, missing), selection, 2));

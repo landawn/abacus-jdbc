@@ -60,35 +60,26 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
         verify(preparedStatement).close();
     }
 
-    // stream(RowFilter, RowMapper) creates stream pipeline (L7375-7384)
     @Test
     public void testStream_WithRowFilter_CreatesPipeline() throws SQLException {
-        final ResultSet rs = Mockito.mock(ResultSet.class);
-        when(preparedStatement.executeQuery()).thenReturn(rs);
-        when(rs.next()).thenReturn(false);
-
-        try (com.landawn.abacus.util.stream.Stream<String> s = query.stream((r) -> true, r -> r.getString(1))) {
-            assertNotNull(s);
+        try (Stream<String> stream = query.stream(r -> true, r -> r.getString(1))) {
+            assertNotNull(stream);
         }
+
+        verify(preparedStatement, never()).executeQuery();
+        verify(preparedStatement).close();
     }
 
-    // stream(BiRowFilter, BiRowMapper) creates stream pipeline (L7425-7434)
     @Test
     public void testStream_WithBiRowFilter_CreatesPipeline() throws SQLException {
-        final ResultSet rs = Mockito.mock(ResultSet.class);
-        final ResultSetMetaData meta = Mockito.mock(ResultSetMetaData.class);
-        when(preparedStatement.executeQuery()).thenReturn(rs);
-        when(rs.getMetaData()).thenReturn(meta);
-        when(meta.getColumnCount()).thenReturn(0);
-        when(rs.next()).thenReturn(false);
-
-        try (com.landawn.abacus.util.stream.Stream<String> s = query.stream((r, labels) -> true, (r, labels) -> "val")) {
-            assertNotNull(s);
+        try (Stream<String> stream = query.stream((r, labels) -> true, (r, labels) -> "val")) {
+            assertNotNull(stream);
         }
+
+        verify(preparedStatement, never()).executeQuery();
+        verify(preparedStatement).close();
     }
 
-    // Consuming stream(RowFilter, RowMapper) forces the flatMap lambda (L7686) to run:
-    // map(Supplier::get) executes the query, flatMap builds JdbcUtil.stream(rs, filter, mapper).
     @Test
     public void testStream_WithRowFilter_Consumed() throws SQLException {
         final ResultSet rs = Mockito.mock(ResultSet.class);
@@ -101,21 +92,18 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
         }
     }
 
-    // Consuming stream(BiRowFilter, BiRowMapper) forces the flatMap lambda (L7734) to run;
-    // the BiRowFilter iterate path reads column labels first, so metadata must be stubbed.
     @Test
     public void testStream_WithBiRowFilter_Consumed() throws SQLException {
         final ResultSet rs = Mockito.mock(ResultSet.class);
-        final ResultSetMetaData meta = Mockito.mock(ResultSetMetaData.class);
         when(preparedStatement.executeQuery()).thenReturn(rs);
-        when(rs.getMetaData()).thenReturn(meta);
-        when(meta.getColumnCount()).thenReturn(0);
         when(rs.next()).thenReturn(false);
 
         try (Stream<String> s = query.stream((r, labels) -> true, (r, labels) -> "val")) {
             final List<String> result = s.toList();
             assertEquals(0, result.size());
         }
+        verify(rs, never()).getMetaData();
+        verify(rs).close();
     }
 
     @Tag("2025")
@@ -156,7 +144,6 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
         }
     }
 
-    // createQuerySupplier lambda: executeQuery() throws SQLException → wrapped in UncheckedSQLException (L7706-7707)
     @Test
     public void testStream_RowMapper_ExecuteQueryThrows_WrapsUncheckedSQLException() throws SQLException {
         when(preparedStatement.executeQuery()).thenThrow(new SQLException("forced"));
@@ -165,40 +152,33 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
         verify(preparedStatement).close();
     }
 
-    // streamAllResultSets() – no-arg delegates to ResultExtractor.TO_DATASET (L7601)
     @Test
     public void testStreamAllResultSets_NoArg() throws SQLException {
-        when(preparedStatement.execute()).thenReturn(false);
-        when(preparedStatement.getUpdateCount()).thenReturn(-1);
-
-        try (com.landawn.abacus.util.stream.Stream<?> s = query.streamAllResultSets()) {
-            assertNotNull(s);
+        try (Stream<?> stream = query.streamAllResultSets()) {
+            assertNotNull(stream);
         }
+        verify(preparedStatement, never()).execute();
+        verify(preparedStatement).close();
     }
 
-    // streamAllResultSets(ResultExtractor) creates stream pipeline (L7638-7646)
     @Test
     public void testStreamAllResultSets_WithResultExtractor() throws SQLException {
-        when(preparedStatement.execute()).thenReturn(false);
-        when(preparedStatement.getUpdateCount()).thenReturn(-1);
-
-        try (com.landawn.abacus.util.stream.Stream<String> s = query.streamAllResultSets(Jdbc.ResultExtractor.TO_DATASET.andThen(ds -> "result"))) {
-            assertNotNull(s);
+        try (Stream<String> stream = query.streamAllResultSets(Jdbc.ResultExtractor.TO_DATASET.andThen(ds -> "result"))) {
+            assertNotNull(stream);
         }
+        verify(preparedStatement, never()).execute();
+        verify(preparedStatement).close();
     }
 
-    // streamAllResultSets(BiResultExtractor) creates stream pipeline (L7691-7699)
     @Test
     public void testStreamAllResultSets_WithBiResultExtractor() throws SQLException {
-        when(preparedStatement.execute()).thenReturn(false);
-        when(preparedStatement.getUpdateCount()).thenReturn(-1);
-
-        try (com.landawn.abacus.util.stream.Stream<String> s = query.streamAllResultSets(Jdbc.BiResultExtractor.TO_DATASET.andThen(ds -> "result"))) {
-            assertNotNull(s);
+        try (Stream<String> stream = query.streamAllResultSets(Jdbc.BiResultExtractor.TO_DATASET.andThen(ds -> "result"))) {
+            assertNotNull(stream);
         }
+        verify(preparedStatement, never()).execute();
+        verify(preparedStatement).close();
     }
 
-    // Consume streamAllResultSets to trigger createExecuteSupplier -> JdbcUtil.execute(stmt) (L7759)
     @Test
     public void testStreamAllResultSets_ConsumeStream_HitsExecuteSupplier() throws SQLException {
         when(preparedStatement.execute()).thenReturn(false);
@@ -209,6 +189,7 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
             final java.util.List<com.landawn.abacus.util.Dataset> results = s.toList();
             assertEquals(0, results.size());
         }
+        verify(preparedStatement).execute();
     }
 
     @Test
@@ -230,9 +211,6 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
         assertFalse(query.isClosed);
     }
 
-    // Fully consuming streamAllResultSets(BiResultExtractor) over two result sets drives the
-    // iterateAllResultSets flatMap + mapE + onClose path (L7874-7884). The BiResultExtractor
-    // receives column labels via getColumnLabels(rs), so each ResultSet needs metadata.
     @Test
     public void testStreamAllResultSets_WithBiResultExtractor_MultipleResultSets() throws SQLException {
         final ResultSet first = Mockito.mock(ResultSet.class);
@@ -274,7 +252,6 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
         verify(preparedStatement).close();
     }
 
-    // createExecuteSupplier lambda: stmt.execute() throws SQLException → wrapped in UncheckedSQLException (L7715-7717)
     @Test
     public void testStreamAllResultSets_ResultExtractor_ExecuteThrows_WrapsUncheckedSQLException() throws SQLException {
         when(preparedStatement.execute()).thenThrow(new SQLException("forced"));
@@ -391,7 +368,6 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
         assertFalse(consumed[0]);
     }
 
-    // forEach(RowFilter, RowConsumer): rowFilter returns true → rowConsumer.accept called (L8463)
     @Test
     public void testForEach_WithRowFilter_MatchingRow_CallsConsumer() throws SQLException {
         ResultSet rs = Mockito.mock(ResultSet.class);
@@ -403,7 +379,6 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
         assertEquals(1, consumed.size());
     }
 
-    // forEach(RowFilter, RowConsumer) – filter rejects row so consumer not called (L8455-8469)
     @Test
     public void testForEach_WithRowFilter_FilterRejectsRow() throws SQLException {
         final ResultSet rs = Mockito.mock(ResultSet.class);

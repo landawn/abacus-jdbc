@@ -37,6 +37,33 @@
       "DaoImpl",
       "CrudReadOps"
     ],
+    "CrudDataSourceRoutingTest": [
+      "DaoUtil",
+      "CrudReadOps",
+      "CrudDao",
+      "BatchUpsert"
+    ],
+    "DaoJoinCacheTest": [
+      "DaoImpl",
+      "JoinInfo",
+      "JdbcUtil"
+    ],
+    "DaoPendingCommitIdentityTest": [
+      "DaoImpl",
+      "WeakIdentityConcurrentMap"
+    ],
+    "DaoProxyDispatchTest": [
+      "DaoConditions",
+      "DaoImpl",
+      "DaoSqlLiterals",
+      "DaoUtil",
+      "JdbcCodeGenerationUtil"
+    ],
+    "DaoUpsertCacheTest": [
+      "DaoImpl",
+      "CrudDao",
+      "BatchUpsert"
+    ],
     "FunctionalInterfaceNullValidationTest": [
       "Jdbc",
       "JdbcUtil",
@@ -68,6 +95,9 @@
       "CrudReadOps",
       "BatchUpsert",
       "JoinInfo"
+    ],
+    "JdbcPageIteratorLifecycleTest": [
+      "JdbcUtil"
     ],
     "JoinEntityNullTargetEntityClassTest": [
       "JoinEntityReadOps",
@@ -112,6 +142,10 @@
     "ProcedureEntityParameterBindingTest": [
       "DaoImpl",
       "CallableQuery"
+    ],
+    "QueryStreamIteratorLifecycleTest": [
+      "AbstractQuery",
+      "PreparedQuery"
     ],
     "SpringAbsentRuntimeCompatibilityTest": [
       "JdbcUtil",
@@ -170,6 +204,12 @@
     "SuppressedCloseInterruptRestoreTest": [
       "AbstractQuery",
       "JdbcFailures"
+    ],
+    "TransactionCallbackIsolationTest": [
+      "RollbackActionLog",
+      "TransactionContext",
+      "SqlTransaction",
+      "SpringTransactionOwners"
     ],
     "TransactionLogFailureTest": [
       "TransactionContext",

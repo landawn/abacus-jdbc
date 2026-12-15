@@ -33,19 +33,20 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Define a read-only DAO with unchecked exceptions
- * public interface UserReadOnlyDao
- *         extends UncheckedReadOnlyDao<User, UserReadOnlyDao>, UncheckedReadOnlyJoinEntityHelper<User, UserReadOnlyDao> {
- *     // All load operations work normally with unchecked exceptions
- *     // Delete-join operations do not compile
+ * public interface UserReadOnlyDao extends UncheckedReadOnlyDao<User, UserReadOnlyDao>,
+ *          UncheckedReadOnlyJoinEntityHelper<User, UserReadOnlyDao> {
  * }
  *
- * UserReadOnlyDao userDao = JdbcUtil.createDao(UserReadOnlyDao.class, dataSource);
+ * static User userWithOrders(DataSource dataSource, long userId) {
+ *     UserReadOnlyDao dao = JdbcUtil.createDao(UserReadOnlyDao.class, dataSource);
+ *     User user = dao.findFirst(Filters.eq("id", userId)).orElseThrow();
+ *     dao.loadJoinEntities(user, Order.class);
+ *     return user;
+ * }
  *
- * User user = userDao.findFirst(Filters.eq("id", 1L)).orElseThrow();
- * userDao.loadJoinEntities(user, "orders");   // Loads successfully
- *
- * // userDao.deleteJoinEntities(user, Order.class);   // Does not compile
+ * static void loadAll(UserReadOnlyDao dao, User user) {
+ *     dao.loadAllJoinEntities(user);
+ * }
  * }</pre>
  *
  * @param <T> the entity type that this helper manages

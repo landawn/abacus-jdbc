@@ -151,6 +151,13 @@ final class PositionalBindings {
         }
     }
 
+    /** Finish a batch row and release its deferred stream bindings before starting again at position one. */
+    void finishRow() throws SQLException {
+        finish();
+        pending = null;
+        next = 1;
+    }
+
     private Supplier<?> bufferInput(final Object source) throws SQLException {
         if (query != null) {
             return query.bufferInput(source);

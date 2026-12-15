@@ -1,5 +1,6 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -24,7 +25,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.stubbing.Answer;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.util.stream.ObjIteratorEx;
+import com.landawn.abacus.util.stream.Stream;
 
 /**
  * Closing the multi-result iterator of {@link JdbcUtil#iterateAllResultSets(Statement, boolean)}: the remaining MySQL
@@ -57,6 +60,33 @@ class JdbcUtilAllResultSetsIteratorCloseTest extends TestBase {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void multiResultStreamPreservesExtractorFailureWhenDrainingAlsoFails(final boolean withLabels) throws SQLException {
+        final ResultSet current = mock(ResultSet.class);
+        final Statement stmt = streamingStatement(current);
+        final IllegalStateException extraction = new IllegalStateException("cannot map this result");
+        final SQLException drain = new SQLException("later result failed");
+        when(current.getMetaData()).thenReturn(mock(java.sql.ResultSetMetaData.class));
+        when(stmt.getMoreResults()).thenThrow(drain);
+
+        final Stream<Integer> stream = withLabels ? JdbcUtil.streamAllResultSets(stmt, (rows, labels) -> {
+            throw extraction;
+        }) : JdbcUtil.streamAllResultSets(stmt, rows -> {
+            throw extraction;
+        });
+
+        try (stream) {
+            verify(stmt, never()).getResultSet();
+            assertSame(extraction, assertThrows(IllegalStateException.class, stream::toList));
+        }
+
+        assertEquals(1, extraction.getSuppressed().length);
+        assertSame(drain, ((UncheckedSQLException) extraction.getSuppressed()[0]).getCause());
+        verify(current).close();
+        verify(stmt, never()).close();
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = { "drain", "advance", "count" })
     void failedTraversalStillClosesTheLastStreamingDelegate(final String phase) throws SQLException {
         final ResultSet result = mock(ResultSet.class);
@@ -70,11 +100,142 @@ class JdbcUtilAllResultSetsIteratorCloseTest extends TestBase {
         }
         final var iterator = JdbcUtil.iterateAllResultSets(stmt, true);
         iterator.next();
-        assertSame(failure, assertThrows(com.landawn.abacus.exception.UncheckedSQLException.class, iterator::hasNext).getCause());
+        assertSame(failure, assertThrows(UncheckedSQLException.class, iterator::hasNext).getCause());
         iterator.closeResource();
         iterator.closeResource();
         verify(stmt, times(phase.equals("advance") ? 2 : 1)).getMoreResults();
         verify(result).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void firstLookupDuringCloseStillReleasesTheStreamingCursor(final boolean startsWithRows) throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final Statement stmt = streamingStatement(rows);
+        final SQLException failure = new SQLException("lookup failed");
+        if (startsWithRows) {
+            when(stmt.getResultSet()).thenThrow(failure).thenReturn(rows);
+        } else {
+            when(stmt.getUpdateCount()).thenThrow(failure).thenReturn(0, -1);
+            when(stmt.getMoreResults()).thenReturn(true, false);
+        }
+        final var iterator = JdbcUtil.iterateAllResultSets(stmt, startsWithRows);
+        assertSame(failure, assertThrows(UncheckedSQLException.class, iterator::closeResource).getCause());
+        iterator.closeResource();
+        verify(stmt, times(startsWithRows ? 2 : 1)).getResultSet();
+        verify(stmt, times(startsWithRows ? 1 : 2)).getMoreResults();
+        verify(rows).next();
+        verify(rows).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void retryOfAnUnconsumedCursorStillHonorsTheNullCursorRule(final boolean advancePastNull) throws SQLException {
+        final Statement stmt = streamingStatement(null);
+        final SQLException failure = new SQLException("lookup failed");
+        when(stmt.getResultSet()).thenThrow(failure).thenReturn(null);
+        final var iterator = JdbcUtil.iterateAllResultSets(stmt, true, advancePastNull);
+
+        assertSame(failure, assertThrows(UncheckedSQLException.class, iterator::closeResource).getCause());
+        verify(stmt, times(2)).getResultSet();
+        verify(stmt, times(advancePastNull ? 1 : 0)).getMoreResults();
+        verify(stmt).getUpdateCount();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void aNullCursorOnRetryAfterFailedTraversalChecksTheCountBeforeAdvancing(final boolean atEnd) throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final Statement stmt = streamingStatement(null);
+        final SQLException failure = new SQLException("cursor lookup");
+        // The caller supplied an already executed statement. The first result could be an update count.
+        when(stmt.getResultSet()).thenThrow(failure).thenReturn(null, rows);
+        when(stmt.getUpdateCount()).thenReturn(atEnd ? -1 : 0, -1);
+        when(stmt.getMoreResults()).thenReturn(true, false);
+
+        try (Stream<Integer> stream = JdbcUtil.streamAllResultSets(stmt, rs -> 1)) {
+            assertSame(failure, assertThrows(UncheckedSQLException.class, stream::toList).getCause());
+        }
+
+        verify(stmt, times(atEnd ? 1 : 2)).getUpdateCount();
+        verify(stmt, times(atEnd ? 0 : 2)).getMoreResults();
+        verify(rows, times(atEnd ? 0 : 1)).next();
+        verify(rows, times(atEnd ? 0 : 1)).close();
+        verify(stmt, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void closingBeforeTraversalDoesNotReadACursorAlreadyClosedByTheCaller(final boolean advancePastNull) throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final Statement stmt = streamingStatement(rows);
+        when(rows.isClosed()).thenReturn(true);
+        when(rows.next()).thenThrow(new SQLException("closed cursor"));
+
+        JdbcUtil.iterateAllResultSets(stmt, true, advancePastNull).closeResource();
+
+        verify(rows, never()).next();
+        verify(stmt).getMoreResults();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void unsuccessfulRetryDuringCloseDoesNotRestartCleanup(final boolean cursor) throws SQLException {
+        final Statement stmt = streamingStatement(null);
+        final SQLException first = new SQLException("lookup");
+        final SQLException second = new SQLException("retry");
+        if (cursor) {
+            when(stmt.getResultSet()).thenThrow(first, second);
+        } else {
+            when(stmt.getUpdateCount()).thenThrow(first, second);
+        }
+        final var iterator = JdbcUtil.iterateAllResultSets(stmt, cursor);
+        assertSame(first, assertThrows(UncheckedSQLException.class, iterator::hasNext).getCause());
+        assertSame(second, assertThrows(UncheckedSQLException.class, iterator::closeResource).getCause());
+        verify(stmt, times(cursor ? 2 : 0)).getResultSet();
+        verify(stmt, times(cursor ? 0 : 2)).getUpdateCount();
+        verify(stmt, never()).getMoreResults();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void retryingATrailingCountNeverAdvancesPastMinusOne(final boolean end) throws SQLException {
+        final ResultSet first = mock(ResultSet.class);
+        final ResultSet last = mock(ResultSet.class);
+        final Statement stmt = streamingStatement(first);
+        final SQLException failure = new SQLException("trailing count");
+        when(stmt.getUpdateCount()).thenThrow(failure).thenReturn(end ? -1 : 0, -1);
+        when(stmt.getMoreResults()).thenReturn(false, true, false);
+        when(stmt.getResultSet()).thenReturn(first, last);
+
+        final var iterator = JdbcUtil.iterateAllResultSets(stmt, true);
+        assertTrue(iterator.hasNext());
+        assertSame(failure, assertThrows(UncheckedSQLException.class, iterator::closeResource).getCause());
+        verify(stmt, times(end ? 2 : 3)).getUpdateCount();
+        verify(stmt, times(end ? 1 : 3)).getMoreResults();
+        verify(first, times(end ? 1 : 0)).close();
+        verify(last, times(end ? 0 : 1)).next();
+        verify(last, times(end ? 0 : 1)).close();
+    }
+
+    @Test
+    void laterLookupFailuresCannotReplaceTheFirstOneOrCauseUnboundedRetries() throws SQLException {
+        final ResultSet first = mock(ResultSet.class);
+        final Statement stmt = streamingStatement(first);
+        final SQLException count = new SQLException("count");
+        final SQLException claim = new SQLException("claim");
+        final SQLException retry = new SQLException("retry");
+        when(stmt.getUpdateCount()).thenThrow(count).thenReturn(0, -1);
+        when(stmt.getMoreResults()).thenReturn(false, true, false);
+        when(stmt.getResultSet()).thenReturn(first).thenThrow(claim, retry);
+
+        final var iterator = JdbcUtil.iterateAllResultSets(stmt, true);
+        final SQLException thrown = assertThrows(UncheckedSQLException.class, iterator::closeResource).getCause();
+        assertSame(count, thrown);
+        assertEquals(List.of(claim, retry), List.of(thrown.getSuppressed()));
+        verify(stmt, times(2)).getMoreResults();
+        verify(stmt, times(3)).getResultSet();
+        verify(first).close();
     }
 
     @Test

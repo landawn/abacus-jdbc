@@ -171,12 +171,29 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
 
         assertTrue(source.contains("private long id;"), source);
         assertTrue(source.contains("private String status;"), source);
+        verify(resultSetMetaData).getColumnCount();
+        for (int i = 1; i <= 3; i++) {
+            verify(resultSetMetaData).getColumnClassName(i);
+        }
         verify(databaseMetaData).getPrimaryKeys(null, null, "order_history");
         verify(preparedStatement, never()).executeQuery();
         verify(preparedStatement, never()).setMaxRows(anyInt());
         verify(preparedStatement).close();
         verify(connection, never()).close();
         verifyNoInteractions(resultSet);
+    }
+
+    @Test
+    void unavailableColumnClassStillUsesTheSqlType() throws SQLException {
+        when(resultSetMetaData.getColumnCount()).thenReturn(1);
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn("amount");
+        when(resultSetMetaData.getColumnClassName(1)).thenThrow(new SQLFeatureNotSupportedException("no Java class"));
+        when(resultSetMetaData.getColumnType(1)).thenReturn(Types.BIGINT);
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClass("sample", resultSet, null);
+
+        assertTrue(source.contains("private long amount;"), source);
+        verify(resultSetMetaData).getColumnClassName(1);
     }
 
     @Test
@@ -348,6 +365,48 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
         verify(keys).close();
         verify(resultSet).close();
         verify(preparedStatement).close();
+    }
+
+    @Test
+    void aMissingResultDescriptionReportsBothMetadataFailuresAndClosesTheOwnedResources() throws SQLException {
+        final SQLException first = new SQLException("cannot describe before execution");
+        when(preparedStatement.getMetaData()).thenThrow(first);
+        when(resultSet.getMetaData()).thenReturn(null);
+
+        final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY));
+        assertTrue(failure.getCause().getMessage().contains("metadata"));
+        assertEquals(List.of(first), List.of(failure.getSuppressed()));
+        final InOrder order = inOrder(resultSet, preparedStatement);
+        order.verify(resultSet).close();
+        order.verify(preparedStatement).close();
+        verify(connection, never()).close();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "entity, true", "entity, false", "select, true", "select, false", "update, true", "update, false", "insert, true", "insert, false" })
+    void missingResultOrMetadataIsNotAProjectionWithNoColumns(final String generator, final boolean missingCursor) throws SQLException {
+        if (missingCursor) {
+            when(preparedStatement.executeQuery()).thenReturn(null);
+        } else {
+            when(resultSet.getMetaData()).thenReturn(null);
+        }
+        final DataSource ds = mock(DataSource.class);
+        when(ds.getConnection()).thenReturn(connection);
+
+        final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class, () -> {
+            switch (generator) {
+                case "entity" -> JdbcCodeGenerationUtil.generateEntityClass(ds, "order_history");
+                case "select" -> JdbcCodeGenerationUtil.generateSelectSql(ds, "order_history");
+                case "update" -> JdbcCodeGenerationUtil.generateNamedUpdateSql(ds, "order_history");
+                case "insert" -> JdbcCodeGenerationUtil.generateInsertSql(ds, "order_history");
+                default -> throw new AssertionError(generator);
+            }
+        });
+        assertTrue(failure.getCause().getMessage().contains(missingCursor ? "result set" : "metadata"));
+        verify(resultSet, times(missingCursor ? 0 : 1)).close();
+        verify(preparedStatement).close();
+        verify(connection).close();
     }
 
     @Test
@@ -581,6 +640,48 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
                 JdbcCodeGenerationUtil.EntityCodeConfig.builder().useBoxedTypes(true).mapBigDecimalToDouble(true).build());
         assertTrue(boxed.contains("private Double amount;"), boxed);
         assertTrue(boxed.contains("private Integer total;"), boxed);
+    }
+
+    @Test
+    void unavailableTypeMetadataFallsBackToTheInformationTheDriverCanSupply() throws SQLException {
+        when(resultSetMetaData.getColumnCount()).thenReturn(3);
+        when(resultSetMetaData.getColumnClassName(anyInt())).thenReturn(Object.class.getName());
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn("amount");
+        when(resultSetMetaData.getColumnTypeName(1)).thenThrow(new SQLFeatureNotSupportedException("no type name"));
+        when(resultSetMetaData.getColumnType(1)).thenReturn(Types.DECIMAL);
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("code");
+        when(resultSetMetaData.getColumnTypeName(2)).thenReturn("VARCHAR(8)");
+        when(resultSetMetaData.getColumnType(2)).thenThrow(new SQLException("no type code", "0A000"));
+        when(resultSetMetaData.getColumnLabel(3)).thenReturn("extra");
+        when(resultSetMetaData.getColumnTypeName(3)).thenThrow(new UnsupportedOperationException());
+        when(resultSetMetaData.getColumnType(3)).thenThrow(new AbstractMethodError());
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClass("sample", resultSet, null);
+
+        assertTrue(source.contains("private java.math.BigDecimal amount;"), source);
+        assertTrue(source.contains("private String code;"), source);
+        assertTrue(source.contains("private Object extra;"), source);
+    }
+
+    @Test
+    void typeLookupDoesNotHideDriverFailures() throws SQLException {
+        when(resultSetMetaData.getColumnCount()).thenReturn(1);
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn("amount");
+        when(resultSetMetaData.getColumnClassName(1)).thenReturn(Object.class.getName());
+        final SQLException failure = new SQLException("connection lost", "08006");
+        when(resultSetMetaData.getColumnType(1)).thenThrow(failure);
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClass("sample", resultSet, null));
+        assertSame(failure, thrown.getCause());
+    }
+
+    @Test
+    void blankQueriesAreRejectedBeforeOpeningAConnectionOrStatement() {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClassByQuery(ds, "sample", "  \n\t"));
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, "sample", "  \n\t"));
+        verifyNoInteractions(ds, conn);
     }
 
     @ParameterizedTest(name = "{0} becomes {2}")

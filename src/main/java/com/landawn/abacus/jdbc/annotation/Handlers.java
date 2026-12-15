@@ -30,11 +30,9 @@ import com.landawn.abacus.annotation.Beta;
  *
  * <p><strong>Note:</strong> This feature is marked as {@link Beta} and may change in future versions.</p>
  *
- * <p>The DAO proxy ({@code DaoImpl}) reads the {@code @Handlers} (whether explicit or
- * compiler-synthesized), resolves each {@link Handler#qualifier() qualifier} or
- * {@link Handler#impl() impl} to a {@code Jdbc.Handler} instance, then composes them into an
- * <em>onion-style</em> interceptor chain around the actual DAO call: outer handlers see the
- * invocation first on the way in and last on the way out (see "Execution flow" below).</p>
+ * <p>The DAO proxy resolves each {@link Handler#qualifier() qualifier} or {@link Handler#impl() impl}
+ * to a {@code Jdbc.Handler} instance. An explicit container and repeated {@link Handler} annotations
+ * have the same effect.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -46,12 +44,9 @@ import com.landawn.abacus.annotation.Beta;
  * }
  * }</pre>
  *
- * <p>The handlers are executed in the order they are declared:</p>
- * <ol>
- *   <li>{@code beforeInvoke()} is called in declaration order.</li>
- *   <li>{@code afterInvoke()} is called in reverse declaration order.</li>
- *   <li>This creates a nested interception pattern.</li>
- * </ol>
+ * <p>The proxy calls {@code beforeInvoke()} in declaration order. Each handler that completes this
+ * callback receives {@code afterInvoke()} in reverse order. If a later callback prevents execution,
+ * the earlier handlers receive {@code null} as the result. See {@link Handler#impl()} for details.</p>
  *
  * <p>When both type-level and method-level handlers apply to a method, the type-level handlers
  * (whose {@link Handler#filter() filter} matches the method, starting with those declared on the
@@ -90,28 +85,26 @@ public @interface Handlers {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Accessing Handlers programmatically via reflection
-     * Handlers handlers = MyDao.class.getAnnotation(Handlers.class);
-     * if (handlers != null) {
-     *     for (Handler handler : handlers.value()) {
-     *         System.out.println("Handler impl: " + handler.impl());
-     *         System.out.println("Filter: " + Arrays.toString(handler.filter()));
-     *     }
-     * }
-     *
-     * // Multiple handlers are automatically wrapped in Handlers
      * @Handler(impl = LoggingHandler.class)
      * @Handler(impl = SecurityHandler.class)
      * @Handler(impl = AuditHandler.class)
      * public interface UserDao extends CrudDao<User, Long, UserDao> {
-     *     // The compiler wraps these in a Handlers annotation
+     * }
+     *
+     * static void printHandlers() {
+     *     // The compiler collects these three annotations into one container.
+     *     Handlers handlers = UserDao.class.getAnnotation(Handlers.class);
+     *     for (Handler handler : handlers.value()) {
+     *         System.out.println(handler.impl().getName() + " " + Arrays.toString(handler.filter()));
+     *     }
      * }
      * }</pre>
      *
      * <p>This element is mandatory and has no default value. When the compiler synthesizes the
      * container from repeated {@link Handler @Handler} annotations it populates this array. An
-     * explicit container must supply the array, but Java permits it to be empty; an empty container
-     * simply installs no handlers.</p>
+     * explicit container must supply the array. An empty array installs no handlers. Declaring
+     * the container directly on a {@link NonDBOperation} method is rejected even if the array
+     * is empty.</p>
      *
      * @return the array of {@link Handler} annotations contained in this list
      */

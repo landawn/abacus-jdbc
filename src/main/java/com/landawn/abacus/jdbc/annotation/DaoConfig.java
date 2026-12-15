@@ -104,8 +104,11 @@ public @interface DaoConfig {
      *
      * <p>On SQL Server the limit renders as {@code OFFSET/FETCH}, whose grammar requires an
      * {@code ORDER BY} clause, so this best-effort limit is only added when the supplied condition
-     * carries one, including in a literal predicate. An existing outer row limit is preserved.
-     * When the DAO dialect specifies MySQL or MariaDB, the check recognizes backslash escapes
+     * carries one, including in a literal predicate. An existing outer row limit is preserved.</p>
+     *
+     * <p>The check skips quoted text according to the configured or detected dialect, including
+     * PostgreSQL escape strings and Oracle alternative quotes such as {@code q'[O'Brien]'}.
+     * For MySQL and MariaDB, the check recognizes backslash escapes
      * and {@code #} line comments, and treats {@code --} as a comment only before whitespace,
      * a control character or the end of the literal.</p>
      *
@@ -134,6 +137,10 @@ public @interface DaoConfig {
      * If the ID is still unset after generation, single and batch inserts omit its columns when other
      * insertable properties exist. An explicit property list or SQL statement fixes the columns to bind.</p>
      *
+     * <p>When the DAO overrides {@code dataSource()}, calls on the same DAO from {@code generateId()}
+     * use the data source selected for the insert. All generators for a batch share that selection.
+     * Generation precedes any transaction opened by the batch itself.</p>
+     *
      * <p>The proxy writes generated IDs to the entities before binding them. If generation or statement
      * preparation fails, the proxy attempts to restore the original IDs. A rollback of an enclosing
      * transaction also restores IDs still holding the values written by the insert.</p>
@@ -153,9 +160,10 @@ public @interface DaoConfig {
      *     }
      * }
      *
-     * // Usage
-     * User user = new User("John", "john@example.com");
-     * userDao.insert(user);   // generateId() called automatically
+     * static Long register(UserDao dao, String name, String email) throws SQLException {
+     *     // insert calls generateId() when the new user's ID is unset.
+     *     return dao.insert(new User(name, email));
+     * }
      * }</pre>
      *
      * @return {@code true} to auto-generate IDs for insert operations
@@ -168,9 +176,10 @@ public @interface DaoConfig {
      *
      * <p>This applies to {@code CrudDao.insert(String sql, T entity)} and
      * {@code CrudDao.batchInsert(String sql, Collection<T> entities)} methods (including the {@code batchSize} overload).
-     * Similar to {@link #callGenerateIdForInsertIfIdNotSet()} but for custom SQL inserts; the DAO must
-     * likewise override {@code generateId()}, whose inherited default implementation throws
-     * {@code UnsupportedOperationException}.</p>
+     * The proxy rejects positional {@code ?} parameters before calling {@code generateId()}. As with
+     * {@link #callGenerateIdForInsertIfIdNotSet()}, the generator uses the insert's data source when
+     * it queries through the same DAO. Override {@code generateId()} to supply an ID. Its inherited
+     * implementation throws {@code UnsupportedOperationException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

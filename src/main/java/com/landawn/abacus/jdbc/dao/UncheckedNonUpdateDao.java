@@ -40,10 +40,12 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  * public interface EventLogDao extends UncheckedNonUpdateDao<EventLog, EventLogDao> {
  * }
  *
- * EventLogDao events = JdbcUtil.createDao(EventLogDao.class, dataSource);
- * events.save(new EventLog("System startup"));
- * events.batchSave(newEvents);
- * List<EventLog> errors = events.list(Filters.eq("severity", "ERROR"));
+ * static List<EventLog> recordEvents(DataSource dataSource, List<EventLog> newEvents) {
+ *     EventLogDao events = JdbcUtil.createDao(EventLogDao.class, dataSource);
+ *     events.save(new EventLog("System startup"));
+ *     events.batchSave(newEvents);
+ *     return events.list(Filters.eq("severity", "ERROR"));
+ * }
  * }</pre>
  *
  * @param <T> the mapped entity type

@@ -40,16 +40,14 @@ import com.landawn.abacus.query.condition.Condition;
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * public interface UserDao extends UncheckedCrudDao<User, Long, UserDao> {
- *     // Custom query methods can be added here
  * }
  *
- * UserDao userDao = JdbcUtil.createDao(UserDao.class, dataSource);
- * User user = new User("John", "Doe");
- * Long id = userDao.insert(user);
- *
- * com.landawn.abacus.util.u.Optional<User> found = userDao.get(id);
- * userDao.update("email", "john@example.com", id);
- * userDao.deleteById(id);
+ * static User register(DataSource dataSource, User user, String email) {
+ *     UserDao dao = JdbcUtil.createDao(UserDao.class, dataSource);
+ *     Long id = dao.insert(user);
+ *     dao.update("email", email, id);
+ *     return dao.get(id).orElseThrow();
+ * }
  * }</pre>
  *
  * @param <T> the entity type managed by this DAO

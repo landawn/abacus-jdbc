@@ -2,6 +2,7 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -120,6 +121,20 @@ class DaoCacheTransactionTest extends TestBase {
         assertEquals(2, dao.cachedCount(), "the cache was invalidated again once the transaction had committed");
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void refreshCache_overlappingReadPolicy_alwaysExecutesTheRefresh(final boolean scoped) throws SQLException {
+        final Jdbc.DaoCache custom = Mockito.mock(Jdbc.DaoCache.class);
+        Mockito.when(custom.get(anyString(), any(), any(), any())).thenReturn(99);
+        final CachedItemDao cached = scoped ? dao
+                : JdbcUtil.createDao(CachedItemDao.class, dataSource, JdbcUtil.DaoCreationOptions.builder().cache(custom).build());
+
+        try (JdbcUtil.DaoCacheScope scope = scoped ? JdbcUtil.openDaoCacheScope(custom) : null) {
+            assertEquals(1, cached.countAndRefresh());
+            verify(custom).update(anyString(), Mockito.eq(1), Mockito.same(cached), any(), any());
+        }
+    }
+
     // Round 14 review: the cache of an openDaoCacheScope was not kept out of transactions: a result read in a transaction was
     // stored there, and served after the transaction had rolled back.
     @ParameterizedTest(name = "spring={0}")
@@ -137,6 +152,15 @@ class DaoCacheTransactionTest extends TestBase {
         }
     }
 
+    @Test
+    void refreshCache_customDefaultWrite_invalidatesScopeEvenWithoutStandardWritePrefix() throws SQLException {
+        try (JdbcUtil.DaoCacheScope scope = JdbcUtil.openDaoCacheScope()) {
+            assertEquals(1, dao.countItems());
+            dao.addItemThroughJdbcUtil(2);
+            assertEquals(2, dao.countItems());
+        }
+    }
+
     // A write in a transaction invalidates the scope's cache again once the transaction has committed: the cache of a scope
     // may be shared by several threads (openDaoCacheScope(cache)).
     @ParameterizedTest(name = "spring={0}")
@@ -151,6 +175,106 @@ class DaoCacheTransactionTest extends TestBase {
             });
 
             assertEquals(2, dao.countItems(), "the cache was invalidated again once the transaction had committed");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "autocommit", "local", "spring" })
+    void nestedCacheWrite_invalidatesEnclosingScopesAfterCommit(final String mode) throws SQLException {
+        try (JdbcUtil.DaoCacheScope outer = JdbcUtil.openDaoCacheScope()) {
+            assertEquals(1, dao.countItems());
+            try (JdbcUtil.DaoCacheScope middle = JdbcUtil.openDaoCacheScope()) {
+                assertEquals(1, dao.countItems());
+                final Throwables.Runnable<SQLException> write = () -> {
+                    try (JdbcUtil.DaoCacheScope inner = JdbcUtil.openDaoCacheScope()) {
+                        dao.addItem(2);
+                    }
+                };
+
+                if ("autocommit".equals(mode)) {
+                    write.run();
+                } else {
+                    // The innermost scope has already closed when the transaction commits.
+                    inTransaction("spring".equals(mode), true, write);
+                }
+                assertEquals(2, dao.countItems());
+            }
+            assertEquals(2, dao.countItems());
+        }
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void nestedCacheWrite_failingInnerUpdate_stillInvalidatesLegacyCache() throws SQLException {
+        final Jdbc.DaoCache failing = Mockito.mock(Jdbc.DaoCache.class);
+        final IllegalStateException failure = new IllegalStateException("cache down");
+        Mockito.doThrow(failure).when(failing).update(anyString(), any(), any(), any(), any());
+
+        JdbcUtil.openDaoCacheOnCurrentThread();
+        try {
+            assertEquals(1, dao.countItems());
+            try (JdbcUtil.DaoCacheScope inner = JdbcUtil.openDaoCacheScope(failing)) {
+                assertSame(failure, assertThrows(IllegalStateException.class, () -> dao.addItem(2)));
+            }
+            assertEquals(2, dao.countItems(), "the insert committed before the cache update failed");
+        } finally {
+            JdbcUtil.closeDaoCacheOnCurrentThread();
+        }
+    }
+
+    @Test
+    void nestedCacheWrite_repeatedCustomCache_receivesFullKeyAndArgumentsOnce() throws SQLException {
+        final Jdbc.DaoCache custom = Mockito.mock(Jdbc.DaoCache.class);
+        try (JdbcUtil.DaoCacheScope outer = JdbcUtil.openDaoCacheScope(custom);
+             JdbcUtil.DaoCacheScope middle = JdbcUtil.openDaoCacheScope(custom);
+             JdbcUtil.DaoCacheScope inner = JdbcUtil.openDaoCacheScope()) {
+            dao.addItem(2);
+        }
+
+        verify(custom).update(Mockito.argThat(key -> key.contains("#cache_tx_item#") && !key.endsWith("#")), isNull(), Mockito.same(dao),
+                Mockito.eq(new Object[] { 2L }), notNull());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void write_sameDaoAndThreadCache_updatesItOnlyOnce(final boolean nested) throws SQLException {
+        final Jdbc.DaoCache custom = Mockito.mock(Jdbc.DaoCache.class);
+        final CachedItemDao cached = JdbcUtil.createDao(CachedItemDao.class, dataSource, JdbcUtil.DaoCreationOptions.builder().cache(custom).build());
+        try (JdbcUtil.DaoCacheScope scope = JdbcUtil.openDaoCacheScope(custom);
+             JdbcUtil.DaoCacheScope inner = nested ? JdbcUtil.openDaoCacheScope() : null) {
+            cached.addItem(2);
+        }
+        verify(custom).update(anyString(), any(), any(), notNull(), any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    @SuppressWarnings("deprecation")
+    void writeWithoutADaoCache_invalidatesTheRestoredThreadCache(final boolean nested) throws SQLException {
+        final NoUpdateCountItemDao plain = JdbcUtil.createDao(NoUpdateCountItemDao.class, dataSource);
+        JdbcUtil.openDaoCacheOnCurrentThread();
+        try {
+            assertEquals(1, plain.countItems());
+            try (JdbcUtil.DaoCacheScope inner = nested ? JdbcUtil.openDaoCacheScope() : null) {
+                plain.insert(item(2));
+            }
+            assertEquals(2, plain.countItems());
+        } finally {
+            JdbcUtil.closeDaoCacheOnCurrentThread();
+        }
+    }
+
+    @Test
+    void batchInsert_onlyBuiltInCaches_skipsArgumentSerialization() throws SQLException {
+        final BatchingItemDao batching = JdbcUtil.createDao(BatchingItemDao.class, dataSource,
+                JdbcUtil.DaoCreationOptions.builder().cache(Jdbc.DaoCache.createByMap()).build());
+        try (JdbcUtil.DaoCacheScope scope = JdbcUtil.openDaoCacheScope()) {
+            assertEquals(1, batching.cachedCount());
+            try (var util = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
+                assertEquals(2, batching.batchInsert(List.of(item(2), item(3))).size());
+                util.verify(() -> JdbcUtil.createCacheKey(anyString(), anyString(), anyString(), any(), any()), Mockito.never());
+            }
+            assertEquals(3, batching.cachedCount());
         }
     }
 
@@ -1419,6 +1543,11 @@ class DaoCacheTransactionTest extends TestBase {
         @CacheResult(enabled = true)
         @Query("SELECT COUNT(*) FROM cache_tx_item")
         int cachedCount() throws SQLException;
+
+        @RefreshCache
+        @CacheResult(enabled = true)
+        @Query("SELECT COUNT(*) FROM cache_tx_item")
+        int countAndRefresh() throws SQLException;
 
         @RefreshCache
         @Query("INSERT INTO cache_tx_item (id, name) VALUES (:id, 'x')")

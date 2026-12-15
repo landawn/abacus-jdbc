@@ -49,7 +49,8 @@ import java.lang.annotation.Target;
  * <p>Use this annotation on a collection or array. Applying it to another type or combining it with
  * {@link Bind}, {@link SqlFragment} or {@link BindList} on the same parameter fails DAO creation with
  * {@code UnsupportedOperationException}. Each fragment parameter must target a distinct {@code {name}}
- * token. Duplicate tokens fail DAO creation with {@code IllegalArgumentException}.</p>
+ * token. The same token can occur several times in the template. Assigning two parameters to that
+ * token fails DAO creation with {@code IllegalArgumentException}.</p>
  *
  * <p>If the joined fragment itself introduces named parameter placeholders (for example, joining
  * elements such as {@code "discount >= :minDiscount"}) that are not declared in the static SQL, set
@@ -112,7 +113,7 @@ public @interface SqlFragmentList {
      *
      * // Using the method parameter name (requires '-parameters')
      * @Query("SELECT {columns} FROM users")
-     * List<User> findWithColumns(@SqlFragmentList List<String> columns) throws SQLException;
+     * List<User> findByProjection(@SqlFragmentList List<String> columns) throws SQLException;
      * }</pre>
      *
      * <p>The resolved name must correspond to a {@code {name}} token in the surrounding

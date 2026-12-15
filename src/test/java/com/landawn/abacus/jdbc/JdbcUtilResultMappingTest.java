@@ -502,6 +502,15 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
     }
 
     @Test
+    void getAllColumnValues_emptyCursor_skipsDriverTypeLookup() throws SQLException {
+        when(mockResultSet.next()).thenReturn(false);
+
+        assertTrue(JdbcUtil.getAllColumnValues(mockResultSet, 1).isEmpty());
+        verify(mockResultSet, never()).getStatement();
+        verify(mockResultSet, never()).getObject(1);
+    }
+
+    @Test
     public void testGetAllColumnValuesByName() throws SQLException {
         when(mockResultSet.next()).thenReturn(true, true, false);
         when(mockResultSet.getObject(1)).thenReturn("val1", "val2");
@@ -730,6 +739,39 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
         assertNotNull(data);
         // Only the row with id > 1 (i.e. id=2) should pass the filter
         assertEquals(1, data.size(), "filter should keep only the row where id > 1");
+    }
+
+    @Test
+    void customExtractionSkipsTheDriverDateProbeAndCountsOnlyMatchingRows() throws SQLException {
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("id");
+        when(mockResultSet.next()).thenReturn(true, true, true, true, false);
+        when(mockResultSet.getInt(1)).thenReturn(2, 3);
+        when(mockResultSet.getStatement()).thenThrow(new AssertionError("detached cursor"));
+
+        final Dataset data = JdbcUtil.extractData(mockResultSet, 1, 1, rs -> rs.getInt(1) > 2, (rs, row) -> row[0] = "accepted", true);
+
+        assertEquals(List.of("accepted"), data.getColumn("id"));
+        verify(mockResultSet, times(3)).next();
+        verify(mockResultSet, times(2)).getInt(1);
+        verify(mockResultSet, never()).getStatement();
+        verify(mockResultSet).close();
+    }
+
+    @Test
+    void zeroCountStillAppliesOffsetAndResolvesColumnNamesWithoutProbingTheDriver() throws SQLException {
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(anyInt())).thenReturn("id");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getStatement()).thenThrow(new AssertionError("detached cursor"));
+
+        final Dataset data = JdbcUtil.extractData(mockResultSet, 1, 0, false);
+
+        assertEquals(0, data.size());
+        assertEquals(List.of("id", "id_2"), data.columnNames());
+        verify(mockResultSet).next();
+        verify(mockResultSet, never()).getStatement();
+        verify(mockResultSet, never()).close();
     }
 
     @Test
@@ -1646,6 +1688,46 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
         assertEquals(41L, entity.getEntityId());
         verify(mockResultSet, never()).getLong(1);
         verify(mockResultSet, never()).getLong(3);
+    }
+
+    @ParameterizedTest
+    @ValueSource(classes = { EntityId.class, RecordId.class, CompositeIdEntity.class })
+    void compositeKeys_laterPhysicalColumnBeatsAliases_readsEachSelectedColumnInOrder(final Class<?> idType) throws SQLException {
+        final var accessors = JdbcUtil.getIdGeneratorGetterSetter(CrudDao.class, ColumnMappedCompositeIdEntity.class, NamingPolicy.SNAKE_CASE, idType);
+        final List<String> labels = List.of("tenantId", "tenantId", "SEQ_NO", "TENANT_NO", "seq_no", "entityId");
+        when(mockResultSet.getLong(3)).thenReturn(42L);
+        when(mockResultSet.getLong(4)).thenReturn(7L);
+
+        final Object id = accessors._1.apply(mockResultSet, labels);
+        assertInstanceOf(idType, id);
+        final ColumnMappedCompositeIdEntity entity = new ColumnMappedCompositeIdEntity();
+        accessors._3.accept(id, entity);
+        assertEquals(7L, entity.getTenantId());
+        assertEquals(42L, entity.getEntityId());
+
+        final var reads = org.mockito.Mockito.inOrder(mockResultSet);
+        reads.verify(mockResultSet).getLong(3);
+        reads.verify(mockResultSet).getLong(4);
+        for (final int ignored : new int[] { 1, 2, 5, 6 }) {
+            verify(mockResultSet, never()).getLong(ignored);
+            verify(mockResultSet, never()).getObject(ignored);
+        }
+    }
+
+    @Test
+    void compositeKeys_unknownLabels_needOneRecognizedComponentAndKeepFirstValue() throws SQLException {
+        final var extractor = JdbcUtil.getIdGeneratorGetterSetter(CrudDao.class, ColumnMappedCompositeIdEntity.class, NamingPolicy.SNAKE_CASE,
+                EntityId.class)._1;
+        assertEquals(0, assertInstanceOf(EntityId.class, extractor.apply(mockResultSet, List.of("extra", "extra"))).size());
+        verifyNoInteractions(mockResultSet);
+
+        when(mockResultSet.getObject(1)).thenReturn("value");
+        when(mockResultSet.getLong(2)).thenReturn(7L);
+        final EntityId id = assertInstanceOf(EntityId.class, extractor.apply(mockResultSet, List.of("extra", "TENANT_NO", "extra")));
+        assertEquals(2, id.size());
+        assertEquals("value", id.get("extra"));
+        assertEquals(7L, (long) id.get("tenantId"));
+        verify(mockResultSet, never()).getObject(3);
     }
 
     @Test

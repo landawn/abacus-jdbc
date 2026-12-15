@@ -1,6 +1,7 @@
 package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -46,6 +47,167 @@ import com.mysql.cj.protocol.ResultsetRows;
 
 @Tag("2025")
 class CallableQueryMySqlStreamingTest {
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void booleanExecuteDoesNotAdvancePastTheEndOfStreamingResults(final boolean direct) throws Exception {
+        final Fixture fixture = new Fixture(true);
+        when(fixture.callable.getUpdateCount()).thenReturn(-1);
+
+        if (direct) {
+            when(fixture.connection.prepareStatement("CALL empty()")).thenReturn(fixture.callable);
+            assertFalse(JdbcUtil.execute(fixture.connection, "CALL empty()"));
+        } else {
+            assertFalse(new CallableQuery(fixture.callable).execute());
+        }
+
+        verify(fixture.callable, never()).getResultSet();
+        verify(fixture.callable, never()).getMoreResults();
+        verify(fixture.callable).close();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,true", "false,false", "true,true", "true,false" })
+    void booleanExecuteDrainsStreamingRowsBeforeClosingTheStatement(final boolean direct, final boolean startsWithRows) throws Exception {
+        final Fixture fixture = new Fixture(true, 2, 3);
+        if (startsWithRows) {
+            fixture.startWithFirstResult();
+        }
+
+        if (direct) {
+            when(fixture.connection.prepareStatement("CALL get_items()")).thenReturn(fixture.callable);
+            assertEquals(startsWithRows, JdbcUtil.execute(fixture.connection, "CALL get_items()"));
+        } else {
+            assertEquals(startsWithRows, new CallableQuery(fixture.callable).execute());
+        }
+
+        assertEquals(2, fixture.cursors.get(0).position);
+        assertEquals(3, fixture.cursors.get(1).position);
+        fixture.assertExhausted();
+        verify(fixture.callable).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void booleanExecuteReportsAStreamingProcedureFailureDuringAutomaticClose(final boolean startsWithRows) throws Exception {
+        final Fixture fixture = new Fixture(true, 2, 3);
+        if (startsWithRows) {
+            fixture.startWithFirstResult();
+        }
+        final SQLException failure = new SQLException("later result failed", "45000");
+        fixture.cursors.get(1).eofFailure = failure;
+
+        assertSame(failure, assertThrows(SQLException.class, new CallableQuery(fixture.callable)::execute));
+        verify(fixture.callable).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void booleanExecuteLeavesStreamingRowsForTheOwnerOfAnOpenStatement(final boolean borrowed) throws Exception {
+        final Fixture fixture = new Fixture(true, 2, 3);
+        fixture.startWithFirstResult();
+        try (PreparedQuery query = borrowed ? PreparedQuery.borrow(fixture.callable) : new PreparedQuery(fixture.callable).closeAfterExecution(false)) {
+            assertTrue(query.execute());
+            verify(fixture.callable, never()).getResultSet();
+            verify(fixture.callable, never()).getMoreResults();
+            assertEquals(0, fixture.cursors.get(0).position);
+            JdbcUtil.iterateAllResultSets(fixture.callable, true).closeResource();
+            fixture.assertExhausted();
+        }
+        verify(fixture.callable, times(borrowed ? 0 : 1)).close();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "true,true", "true,false", "false,true", "false,false" })
+    void failedExecutionLoggingReleasesUnclaimedProcedureResults(final boolean streaming, final boolean startsWithRows) throws Exception {
+        final Fixture fixture = new Fixture(streaming, 2, 3);
+        if (startsWithRows) {
+            fixture.startWithFirstResult();
+        }
+        final AssertionError failure = new AssertionError("SQL log handler");
+        final var previousHandler = JdbcUtil.getSqlLogHandler();
+
+        try (CallableQuery query = new CallableQuery(fixture.callable).closeAfterExecution(false)) {
+            try {
+                JdbcUtil.setSqlLogHandler((sql, start, end) -> {
+                    throw failure;
+                });
+                assertSame(failure, assertThrows(AssertionError.class, () -> query.streamAllResultSets(rs -> 1).toList()));
+            } finally {
+                JdbcUtilTestSupport.restoreSqlLogHandler(previousHandler);
+            }
+
+            assertEquals(0, failure.getSuppressed().length);
+            fixture.assertExhausted();
+            verify(fixture.callable, never()).close();
+            fixture.reset(1);
+            assertEquals(List.of(1), query.queryAllResultSets(rs -> read(rs, true)));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failedExecutionLoggingKeepsTheLaterProcedureFailure(final boolean streaming) throws Exception {
+        final Fixture fixture = new Fixture(streaming, 2, 3);
+        final SQLException drain = new SQLException("procedure failed");
+        failDrainPastFirstResult(fixture, drain);
+        final AssertionError failure = new AssertionError("SQL log handler");
+        final var previousHandler = JdbcUtil.getSqlLogHandler();
+
+        try (CallableQuery query = new CallableQuery(fixture.callable).closeAfterExecution(false)) {
+            try {
+                JdbcUtil.setSqlLogHandler((sql, start, end) -> {
+                    throw failure;
+                });
+                assertSame(failure, assertThrows(AssertionError.class, query::exists));
+            } finally {
+                JdbcUtilTestSupport.restoreSqlLogHandler(previousHandler);
+            }
+            assertTrue(hasSuppressed(failure, drain));
+            verify(fixture.callable, never()).close();
+        }
+    }
+
+    // These executions used to run the statement as if it were closed afterwards: a reusable query whose SQL log handler failed
+    // after a successful execution kept the procedure's buffered results pending on the statement.
+    @ParameterizedTest(name = "{0}, streaming={1}, startsWithRows={2}")
+    @CsvSource({ "apply,true,true", "apply,true,false", "apply,false,true", "apply,false,false", "accept,true,true", "accept,true,false", "accept,false,true",
+            "accept,false,false", "outParameters,true,true", "outParameters,true,false", "outParameters,false,true", "outParameters,false,false" })
+    void failedExecutionLoggingReleasesTheResultsOfAReusableExecution(final String operation, final boolean streaming, final boolean startsWithRows)
+            throws Exception {
+        final Fixture fixture = new Fixture(streaming, 2, 3);
+        if (startsWithRows) {
+            fixture.startWithFirstResult();
+        }
+        final AssertionError failure = new AssertionError("SQL log handler");
+        final var previousHandler = JdbcUtil.getSqlLogHandler();
+        final java.util.concurrent.atomic.AtomicBoolean callbackInvoked = new java.util.concurrent.atomic.AtomicBoolean();
+
+        try (CallableQuery query = new CallableQuery(fixture.callable).closeAfterExecution(false)) {
+            try {
+                JdbcUtil.setSqlLogHandler((sql, start, end) -> {
+                    throw failure;
+                });
+                assertSame(failure, assertThrows(AssertionError.class, () -> {
+                    switch (operation) {
+                        case "apply" -> query.executeThenApply((stmt, outParams, isResultSet) -> callbackInvoked.getAndSet(true));
+                        case "accept" -> query.executeThenAccept((stmt, outParams, isResultSet) -> callbackInvoked.set(true));
+                        case "outParameters" -> query.executeAndGetOutParameters();
+                        default -> throw new IllegalArgumentException(operation);
+                    }
+                }));
+            } finally {
+                JdbcUtilTestSupport.restoreSqlLogHandler(previousHandler);
+            }
+
+            assertFalse(callbackInvoked.get(), "the callback never sees a statement whose execution failed");
+            assertEquals(0, failure.getSuppressed().length);
+            fixture.assertExhausted();
+            verify(fixture.callable, never()).close();
+            fixture.reset(1);
+            assertEquals(List.of(1), query.queryAllResultSets(rs -> read(rs, true)));
+        }
+    }
 
     @ParameterizedTest(name = "labels={0}, fullRead={1}, streaming={2}")
     @CsvSource({ "false,false,true", "false,true,true", "true,false,true", "true,true,true", "false,false,false", "false,true,false", "true,false,false",

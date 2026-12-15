@@ -46,6 +46,64 @@ import com.landawn.abacus.util.Throwables;
  * can throw {@link UncheckedSQLException}, and Spring can throw {@code CannotGetJdbcConnectionException}.
  * Unchecked DAOs translate SQL failures, including SQL causes of Spring acquisition failures.</p>
  *
+ * <p>Literal predicates, projections and update values must use the target database's quoting
+ * and comment syntax. This includes expressions in comparisons, ranges and membership lists.
+ * Keep comments out of column expressions, join sources and {@code USING} column names.
+ * A clause constructor may reject ambiguous comment markers before the DAO can apply the
+ * database's syntax. An unterminated comment or an unbalanced expression that could hide
+ * part of the statement can cause an {@link IllegalArgumentException} during SQL construction.</p>
+ *
+ * <p>The SQL builder may discard comments. On MySQL and MariaDB the DAO rejects
+ * executable comments beginning with {@code /*!} or {@code /*M!} in the expressions
+ * it processes because removing one can change which rows a statement affects.
+ * On these databases and Oracle, an optimizer hint containing a second block
+ * comment opener is ambiguous and is also rejected.
+ * Use a complete SQL statement if you need the server to interpret these directives.</p>
+ *
+ * <p>Generated statements may render a dollar-quoted string or an Oracle alternative
+ * literal using equivalent single quotes. This keeps whitespace, comment markers and
+ * parameter-like text inside the value when preparing a named query. The same rule
+ * applies to raw subqueries supplied as conditions. In H2, HSQLDB, SQLite, PostgreSQL and
+ * Oracle, for example, a backslash immediately before an apostrophe can require an
+ * equivalent expression so the parser recognizes the closing quote. H2 rejects
+ * a pair of string literals separated by a nonbreaking space or a {@code --} comment.
+ * The DAO can reject such a pair with {@link IllegalArgumentException} before the
+ * builder turns the separator into an ordinary space and joins the values. These rules
+ * assume standard-conforming ordinary strings in PostgreSQL. The DAO preserves
+ * the original binding order and leaves the caller's expression unchanged.
+ * A dollar-quoted or alternative literal directly next to another string literal is left
+ * unchanged for the database to reject. A PostgreSQL string continued on the next line is
+ * rewritten as a whole, keeping the character type of a national ({@code N'...'}) string.</p>
+ *
+ * <p>Use an explicit, unquoted alias such as {@code AS item_label} when reading an
+ * expression by its column label. The SQL builder can derive a label from the rendered
+ * expression, for example when the text contains a period. Rewriting a literal can
+ * therefore change an automatically generated label. For a single rewritten H2 or
+ * HSQLDB string followed by a simple alias, the DAO makes the alias explicit so that
+ * the naming policy does not rename it as a property. For HSQLDB, the DAO also
+ * normalizes separators around {@code AS} that the driver accepts as whitespace,
+ * such as the next-line character (U+0085).</p>
+ *
+ * <p>If no database product was specified, the DAO may consult JDBC metadata to
+ * resolve a quote or comment boundary. For example, H2 treats {@code //} as a line comment
+ * while DuckDB uses it for division. The operation uses the same data source for this lookup
+ * and for its statement. The DAO reuses the detected syntax for later calls, including calls
+ * routed to another source of the same product and version.</p>
+ *
+ * <p>The DAO inspects built-in conditions before rendering a statement. It takes a snapshot
+ * of a custom {@code Where}, {@code Junction} or {@code SqlExpression} when adapting a
+ * predicate, so validation and rendering use the same children and SQL. The DAO
+ * copies a custom junction's child list before visiting any child, even when the
+ * list is a live view. Shared expressions and junctions in a logical predicate
+ * are captured once by identity.
+ * Each clause and each call has its own snapshot. Cycles, an invalid expression
+ * operator or a {@code Where} reporting an operator other than {@code WHERE}
+ * cause an {@link IllegalArgumentException}. The same applies to a clause, join
+ * constraint, subquery or quantifier used in place of a predicate inside a logical
+ * condition or {@code WHERE}. Other custom conditions supply their
+ * own values to the SQL builder. Keep accessors stable when reusing a condition
+ * or using result caching.</p>
+ *
  * <p>{@link #callAsync(Throwables.Function)} and {@link #runAsync(Throwables.Consumer)} submit work to
  * the configured executor. Observe the returned futures to detect failures. A transaction belongs to the
  * executing thread. If the executor runs an action inline, that action participates in the caller's
@@ -72,8 +130,9 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * created with (the same product and version, and the same schema): the DAO's SQL, its dialect handling, its type
      * mappings and the metadata of its join properties are built from that one, once, when the DAO is created.</p>
      *
-     * <p>The selected source must remain consistent throughout each DAO method invocation: transaction and cache
-     * checks, statement creation, and join resolution must all observe the same source.</p>
+     * <p>The generated DAO keeps the selected source for the duration of each upsert, including the
+     * transaction check, lookup and write. Multi-query ID lookups, counts and refreshes also use the
+     * same source across batches and follow-up queries. The next independent call can select a new source.</p>
      *
      * <p>Result-cache entries are separated by the identity of the data source returned for each invocation.
      * Routing metadata uses weak references so that it does not keep retired data sources alive; live data sources
@@ -181,7 +240,7 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
      * @return a PreparedQuery instance for the SELECT statement
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, or the DAO cannot resolve a literal or comment boundary
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -213,8 +272,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
      * @return a PreparedQuery instance for the SELECT statement
-     * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, the DAO cannot resolve a literal or comment boundary,
+     *         or {@code selectPropNames} contains a {@code null}, blank or commented expression
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -257,7 +316,7 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
      * @return a PreparedQuery configured for large results
-     * @throws IllegalArgumentException if {@code cond} is {@code null}
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, or the DAO cannot resolve a literal or comment boundary
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -279,8 +338,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
      * @return a PreparedQuery configured for large results
-     * @throws IllegalArgumentException if {@code cond} is {@code null},
-     *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, the DAO cannot resolve a literal or comment boundary,
+     *         or {@code selectPropNames} contains a {@code null}, blank or commented expression
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -352,8 +411,9 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
      * @return a NamedQuery instance for the SELECT statement
-     * @throws IllegalArgumentException if {@code cond} is {@code null}, or if the generated SQL mixes parameter styles,
-     *                                  contains a malformed parameter placeholder, or contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, the DAO cannot resolve a literal or comment boundary,
+     *         or the generated SQL mixes parameter styles, contains a malformed parameter placeholder, or contains positional
+     *         (unnamed) parameters
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -374,9 +434,9 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
      * @return a NamedQuery instance for the SELECT statement
-     * @throws IllegalArgumentException if {@code cond} is {@code null}, if {@code selectPropNames} contains a {@code null}, empty
-     *                                  or blank element, or if the generated SQL mixes parameter styles, contains a malformed
-     *                                  parameter placeholder, or contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, the DAO cannot resolve a literal or comment boundary,
+     *         or {@code selectPropNames} contains a {@code null}, blank or commented expression. Also thrown if the generated SQL
+     *         mixes parameter styles, contains a malformed placeholder or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -439,8 +499,9 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
      * @return a NamedQuery configured for large results
-     * @throws IllegalArgumentException if {@code cond} is {@code null}, or if the generated SQL mixes parameter styles,
-     *                                  contains a malformed parameter placeholder, or contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, the DAO cannot resolve a literal or comment boundary,
+     *         or the generated SQL mixes parameter styles, contains a malformed parameter placeholder, or contains positional
+     *         (unnamed) parameters
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -461,9 +522,9 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * @param cond the condition appended to the generated SELECT statement
      *             (may include {@code WHERE}, {@code ORDER BY}, {@code LIMIT}, etc.)
      * @return a NamedQuery configured for large results
-     * @throws IllegalArgumentException if {@code cond} is {@code null}, if {@code selectPropNames} contains a {@code null}, empty
-     *                                  or blank element, or if the generated SQL mixes parameter styles, contains a malformed
-     *                                  parameter placeholder, or contains positional (unnamed) parameters
+     * @throws IllegalArgumentException if {@code cond} is {@code null}, the DAO cannot resolve a literal or comment boundary,
+     *         or {@code selectPropNames} contains a {@code null}, blank or commented expression. Also thrown if the generated SQL
+     *         mixes parameter styles, contains a malformed placeholder or contains positional (unnamed) parameters
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails

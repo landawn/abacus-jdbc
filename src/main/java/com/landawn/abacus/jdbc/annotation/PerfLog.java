@@ -60,26 +60,26 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Type-level: every method in the DAO is monitored, with a relaxed 5-second budget.
+ * // Monitor DAO methods that take at least five seconds.
  * @PerfLog(sqlPerfLogThresholdMillis = 1000,
  *          daoMethodPerfLogThresholdMillis = 5000)
  * public interface UserDao extends CrudDao<User, Long, UserDao> {
  *
- *     // Method-level override: this hot path uses a tighter threshold and shorter logs
- *     // (daoMethodPerfLogThresholdMillis reverts to its default, 3000, not the type's 5000).
+ *     // This method uses a shorter SQL threshold and the default three-second method threshold.
  *     @PerfLog(sqlPerfLogThresholdMillis = 100,
  *              maxSqlLogLength = 200)
  *     @Query("SELECT * FROM users WHERE id = :id")
  *     User findById(@Bind("id") Long id) throws SQLException;
  *
- *     // Type-level @PerfLog also applies here, with the defaults from the type.
+ *     // This method inherits both thresholds from the DAO.
  *     @Query("SELECT COUNT(*) FROM users")
  *     long countAll() throws SQLException;
  * }
  *
- * // Filter only the read paths at the type level.
+ * // Limit monitoring to methods with these prefixes.
  * @PerfLog(filter = { "find", "get", "query", "list", "count" })
- * public interface ReportDao extends Dao<Report, ReportDao> { ... }
+ * public interface ReportDao extends Dao<Report, ReportDao> {
+ * }
  * }</pre>
  *
  * @see SqlLogEnabled

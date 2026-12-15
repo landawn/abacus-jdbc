@@ -14,6 +14,7 @@ import java.sql.SQLException;
 import java.util.List;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -122,6 +123,24 @@ class JdbcCodeGenerationEscapedBodyTest extends JdbcCodeGenerationUtilTestSuppor
         assertTrue(code.contains("copy.abc = this.abc;"), code);
         assertTrue(code.contains("import java.util.List;"), code);
         assertCompiles(directory, "OrderHistory", code);
+    }
+
+    @Tag("integration")
+    @Test
+    void translatedBackslashesCountWhenDecidingWhetherToEndALineComment(@TempDir final Path directory) throws IOException {
+        final String slash = "\\u005c";
+        final String newline = "\\u000a";
+        final String body = "// " + slash + newline + " private int direct;\n" + "// " + slash + "\\" + newline + " private int visible;\n" + "// " + slash
+                + "\\\\" + newline + " private int hidden;\n" + "// " + slash + slash + "\\" + newline + " private int alsoHidden;";
+        final String source = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                builder("OrderHistory", body).generateCopyMethod(true).build());
+
+        assertTrue(source.contains(body), source);
+        assertTrue(source.contains("copy.direct = this.direct;"), source);
+        assertTrue(source.contains("copy.visible = this.visible;"), source);
+        assertFalse(source.contains("copy.hidden"), source);
+        assertFalse(source.contains("copy.alsoHidden"), source);
+        assertCompiles(directory, "OrderHistory", source);
     }
 
     @Test

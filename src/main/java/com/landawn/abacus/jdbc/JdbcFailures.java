@@ -28,6 +28,84 @@ final class JdbcFailures {
     private JdbcFailures() {
     }
 
+    /** Defers a logging failure until cleanup completes, preserving an earlier failure when present. */
+    static Throwable logCapturingError(final Runnable diagnostic) {
+        return logCapturingError(diagnostic, null);
+    }
+
+    /**
+     * Runs a diagnostic whose failure is deferred until cleanup completes. The caller collects the result and throws it (or
+     * attaches it to its own failure with {@link #mergePreservingVmError(Throwable, Throwable)}) once its cleanup is done.
+     *
+     * @param diagnostic the logging call alone, without application or cleanup work
+     * @param earlierFailure the failures collected so far, or {@code null}
+     * @return {@code earlierFailure} with an appender failure suppressed, or the appender failure if there was none; a
+     *         {@link VirtualMachineError} of the appender is returned with {@code earlierFailure} suppressed, unless
+     *         {@code earlierFailure} is a {@code VirtualMachineError} itself
+     */
+    static Throwable logCapturingError(final Runnable diagnostic, final Throwable earlierFailure) {
+        try {
+            JdbcUtil.logSafely(diagnostic);
+            return earlierFailure;
+        } catch (final Throwable logError) { //NOSONAR - appender Error must not skip state cleanup or replace earlierFailure
+            // WHY: an OutOfMemoryError/StackOverflowError of the appender was suppressed under an earlier appender Error,
+            // which the caller then reported, or attached to an ordinary failure, as the primary failure.
+            return mergePreservingVmError(earlierFailure, logError);
+        }
+    }
+
+    /**
+     * Combines two failures, either of which can be absent: {@code primary} stays primary with {@code next} suppressed, unless
+     * {@code next} is a {@link VirtualMachineError} and {@code primary} is not, in which case {@code next} becomes primary with
+     * {@code primary} suppressed.
+     *
+     * @param <T> the common throwable type
+     * @param primary the failure propagating or collected so far, or {@code null}
+     * @param next the newly caught failure, or {@code null}
+     * @return the failure to propagate
+     */
+    static <T extends Throwable> T mergePreservingVmError(final T primary, final T next) {
+        if (primary == null) {
+            return next;
+        }
+
+        if (next == null || next == primary) {
+            return primary;
+        }
+
+        if (next instanceof VirtualMachineError && !(primary instanceof VirtualMachineError)) {
+            addSuppressed(next, primary);
+            return next;
+        }
+
+        addSuppressed(primary, next);
+        return primary;
+    }
+
+    /**
+     * Runs a diagnostic about {@code failure}, which the caller throws (itself or wrapped) right afterwards. An appender
+     * failure is attached to {@code failure} as suppressed, except a {@link VirtualMachineError}, which is thrown at once
+     * with {@code failure} suppressed, unless {@code failure} is a {@code VirtualMachineError} itself.
+     *
+     * @param diagnostic the logging call alone, without application or cleanup work
+     * @param failure the non-null failure the caller reports after the diagnostic
+     */
+    static void logBeforeThrowing(final Runnable diagnostic, final Throwable failure) {
+        try {
+            JdbcUtil.logSafely(diagnostic);
+        } catch (final Throwable logError) { //NOSONAR - an ordinary appender Error must not replace failure
+            // WHY: logCapturingError(diagnostic, failure) attached an OutOfMemoryError/StackOverflowError of the appender to
+            // failure as suppressed, and the caller then threw failure (or a wrapper of it), so an ordinary failure handler
+            // continued after a VM failure. Before these failures were captured, logSafely let it propagate.
+            if (logError instanceof final VirtualMachineError vmError && !(failure instanceof VirtualMachineError)) {
+                addSuppressed(vmError, failure);
+                throw vmError;
+            }
+
+            addSuppressed(failure, logError);
+        }
+    }
+
     /** Recognizes unavailable JDBC features, including legacy method stubs and drivers reporting only an SQLState. */
     static boolean isFeatureNotSupported(final Throwable failure) {
         if (failure instanceof SQLFeatureNotSupportedException || failure instanceof UnsupportedOperationException || failure instanceof AbstractMethodError) {
