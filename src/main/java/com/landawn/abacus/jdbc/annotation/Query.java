@@ -431,7 +431,8 @@ public @interface Query {
      * A single bean, record or {@link com.landawn.abacus.util.EntityId} parameter cannot supply procedure
      * parameters in positional {@code ?} SQL and causes DAO initialization to throw {@link UnsupportedOperationException}
      * even when {@link #collectionAsSingleParameter()} is {@code true} or {@code @Bind} is present; in named-parameter
-     * procedure SQL it can be bound as one value via {@code @Bind} or {@link #collectionAsSingleParameter()}.
+     * procedure SQL it can be bound as one value via {@code @Bind} or {@link #collectionAsSingleParameter()}, and
+     * without either of them it also causes DAO initialization to throw {@link UnsupportedOperationException}.
      * Otherwise (no {@code @Bind}, no {@code Map}) the IN values are bound to positions {@code 1..n} in
      * method-parameter order, regardless of the positions declared by {@link OutParameter#position()}, so
      * OUT-only positions must follow every IN position.

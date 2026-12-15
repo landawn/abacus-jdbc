@@ -73,7 +73,16 @@ import com.landawn.abacus.util.Throwables;
  * the original binding order and leaves the caller's expression unchanged.
  * A dollar-quoted or alternative literal directly next to another string literal is left
  * unchanged for the database to reject. A PostgreSQL string continued on the next line is
- * rewritten as a whole, keeping the character type of a national ({@code N'...'}) string.</p>
+ * rewritten as a whole, keeping the character type of a national ({@code N'...'}) string.
+ * In Oracle the equivalent expression for a string with a backslash before an apostrophe
+ * is a {@code REPLACE} call, cast back to {@code CHAR} or
+ * {@code NCHAR} of the literal's length so that comparisons keep blank-padded semantics.
+ * The cast is omitted when the length in the database cannot be known for certain: an
+ * ordinary string with non-ASCII characters, a national string with supplementary
+ * characters or more than 666 characters, or a string longer than 2000 characters. Such
+ * an expression is a {@code VARCHAR2}, so compared with a {@code CHAR} column its trailing
+ * blanks are significant; write the literal without a backslash before an apostrophe, or
+ * bind the value as a parameter, when that matters.</p>
  *
  * <p>Use an explicit, unquoted alias such as {@code AS item_label} when reading an
  * expression by its column label. The SQL builder can derive a label from the rendered

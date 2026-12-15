@@ -67,6 +67,31 @@ public class ProcedureEntityParameterBindingTest extends TestBase {
         int updateScore(@Bind("score") ReviewRow row) throws SQLException;
     }
 
+    interface NamedUnboundBeanDao extends CrudDao<ReviewRow, Long, NamedUnboundBeanDao> {
+        @Query(value = "{call update_score(:id, :score)}", procedure = true, op = QueryOperation.update)
+        int updateScore(ReviewRow row) throws SQLException;
+    }
+
+    interface NamedUnboundRecordDao extends CrudDao<ReviewRow, Long, NamedUnboundRecordDao> {
+        @Query(value = "{call update_score(:score)}", procedure = true, op = QueryOperation.update)
+        int updateScore(ScoreRecord score) throws SQLException;
+    }
+
+    interface NamedUnboundEntityIdDao extends CrudDao<ReviewRow, Long, NamedUnboundEntityIdDao> {
+        @Query(value = "{call update_score(:score)}", procedure = true, op = QueryOperation.update)
+        int updateScore(EntityId score) throws SQLException;
+    }
+
+    interface NamedSingleValueBeanDao extends CrudDao<ReviewRow, Long, NamedSingleValueBeanDao> {
+        @Query(value = "{call update_score(:score)}", procedure = true, op = QueryOperation.update, collectionAsSingleParameter = true)
+        int updateScore(ReviewRow row) throws SQLException;
+    }
+
+    interface NamedUnboundMapDao extends CrudDao<ReviewRow, Long, NamedUnboundMapDao> {
+        @Query(value = "{call update_score(:score)}", procedure = true, op = QueryOperation.update)
+        int updateScore(Map<String, Object> score) throws SQLException;
+    }
+
     private DataSource dataSource;
     private CallableStatement statement;
 
@@ -114,6 +139,35 @@ public class ProcedureEntityParameterBindingTest extends TestBase {
                 .stream()
                 .anyMatch(call -> call.getMethod().getName().startsWith("set") && call.getArguments().length == 2 && "score".equals(call.getArgument(0))),
                 mockingDetails(statement).getInvocations().toString());
+        verify(statement).executeUpdate();
+    }
+
+    // 4.10.0 rejected these at DAO creation. Binding the whole object at position 1 created the DAO, and every call failed in the driver.
+    @Test
+    void namedProcedureRejectsAnUnboundEntityParameterAtCreation() {
+        for (final Class<?> daoClass : new Class<?>[] { NamedUnboundBeanDao.class, NamedUnboundRecordDao.class, NamedUnboundEntityIdDao.class }) {
+            final UnsupportedOperationException e = assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao((Class) daoClass, dataSource),
+                    daoClass.getSimpleName());
+            assertTrue(e.getMessage().contains("cannot supply the parameters of a procedure call"), e.getMessage());
+            assertTrue(e.getMessage().contains("@Bind"), e.getMessage());
+            assertTrue(e.getMessage().contains("collectionAsSingleParameter"), e.getMessage());
+        }
+    }
+
+    @Test
+    void namedProcedureStillBindsABeanAsOneValueWithCollectionAsSingleParameter() throws SQLException {
+        final NamedSingleValueBeanDao dao = JdbcUtil.createDao(NamedSingleValueBeanDao.class, dataSource);
+        final ReviewRow row = new ReviewRow();
+        assertEquals(1, dao.updateScore(row));
+        // The whole object is bound once, at position 1 (its type writes it as one text value).
+        verify(statement).setString(org.mockito.ArgumentMatchers.eq(1), anyString());
+        verify(statement).executeUpdate();
+    }
+
+    @Test
+    void namedProcedureStillAcceptsAnUnboundMap() throws SQLException {
+        final NamedUnboundMapDao dao = JdbcUtil.createDao(NamedUnboundMapDao.class, dataSource);
+        assertEquals(1, dao.updateScore(Map.of("score", 42)));
         verify(statement).executeUpdate();
     }
 }

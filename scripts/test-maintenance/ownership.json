@@ -64,6 +64,11 @@
       "CrudDao",
       "BatchUpsert"
     ],
+    "EnumKeyBindingAliasCheckTest": [
+      "DaoUtil",
+      "CrudReadOps",
+      "BatchUpsert"
+    ],
     "FunctionalInterfaceNullValidationTest": [
       "Jdbc",
       "JdbcUtil",
@@ -188,6 +193,9 @@
       "TransactionContext",
       "JdbcUtil"
     ],
+    "SpringSuspensionThroughInfrastructureProxyAliasTest": [
+      "JdbcUtil"
+    ],
     "SpringTransactionAndJdbcUtilReviewFixesTest": [
       "JdbcUtil",
       "TransactionContext",
@@ -203,6 +211,10 @@
     ],
     "SuppressedCloseInterruptRestoreTest": [
       "AbstractQuery",
+      "JdbcFailures"
+    ],
+    "TransactionAppenderVirtualMachineErrorTest": [
+      "TransactionContext",
       "JdbcFailures"
     ],
     "TransactionCallbackIsolationTest": [

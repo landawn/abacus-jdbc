@@ -16,6 +16,7 @@ import java.sql.Date;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Timestamp;
 
 import org.junit.jupiter.api.Test;
 
@@ -158,5 +159,43 @@ class ResultSetProxyNullMetadataTest extends TestBase {
         assertEquals("b", proxy.getObject(1));
         assertEquals("c", proxy.getObject(1));
         verify(metadata).getColumnCount();
+    }
+
+    // BUG FIX: without metadata an oracle.sql.TIMESTAMP/TIMESTAMPTZ/TIMESTAMPLTZ/DATE value was returned raw by label and by
+    // index. 4.10.0 converted Oracle timestamps by label; the conversion needs no metadata, so it applies to both forms.
+    @Test
+    void oracleTemporalValuesAreConvertedWithoutMetadataByLabelAndIndex() throws SQLException {
+        final Timestamp timestamp = Timestamp.valueOf("2026-10-15 12:34:56.123456789");
+        final Timestamp zoned = Timestamp.valueOf("2026-10-15 01:02:03");
+        final Timestamp date = Timestamp.valueOf("2026-10-15 08:09:10");
+        final ResultSet delegate = mock(ResultSet.class);
+        when(delegate.getMetaData()).thenReturn(null);
+        when(delegate.findColumn("ts")).thenReturn(1);
+        when(delegate.findColumn("tz")).thenReturn(2);
+        when(delegate.findColumn("ltz")).thenReturn(3);
+        when(delegate.findColumn("d")).thenReturn(4);
+        when(delegate.getObject(1)).thenAnswer(inv -> new oracle.sql.TIMESTAMP(timestamp));
+        when(delegate.getObject(2)).thenAnswer(inv -> new oracle.sql.TIMESTAMPTZ());
+        when(delegate.getObject(3)).thenAnswer(inv -> new oracle.sql.TIMESTAMPLTZ());
+        when(delegate.getObject(4)).thenAnswer(inv -> new oracle.sql.DATE(date));
+        when(delegate.getTimestamp(2)).thenReturn(zoned);
+        when(delegate.getTimestamp(3)).thenReturn(zoned);
+        when(delegate.getTimestamp(4)).thenReturn(date);
+
+        final ResultSet byLabel = ResultSetProxy.wrap(delegate);
+        assertEquals(timestamp, byLabel.getObject("ts"));
+        assertSame(zoned, byLabel.getObject("tz"));
+        assertSame(zoned, byLabel.getObject("ltz"));
+        // An Oracle DATE carries a time of day, so it is not truncated to a java.sql.Date.
+        assertSame(date, byLabel.getObject("d"));
+
+        final ResultSet byIndex = ResultSetProxy.wrap(delegate);
+        assertEquals(timestamp, byIndex.getObject(1));
+        assertSame(zoned, byIndex.getObject(2));
+        assertSame(zoned, byIndex.getObject(3));
+        assertSame(date, byIndex.getObject(4));
+        // Later rows are converted again: no getter is cached without metadata.
+        assertEquals(timestamp, byIndex.getObject(1));
+        assertEquals(timestamp, byLabel.getObject("ts"));
     }
 }

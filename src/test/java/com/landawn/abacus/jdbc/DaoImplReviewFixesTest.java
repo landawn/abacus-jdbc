@@ -827,7 +827,8 @@ public class DaoImplReviewFixesTest extends TestBase {
 
         // Invalid: cross-operation Tuple2 mismatches
         assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidTupleListWithDatasetDao.class, metaDs));
-        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidTupleQueryWithListDao.class, metaDs));
+        // Valid as in 4.10.0: a List-typed first element with op = query is served by listAndGetOutParameters.
+        assertDoesNotThrow(() -> JdbcUtil.createDao(TupleQueryWithListDao.class, metaDs));
 
         // Invalid: incompatible Collection return types that cannot accept ArrayList for listAll / queryAll
         assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidSetListAllDao.class, metaDs));
@@ -2299,9 +2300,9 @@ public class DaoImplReviewFixesTest extends TestBase {
         Tuple2<Dataset, Jdbc.OutParamResult> bad() throws SQLException;
     }
 
-    public interface InvalidTupleQueryWithListDao extends Dao<Item, InvalidTupleQueryWithListDao> {
+    public interface TupleQueryWithListDao extends Dao<Item, TupleQueryWithListDao> {
         @Query(value = "{call p()}", procedure = true, op = QueryOperation.query)
-        Tuple2<List<String>, Jdbc.OutParamResult> bad() throws SQLException;
+        Tuple2<List<String>, Jdbc.OutParamResult> rows() throws SQLException;
     }
 
     public interface InvalidSetListAllDao extends Dao<Item, InvalidSetListAllDao> {

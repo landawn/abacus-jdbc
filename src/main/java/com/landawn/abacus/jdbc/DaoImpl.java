@@ -2100,14 +2100,10 @@ final class DaoImpl {
                         return (preparedQuery, args) -> ((CallableQuery) preparedQuery).queryAndGetOutParameters();
                     }
 
-                    if (queryOperation == QueryOperation.query) {
-                        // WHY: Without a ResultExtractor, QueryOperation.query produces a RowDataset in Tuple2._1,
-                        // so any element type that cannot accept RowDataset (e.g., List, String) must be rejected.
-                        if (!firstReturnEleType.isAssignableFrom(com.landawn.abacus.util.RowDataset.class)) {
-                            throw new UnsupportedOperationException("The return type: " + returnType + " of method: " + fullClassMethodName
-                                    + " is not supported by the specified queryOperation: " + queryOperation);
-                        }
-
+                    // WHY: Without a ResultExtractor, QueryOperation.query produces a RowDataset in Tuple2._1 when the
+                    // declared type accepts one (Object, Cloneable). A List-typed first element (Tuple2<List<T>, OutParamResult>)
+                    // is still served by listAndGetOutParameters below, as in 4.10.0; rejecting it failed DAO creation.
+                    if (queryOperation == QueryOperation.query && firstReturnEleType.isAssignableFrom(com.landawn.abacus.util.RowDataset.class)) {
                         return (preparedQuery, args) -> ((CallableQuery) preparedQuery).queryAndGetOutParameters();
                     }
 
@@ -11257,6 +11253,18 @@ final class DaoImpl {
                                         + " bind them individually with @Bind or pass a Map, in method: " + fullClassMethodName
                                 : "A parameter of type Entity/Map/EntityId requires @Query with named parameters (:name syntax) in method: "
                                         + fullClassMethodName);
+                    }
+
+                    // WHY: with named procedure SQL, an unannotated bean, record or EntityId (neither @Bind nor
+                    // collectionAsSingleParameter) fell through to binding the whole object at position 1, so DAO creation
+                    // succeeded and every call failed in the driver. 4.10.0 rejected it here, as Query#procedure() documents.
+                    if (stmtParamLen == 1 && isProcedure && isNamedQuery && !isSingleParameter && parameters.names[0] == null
+                            && ((Beans.isBeanClass(paramTypes[stmtParamIndexes[0]]) && !DaoUtil.isScalarIdWithAccessors(paramTypes[stmtParamIndexes[0]]))
+                                    || EntityId.class.isAssignableFrom(paramTypes[stmtParamIndexes[0]])
+                                    || Beans.isRecordClass(paramTypes[stmtParamIndexes[0]]))) {
+                        throw new UnsupportedOperationException("A parameter of type Entity/EntityId cannot supply the parameters of a procedure call;"
+                                + " bind it with @Bind, set collectionAsSingleParameter = true to bind it as one value, or pass a Map, in method: "
+                                + fullClassMethodName);
                     }
 
                     if (isSingleParameter && stmtParamLen != 1 && !(isBatch && stmtParamLen == 2 && int.class.equals(paramTypes[stmtParamIndexes[1]]))) {
