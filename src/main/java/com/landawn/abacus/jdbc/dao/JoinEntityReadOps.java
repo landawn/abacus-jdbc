@@ -22,7 +22,6 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 
@@ -72,7 +71,11 @@ import com.landawn.abacus.util.u.Optional;
  * one batch at a time. Database or mapping failures can still leave earlier associations
  * populated. Inside a transaction on the DAO's data source, parallel loaders run on the calling thread so
  * they can see uncommitted writes. Outside a transaction they run on the executor. A class or property name listed more than once in
- * a collection is processed once.</p>
+ * a collection is processed once. Reads capture the requested classes and columns before querying
+ * the parent. Built-in loads retain the selected owners, properties and columns across routing
+ * and executor callbacks. An empty property selection at the time of the copy skips loading,
+ * even if the original collection initially had names. These snapshots are shallow. Keep
+ * each owner's join keys stable until the load completes.</p>
  *
  * <p>Batch reads normally load a property with one query per batch. The loader can query individual
  * keys to confirm matches when Java and SQL comparisons differ. Examples include text that differs
@@ -122,10 +125,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
         N.checkArgNotNull(cond, cs.cond);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
 
         final ReadOps<T, TD> readOps = DaoUtil.getReadOps(this);
-        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClass);
+        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, joinEntityClass);
 
         // WHY: pin dynamically routed dataSource() across parent query and join load so both read the same database.
         return JoinTasks.callPinned(this, () -> {
@@ -168,13 +171,12 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      */
     default Optional<T> findFirst(final Collection<String> sourceSelectPropNames, final Collection<Class<?>> joinEntityClasses, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
-        N.checkElementNotNull(joinEntityClasses, cs.joinEntityClasses);
-        N.checkArgNotNull(cond, cs.cond);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
-
         final Collection<Class<?>> distinctClasses = distinctJoinEntityClasses(joinEntityClasses);
+        N.checkArgNotNull(cond, cs.cond);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
+
         final ReadOps<T, TD> readOps = DaoUtil.getReadOps(this);
-        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, distinctClasses);
+        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, distinctClasses);
 
         if (N.isEmpty(distinctClasses)) {
             return readOps.findFirst(selectPropNames, cond);
@@ -221,11 +223,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     default Optional<T> findFirst(final Collection<String> sourceSelectPropNames, final boolean includeAllJoinEntities, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkArgNotNull(cond, cs.cond);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
 
         final ReadOps<T, TD> readOps = DaoUtil.getReadOps(this);
-        final Collection<String> selectPropNames = includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceSelectPropNames)
-                : sourceSelectPropNames;
+        final Collection<String> selectPropNames = includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceColumns) : sourceColumns;
 
         if (!includeAllJoinEntities) {
             return readOps.findFirst(selectPropNames, cond);
@@ -275,10 +276,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
         N.checkArgNotNull(cond, cs.cond);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
 
         final ReadOps<T, TD> readOps = DaoUtil.getReadOps(this);
-        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClass);
+        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, joinEntityClass);
 
         // WHY: pin dynamically routed dataSource() across parent query and join load so both read the same database.
         return JoinTasks.callPinned(this, () -> {
@@ -323,13 +324,12 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      */
     default Optional<T> findOnlyOne(final Collection<String> sourceSelectPropNames, final Collection<Class<?>> joinEntityClasses, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
-        N.checkElementNotNull(joinEntityClasses, cs.joinEntityClasses);
-        N.checkArgNotNull(cond, cs.cond);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
-
         final Collection<Class<?>> distinctClasses = distinctJoinEntityClasses(joinEntityClasses);
+        N.checkArgNotNull(cond, cs.cond);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
+
         final ReadOps<T, TD> readOps = DaoUtil.getReadOps(this);
-        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, distinctClasses);
+        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, distinctClasses);
 
         if (N.isEmpty(distinctClasses)) {
             return readOps.findOnlyOne(selectPropNames, cond);
@@ -378,11 +378,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     default Optional<T> findOnlyOne(final Collection<String> sourceSelectPropNames, final boolean includeAllJoinEntities, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(cond, cs.cond);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
 
         final ReadOps<T, TD> readOps = DaoUtil.getReadOps(this);
-        final Collection<String> selectPropNames = includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceSelectPropNames)
-                : sourceSelectPropNames;
+        final Collection<String> selectPropNames = includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceColumns) : sourceColumns;
 
         if (!includeAllJoinEntities) {
             return readOps.findOnlyOne(selectPropNames, cond);
@@ -433,10 +432,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
         N.checkArgNotNull(cond, cs.cond);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
 
         final ReadOps<T, TD> readOps = DaoUtil.getReadOps(this);
-        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClass);
+        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, joinEntityClass);
 
         // WHY: pin dynamically routed dataSource() across parent query and join loads so all queries read the same database.
         return JoinTasks.callPinned(this, () -> {
@@ -480,13 +479,12 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     @Beta
     default List<T> list(final Collection<String> sourceSelectPropNames, final Collection<Class<?>> joinEntityClasses, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
-        N.checkElementNotNull(joinEntityClasses, cs.joinEntityClasses);
-        N.checkArgNotNull(cond, cs.cond);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
-
         final Collection<Class<?>> distinctClasses = distinctJoinEntityClasses(joinEntityClasses);
+        N.checkArgNotNull(cond, cs.cond);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
+
         final ReadOps<T, TD> readOps = DaoUtil.getReadOps(this);
-        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, distinctClasses);
+        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, distinctClasses);
 
         if (N.isEmpty(distinctClasses)) {
             return readOps.list(selectPropNames, cond);
@@ -534,11 +532,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     default List<T> list(final Collection<String> sourceSelectPropNames, final boolean includeAllJoinEntities, final Condition cond)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkArgNotNull(cond, cs.cond);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
 
         final ReadOps<T, TD> readOps = DaoUtil.getReadOps(this);
-        final Collection<String> selectPropNames = includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceSelectPropNames)
-                : sourceSelectPropNames;
+        final Collection<String> selectPropNames = includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceColumns) : sourceColumns;
 
         if (!includeAllJoinEntities) {
             return readOps.list(selectPropNames, cond);
@@ -613,9 +610,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException {
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
         N.checkArgNotNull(cond, cs.cond);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
 
-        return JoinTasks.streamPinned(DaoUtil.getReadOps(this), DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClass), cond,
+        return JoinTasks.streamPinned(DaoUtil.getReadOps(this), DaoUtil.includeSourceJoinPropNames(this, sourceColumns, joinEntityClass), cond,
                 batchEntities -> loadJoinEntities(batchEntities, joinEntityClass));
     }
 
@@ -680,20 +677,15 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     @LazyEvaluation
     default Stream<T> stream(final Collection<String> sourceSelectPropNames, final Collection<Class<?>> joinEntityClasses, final Condition cond)
             throws IllegalArgumentException {
-        N.checkElementNotNull(joinEntityClasses, cs.joinEntityClasses);
+        final Collection<Class<?>> distinctClasses = distinctJoinEntityClasses(joinEntityClasses);
         N.checkArgNotNull(cond, cs.cond);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
 
-        if (N.isEmpty(joinEntityClasses)) {
-            return DaoUtil.getReadOps(this).stream(sourceSelectPropNames, cond);
+        if (distinctClasses.isEmpty()) {
+            return DaoUtil.getReadOps(this).stream(sourceColumns, cond);
         }
 
-        // Always a private copy (distinctJoinEntityClasses returns the caller's own Set or single-element collection): the
-        // lambda below runs when the stream is consumed, so a collection the caller changes or clears after this method
-        // returned must not change which join entities are loaded.
-        final Collection<Class<?>> distinctClasses = new LinkedHashSet<>(joinEntityClasses);
-
-        return JoinTasks.streamPinned(DaoUtil.getReadOps(this), DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, distinctClasses), cond,
+        return JoinTasks.streamPinned(DaoUtil.getReadOps(this), DaoUtil.includeSourceJoinPropNames(this, sourceColumns, distinctClasses), cond,
                 batchEntities -> JoinLoader.loadBatches(this, batchEntities, distinctClasses, JdbcUtil.DEFAULT_BATCH_SIZE));
     }
 
@@ -758,13 +750,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     default Stream<T> stream(final Collection<String> sourceSelectPropNames, final boolean includeAllJoinEntities, final Condition cond)
             throws IllegalArgumentException {
         N.checkArgNotNull(cond, cs.cond);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
 
         if (includeAllJoinEntities) {
-            return JoinTasks.streamPinned(DaoUtil.getReadOps(this), DaoUtil.includeAllSourceJoinPropNames(this, sourceSelectPropNames), cond,
+            return JoinTasks.streamPinned(DaoUtil.getReadOps(this), DaoUtil.includeAllSourceJoinPropNames(this, sourceColumns), cond,
                     batchEntities -> loadAllJoinEntities(batchEntities));
         } else {
-            return DaoUtil.getReadOps(this).stream(sourceSelectPropNames, cond);
+            return DaoUtil.getReadOps(this).stream(sourceColumns, cond);
         }
     }
 
@@ -827,7 +819,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
         // Up front, as the other arguments (see DaoUtil.checkJoinSelectPropNames).
-        DaoUtil.checkJoinSelectPropNames(joinSelectPropNames);
+        final List<String> selection = DaoUtil.snapshotArguments(joinSelectPropNames);
+        DaoUtil.checkJoinSelectPropNames(selection);
 
         final Class<?> targetEntityClass = targetEntityClass();
         final List<String> joinEntityPropNames = DaoUtil.getJoinEntityPropNamesByType(targetDaoInterface(), targetEntityClass, targetTableName(),
@@ -838,13 +831,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             DaoUtil.checkJoinKeys(this, joinEntityPropNames, entity);
             JoinTasks.runPinned(this, () -> {
                 for (final String joinEntityPropName : joinEntityPropNames) {
-                    loadJoinEntities(entity, joinEntityPropName, joinSelectPropNames);
+                    loadJoinEntities(entity, joinEntityPropName, selection);
                 }
             });
             return;
         }
 
-        loadJoinEntities(entity, joinEntityPropNames.getFirst(), joinSelectPropNames);
+        loadJoinEntities(entity, joinEntityPropNames.getFirst(), selection);
     }
 
     /**
@@ -913,9 +906,11 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
         // Before the empty return: a null/blank select name was rejected only when a join query was built, so it passed
         // unnoticed with no entities (see DaoUtil.checkJoinSelectPropNames).
-        DaoUtil.checkJoinSelectPropNames(joinSelectPropNames);
+        final List<String> selection = DaoUtil.snapshotArguments(joinSelectPropNames);
+        DaoUtil.checkJoinSelectPropNames(selection);
 
-        if (N.isEmpty(entities)) {
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+        if (owners.isEmpty()) {
             return;
         }
 
@@ -925,16 +920,16 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         N.checkArgument(N.notEmpty(joinEntityPropNames), "No joined property of type {} found in class {}", joinEntityClass, targetEntityClass);
 
         if (joinEntityPropNames.size() > 1) {
-            DaoUtil.checkAllJoinKeys(this, joinEntityPropNames, entities);
+            DaoUtil.checkAllJoinKeys(this, joinEntityPropNames, owners);
             JoinTasks.runPinned(this, () -> {
                 for (final String joinEntityPropName : joinEntityPropNames) {
-                    loadJoinEntities(entities, joinEntityPropName, joinSelectPropNames);
+                    loadJoinEntities(owners, joinEntityPropName, selection);
                 }
             });
             return;
         }
 
-        loadJoinEntities(entities, joinEntityPropNames.getFirst(), joinSelectPropNames);
+        loadJoinEntities(owners, joinEntityPropNames.getFirst(), selection);
     }
 
     /**
@@ -1053,8 +1048,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *
      * <p>Performance characteristics:</p>
      * <ul>
-     *   <li>Unambiguous keys need one query per batch of up to {@link JdbcUtil#DEFAULT_BATCH_SIZE} parents</li>
-     *   <li>Ambiguous keys may require one additional query per distinct affected parent key to check database equality</li>
+     *   <li>A batch of up to {@link JdbcUtil#DEFAULT_BATCH_SIZE} parents normally needs one query.</li>
+     *   <li>Ambiguous keys may need a query per distinct key. If only some parents match, the loader
+     *       can also check unmatched text, binary, temporal and custom scalar keys in groups,
+     *       splitting a group only when a row matches.</li>
      *   <li>Selecting fewer properties via {@code joinSelectPropNames} can significantly improve performance</li>
      * </ul>
      *
@@ -1119,12 +1116,11 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkArgNotNull(entity, cs.entity);
 
-        if (N.isEmpty(joinEntityPropNames)) {
+        final Collection<String> distinctPropNames = snapshotJoinEntityPropNames(joinEntityPropNames);
+        if (distinctPropNames.isEmpty()) {
             return;
         }
 
-        // Deduplicate before checking so repeated property names are validated once in first-seen order.
-        final Collection<String> distinctPropNames = distinctJoinEntityPropNames(joinEntityPropNames);
         JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
 
         if (distinctPropNames.size() > 1) {
@@ -1178,7 +1174,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     default void loadJoinEntities(final T entity, final Collection<String> joinEntityPropNames, final boolean inParallel) throws IllegalArgumentException,
             RejectedExecutionException, UncheckedSQLException, SQLException, UnsupportedOperationException, UncheckedInterruptedException {
         if (inParallel) {
-            loadJoinEntities(entity, joinEntityPropNames, executor());
+            loadJoinEntities(entity, JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
         } else {
             loadJoinEntities(entity, joinEntityPropNames);
         }
@@ -1224,12 +1220,12 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotNull(executor, cs.executor);
 
-        if (N.isEmpty(joinEntityPropNames)) {
+        final Collection<String> distinctPropNames = snapshotJoinEntityPropNames(joinEntityPropNames);
+        if (distinctPropNames.isEmpty()) {
             return;
         }
 
         // Deduplicate and check every name before any task runs so repeated names are validated once.
-        final Collection<String> distinctPropNames = distinctJoinEntityPropNames(joinEntityPropNames);
         JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
 
         // WHY on the calling thread, before any task is submitted (each task reads the same keys while binding them): a
@@ -1264,35 +1260,32 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      */
     default void loadJoinEntities(final Collection<T> entities, final Collection<String> joinEntityPropNames)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
-        if (N.isEmpty(joinEntityPropNames)) {
-            if (N.notEmpty(entities)) {
-                // WHY: validate non-null elements even when joinEntityPropNames is null/empty so invalid input
-                // is never silently accepted by a no-op early return.
-                DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
-            }
+        final Collection<String> distinctPropNames = snapshotJoinEntityPropNames(joinEntityPropNames);
+        if (distinctPropNames.isEmpty()) {
+            DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
             return;
         }
 
         // Deduplicate and check every name first: an invalid one failed once the joins of the names before it had been loaded.
         // Also with no entities, as the single-name overload does: an invalid name passed unchecked when there was nothing to load.
-        final Collection<String> distinctPropNames = distinctJoinEntityPropNames(joinEntityPropNames);
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
         JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
 
-        if (N.isEmpty(entities)) {
+        if (owners.isEmpty()) {
             return;
         }
 
         if (distinctPropNames.size() > 1) {
-            DaoUtil.checkAllJoinKeys(this, distinctPropNames, entities);
+            DaoUtil.checkAllJoinKeys(this, distinctPropNames, owners);
             JoinTasks.runPinned(this, () -> {
                 for (final String joinEntityPropName : distinctPropNames) {
-                    loadJoinEntities(entities, joinEntityPropName);
+                    loadJoinEntities(owners, joinEntityPropName);
                 }
             });
             return;
         }
 
-        loadJoinEntities(entities, N.firstOrNullIfEmpty(distinctPropNames));
+        loadJoinEntities(owners, N.firstOrNullIfEmpty(distinctPropNames));
     }
 
     /**
@@ -1335,7 +1328,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, RejectedExecutionException, UncheckedSQLException, SQLException, UnsupportedOperationException,
             UncheckedInterruptedException {
         if (inParallel) {
-            loadJoinEntities(entities, joinEntityPropNames, executor());
+            loadJoinEntities(DaoUtil.snapshotJoinOwners(entities), JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
         } else {
             loadJoinEntities(entities, joinEntityPropNames);
         }
@@ -1378,20 +1371,17 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, RejectedExecutionException, SQLException, UnsupportedOperationException, UncheckedInterruptedException {
         N.checkArgNotNull(executor, cs.executor);
 
-        if (N.isEmpty(joinEntityPropNames)) {
-            if (N.notEmpty(entities)) {
-                // WHY: validate non-null elements even when joinEntityPropNames is null/empty so invalid input
-                // is never silently accepted by a no-op early return.
-                DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
-            }
+        final Collection<String> distinctPropNames = snapshotJoinEntityPropNames(joinEntityPropNames);
+        if (distinctPropNames.isEmpty()) {
+            DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
             return;
         }
 
         // Deduplicate and check every name before any task runs (also with no entities, as the single-name overload does).
-        final Collection<String> distinctPropNames = distinctJoinEntityPropNames(joinEntityPropNames);
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
         JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
 
-        if (N.isEmpty(entities)) {
+        if (owners.isEmpty()) {
             return;
         }
 
@@ -1399,14 +1389,14 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         // statement runs): each task rejected it on its own, so one task per join property was submitted only to fail, the
         // exception carried the rejections of the other tasks as suppressed duplicates, and an executor refusing a task
         // replaced the documented IllegalArgumentException with its RejectedExecutionException.
-        DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+        DaoUtil.checkEntitiesNotNullAndGetFirst(owners);
 
         // WHY on the calling thread, before any task is submitted (each task reads the same keys while binding them): a
         // disallowed null/default key was rejected in the task of each property that uses it, the exception carrying the
         // rejections of the other tasks as suppressed duplicates, and an executor refusing a task replaced it.
-        DaoUtil.checkAllJoinKeys(this, distinctPropNames, entities);
+        DaoUtil.checkAllJoinKeys(this, distinctPropNames, owners);
 
-        JoinTasks.load(this, distinctPropNames, executor, name -> loadJoinEntities(entities, name));
+        JoinTasks.load(this, distinctPropNames, executor, name -> loadJoinEntities(owners, name));
     }
 
     /**
@@ -1543,12 +1533,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     @SuppressWarnings("deprecation")
     default void loadAllJoinEntities(final Collection<T> entities)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
-        if (N.isEmpty(entities)) {
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+        if (owners.isEmpty()) {
             return;
         }
 
         // loadJoinEntities validates non-null elements even when the entity class has no @JoinedBy properties.
-        loadJoinEntities(entities, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet());
+        loadJoinEntities(owners, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet());
     }
 
     /**
@@ -1588,7 +1579,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     default void loadAllJoinEntities(final Collection<T> entities, final boolean inParallel) throws IllegalArgumentException, RejectedExecutionException,
             UncheckedSQLException, SQLException, UnsupportedOperationException, UncheckedInterruptedException {
         if (inParallel) {
-            loadAllJoinEntities(entities, executor());
+            loadAllJoinEntities(DaoUtil.snapshotJoinOwners(entities), executor());
         } else {
             loadAllJoinEntities(entities);
         }
@@ -1630,12 +1621,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, RejectedExecutionException, SQLException, UnsupportedOperationException, UncheckedInterruptedException {
         N.checkArgNotNull(executor, cs.executor);
 
-        if (N.isEmpty(entities)) {
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+        if (owners.isEmpty()) {
             return;
         }
 
         // loadJoinEntities validates non-null elements even when the entity class has no @JoinedBy properties.
-        loadJoinEntities(entities, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet(), executor);
+        loadJoinEntities(owners, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet(), executor);
     }
 
     /**
@@ -1699,7 +1691,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
         // Up front, as the other arguments (see DaoUtil.checkJoinSelectPropNames).
-        DaoUtil.checkJoinSelectPropNames(joinSelectPropNames);
+        final List<String> selection = DaoUtil.snapshotArguments(joinSelectPropNames);
+        DaoUtil.checkJoinSelectPropNames(selection);
 
         final Class<?> targetEntityClass = targetEntityClass();
         final List<String> joinEntityPropNames = DaoUtil.getJoinEntityPropNamesByType(targetDaoInterface(), targetEntityClass, targetTableName(),
@@ -1718,18 +1711,18 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
                 // so calling loadJoinEntitiesIfAbsent on already-populated entities never touches dataSource().
                 JoinTasks.runPinned(this, () -> {
                     for (final String joinEntityPropName : absentPropNames) {
-                        loadJoinEntitiesIfAbsent(entity, joinEntityPropName, joinSelectPropNames);
+                        loadJoinEntitiesIfAbsent(entity, joinEntityPropName, selection);
                     }
                 });
                 return;
             }
             if (absentPropNames.size() == 1) {
-                loadJoinEntitiesIfAbsent(entity, absentPropNames.getFirst(), joinSelectPropNames);
+                loadJoinEntitiesIfAbsent(entity, absentPropNames.getFirst(), selection);
             }
             return;
         }
 
-        loadJoinEntitiesIfAbsent(entity, joinEntityPropNames.getFirst(), joinSelectPropNames);
+        loadJoinEntitiesIfAbsent(entity, joinEntityPropNames.getFirst(), selection);
     }
 
     /**
@@ -1798,9 +1791,11 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
         // Before the empty return: a null/blank select name was rejected only when a join query was built, so it passed
         // unnoticed with no entities (see DaoUtil.checkJoinSelectPropNames).
-        DaoUtil.checkJoinSelectPropNames(joinSelectPropNames);
+        final List<String> selection = DaoUtil.snapshotArguments(joinSelectPropNames);
+        DaoUtil.checkJoinSelectPropNames(selection);
 
-        if (N.isEmpty(entities)) {
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+        if (owners.isEmpty()) {
             return;
         }
 
@@ -1810,11 +1805,11 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         N.checkArgument(N.notEmpty(joinEntityPropNames), "No joined property of type {} found in class {}", joinEntityClass, targetEntityClass);
 
         if (joinEntityPropNames.size() > 1) {
-            DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+            DaoUtil.checkEntitiesNotNullAndGetFirst(owners);
             final List<String> collectedAbsent = new ArrayList<>(joinEntityPropNames.size());
             // WHY: validate missing join keys and collect absent property names in one BeanInfo + entity scan
             // instead of resolving BeanInfo and scanning entities twice.
-            final List<String> absentPropNames = DaoUtil.checkMissingJoinKeysAndCollectAbsent(this, joinEntityPropNames, entities, collectedAbsent)
+            final List<String> absentPropNames = DaoUtil.checkMissingJoinKeysAndCollectAbsent(this, joinEntityPropNames, owners, collectedAbsent)
                     ? collectedAbsent
                     : joinEntityPropNames;
             if (absentPropNames.size() > 1) {
@@ -1822,18 +1817,18 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
                 // so calling loadJoinEntitiesIfAbsent on already-populated entities never touches dataSource().
                 JoinTasks.runPinned(this, () -> {
                     for (final String joinEntityPropName : absentPropNames) {
-                        loadJoinEntitiesIfAbsent(entities, joinEntityPropName, joinSelectPropNames);
+                        loadJoinEntitiesIfAbsent(owners, joinEntityPropName, selection);
                     }
                 });
                 return;
             }
             if (absentPropNames.size() == 1) {
-                loadJoinEntitiesIfAbsent(entities, absentPropNames.getFirst(), joinSelectPropNames);
+                loadJoinEntitiesIfAbsent(owners, absentPropNames.getFirst(), selection);
             }
             return;
         }
 
-        loadJoinEntitiesIfAbsent(entities, joinEntityPropNames.getFirst(), joinSelectPropNames);
+        loadJoinEntitiesIfAbsent(owners, joinEntityPropNames.getFirst(), selection);
     }
 
     /**
@@ -1902,14 +1897,15 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotEmpty(joinEntityPropName, cs.joinEntityPropName);
 
+        final List<String> selection = DaoUtil.snapshotArguments(joinSelectPropNames);
         final Class<?> cls = resolveEntityClass(this, entity);
         final PropInfo propInfo = checkCanonicalPropInfo(cls, joinEntityPropName);
         // Also when the property is already set: a null/blank select name was rejected only when the join was loaded (see
         // DaoUtil.checkJoinSelectPropNames).
-        DaoUtil.checkJoinSelectPropNames(joinSelectPropNames);
+        DaoUtil.checkJoinSelectPropNames(selection);
 
         if (propInfo.getPropValue(entity) == null) {
-            loadJoinEntities(entity, joinEntityPropName, joinSelectPropNames);
+            loadJoinEntities(entity, joinEntityPropName, selection);
         }
     }
 
@@ -1978,70 +1974,58 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      */
     default void loadJoinEntitiesIfAbsent(final Collection<T> entities, final String joinEntityPropName, final Collection<String> joinSelectPropNames)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
-        if (N.isEmpty(entities)) {
+        final List<String> selection = DaoUtil.snapshotArguments(joinSelectPropNames);
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+        if (owners.isEmpty()) {
             N.checkArgNotEmpty(joinEntityPropName, cs.joinEntityPropName);
             // The name must still name a property of the entity class: with no entities, a misspelled name passed unchecked.
-            JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(this, entities, Collections.singletonList(joinEntityPropName));
+            JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(this, owners, Collections.singletonList(joinEntityPropName));
             // As for non-empty entities below (see DaoUtil.checkJoinSelectPropNames).
-            DaoUtil.checkJoinSelectPropNames(joinSelectPropNames);
+            DaoUtil.checkJoinSelectPropNames(selection);
             return;
         }
 
         // Reject all null elements before metadata lookup or property getters can run.
-        final T first = DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+        final T first = DaoUtil.checkEntitiesNotNullAndGetFirst(owners);
         N.checkArgNotEmpty(joinEntityPropName, cs.joinEntityPropName);
 
         final Class<?> cls = resolveEntityClass(this, first);
         final PropInfo propInfo = checkCanonicalPropInfo(cls, joinEntityPropName);
         // Also when the property is set on every entity: a null/blank select name was rejected only when a join was loaded
         // (see DaoUtil.checkJoinSelectPropNames).
-        DaoUtil.checkJoinSelectPropNames(joinSelectPropNames);
+        DaoUtil.checkJoinSelectPropNames(selection);
 
-        // WHY: defer allocating a filtered ArrayList when entities is a List — if every entity is
-        // absent (the common lazy-load case) pass the list directly with zero extra allocation.
-        if (entities instanceof final List<T> list) {
-            List<T> filtered = null;
-            int absentCount = 0;
-            int index = 0;
+        // Reuse an entirely absent list. Once a populated property breaks the prefix, retain
+        // only missing owners, which may be a tiny fraction of a large, mostly loaded list.
+        List<T> allAbsent = owners;
+        int absentPrefix = 0;
+        List<T> filtered = null;
 
-            for (final T entity : list) {
-                if (propInfo.getPropValue(entity) == null) {
-                    if (filtered == null && absentCount < index) {
-                        filtered = new ArrayList<>(list.size() - index);
-                    }
-                    if (filtered != null) {
-                        filtered.add(entity);
-                    }
-                    absentCount++;
-                } else if (filtered == null && absentCount > 0) {
-                    filtered = new ArrayList<>(list.size() - 1);
-                    filtered.addAll(list.subList(0, index));
-                }
-                index++;
-            }
-
-            if (filtered != null) {
-                loadJoinEntities(filtered, joinEntityPropName, joinSelectPropNames);
-            } else if (absentCount > 0) {
-                loadJoinEntities(list, joinEntityPropName, joinSelectPropNames);
-            }
-            return;
-        }
-
-        List<T> newEntities = null;
-
-        for (final T entity : entities) {
+        for (final T entity : owners) {
             if (propInfo.getPropValue(entity) == null) {
-                if (newEntities == null) {
-                    newEntities = new ArrayList<>();
+                if (allAbsent != null) {
+                    absentPrefix++;
+                    continue;
                 }
 
-                newEntities.add(entity);
+                if (filtered == null) {
+                    filtered = new ArrayList<>();
+                }
+
+                filtered.add(entity);
+            } else if (allAbsent != null) {
+                if (absentPrefix > 0) {
+                    filtered = new ArrayList<>(allAbsent.subList(0, absentPrefix));
+                }
+
+                allAbsent = null;
             }
         }
 
-        if (newEntities != null) {
-            loadJoinEntities(newEntities, joinEntityPropName, joinSelectPropNames);
+        if (allAbsent != null) {
+            loadJoinEntities(allAbsent, joinEntityPropName, selection);
+        } else if (filtered != null) {
+            loadJoinEntities(filtered, joinEntityPropName, selection);
         }
     }
 
@@ -2073,10 +2057,6 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     default void loadJoinEntitiesIfAbsent(final T entity, final Collection<String> joinEntityPropNames)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkArgNotNull(entity, cs.entity);
-
-        if (N.isEmpty(joinEntityPropNames)) {
-            return;
-        }
 
         // Every name is checked first (see checkJoinEntityPropNamesIfAbsent): an invalid one failed once the joins of the names
         // before it had been loaded.
@@ -2138,7 +2118,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, RejectedExecutionException, UncheckedSQLException, SQLException, UnsupportedOperationException,
             UncheckedInterruptedException {
         if (inParallel) {
-            loadJoinEntitiesIfAbsent(entity, joinEntityPropNames, executor());
+            loadJoinEntitiesIfAbsent(entity, JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
         } else {
             loadJoinEntitiesIfAbsent(entity, joinEntityPropNames);
         }
@@ -2190,10 +2170,6 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotNull(executor, cs.executor);
 
-        if (N.isEmpty(joinEntityPropNames)) {
-            return;
-        }
-
         // Validate every name before dispatching any task. Rejecting a bad name part-way through the (lazy) dispatch would
         // throw while the tasks already submitted keep running un-awaited and may still write the entity after the caller
         // has seen the failure.
@@ -2236,29 +2212,26 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     default void loadJoinEntitiesIfAbsent(final Collection<T> entities, final Collection<String> joinEntityPropNames)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         if (N.isEmpty(joinEntityPropNames)) {
-            if (N.notEmpty(entities)) {
-                // WHY: validate non-null elements even when joinEntityPropNames is null/empty so invalid input
-                // is never silently accepted by a no-op early return.
-                DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
-            }
+            DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
             return;
         }
 
         // Every name is checked first (see checkJoinEntityPropNamesIfAbsent), also with no entities: an invalid one failed once
         // the joins of the names before it had been loaded, or passed unchecked when there was nothing to load.
-        final List<String> absentJoinEntityPropNames = JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(this, entities, joinEntityPropNames);
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+        final List<String> absentJoinEntityPropNames = JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(this, owners, joinEntityPropNames);
 
         if (absentJoinEntityPropNames.size() > 1) {
             JoinTasks.runPinned(this, () -> {
                 for (final String joinEntityPropName : absentJoinEntityPropNames) {
-                    loadJoinEntitiesIfAbsent(entities, joinEntityPropName);
+                    loadJoinEntitiesIfAbsent(owners, joinEntityPropName);
                 }
             });
             return;
         }
 
         for (final String joinEntityPropName : absentJoinEntityPropNames) {
-            loadJoinEntitiesIfAbsent(entities, joinEntityPropName);
+            loadJoinEntitiesIfAbsent(owners, joinEntityPropName);
         }
     }
 
@@ -2306,7 +2279,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, RejectedExecutionException, UncheckedSQLException, SQLException, UnsupportedOperationException,
             UncheckedInterruptedException {
         if (inParallel) {
-            loadJoinEntitiesIfAbsent(entities, joinEntityPropNames, executor());
+            loadJoinEntitiesIfAbsent(DaoUtil.snapshotJoinOwners(entities), JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
         } else {
             loadJoinEntitiesIfAbsent(entities, joinEntityPropNames);
         }
@@ -2357,22 +2330,19 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         N.checkArgNotNull(executor, cs.executor);
 
         if (N.isEmpty(joinEntityPropNames)) {
-            if (N.notEmpty(entities)) {
-                // WHY: validate non-null elements even when joinEntityPropNames is null/empty so invalid input
-                // is never silently accepted by a no-op early return.
-                DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
-            }
+            DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
             return;
         }
 
         // Checked before any task runs, also with no entities, as the sequential overload does (see checkJoinEntityPropNamesIfAbsent).
-        final List<String> absentJoinEntityPropNames = JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(this, entities, joinEntityPropNames);
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+        final List<String> absentJoinEntityPropNames = JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(this, owners, joinEntityPropNames);
 
         if (absentJoinEntityPropNames.isEmpty()) {
             return;
         }
 
-        JoinTasks.load(this, absentJoinEntityPropNames, executor, name -> loadJoinEntitiesIfAbsent(entities, name));
+        JoinTasks.load(this, absentJoinEntityPropNames, executor, name -> loadJoinEntitiesIfAbsent(owners, name));
     }
 
     /**
@@ -2509,12 +2479,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     @SuppressWarnings("deprecation")
     default void loadAllJoinEntitiesIfAbsent(final Collection<T> entities)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
-        if (N.isEmpty(entities)) {
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+        if (owners.isEmpty()) {
             return;
         }
 
         // loadJoinEntitiesIfAbsent validates non-null elements even when the entity class has no @JoinedBy properties.
-        loadJoinEntitiesIfAbsent(entities, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet());
+        loadJoinEntitiesIfAbsent(owners, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet());
     }
 
     /**
@@ -2554,7 +2525,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     default void loadAllJoinEntitiesIfAbsent(final Collection<T> entities, final boolean inParallel) throws IllegalArgumentException,
             RejectedExecutionException, UncheckedSQLException, SQLException, UnsupportedOperationException, UncheckedInterruptedException {
         if (inParallel) {
-            loadAllJoinEntitiesIfAbsent(entities, executor());
+            loadAllJoinEntitiesIfAbsent(DaoUtil.snapshotJoinOwners(entities), executor());
         } else {
             loadAllJoinEntitiesIfAbsent(entities);
         }
@@ -2600,12 +2571,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, RejectedExecutionException, SQLException, UnsupportedOperationException, UncheckedInterruptedException {
         N.checkArgNotNull(executor, cs.executor);
 
-        if (N.isEmpty(entities)) {
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+        if (owners.isEmpty()) {
             return;
         }
 
         // loadJoinEntitiesIfAbsent validates non-null elements even when the entity class has no @JoinedBy properties.
-        loadJoinEntitiesIfAbsent(entities, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet(), executor);
+        loadJoinEntitiesIfAbsent(owners, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet(), executor);
     }
 
     /**
@@ -2641,29 +2613,40 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         JoinInfo.getPropJoinInfo(daoInterface, entityClass, tableName, joinEntityPropName);
     }
 
-    // WHY: a join entity class listed more than once ran the join SELECTs of its properties once per occurrence (each load
-    // replacing the result of the one before), also in the find/list/stream/get/batchGet overloads taking several classes.
+    // Even a Set or singleton can change during the parent query or before a stream is consumed.
+    // Validate the snapshot used for projection and loading, reading the caller's collection once.
     static Collection<Class<?>> distinctJoinEntityClasses(final Collection<Class<?>> joinEntityClasses) {
-        // null-safe: callers such as getOrNull/batchGet document a null collection as "no join entities loaded".
-        if (N.isEmpty(joinEntityClasses) || joinEntityClasses.size() <= 1 || joinEntityClasses instanceof Set<?>) {
-            return joinEntityClasses;
-        }
-
-        return new LinkedHashSet<>(joinEntityClasses);
+        final Collection<Class<?>> snapshot = distinctSelection(joinEntityClasses);
+        N.checkElementNotNull(snapshot, cs.joinEntityClasses);
+        return snapshot;
     }
 
+    // Routing, key getters and executor callbacks must all use the names we validated.
     // WHY: a join property name listed more than once was loaded (or deleted) once per occurrence, and an Executor overload
     // ran one task per occurrence, two tasks then writing the same property of the same entities concurrently.
-    static Collection<String> distinctJoinEntityPropNames(final Collection<String> joinEntityPropNames) {
-        // null-safe, as distinctJoinEntityClasses; callers validate or skip a null/empty collection themselves.
-        // Fast-path standard HashSet/LinkedHashSet by exact class: an identity-based Set can contain distinct
-        // String instances with equal contents and must still be deduplicated.
-        if (N.isEmpty(joinEntityPropNames) || joinEntityPropNames.size() <= 1 || joinEntityPropNames.getClass() == HashSet.class
-                || joinEntityPropNames.getClass() == LinkedHashSet.class) {
-            return joinEntityPropNames;
+    static Collection<String> snapshotJoinEntityPropNames(final Collection<String> names) {
+        return distinctSelection(names);
+    }
+
+    // Returns an independent, duplicate-free copy in encounter order; never the caller's collection.
+    private static <E> Collection<E> distinctSelection(final Collection<E> values) {
+        if (N.isEmpty(values)) {
+            return List.of();
         }
 
-        return new LinkedHashSet<>(joinEntityPropNames);
+        // Limit the shortcut to known value-based sets. An identity set can contain equal names.
+        if (values.getClass() == HashSet.class || values.getClass() == LinkedHashSet.class) {
+            return DaoUtil.snapshotArguments(values);
+        }
+
+        if (values.size() > 1) {
+            return new LinkedHashSet<>(values);
+        }
+
+        // A live singleton can shrink to zero or acquire duplicates while copied. Use the captured
+        // size for dispatch, without casting a raw element before the other arguments are checked.
+        final List<E> copy = DaoUtil.snapshotArguments(values);
+        return copy.size() <= 1 ? copy : new LinkedHashSet<>(copy);
     }
 
     /**
@@ -2709,9 +2692,12 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     @SuppressWarnings("deprecation")
     static List<String> checkJoinEntityPropNamesIfAbsent(final JoinEntityBase<?, ?> dao, final Object entity, final Collection<String> joinEntityPropNames)
             throws IllegalArgumentException {
+        final Collection<String> distinctNames = snapshotJoinEntityPropNames(joinEntityPropNames);
+        if (distinctNames.isEmpty()) {
+            return List.of();
+        }
         final Class<?> cls = resolveEntityClass(dao, entity);
         final BeanInfo beanInfo = ParserUtil.getBeanInfo(cls);
-        final Collection<String> distinctNames = distinctJoinEntityPropNames(joinEntityPropNames);
         final List<String> absentJoinEntityPropNames = new ArrayList<>(distinctNames.size());
         boolean joinMetadataLoaded = false;
         Class<?> daoInterface = null;
@@ -2764,7 +2750,12 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     @SuppressWarnings("deprecation")
     static List<String> checkJoinEntityPropNamesIfAbsent(final JoinEntityBase<?, ?> dao, final Collection<?> entities,
             final Collection<String> joinEntityPropNames) throws IllegalArgumentException {
-        final Collection<String> distinctNames = distinctJoinEntityPropNames(joinEntityPropNames);
+        final Collection<String> distinctNames = snapshotJoinEntityPropNames(joinEntityPropNames);
+
+        if (distinctNames.isEmpty()) {
+            DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+            return List.of();
+        }
 
         if (N.isEmpty(entities)) {
             final Class<?> entityClass = dao.targetEntityClass();

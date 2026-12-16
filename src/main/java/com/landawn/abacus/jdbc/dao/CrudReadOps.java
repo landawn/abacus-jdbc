@@ -19,7 +19,6 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +31,7 @@ import com.landawn.abacus.jdbc.AbstractQuery;
 import com.landawn.abacus.jdbc.Jdbc;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.cs;
+import com.landawn.abacus.jdbc.dao.DaoUtil.RefreshGroup;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
@@ -1073,7 +1073,8 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      *
      * @param entity the entity to refresh (must not be {@code null} and must have its ID populated)
      * @param propNamesToRefresh mapped property or column names to reload, excluding joins. Equivalent spellings
-     *        are merged once in encounter order. Must be nonempty.
+     *        are merged once in encounter order. Must be nonempty. The collection is copied once,
+     *        before the DAO's entity class is resolved.
      * @return {@code true} if the matching database row was found and {@code entity} was updated;
      *         {@code false} if no matching row exists
      * @throws IllegalArgumentException if {@code entity} is {@code null}, {@code propNamesToRefresh} is {@code null} or empty,
@@ -1091,12 +1092,15 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     default boolean refresh(final T entity, final Collection<String> propNamesToRefresh)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(entity, cs.entity);
-        N.checkArgNotEmpty(propNamesToRefresh, cs.propNamesToRefresh);
+        // WHY a snapshot: targetEntityClass() is overridable and runs before the names are read. A callback that cleared or
+        // trimmed the caller's list after the empty check made this select nothing (or less) and still return true.
+        final List<String> propNames = DaoUtil.snapshotArguments(propNamesToRefresh);
+        N.checkArgNotEmpty(propNames, cs.propNamesToRefresh);
 
         final Class<?> cls = resolveEntityClass(entity);
         final List<String> idPropNameList = QueryUtil.idPropNames(cls); // guaranteed non-empty for a CRUD entity class.
         final BeanInfo entityInfo = ParserUtil.getBeanInfo(cls);
-        final Set<String> canonicalPropNames = normalizeRefreshPropNames(propNamesToRefresh, entityInfo);
+        final Set<String> canonicalPropNames = normalizeRefreshPropNames(propNames, entityInfo);
 
         final ID id = DaoUtil.extractId(entity, idPropNameList, entityInfo);
 
@@ -1213,9 +1217,11 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * int count = userDao.batchRefresh(users, Arrays.asList("balance", "lastModified"));
      * }</pre>
      *
-     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}
+     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}. The collection is
+     *        copied once, before the DAO's entity class is resolved.
      * @param propNamesToRefresh mapped property or column names to reload, excluding joins. Equivalent spellings
-     *        are merged once in encounter order. Must be nonempty.
+     *        are merged once in encounter order. Must be nonempty. The collection is copied once,
+     *        before the DAO's entity class is resolved.
      * @return the number of entities (input elements) that were updated from a matching database row, or {@code 0} if {@code entities} is {@code null} or empty.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element,
@@ -1238,7 +1244,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     // WHY: query refresh batches directly via list(selectPropNames, condition) instead of casting
     // extracted composite Seid values to ID and calling batchGet, which causes heap pollution /
     // ClassCastException when a composite-ID DAO overrides batchGet expecting a bean or record ID type.
-    private List<T> queryRefreshBatch(final List<DaoUtil.RefreshId> batch, final Collection<String> selectPropNames, final List<String> idPropNameList,
+    private List<T> queryRefreshBatch(final List<RefreshGroup<T>> batch, final Collection<String> selectPropNames, final List<String> idPropNameList,
             final BeanInfo entityInfo) throws SQLException {
         final Condition cond = refreshBatchCondition(batch, idPropNameList, entityInfo);
         final List<T> rows = list(selectPropNames, cond);
@@ -1250,22 +1256,22 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
         return rows;
     }
 
-    private static Condition refreshBatchCondition(final List<DaoUtil.RefreshId> batch, final List<String> idPropNameList, final BeanInfo entityInfo) {
+    private static <T> Condition refreshBatchCondition(final List<RefreshGroup<T>> batch, final List<String> idPropNameList, final BeanInfo entityInfo) {
         if (idPropNameList.size() == 1) {
             final List<Object> values = new ArrayList<>(batch.size());
-            for (final DaoUtil.RefreshId entry : batch) {
-                values.add(entry.id());
+            for (final RefreshGroup<T> entry : batch) {
+                values.add(entry.id);
             }
             return DaoUtil.singlePropValuesToCondition(idPropNameList.getFirst(), values, entityInfo);
         }
 
         if (batch.size() == 1) {
-            return DaoUtil.entityIdToCondition((EntityId) batch.getFirst().id(), idPropNameList, entityInfo);
+            return DaoUtil.entityIdToCondition((EntityId) batch.getFirst().id, idPropNameList, entityInfo);
         }
 
         final Condition[] alternatives = new Condition[batch.size()];
         for (int i = 0; i < batch.size(); i++) {
-            alternatives[i] = DaoUtil.entityIdToCondition((EntityId) batch.get(i).id(), idPropNameList, entityInfo);
+            alternatives[i] = DaoUtil.entityIdToCondition((EntityId) batch.get(i).id, idPropNameList, entityInfo);
         }
         return Filters.or(alternatives);
     }
@@ -1275,14 +1281,14 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * For a multi-ID query, ask the database about ambiguous spellings before assigning a row.
      * Comparing case-insensitively here would update unrelated entities on a case-sensitive column.
      */
-    private void matchRefreshIds(final List<DaoUtil.RefreshId> ids, final Collection<String> selectPropNames, final List<String> idNames,
-            final BeanInfo entityInfo, final List<DaoUtil.RefreshId> pending, final Map<Object, T> rows) throws SQLException {
+    private void matchRefreshIds(final List<RefreshGroup<T>> ids, final Collection<String> selectPropNames, final List<String> idNames,
+            final BeanInfo entityInfo, final List<RefreshGroup<T>> pending, final Map<Object, T> rows) throws SQLException {
         final Map<Object, Integer> counts = N.newHashMap(ids.size());
         final Function<Object, Object> componentHint = pending == null ? DaoUtil::normalizedMatchCandidate
                 : DaoUtil.matchHintForBatch(rows.keySet(), idNames.size() > 1);
         final Object[] hints = new Object[ids.size()];
         for (int i = 0; i < ids.size(); i++) {
-            hints[i] = DaoUtil.normalizedMatchKey(ids.get(i).key(), idNames, componentHint);
+            hints[i] = DaoUtil.normalizedMatchKey(ids.get(i).key, idNames, componentHint);
             counts.put(hints[i], 0);
         }
 
@@ -1299,15 +1305,17 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
         // A row with an exact ID can also match a spelling or a rounded time outside the hints. Pool those
         // possible aliases across batches. If a returned row has no hint at all, keep this
         // batch separate so the original result can establish a hit for the whole group.
-        final List<DaoUtil.RefreshId> unresolved = verifyAll && pending != null ? new ArrayList<>() : pending;
+        final List<RefreshGroup<T>> unresolved = verifyAll && pending != null ? new ArrayList<>() : pending;
         for (int i = 0; i < ids.size(); i++) {
-            final DaoUtil.RefreshId entry = ids.get(i);
+            final RefreshGroup<T> entry = ids.get(i);
             final int matches = counts.get(hints[i]);
-            final boolean exact = rows.containsKey(entry.key());
-            if (unresolved != null && !exact && (verifyAll || matches == 0)) {
+            final T exact = rows.get(entry.key);
+            if (unresolved != null && exact == null && (verifyAll || matches == 0)) {
                 unresolved.add(entry);
-            } else if (verifyAll || matches > 1 || (matches == 1 && !exact)) {
-                rows.put(entry.key(), loadRefreshId(entry, selectPropNames, idNames, entityInfo));
+            } else if (verifyAll || matches > 1 || (matches == 1 && exact == null)) {
+                entry.source = loadRefreshId(entry, selectPropNames, idNames, entityInfo);
+            } else {
+                entry.source = exact;
             }
         }
 
@@ -1315,12 +1323,12 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
             // If every ID is unresolved, the first query already established that the full group has a hit.
             DaoUtil.verifyMissingKeys(unresolved,
                     group -> group.size() == ids.size() || N.notEmpty(queryRefreshBatch(group, selectPropNames, idNames, entityInfo)),
-                    entry -> rows.put(entry.key(), loadRefreshId(entry, selectPropNames, idNames, entityInfo)));
+                    entry -> entry.source = loadRefreshId(entry, selectPropNames, idNames, entityInfo));
         }
     }
 
-    private T loadRefreshId(final DaoUtil.RefreshId entry, final Collection<String> selectPropNames, final List<String> idPropNameList,
-            final BeanInfo entityInfo) throws SQLException {
+    private T loadRefreshId(final RefreshGroup<T> entry, final Collection<String> selectPropNames, final List<String> idPropNameList, final BeanInfo entityInfo)
+            throws SQLException {
         final List<T> verified = queryRefreshBatch(List.of(entry), selectPropNames, idPropNameList, entityInfo);
         return N.isEmpty(verified) ? null : verified.getFirst();
     }
@@ -1351,9 +1359,11 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      *                                  800);
      * }</pre>
      *
-     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}
+     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}. The collection is
+     *        copied once, before the DAO's entity class is resolved.
      * @param propNamesToRefresh mapped property or column names to reload, excluding joins. Equivalent spellings
-     *        are merged once in encounter order. Must be nonempty.
+     *        are merged once in encounter order. Must be nonempty. The collection is copied once,
+     *        before the DAO's entity class is resolved.
      * @param batchSize maximum number of distinct, matchable IDs per query, including follow-up queries
      * @return the number of entities (input elements) that were updated from a matching database row, or {@code 0} if {@code entities} is {@code null} or empty.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
@@ -1375,57 +1385,46 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     @Beta
     default int batchRefresh(final Collection<? extends T> entities, final Collection<String> propNamesToRefresh, final int batchSize)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
-        N.checkArgNotEmpty(propNamesToRefresh, cs.propNamesToRefresh);
+        // WHY a snapshot: targetEntityClass() is overridable and runs before the names are read. A callback that cleared or
+        // trimmed the caller's list after the empty check made every matched entity count as refreshed although no requested
+        // property was copied (or, with no entities, left the names unchecked).
+        final List<String> propNames = DaoUtil.snapshotArguments(propNamesToRefresh);
+        N.checkArgNotEmpty(propNames, cs.propNamesToRefresh);
         N.checkArgPositive(batchSize, cs.batchSize);
+        // WHY a snapshot: the entities were read after targetEntityClass() below, so a callback that cleared or changed the
+        // caller's collection changed which entities were refreshed and counted. Null elements are kept for the checks below.
+        final List<? extends T> entityList = DaoUtil.snapshotArguments(entities);
 
-        if (N.isEmpty(entities)) {
+        if (N.isEmpty(entityList)) {
             // Validated as for non-empty entities: a null, blank or unknown name used to pass unnoticed when entities was empty.
             final Class<T> targetClass = targetEntityClass();
 
             if (targetClass != null) {
-                normalizeRefreshPropNames(propNamesToRefresh, ParserUtil.getBeanInfo(targetClass));
+                normalizeRefreshPropNames(propNames, ParserUtil.getBeanInfo(targetClass));
             } else {
-                for (final String propName : propNamesToRefresh) {
-                    checkRefreshPropName(propName, propNamesToRefresh);
+                for (final String propName : propNames) {
+                    checkRefreshPropName(propName, propNames);
                 }
             }
 
             return 0;
         }
 
-        final Iterator<? extends T> it = entities.iterator();
+        final Iterator<? extends T> it = entityList.iterator();
         final T first = it.next();
         N.checkArgNotNull(first, "The first element in the specified collection 'entities' cannot be null");
 
         final Class<?> cls = resolveEntityClass(first);
         final List<String> idPropNameList = QueryUtil.idPropNames(cls); // guaranteed non-empty for a CRUD entity class.
         final BeanInfo entityInfo = ParserUtil.getBeanInfo(cls);
-        final Set<String> canonicalPropNames = normalizeRefreshPropNames(propNamesToRefresh, entityInfo);
+        final Set<String> canonicalPropNames = normalizeRefreshPropNames(propNames, entityInfo);
         final boolean isCompositeId = idPropNameList.size() > 1;
         final Function<T, Object> idExtractorFunc = DaoUtil.createIdExtractor(idPropNameList, entityInfo);
 
-        // Stage one source row per distinct ID. Most IDs have one target, so allocate a list
-        // only for repeated IDs. Iterating the groups later preserves the first occurrence order
-        // even when a lookup completes out of order or merging changes an entity's ID.
-        final class RefreshGroup {
-            final T firstTarget;
-            List<T> additionalTargets;
-            T source;
-
-            RefreshGroup(final T target) {
-                firstTarget = target;
-            }
-
-            void add(final T target) {
-                if (additionalTargets == null) {
-                    additionalTargets = new ArrayList<>(1);
-                }
-                additionalTargets.add(target);
-            }
-        }
-
-        final Map<Object, RefreshGroup> targets = LinkedHashMap.newLinkedHashMap(entities.size());
-        final List<DaoUtil.RefreshId> idsToLoad = new ArrayList<>(entities.size());
+        // The ordered list holds the groups themselves. Only grouping needs the hash table,
+        // so neither the queries nor the merge need another ID lookup or an ordered map.
+        final Map<Object, RefreshGroup<T>> targets = N.newHashMap(entityList.size());
+        final List<RefreshGroup<T>> idsToLoad = new ArrayList<>(entityList.size());
 
         // WHY: validate non-null elements and group targets by precomputed valueKey in one pass
         // (avoiding redundant iterations over entities and repeated DaoUtil.valueKey() allocations).
@@ -1436,11 +1435,12 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
             // A null ID component cannot match a row. Array components compare by content.
             if (id != null && (!isCompositeId || isMatchableExtractedCompositeId((EntityId) id, idPropNameList))) {
                 final Object key = DaoUtil.valueKey(id);
-                final RefreshGroup group = targets.get(key);
+                final RefreshGroup<T> group = targets.get(key);
 
                 if (group == null) {
-                    idsToLoad.add(new DaoUtil.RefreshId(id, key));
-                    targets.put(key, new RefreshGroup(current));
+                    final RefreshGroup<T> created = new RefreshGroup<>(id, key, current);
+                    idsToLoad.add(created);
+                    targets.put(key, created);
                 } else {
                     group.add(current);
                 }
@@ -1466,23 +1466,23 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
         // query separately so the same stored row can satisfy different IDs in two batches.
         final boolean checkAliases = DaoUtil.mayHaveKeyAliases(entityInfo, idPropNameList);
         final boolean checkMisses = checkAliases && N.anyMatch(idPropNameList, name -> DaoUtil.mayMatchOutsideHintFor(entityInfo.getPropInfo(name)));
-        final List<DaoUtil.RefreshId> pending = checkMisses ? new ArrayList<>() : null;
+        final List<RefreshGroup<T>> pending = checkMisses ? new ArrayList<>() : null;
 
         final boolean multipleQueries = idsToLoad.size() > batchSize || (checkAliases && idsToLoad.size() > 1);
         DaoUtil.readBatches(this, multipleQueries, () -> {
             for (int i = 0, end, size = idsToLoad.size(); i < size; i = end) {
                 end = i + Math.min(batchSize, size - i);
-                final List<DaoUtil.RefreshId> batch = idsToLoad.subList(i, end);
+                final List<RefreshGroup<T>> batch = idsToLoad.subList(i, end);
                 final List<T> batchRows = queryRefreshBatch(batch, selectPropNames, idPropNameList, entityInfo);
 
                 if (batch.size() == 1) {
                     // queryRefreshBatch already ruled out a second row. A single predicate identifies
                     // the target under database collation. For exact types, still check a custom list's result.
                     if (N.notEmpty(batchRows)) {
-                        final Object key = batch.getFirst().key();
+                        final RefreshGroup<T> group = batch.getFirst();
                         final T row = batchRows.getFirst();
-                        if (checkAliases || key.equals(DaoUtil.valueKey(idExtractorFunc.apply(row)))) {
-                            targets.get(key).source = row;
+                        if (checkAliases || group.key.equals(DaoUtil.valueKey(idExtractorFunc.apply(row)))) {
+                            group.source = row;
                         }
                     }
                 } else if (N.notEmpty(batchRows)) {
@@ -1496,12 +1496,9 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
 
                     if (checkAliases) {
                         matchRefreshIds(batch, selectPropNames, idPropNameList, entityInfo, pending, rows);
-                    }
-
-                    for (final DaoUtil.RefreshId entry : batch) {
-                        final T row = rows.get(entry.key());
-                        if (row != null) {
-                            targets.get(entry.key()).source = row;
+                    } else {
+                        for (final RefreshGroup<T> entry : batch) {
+                            entry.source = rows.get(entry.key);
                         }
                     }
                 }
@@ -1510,9 +1507,9 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
                 // The last batch can be empty, so flush the tail even when it returns no rows.
                 if (pending != null) {
                     while (pending.size() >= batchSize || (end == size && !pending.isEmpty())) {
-                        final List<DaoUtil.RefreshId> group = pending.subList(0, Math.min(pending.size(), batchSize));
+                        final List<RefreshGroup<T>> group = pending.subList(0, Math.min(pending.size(), batchSize));
                         DaoUtil.verifyMissingKeys(group, part -> N.notEmpty(queryRefreshBatch(part, selectPropNames, idPropNameList, entityInfo)),
-                                entry -> targets.get(entry.key()).source = loadRefreshId(entry, selectPropNames, idPropNameList, entityInfo));
+                                entry -> entry.source = loadRefreshId(entry, selectPropNames, idPropNameList, entityInfo));
                         group.clear();
                     }
                 }
@@ -1521,7 +1518,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
         });
 
         int refreshedCount = 0;
-        for (final RefreshGroup group : targets.values()) {
+        for (final RefreshGroup<T> group : idsToLoad) {
             if (group.source == null) {
                 continue;
             }

@@ -19,6 +19,8 @@ import static org.mockito.Mockito.when;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 
 import javax.sql.DataSource;
@@ -28,6 +30,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.exception.DuplicateResultException;
@@ -67,6 +70,126 @@ class BatchUpsertTest {
         iterator.remove();
         assertFalse(batch.isUnmodified());
         assertEquals(List.of(1, 2), batch);
+    }
+
+    @Test
+    void emptyBulkChangesKeepAnExistingIteratorUsable() {
+        final var batch = BatchUpsert.ValidatedBatchList.copyAndValidate(List.of(1, 2));
+        final var iterator = batch.iterator();
+        assertEquals(1, iterator.next());
+        assertFalse(batch.addAll(1, List.of()));
+        assertFalse(batch.removeIf(value -> value < 0));
+        batch.subList(1, 1).clear();
+        assertEquals(2, iterator.next());
+        iterator.remove();
+        assertEquals(List.of(1), batch);
+    }
+
+    @Test
+    void singleUpsert_getterCannotRemoveAnotherMatchColumn() throws SQLException {
+        final List<String> names = new ArrayList<>(List.of("matchCode", "label"));
+        final ComputedItem input = new ComputedItem();
+        input.setMatchCode("blue");
+        input.setLabel("new");
+        // Removing the last entry from a two-element ArrayList can silently end iteration.
+        input.onRead = names::removeLast;
+        when(dao.upsert(same(input), anyCollection())).thenCallRealMethod();
+
+        dao.upsert(input, names);
+
+        final ArgumentCaptor<Condition> lookup = ArgumentCaptor.captor();
+        verify(dao).upsert(same(input), lookup.capture());
+        assertEquals(List.of("matchCode"), names);
+        assertEquals(2, lookup.getValue().parameters().size());
+    }
+
+    @Test
+    void batchUpsert_metadataCallbackCannotRemoveAMatchColumn() throws SQLException {
+        final List<String> names = new ArrayList<>(List.of("code", "label"));
+        when(dao.targetEntityClass()).thenAnswer(call -> {
+            names.removeLast();
+            return Item.class;
+        });
+        when(dao.list(any(Condition.class))).thenReturn(List.of());
+
+        BatchUpsert.execute(dao, List.of(new Item(1L, "blue", "new")), names, 2);
+
+        final ArgumentCaptor<Condition> lookup = ArgumentCaptor.captor();
+        verify(dao).list(lookup.capture());
+        assertEquals(List.of("code"), names);
+        assertEquals(2, lookup.getValue().parameters().size());
+    }
+
+    @Test
+    void retainedBatchList_reorderingDuringLookupCannotSwapUpdatePayloads() throws SQLException {
+        final Item first = new Item(1L, "blue", "first");
+        final Item second = new Item(2L, "red", "second");
+        final Item blue = new Item(1L, "blue", "old");
+        final Item red = new Item(2L, "red", "old");
+        final var retained = BatchUpsert.ValidatedBatchList.copyAndValidate(new LinkedHashSet<>(List.of(first, second)));
+        when(dao.list(any(Condition.class))).thenAnswer(call -> {
+            Collections.swap(retained, 0, 1);
+            return List.of(red, blue);
+        });
+
+        final List<Item> result = BatchUpsert.execute(dao, retained, List.of("id"), 2);
+
+        assertEquals(List.of(second, first), retained);
+        assertSame(blue, result.getFirst());
+        assertSame(red, result.getLast());
+        assertEquals(List.of(first, second), result);
+        verify(dao).batchUpdate(List.of(blue, red), 2);
+        verify(connection).commit();
+    }
+
+    @Test
+    void retainedBatchView_obtainedBeforeTheCallKeepsTheListReusableAndWritesThroughItDetach() throws SQLException {
+        final Item first = new Item(1L, "blue", "first");
+        final Item second = new Item(2L, "red", "second");
+        final Item blue = new Item(1L, "blue", "old");
+        final Item red = new Item(2L, "red", "old");
+        final var retained = BatchUpsert.ValidatedBatchList.copyAndValidate(new LinkedHashSet<>(List.of(first, second)));
+        final List<Item> view = retained.subList(0, 2);
+        final var listIterator = retained.listIterator();
+        assertEquals(1, retained.indexOf(second));
+        // Obtaining a view or iterator, or a read through AbstractList, does not force execute to copy the list again.
+        assertTrue(retained.isUnmodified());
+        when(dao.list(any(Condition.class))).thenAnswer(call -> {
+            view.set(0, second);
+            listIterator.next();
+            listIterator.next();
+            listIterator.set(first);
+            return List.of(red, blue);
+        });
+
+        final List<Item> result = BatchUpsert.execute(dao, retained, List.of("id"), 2);
+
+        assertEquals(List.of(second, first), retained);
+        assertSame(blue, result.getFirst());
+        assertSame(red, result.getLast());
+        assertEquals(List.of(first, second), result);
+        verify(dao).batchUpdate(List.of(blue, red), 2);
+        verify(connection).commit();
+    }
+
+    @Test
+    void retainedBatchIterator_removingDuringLookupCannotDropAnInsert() throws SQLException {
+        final Item first = new Item(1L, "blue", "first");
+        final Item second = new Item(2L, "red", "second");
+        final var retained = BatchUpsert.ValidatedBatchList.copyAndValidate(new LinkedHashSet<>(List.of(first, second)));
+        final var iterator = retained.iterator();
+        assertSame(first, iterator.next());
+        when(dao.list(any(Condition.class))).thenAnswer(call -> {
+            iterator.remove();
+            return List.of();
+        });
+
+        final List<Item> result = BatchUpsert.execute(dao, retained, List.of("id"), 2);
+
+        assertEquals(List.of(second), retained);
+        assertEquals(List.of(first, second), result);
+        verify(dao).batchInsert(List.of(first, second), 2);
+        verify(connection).commit();
     }
 
     @Test
@@ -198,6 +321,23 @@ class BatchUpsertTest {
     }
 
     @Test
+    void resizingTheUpdateListCannotHideANonUniqueStoredId() throws SQLException {
+        final Item stored = new Item(8L, "gold", "old");
+        when(dao.list(any(Condition.class))).thenReturn(List.of(stored));
+        when(dao.batchUpdate(anyCollection(), eq(2))).thenAnswer(call -> {
+            final List<Item> updates = call.getArgument(0);
+            assertEquals(List.of(stored), updates);
+            updates.add(stored);
+            return 2;
+        });
+        final List<Item> input = List.of(new Item(null, "gold", "first"), new Item(null, "gold", "last"));
+
+        assertThrows(DuplicateResultException.class, () -> upsert(input, 2));
+        verify(connection).rollback();
+        verify(connection, never()).commit();
+    }
+
+    @Test
     void repeatedKeyAmongOtherRowsInBothBatchesIsUpdatedOnlyOnce() throws SQLException {
         final Item gold = new Item(8L, "gold", "old");
         final Item blue = new Item(9L, "blue", "old");
@@ -320,6 +460,19 @@ class BatchUpsertTest {
     }
 
     private interface ItemDao extends CrudDao<Item, Long, ItemDao> {
+    }
+
+    public static class ComputedItem extends Item {
+        private transient Runnable onRead;
+
+        public String getMatchCode() {
+            onRead.run();
+            return getCode();
+        }
+
+        public void setMatchCode(final String code) {
+            setCode(code);
+        }
     }
 
     @Data

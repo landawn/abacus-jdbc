@@ -1,5 +1,6 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -20,6 +21,7 @@ class HandlerFactoryAtomicRegistrationTest {
         final ExplicitHandler supplied = new ExplicitHandler(1);
         try {
             assertTrue(Jdbc.HandlerFactory.register(supplied));
+            assertFalse(Jdbc.HandlerFactory.register(ExplicitHandler.class), "A duplicate registration must not try the missing constructor");
             assertSame(supplied, Jdbc.HandlerFactory.getOrCreate(ExplicitHandler.class));
         } finally {
             Jdbc.HandlerFactory.unregister(ExplicitHandler.class);

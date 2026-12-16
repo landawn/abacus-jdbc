@@ -24,19 +24,23 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
+import java.io.StringWriter;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.AbstractCollection;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.function.Predicate;
 
 import javax.sql.DataSource;
@@ -44,18 +48,125 @@ import javax.sql.DataSource;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.RowDataset;
 import com.landawn.abacus.util.Throwables;
 
 class DataTransferImportTest extends DataTransferUtilTestSupport {
+
+    @SuppressWarnings("deprecation")
+    @ParameterizedTest
+    @CsvSource({ "0, 1", "1, 0", "1, 2", "2, 1", "2, 3", "3, 2" })
+    void changingProjectionSizeCannotAddAnUnrequestedColumnOrDropAParameter(final int initialSize, final int actualSize) {
+        final var names = new AbstractCollection<String>() {
+            @Override
+            public int size() {
+                return initialSize;
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                // Simulate a change between reading the size and acquiring the iterator.
+                return List.of("requested", "another", "last").subList(0, actualSize).iterator();
+            }
+        };
+        when(mockDataset.columnNames()).thenReturn(ImmutableList.of("unrequested", "requested", "another", "last"));
+        when(mockDataset.size()).thenReturn(1);
+
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(mockDataset, names, mockPreparedStatement));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importFrom(mockDataset).columns(names));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.exportCsvFrom(mockResultSet).columns(names));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.exportCsv(mockResultSet, names, new StringWriter()));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copyTable(mockConnection, "source_rows").columns(names));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copyTable(mockDataSource, "source_rows").columns(names));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copy(mockConnection, mockConnection, "source_rows", "archive_rows", names));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copy(mockDataSource, mockDataSource, "source_rows", "archive_rows", names));
+        verifyNoInteractions(mockDataSource, mockConnection, mockPreparedStatement, mockResultSet);
+    }
+
+    @Test
+    void repeatedColumnsReadEachCellOnceEvenIfAnEarlierSetterChangesTheCell() throws SQLException {
+        when(mockDataset.columnNames()).thenReturn(ImmutableList.of("value", "other"));
+        when(mockDataset.size()).thenReturn(2);
+        final String[] values = { "first", "second" };
+        when(mockDataset.get(anyInt(), eq(0))).thenAnswer(call -> values[call.getArgument(0, Integer.class)]);
+        when(mockDataset.get(anyInt(), eq(1))).thenReturn(3);
+        Mockito.doAnswer(call -> {
+            values[0] = "changed";
+            return null;
+        }).when(mockPreparedStatement).setString(1, "first");
+
+        assertEquals(2, DataTransferUtil.importFrom(mockDataset).columns(List.of("value", "other", "value")).batchSize(1).to(mockPreparedStatement));
+        verify(mockPreparedStatement).setString(3, "first");
+        verify(mockPreparedStatement).setString(3, "second");
+        verify(mockDataset).get(0, 0);
+        verify(mockDataset).get(1, 0);
+    }
+
+    @Test
+    void repeatedColumnsCaptureTheReaderInsideAMutableHolder() throws Exception {
+        final Holder<Reader> holder = Holder.of(new StringReader("a"));
+        when(mockDataset.columnNames()).thenReturn(ImmutableList.of("payload", "other"));
+        when(mockDataset.size()).thenReturn(1);
+        when(mockDataset.get(0, 0)).thenReturn(holder);
+        when(mockDataset.get(0, 1)).thenAnswer(call -> {
+            holder.setValue(new StringReader("b"));
+            return 3;
+        });
+
+        assertEquals(1, DataTransferUtil.importData(mockDataset, List.of("payload", "other", "payload"), mockPreparedStatement));
+        final ArgumentCaptor<Reader> readers = ArgumentCaptor.forClass(Reader.class);
+        verify(mockPreparedStatement, times(2)).setCharacterStream(anyInt(), readers.capture());
+        assertEquals('a', readers.getAllValues().getFirst().read());
+        assertEquals('a', readers.getAllValues().getLast().read());
+        assertEquals('b', holder.value().read());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void typeOverridesAreCapturedBeforeReadingDatasetMetadata(final boolean multiple) throws SQLException {
+        final Map<String, Type<?>> types = new LinkedHashMap<>();
+        types.put("label", Type.of(String.class));
+        if (multiple) {
+            types.put("other", Type.of(String.class));
+        }
+        when(mockDataset.columnNames()).thenAnswer(call -> {
+            types.clear();
+            return ImmutableList.of("label", "other");
+        });
+        when(mockDataset.size()).thenReturn(1);
+
+        assertEquals(1, DataTransferUtil.importData(mockDataset, mockPreparedStatement, types));
+        verify(mockPreparedStatement).setString(1, null);
+        if (multiple) {
+            verify(mockPreparedStatement).setString(2, null);
+        }
+    }
+
+    @Test
+    void selectedColumnsAreCapturedBeforeReadingDatasetMetadata() throws SQLException {
+        final List<String> names = new ArrayList<>(List.of("other", "label"));
+        when(mockDataset.columnNames()).thenAnswer(call -> {
+            names.clear();
+            return ImmutableList.of("label", "other");
+        });
+        when(mockDataset.size()).thenReturn(1);
+        when(mockDataset.get(0, 0)).thenReturn("name");
+        when(mockDataset.get(0, 1)).thenReturn("code");
+
+        assertEquals(1, DataTransferUtil.importData(mockDataset, names, mockPreparedStatement));
+        verify(mockPreparedStatement).setString(1, "code");
+        verify(mockPreparedStatement).setString(2, "name");
+    }
 
     @Tag("integration")
     @ParameterizedTest
@@ -135,6 +246,99 @@ class DataTransferImportTest extends DataTransferUtilTestSupport {
         verify(mockPreparedStatement).clearBatch();
         verify(mockPreparedStatement, never()).executeBatch();
         verify(mockPreparedStatement, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void importDataset_typeOverridesMatchExactColumnNamesEvenWithACaseInsensitiveMap(final boolean multipleOverrides) throws SQLException {
+        final Dataset rows = Dataset.rows(List.of("id", "ID", "label"), new Object[][] { { 7L, "external", "seven" } });
+        final Map<String, Type<?>> types = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        types.put("id", Type.of(Long.class));
+        if (multipleOverrides) {
+            types.put("label", Type.of(String.class));
+        }
+
+        // The type for "id" cannot bind the text in the distinct "ID" column.
+        assertEquals(1, DataTransferUtil.importData(rows, mockPreparedStatement, types));
+        verify(mockPreparedStatement).setLong(1, 7L);
+        verify(mockPreparedStatement).setString(2, "external");
+        verify(mockPreparedStatement).setString(3, "seven");
+        verify(mockPreparedStatement).executeBatch();
+    }
+
+    @Test
+    void importDataset_resolvesTypedNullByNameBeforePreparingStatement() throws SQLException {
+        final Dataset rows = Dataset.rows(List.of("label"), new Object[][] { { null } });
+        final Map<String, Type<?>> types = new IdentityHashMap<>();
+        types.put(new String("label"), Type.of(String.class));
+        final String insert = "INSERT INTO items(label) VALUES (?)";
+        when(mockConnection.prepareStatement(insert)).thenAnswer(invocation -> {
+            types.clear();
+            return mockPreparedStatement;
+        });
+
+        assertEquals(1, DataTransferUtil.importData(rows, mockConnection, insert, types));
+        verify(mockPreparedStatement).setString(1, null);
+        verify(mockPreparedStatement, never()).setObject(1, null);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void importDataset_rejectsAmbiguousOverridesBeforePreparingStatement(final boolean builder) {
+        final Dataset rows = Dataset.rows(List.of("label"), new Object[][] { { null } });
+        final Map<String, Type<?>> types = new IdentityHashMap<>();
+        types.put(new String("label"), Type.of(String.class));
+        types.put(new String("label"), Type.of(Long.class));
+        final String sql = "INSERT INTO items(label) VALUES (?)";
+
+        if (builder) {
+            assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importFrom(rows).columnTypes(types).to(mockConnection, sql));
+        } else {
+            assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(rows, mockConnection, sql, types));
+        }
+
+        verifyNoInteractions(mockConnection, mockPreparedStatement);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "filter", "setter", "batch" })
+    void datasetBuilder_preparingStatementCannotChangeValidatedImport(final String change) throws SQLException {
+        final Dataset rows = Dataset.rows(List.of("id", "label"), new Object[][] { { 1, "one" }, { 2, "two" } });
+        final var builder = DataTransferUtil.importFrom(rows).columns(List.of("id")).batchSize(1);
+        final String sql = "INSERT INTO items(id) VALUES (?)";
+        when(mockConnection.prepareStatement(sql)).thenAnswer(invocation -> {
+            switch (change) {
+                case "filter" -> builder.filter(row -> false);
+                case "setter" -> builder.parameterSetter((q, row) -> q.setInt(1, 42));
+                case "batch" -> builder.batchSize(2);
+                default -> throw new AssertionError(change);
+            }
+            return mockPreparedStatement;
+        });
+
+        assertEquals(2, builder.to(mockConnection, sql));
+        verify(mockPreparedStatement).setInt(1, 1);
+        verify(mockPreparedStatement).setInt(1, 2);
+        verify(mockPreparedStatement, times(2)).executeBatch();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void rowBuilder_borrowingConnectionCannotChangeValidatedImport(final boolean csv) throws SQLException {
+        final DataTransferUtil.RowImportBuilder<?> builder = csv
+                ? DataTransferUtil.importCsvFrom(new StringReader("id\n1\n2\n")).parameterSetter((q, row) -> q.setInt(1, Integer.parseInt(row[0])))
+                : DataTransferUtil.importFrom(List.of(1, 2).iterator()).parameterSetter((q, id) -> q.setInt(1, id));
+        builder.batchSize(1);
+        when(mockDataSource.getConnection()).thenAnswer(invocation -> {
+            builder.filter(row -> false).batchSize(2);
+            return mockConnection;
+        });
+
+        assertEquals(2L, builder.to(mockDataSource, "INSERT INTO items(id) VALUES (?)"));
+        verify(mockPreparedStatement).setInt(1, 1);
+        verify(mockPreparedStatement).setInt(1, 2);
+        verify(mockPreparedStatement, times(2)).executeBatch();
+        verify(mockConnection).close();
     }
 
     @Test

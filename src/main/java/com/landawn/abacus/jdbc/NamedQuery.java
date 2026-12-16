@@ -74,6 +74,9 @@ import com.landawn.abacus.util.N;
  * bean, record or EntityId refer to the same stream or reader instance, that source is buffered once
  * for the row even when each name appears only once. Buffering starts after all parameter lookups
  * for that row succeed. This also applies to direct named-SQL execution through {@link JdbcUtil}.
+ * When binding all named parameters from a map, bean, record or EntityId, a built-in holder
+ * handler unwraps the holder once per name and row. All occurrences use that value, even if
+ * a later lookup changes the holder. Other handlers use their own binding rules.
  * Separate setter calls and separate batch rows need separate sources.
  * Custom {@code Type} implementations retain their own binding behavior and receive the original value.
  * Before buffering a repeated, non-null stream or reader, an already closed query is rejected with
@@ -93,9 +96,8 @@ import com.landawn.abacus.util.N;
  * the last property on the path. A segment that is not a property of its bean, or that follows a collection-valued
  * property, makes the name unresolvable. {@link #setParameters(Object)} and the bean rows of
  * {@link #addBatchParameters(Iterator)} read each distinct name's value once per bean, so a getter that is not
- * idempotent still binds the same value to every occurrence of the name; {@link #setParameters(Object, Collection)}
- * reads a value once per listed name, so a name listed twice is read twice (a stream or reader value only once, however
- * often it is listed).
+ * idempotent still binds the same value to every occurrence of the name. Explicit selections in
+ * {@link #setParameters(Object, Collection)} can read a property more than once.
  *
  * <p>With exactly one placeholder, a bean with a registered single-value {@code Type} still supplies a matching
  * property or resolvable nested path. A direct or mapped property takes precedence over a nested path; when neither
@@ -240,7 +242,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
         if (parameterNames == null || parameterNames.size() != parameterCount || hasNullElement(parameterNames)) {
             // Defense-in-depth: all production callers pre-validate the parsed SQL before preparing the
-            // statement, but if this ever fires, close this query (suppressing any close failure) so stmt does not leak.
+            // statement, but if this ever fires, close this query so stmt does not leak.
             final IllegalArgumentException iae = new IllegalArgumentException("Invalid named SQL: " + namedSql.originalSql());
             closeSuppressingFailure(iae);
             throw iae;
@@ -303,8 +305,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     }
 
     /**
-     * Creates the "named parameter not found" exception and closes this query (and its statement),
-     * suppressing any close failure into the exception, so the caller can simply throw the result.
+     * Creates the "named parameter not found" exception and closes this query and its statement
+     * using the failure precedence of {@link #closeSuppressingFailure(Throwable)}.
      *
      * @param parameterName the unknown parameter name
      * @return the {@link IllegalArgumentException} to throw after this query has been closed
@@ -424,16 +426,28 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
         }
     }
 
-    private PendingBindings<Integer> setParameter(final int index, final Object value, final Type<Object> type, final boolean mayAliasLater,
+    private PendingBindings<Integer> bindNamedValue(final int index, final Object value, final PropInfo propInfo, final boolean repeated, final Object[] values,
             final PendingBindings<Integer> pending) throws SQLException {
-        if (Jdbc.needsHolderUnwrap(value, type)) {
-            // WHY: Unwrap built-in holders (Optional, u.Optional, Nullable, Holder) before stream detection so
-            // holder-wrapped InputStream/Reader values are buffered and aliased identically to unwrapped streams.
-            final Jdbc.UnwrappedParameter unwrapped = Jdbc.unwrapBuiltInHolder(value, type);
-            return setUnwrappedParameter(index, unwrapped.value(), unwrapped.type(), mayAliasLater, pending);
+        if (repeated && value instanceof final Jdbc.UnwrappedParameter cached) {
+            return setUnwrappedParameter(index, cached.value(), cached.type(), index < parameterCount, pending);
         }
 
-        return setUnwrappedParameter(index, value, type, mayAliasLater, pending);
+        final Type<Object> type = propInfo == null ? JdbcUtil.runtimeParameterType(value) : resolveBeanPropDbType(propInfo, value);
+        // A later getter or driver callback can replace a Holder's contents. Keep the first
+        // unwrapped value and type together so even a repeated reader gets replayed consistently.
+        // Wrap a raw UnwrappedParameter too, so it cannot be confused with a cached binding.
+        if (Jdbc.needsHolderUnwrap(value, type) || (values != null && value instanceof Jdbc.UnwrappedParameter)) {
+            final Jdbc.UnwrappedParameter unwrapped = Jdbc.unwrapBuiltInHolder(value, type);
+            if (values != null) {
+                values[index - 1] = unwrapped;
+            }
+            return setUnwrappedParameter(index, unwrapped.value(), unwrapped.type(), index < parameterCount, pending);
+        }
+
+        if (values != null && !repeated) {
+            values[index - 1] = value;
+        }
+        return setUnwrappedParameter(index, value, type, index < parameterCount, pending);
     }
 
     private PendingBindings<Integer> setUnwrappedParameter(final int index, final Object value, final Type<Object> type, final boolean mayAliasLater,
@@ -452,11 +466,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     }
 
     private void bindParameter(final int index, final Object value, final Type<Object> type) throws SQLException {
-        if (type == null) {
-            stmt.setObject(index, value);
-        } else {
-            Jdbc.setUnwrappedTypedParameter(stmt, index, type, value);
-        }
+        observeBinding(value);
+        Jdbc.setUnwrappedTypedParameter(stmt, index, type, value);
     }
 
     /**
@@ -675,21 +686,11 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                     continue;
                 }
 
-                final Object value;
-
-                if (firstIndexes != null && firstIndexes[i] != i) {
-                    // Every occurrence of a name binds the value read for its first occurrence: a getter need not be
-                    // idempotent, and it may open a stream that would never be bound or closed.
-                    value = values[firstIndexes[i]];
-                } else {
-                    value = JdbcUtil.getBeanParameterValue(bean, propInfo, propPaths == null ? null : propPaths[i]);
-
-                    if (firstIndexes != null) {
-                        values[i] = value;
-                    }
-                }
-
-                pending = setParameter(i + 1, value, resolveBeanPropDbType(propInfo, value), i + 1 < parameterCount, pending);
+                // A getter can return a fresh stream on each call. Read each distinct name once.
+                final boolean repeated = firstIndexes != null && firstIndexes[i] != i;
+                final Object value = repeated ? values[firstIndexes[i]]
+                        : JdbcUtil.getBeanParameterValue(bean, propInfo, propPaths == null ? null : propPaths[i]);
+                pending = bindNamedValue(i + 1, value, propInfo, repeated, values, pending);
             }
             if (pending != null) {
                 pending.bind();
@@ -1119,17 +1120,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
             return bindNull(parameterName, firstIndex, java.sql.Types.BIGINT);
         }
 
-        final long longValue;
-        try {
-            longValue = value.longValueExact();
-        } catch (final Throwable e) { // NOSONAR - also close on an undeclared checked exception from a BigInteger subclass
-            closeSuppressingFailure(e);
-            throw e;
-        }
-
-        // WHY: Keep bindLong outside the try/catch so only conversion failures close the query, whereas
-        // driver SQLExceptions leave the query open (matching the value == null branch and all other setXxx setters).
-        return bindLong(parameterName, firstIndex, longValue);
+        return bindLong(parameterName, firstIndex, checkedLong(value));
     }
 
     /**
@@ -3082,6 +3073,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
             effectiveType = (Type<Object>) type;
         }
 
+        observeBinding(effectiveValue);
         if (nextParameterIndex(parameterName, firstIndex) == 0) {
             Jdbc.setUnwrappedTypedParameter(stmt, firstIndex, effectiveType, effectiveValue);
             return this;
@@ -3186,9 +3178,10 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
             try {
                 for (int i = 0; i < parameterCount; i++) {
                     final String paramName = parameterNames.get(i);
+                    final boolean repeated = firstIndexes != null && firstIndexes[i] != i;
                     final Object value;
 
-                    if (firstIndexes != null && firstIndexes[i] != i) {
+                    if (repeated) {
                         // One read per key also gives stream-producing and non-idempotent sources a consistent value.
                         final int firstIdx = firstIndexes[i];
 
@@ -3204,7 +3197,6 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
                         if (firstIndexes != null) {
                             present[i] = hasKey;
-                            values[i] = value;
                         }
 
                         if (!hasKey) {
@@ -3212,7 +3204,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                         }
                     }
 
-                    pending = setParameter(i + 1, value, JdbcUtil.runtimeParameterType(value), i + 1 < parameterCount, pending);
+                    pending = bindNamedValue(i + 1, value, null, repeated, values, pending);
                 }
                 if (pending != null) {
                     pending.bind();
@@ -3358,6 +3350,10 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * retained, and parameters that remain unbound must be bound separately before execution.
      * If an argument is rejected or any binding fails, this query is closed because its parameters may have
      * been only partially set.
+     *
+     * <p>Names are processed in collection order. Listing the same name twice normally reads and binds its
+     * property twice, so the last value wins. Once a name supplies a stream or reader through a built-in
+     * binding, later selections of that name are skipped to avoid reading the source twice.</p>
      *
      * <p>As in {@link #setParameters(Object)}, an {@link InputStream} or {@link Reader} held by a property without a type
      * handler of its own (one declared as {@code Object}, as another supertype of the stream such as {@code Closeable}, or

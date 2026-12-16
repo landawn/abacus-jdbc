@@ -887,6 +887,24 @@ public class JdbcUtilIntegrationTest extends TestBase {
         }
     }
 
+    @Test
+    void connectionQueriesReturnTheSelectedKeysAndLeaveTheBorrowedConnectionOpen() throws SQLException {
+        final String sql = "INSERT INTO widget (name, qty) VALUES (?, ?)";
+        final ParsedSql named = ParsedSql.parse("INSERT INTO widget (name, qty) VALUES (:name, :qty)");
+        try (Connection conn = ds.getConnection()) {
+            final long indexed = JdbcUtil.prepareQuery(conn, sql, new int[] { 1 }).setString(1, "indexed").setInt(2, 3).<Long> insert().get();
+            final long column = JdbcUtil.prepareQuery(conn, sql, new String[] { "ID" }).setString(1, "column").setInt(2, 4).<Long> insert().get();
+            final long parsed = JdbcUtil.prepareNamedQuery(conn, named, new String[] { "ID" })
+                    .setString("name", "parsed")
+                    .setInt("qty", 5)
+                    .<Long> insert()
+                    .get();
+
+            assertFalse(conn.isClosed());
+            assertEquals(List.of(indexed, column, parsed), JdbcUtil.prepareQuery(conn, "SELECT id FROM widget ORDER BY qty").list(Long.class));
+        }
+    }
+
     // prepareNamedQuery with returnColumnIndexes -> generated key on insert.
     @Test
     public void testPrepareNamedQuery_ReturnColumnIndexes() throws SQLException {

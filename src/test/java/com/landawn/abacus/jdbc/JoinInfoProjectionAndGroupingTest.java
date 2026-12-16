@@ -1,5 +1,6 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -14,6 +15,8 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -226,6 +229,20 @@ class JoinInfoProjectionAndGroupingTest {
                 assertEquals(2, statement.executeUpdate());
             }
         }
+    }
+
+    @Test
+    void emptyOwnerCollectionValidatesJoinedRowsWithoutReadingOrGroupingKeys() {
+        final JoinInfo join = new JoinInfo(Owner.class, "owners", "all", false);
+        final Target target = new Target() {
+            @Override
+            public BigDecimal getCode() {
+                throw new AssertionError("An unused join key was read");
+            }
+        };
+        assertDoesNotThrow(() -> join.setJoinPropEntities(List.of(), List.of(target)));
+        assertDoesNotThrow(() -> join.setJoinPropEntities(List.of(), (Collection<?>) null));
+        assertThrows(IllegalArgumentException.class, () -> join.setJoinPropEntities(List.of(), Arrays.asList(target, null)));
     }
 
     @Test

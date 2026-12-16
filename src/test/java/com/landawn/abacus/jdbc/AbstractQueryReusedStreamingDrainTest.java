@@ -1,8 +1,12 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -48,6 +52,30 @@ class AbstractQueryReusedStreamingDrainTest extends AbstractQueryTestSupport {
         verify(rs2, atLeastOnce()).next();
         assertFalse(query.isClosed);
         verify(preparedStatement, never()).close();
+    }
+
+    @Test
+    void retriedStreamingCountFailure_keepsFinalCursorCloseFailureAfterUnwrapping() throws SQLException {
+        mockConnectorJStreaming();
+        final ResultSet rows = mockResultSet();
+        final SQLException read = new SQLException("update count");
+        final SQLException retry = new SQLException("update count retry");
+        final AssertionError close = new AssertionError("last cursor");
+        when(preparedStatement.execute()).thenReturn(true);
+        when(preparedStatement.getResultSet()).thenReturn(rows);
+        when(preparedStatement.getMoreResults()).thenReturn(false);
+        when(preparedStatement.getUpdateCount()).thenThrow(read, retry);
+        doThrow(close).when(rows).close();
+
+        try (var reusable = query.closeAfterExecution(false)) {
+            assertSame(read, assertThrows(SQLException.class, () -> reusable.query2ResultSets((rs, labels) -> "first", (rs, labels) -> "second")));
+            assertArrayEquals(new Throwable[] { retry }, read.getSuppressed());
+            assertArrayEquals(new Throwable[] { close }, retry.getSuppressed());
+            verify(preparedStatement, times(2)).getUpdateCount();
+            verify(rows).close();
+            assertFalse(reusable.isClosed);
+        }
+        verify(preparedStatement).close();
     }
 
     @Test

@@ -45,7 +45,10 @@ import com.landawn.abacus.util.Throwables;
  * connection of its own and committed on its own, and may continue after another task fails: partial database deletion is
  * therefore possible unless the application supplies stronger coordination. Inside a transaction on the DAO's data source,
  * they delete as the sequential overloads do, on the calling thread, in the transaction, stopping at the first failure.
- * A join property name listed more than once in a collection is deleted once.</p>
+ * A join property name listed more than once in a collection is deleted once. Deletes retain the
+ * validated names and owners even if a routing or executor callback changes the supplied collections.
+ * An empty property selection at the time of the copy returns zero after argument validation
+ * and does not start a transaction. Keep the join key values on the owners stable until deletion finishes.</p>
  *
  * <p>Within a {@link com.landawn.abacus.jdbc.JdbcUtil#openDaoCacheScope() cache scope}, a join
  * delete invalidates entries for the source and referenced tables, including any junction tables
@@ -148,7 +151,8 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, SQLException, ArithmeticException {
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
 
-        if (N.isEmpty(entities)) {
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+        if (owners.isEmpty()) {
             return 0;
         }
 
@@ -158,14 +162,14 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         N.checkArgument(N.notEmpty(joinEntityPropNames), "No joined property of type {} found in class {}", joinEntityClass, targetEntityClass);
 
         if (joinEntityPropNames.size() == 1) {
-            return deleteJoinEntities(entities, joinEntityPropNames.get(0));
+            return deleteJoinEntities(owners, joinEntityPropNames.get(0));
         } else {
             // Before the scope begins, as the names are: a null element, or a disallowed null/default join key, was rejected by
             // the first delete inside the scope, whose failure then marked the caller's transaction rollback-only.
-            DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
-            DaoUtil.checkAllJoinKeys(this, joinEntityPropNames, entities);
+            DaoUtil.checkEntitiesNotNullAndGetFirst(owners);
+            DaoUtil.checkAllJoinKeys(this, joinEntityPropNames, owners);
 
-            return deleteInTransaction(joinEntityPropNames, name -> deleteJoinEntities(entities, name));
+            return deleteInTransaction(joinEntityPropNames, name -> deleteJoinEntities(owners, name));
         }
     }
 
@@ -303,21 +307,16 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, SQLException, ArithmeticException {
         N.checkArgNotNull(entity, cs.entity);
 
-        if (N.isEmpty(joinEntityPropNames)) {
+        final Collection<String> distinctPropNames = JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames);
+        if (distinctPropNames.isEmpty()) {
             return 0;
         }
-
-        if (joinEntityPropNames.size() == 1) {
-            return deleteJoinEntities(entity, N.firstOrNullIfEmpty(joinEntityPropNames));
-        }
-
-        // Deduplicate before checking so repeated property names are validated once in first-seen order.
-        final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
-        JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
 
         if (distinctPropNames.size() == 1) {
             return deleteJoinEntities(entity, N.firstOrNullIfEmpty(distinctPropNames));
         }
+
+        JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
 
         // WHY: validate join keys before the transaction scope begins; otherwise a disallowed null/default key
         // rejected while binding the first DELETE would mark an enclosing caller transaction rollback-only.
@@ -377,7 +376,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
     default int deleteJoinEntities(final T entity, final Collection<String> joinEntityPropNames, final boolean inParallel) throws IllegalArgumentException,
             IllegalStateException, RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException, SQLException, ArithmeticException {
         if (inParallel) {
-            return deleteJoinEntities(entity, joinEntityPropNames, executor());
+            return deleteJoinEntities(entity, JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
         } else {
             return deleteJoinEntities(entity, joinEntityPropNames);
         }
@@ -442,14 +441,14 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotNull(executor, cs.executor);
 
-        if (N.isEmpty(joinEntityPropNames)) {
+        final Collection<String> distinctPropNames = JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames);
+        if (distinctPropNames.isEmpty()) {
             return 0;
         }
 
         // WHY: validate property names and join keys BEFORE consulting JoinTasks.transactionState(this)
         // so invalid arguments fail fast with IllegalArgumentException instead of touching dataSource()
         // or transaction state first, and before submitting any task to executor.
-        final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
         JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
         DaoUtil.checkJoinKeys(this, distinctPropNames, entity);
 
@@ -511,18 +510,14 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      */
     default int deleteJoinEntities(final Collection<T> entities, final Collection<String> joinEntityPropNames)
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, SQLException, ArithmeticException {
-        if (N.isEmpty(joinEntityPropNames)) {
-            if (N.notEmpty(entities)) {
-                // WHY: validate non-null elements even when joinEntityPropNames is null/empty so invalid input
-                // is never silently accepted by a no-op early return.
-                DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
-            }
+        final Collection<String> distinctPropNames = JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames);
+        if (distinctPropNames.isEmpty()) {
+            DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
             return 0;
         }
 
-        final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
-
-        if (N.isEmpty(entities)) {
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+        if (owners.isEmpty()) {
             // The names are checked also with no entities, as the single-name overload does: an invalid one passed unchecked
             // when there was nothing to delete.
             JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
@@ -530,7 +525,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
         }
 
         if (distinctPropNames.size() == 1) {
-            return deleteJoinEntities(entities, N.firstOrNullIfEmpty(distinctPropNames));
+            return deleteJoinEntities(owners, N.firstOrNullIfEmpty(distinctPropNames));
         }
 
         // Every name is checked before the scope begins: an invalid one failed once the deletes of the names before it had run
@@ -539,10 +534,10 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
 
         // Before the scope begins, as the names are: a null element, or a disallowed null/default join key, was rejected by the
         // first delete inside the scope, whose failure then marked the caller's transaction rollback-only.
-        DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
-        DaoUtil.checkAllJoinKeys(this, distinctPropNames, entities);
+        DaoUtil.checkEntitiesNotNullAndGetFirst(owners);
+        DaoUtil.checkAllJoinKeys(this, distinctPropNames, owners);
 
-        return deleteInTransaction(distinctPropNames, name -> deleteJoinEntities(entities, name));
+        return deleteInTransaction(distinctPropNames, name -> deleteJoinEntities(owners, name));
     }
 
     /**
@@ -597,7 +592,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException,
             SQLException, ArithmeticException {
         if (inParallel) {
-            return deleteJoinEntities(entities, joinEntityPropNames, executor());
+            return deleteJoinEntities(DaoUtil.snapshotJoinOwners(entities), JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
         } else {
             return deleteJoinEntities(entities, joinEntityPropNames);
         }
@@ -662,27 +657,24 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             SQLException, ArithmeticException {
         N.checkArgNotNull(executor, cs.executor);
 
-        if (N.isEmpty(joinEntityPropNames)) {
-            if (N.notEmpty(entities)) {
-                // WHY: validate non-null elements even when joinEntityPropNames is null/empty so invalid input
-                // is never silently accepted by a no-op early return.
-                DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
-            }
+        final Collection<String> distinctPropNames = JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames);
+        if (distinctPropNames.isEmpty()) {
+            DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
             return 0;
         }
 
         // WHY: validate property names, non-null elements, and join keys BEFORE consulting
         // JoinTasks.transactionState(this) so invalid arguments fail fast without touching dataSource()
         // or transaction state first, and before submitting any task to executor.
-        final Collection<String> distinctPropNames = JoinEntityReadOps.distinctJoinEntityPropNames(joinEntityPropNames);
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
         JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
 
-        if (N.isEmpty(entities)) {
+        if (owners.isEmpty()) {
             return 0;
         }
 
-        DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
-        DaoUtil.checkAllJoinKeys(this, distinctPropNames, entities);
+        DaoUtil.checkEntitiesNotNullAndGetFirst(owners);
+        DaoUtil.checkAllJoinKeys(this, distinctPropNames, owners);
 
         // In a transaction on the DAO's data source, resolve dataSource() ONCE and pin it across the
         // sequential delete(s) so a dynamically routed dataSource() cannot switch to another database
@@ -693,21 +685,21 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
                 final String propName = N.firstOrNullIfEmpty(distinctPropNames);
                 // WHY: skip pushing a redundant ThreadLocal pin frame when the resolved data source is already pinned.
                 if (txState.dao() != null && txState.dataSource() != null && DaoUtil.pinnedDataSource(txState.dao()) != txState.dataSource()) {
-                    return DaoUtil.withPinnedDataSource(txState.dao(), txState.dataSource(), () -> deleteJoinEntities(entities, propName));
+                    return DaoUtil.withPinnedDataSource(txState.dao(), txState.dataSource(), () -> deleteJoinEntities(owners, propName));
                 }
 
-                return deleteJoinEntities(entities, propName);
+                return deleteJoinEntities(owners, propName);
             }
 
             if (txState.dao() != null && txState.dataSource() != null) {
                 // Enforce the same read capability as the sequential overload without resolving the route twice.
-                return deleteInTransaction(DaoUtil.getReadOps(this), txState.dataSource(), distinctPropNames, name -> deleteJoinEntities(entities, name));
+                return deleteInTransaction(DaoUtil.getReadOps(this), txState.dataSource(), distinctPropNames, name -> deleteJoinEntities(owners, name));
             }
 
-            return deleteInTransaction(distinctPropNames, name -> deleteJoinEntities(entities, name));
+            return deleteInTransaction(distinctPropNames, name -> deleteJoinEntities(owners, name));
         }
 
-        return JoinTasks.delete(this, txState, distinctPropNames, executor, name -> deleteJoinEntities(entities, name));
+        return JoinTasks.delete(this, txState, distinctPropNames, executor, name -> deleteJoinEntities(owners, name));
     }
 
     /**
@@ -892,12 +884,12 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
     @SuppressWarnings("deprecation")
     default int deleteAllJoinEntities(final Collection<T> entities)
             throws IllegalArgumentException, IllegalStateException, UncheckedSQLException, SQLException, ArithmeticException {
-        if (N.isEmpty(entities)) {
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+        if (owners.isEmpty()) {
             return 0;
         }
 
-        // deleteJoinEntities validates non-null elements even when the entity class has no @JoinedBy properties.
-        return deleteJoinEntities(entities, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet());
+        return deleteJoinEntities(owners, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet());
     }
 
     /**
@@ -947,7 +939,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
     default int deleteAllJoinEntities(final Collection<T> entities, final boolean inParallel) throws IllegalArgumentException, IllegalStateException,
             RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException, SQLException, ArithmeticException {
         if (inParallel) {
-            return deleteAllJoinEntities(entities, executor());
+            return deleteAllJoinEntities(DaoUtil.snapshotJoinOwners(entities), executor());
         } else {
             return deleteAllJoinEntities(entities);
         }
@@ -1008,12 +1000,12 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException, SQLException, ArithmeticException {
         N.checkArgNotNull(executor, cs.executor);
 
-        if (N.isEmpty(entities)) {
+        final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+        if (owners.isEmpty()) {
             return 0;
         }
 
-        // deleteJoinEntities validates non-null elements even when the entity class has no @JoinedBy properties.
-        return deleteJoinEntities(entities, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet(), executor);
+        return deleteJoinEntities(owners, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet(), executor);
     }
 
     // Callers validate every key before opening this scope. A failed nested scope marks its outer

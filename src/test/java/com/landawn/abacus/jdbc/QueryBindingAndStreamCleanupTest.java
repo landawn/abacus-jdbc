@@ -6,8 +6,11 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -25,6 +28,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.exception.UncheckedInterruptedException;
+import com.landawn.abacus.util.stream.Stream;
 
 @Tag("base-test")
 class QueryBindingAndStreamCleanupTest {
@@ -123,6 +127,63 @@ class QueryBindingAndStreamCleanupTest {
         } finally {
             Thread.interrupted();
         }
+        verify(stmt).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void cursorClosePreservesInterruptOnExhaustionAndEarlyClose(final boolean exhaust) throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+        final InterruptedException cleanup = new InterruptedException("cursor cleanup");
+        when(stmt.executeQuery()).thenReturn(ResultSetProxy.wrap(rs, false, () -> {
+            rs.close();
+            throwUndeclared(cleanup);
+        }));
+        when(rs.next()).thenReturn(true, false);
+        try (PreparedQuery query = new PreparedQuery(stmt);
+             Stream<Integer> stream = query.stream(row -> 1)) {
+            final Iterator<Integer> rows = Stream.iteratorWithoutCloseWarning(stream);
+            assertEquals(1, rows.next());
+            final UncheckedInterruptedException failure = exhaust ? assertThrows(UncheckedInterruptedException.class, rows::hasNext)
+                    : assertThrows(UncheckedInterruptedException.class, stream::close);
+            assertSame(cleanup, failure.getCause());
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        verify(rs).close();
+        verify(stmt).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failedRowIteratorSetupClosesTheAcquiredCursorBeforeTheStatement(final boolean fatalClose) throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSet cursor = ResultSetProxy.wrap(rs);
+        when(stmt.executeQuery()).thenReturn(cursor);
+        final IllegalStateException setup = new IllegalStateException("create row iterator");
+        final Throwable cleanup = fatalClose ? new InternalError("close") : new SQLException("close");
+        doThrow(cleanup).when(rs).close();
+        final Jdbc.RowMapper<Integer> mapper = row -> row.getInt(1);
+
+        // Execution succeeded, but the stream has not acquired its close handler yet.
+        try (PreparedQuery query = new PreparedQuery(stmt);
+             Stream<Integer> stream = query.stream(mapper);
+             var jdbc = mockStatic(JdbcUtil.class, CALLS_REAL_METHODS)) {
+            jdbc.when(() -> JdbcUtil.iterate(cursor, mapper, null)).thenThrow(setup);
+            final Iterator<Integer> rows = Stream.iteratorWithoutCloseWarning(stream);
+            final Throwable expected = fatalClose ? cleanup : setup;
+            assertSame(expected, assertThrows(expected.getClass(), rows::hasNext));
+            assertEquals(List.of(fatalClose ? setup : cleanup), List.of(expected.getSuppressed()));
+            assertFalse(rows.hasNext());
+            final var order = inOrder(rs, stmt);
+            order.verify(rs).close();
+            order.verify(stmt).close();
+        }
+        verify(rs, never()).next();
+        verify(rs).close();
         verify(stmt).close();
     }
 

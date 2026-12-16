@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -26,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.query.ParsedSql;
 import com.landawn.abacus.util.EntityId;
+import com.landawn.abacus.util.Holder;
 
 /**
  * {@code setParameters(Map)} and {@code setParameters(EntityId)} with a repeated parameter name reuse their per-name scratch
@@ -37,6 +39,39 @@ class NamedQueryRepeatedNameScratchTest extends TestBase {
     private static final String SQL = "SELECT * FROM t WHERE a = :a OR b = :b OR c = :a";
 
     private PreparedStatement stmt;
+
+    public record HeldValue(Holder<String> a, String b) {
+    }
+
+    @Test
+    void addBatchParameters_beanHolderChangesDuringBinding_capturesItsValueOncePerRow() throws SQLException {
+        final Holder<String> holder = Holder.of("first");
+        final HeldValue bean = new HeldValue(holder, "title");
+        doAnswer(call -> {
+            holder.setValue("next");
+            return null;
+        }).when(stmt).setString(1, "first");
+
+        try (NamedQuery query = new NamedQuery(stmt, ParsedSql.parse(SQL))) {
+            query.addBatchParameters(List.of(bean, bean));
+        }
+
+        verify(stmt).setString(1, "first");
+        verify(stmt).setString(3, "first");
+        verify(stmt).setString(1, "next");
+        verify(stmt).setString(3, "next");
+    }
+
+    @Test
+    void distinctNamesBindTheBeanHolderWithoutAllocatingRepeatedNameScratch() throws Exception {
+        try (NamedQuery query = new NamedQuery(stmt, ParsedSql.parse("SELECT :b, :a"))) {
+            query.setParameters(new HeldValue(Holder.of("first"), "title"));
+            assertNull(field(query, "repeatedNameValues"));
+        }
+
+        verify(stmt).setString(1, "title");
+        verify(stmt).setString(2, "first");
+    }
 
     @BeforeEach
     void setUp() throws SQLException {

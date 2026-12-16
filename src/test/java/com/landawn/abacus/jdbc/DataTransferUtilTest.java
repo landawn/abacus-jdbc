@@ -194,10 +194,12 @@ class DataTransferUtilTest extends DataTransferUtilTestSupport {
         final com.landawn.abacus.exception.UncheckedIOException wrapped = new com.landawn.abacus.exception.UncheckedIOException(writeFailure);
         final IllegalStateException cleanupFailure = new IllegalStateException("buffer release failed");
         final LinkageError cleanupError = new LinkageError("buffer release failed badly");
+        final InterruptedException interrupted = new InterruptedException("release interrupted");
         wrapped.addSuppressed(writeFailure); // A second flush may report the original failure again.
         wrapped.addSuppressed(cleanupFailure);
         wrapped.addSuppressed(cleanupError);
-        assertEquals(Arrays.asList(suppressedOnCause, writeFailure, cleanupFailure, cleanupError), Arrays.asList(wrapped.getSuppressed()));
+        wrapped.addSuppressed(interrupted);
+        assertEquals(Arrays.asList(suppressedOnCause, writeFailure, cleanupFailure, cleanupError, interrupted), Arrays.asList(wrapped.getSuppressed()));
 
         final boolean[] failed = { false };
         final Writer failingOnceWriter = new Writer() {
@@ -223,12 +225,17 @@ class DataTransferUtilTest extends DataTransferUtilTestSupport {
         when(mockResultSet.next()).thenReturn(true, false);
         when(mockResultSet.getObject(1)).thenReturn("v");
 
-        final java.io.UncheckedIOException thrown = assertThrows(java.io.UncheckedIOException.class,
-                () -> DataTransferUtil.exportCsv(mockResultSet, failingOnceWriter));
-        assertTrue(failed[0]);
-        assertSame(writeFailure, thrown.getCause());
-        assertEquals(Arrays.asList(cleanupFailure, cleanupError), Arrays.asList(thrown.getSuppressed()));
-        assertEquals(Arrays.asList(suppressedOnCause), Arrays.asList(thrown.getCause().getSuppressed()));
+        try {
+            final java.io.UncheckedIOException thrown = assertThrows(java.io.UncheckedIOException.class,
+                    () -> DataTransferUtil.exportCsv(mockResultSet, failingOnceWriter));
+            assertTrue(failed[0]);
+            assertSame(writeFailure, thrown.getCause());
+            assertEquals(Arrays.asList(cleanupFailure, cleanupError, interrupted), Arrays.asList(thrown.getSuppressed()));
+            assertEquals(Arrays.asList(suppressedOnCause), Arrays.asList(thrown.getCause().getSuppressed()));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     @Test

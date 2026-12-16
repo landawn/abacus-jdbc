@@ -57,7 +57,11 @@ import com.landawn.abacus.util.u.Optional;
  * one batch at a time. Database or mapping failures can still leave earlier associations
  * populated. Inside a transaction on the DAO's data source, parallel loaders run on the calling thread so
  * they can see uncommitted writes. Outside a transaction they run on the executor. A class or property name listed more than once in
- * a collection is processed once.</p>
+ * a collection is processed once. Reads capture the requested classes and columns before querying
+ * the parent. Built-in loads retain the selected owners, properties and columns across routing
+ * and executor callbacks. An empty property selection at the time of the copy skips loading,
+ * even if the original collection initially had names. These snapshots are shallow. Keep
+ * each owner's join keys stable until the load completes.</p>
  *
  * <p>Batch reads normally load a property with one query per batch. The loader can query individual
  * keys to confirm matches when Java and SQL comparisons differ. Examples include text that differs
@@ -577,8 +581,10 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      *
      * <p>Performance characteristics:</p>
      * <ul>
-     *   <li>Unambiguous keys need one query per batch of up to {@link com.landawn.abacus.jdbc.JdbcUtil#DEFAULT_BATCH_SIZE} parents</li>
-     *   <li>Ambiguous keys may require one additional query per distinct affected parent key to check database equality</li>
+     *   <li>A batch of up to {@link com.landawn.abacus.jdbc.JdbcUtil#DEFAULT_BATCH_SIZE} parents normally needs one query.</li>
+     *   <li>Ambiguous keys may need a query per distinct key. If only some parents match, the loader
+     *       can also check unmatched text, binary, temporal and custom scalar keys in groups,
+     *       splitting a group only when a row matches.</li>
      *   <li>Selecting fewer properties via {@code joinSelectPropNames} can significantly improve performance</li>
      * </ul>
      *
@@ -658,7 +664,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
     default void loadJoinEntities(final T entity, final Collection<String> joinEntityPropNames, final boolean inParallel)
             throws IllegalArgumentException, RejectedExecutionException, UncheckedSQLException, UnsupportedOperationException, UncheckedInterruptedException {
         if (inParallel) {
-            loadJoinEntities(entity, joinEntityPropNames, executor());
+            loadJoinEntities(entity, JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
         } else {
             loadJoinEntities(entity, joinEntityPropNames);
         }
@@ -749,7 +755,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
     default void loadJoinEntities(final Collection<T> entities, final Collection<String> joinEntityPropNames, final boolean inParallel)
             throws IllegalArgumentException, RejectedExecutionException, UncheckedSQLException, UnsupportedOperationException, UncheckedInterruptedException {
         if (inParallel) {
-            loadJoinEntities(entities, joinEntityPropNames, executor());
+            loadJoinEntities(DaoUtil.snapshotJoinOwners(entities), JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
         } else {
             loadJoinEntities(entities, joinEntityPropNames);
         }
@@ -918,7 +924,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
     default void loadAllJoinEntities(final Collection<T> entities, final boolean inParallel)
             throws IllegalArgumentException, RejectedExecutionException, UncheckedSQLException, UnsupportedOperationException, UncheckedInterruptedException {
         if (inParallel) {
-            loadAllJoinEntities(entities, executor());
+            loadAllJoinEntities(DaoUtil.snapshotJoinOwners(entities), executor());
         } else {
             loadAllJoinEntities(entities);
         }
@@ -1232,7 +1238,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
     default void loadJoinEntitiesIfAbsent(final T entity, final Collection<String> joinEntityPropNames, final boolean inParallel)
             throws IllegalArgumentException, RejectedExecutionException, UncheckedSQLException, UnsupportedOperationException, UncheckedInterruptedException {
         if (inParallel) {
-            loadJoinEntitiesIfAbsent(entity, joinEntityPropNames, executor());
+            loadJoinEntitiesIfAbsent(entity, JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
         } else {
             loadJoinEntitiesIfAbsent(entity, joinEntityPropNames);
         }
@@ -1337,7 +1343,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
     default void loadJoinEntitiesIfAbsent(final Collection<T> entities, final Collection<String> joinEntityPropNames, final boolean inParallel)
             throws IllegalArgumentException, RejectedExecutionException, UncheckedSQLException, UnsupportedOperationException, UncheckedInterruptedException {
         if (inParallel) {
-            loadJoinEntitiesIfAbsent(entities, joinEntityPropNames, executor());
+            loadJoinEntitiesIfAbsent(DaoUtil.snapshotJoinOwners(entities), JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
         } else {
             loadJoinEntitiesIfAbsent(entities, joinEntityPropNames);
         }
@@ -1509,7 +1515,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
     default void loadAllJoinEntitiesIfAbsent(final Collection<T> entities, final boolean inParallel)
             throws IllegalArgumentException, RejectedExecutionException, UncheckedSQLException, UnsupportedOperationException, UncheckedInterruptedException {
         if (inParallel) {
-            loadAllJoinEntitiesIfAbsent(entities, executor());
+            loadAllJoinEntitiesIfAbsent(DaoUtil.snapshotJoinOwners(entities), executor());
         } else {
             loadAllJoinEntitiesIfAbsent(entities);
         }

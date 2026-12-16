@@ -14,6 +14,7 @@ import static org.mockito.Mockito.verify;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -35,6 +36,7 @@ import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.jdbc.annotation.Bind;
 import com.landawn.abacus.jdbc.annotation.CacheResult;
+import com.landawn.abacus.jdbc.annotation.Handler;
 import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.jdbc.annotation.RefreshCache;
 import com.landawn.abacus.jdbc.dao.NonUpdateCrudDao;
@@ -220,6 +222,51 @@ class DaoCacheTransactionTest extends TestBase {
         } finally {
             JdbcUtil.closeDaoCacheOnCurrentThread();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void cacheStoresCannotChangeArgumentsSeenByAfterHandlers(final boolean scoped) throws SQLException {
+        final Jdbc.DaoCache cache = Mockito.mock(Jdbc.DaoCache.class);
+        final ObservedDao observed = JdbcUtil.createDao(ObservedDao.class, dataSource, JdbcUtil.DaoCreationOptions.builder().cache(cache).build());
+        // Simulate a cache replacing one argument slot while computing a private key.
+        if (scoped) {
+            Mockito.doAnswer(invocation -> {
+                ((Object[]) invocation.getArgument(3))[0] = -1L;
+                return true;
+            }).when(cache).put(anyString(), any(), any(), any(), any());
+        } else {
+            Mockito.doAnswer(invocation -> {
+                ((Object[]) invocation.getArgument(5))[0] = -1L;
+                return true;
+            }).when(cache).put(anyString(), any(), Mockito.anyLong(), Mockito.anyLong(), any(), any(), any());
+        }
+
+        try (var scope = scoped ? JdbcUtil.openDaoCacheScope(cache) : null) {
+            assertEquals(1L, observed.getId(1));
+        }
+        if (scoped) {
+            verify(cache).put(anyString(), any(), any(), any(), any());
+        } else {
+            verify(cache).put(anyString(), any(), Mockito.anyLong(), Mockito.anyLong(), any(), any(), any());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void customInvalidationKeepsTheWriteArgumentsEvenAcrossAfterHandlers(final boolean spring) throws SQLException {
+        final Jdbc.DaoCache cache = Mockito.mock(Jdbc.DaoCache.class);
+        final List<Object> seen = new ArrayList<>();
+        Mockito.doAnswer(invocation -> {
+            final Object[] args = invocation.getArgument(3);
+            seen.add(args[0]);
+            args[0] = -1L;
+            return null;
+        }).when(cache).update(anyString(), any(), any(), any(), any());
+
+        final ObservedDao observed = JdbcUtil.createDao(ObservedDao.class, dataSource, JdbcUtil.DaoCreationOptions.builder().cache(cache).build());
+        inTransaction(spring, true, () -> observed.addItem(2));
+        assertEquals(spring ? List.of(2L, 2L) : List.of(2L), seen);
     }
 
     @Test
@@ -1326,6 +1373,52 @@ class DaoCacheTransactionTest extends TestBase {
         }
     }
 
+    @Test
+    void batchDeleteByIds_doesNotExecuteRowsAddedAfterCapturingAnEmptyBatch() throws SQLException {
+        final NoUpdateCountItemDao itemDao = JdbcUtil.createDao(NoUpdateCountItemDao.class, dataSource);
+        // Simulate a live view gaining a row immediately after reporting that the batch is empty.
+        final List<Long> ids = new ArrayList<>() {
+            @Override
+            public boolean isEmpty() {
+                final boolean empty = super.isEmpty();
+                if (empty) {
+                    add(1L);
+                }
+                return empty;
+            }
+        };
+
+        try (var scope = JdbcUtil.openDaoCacheScope()) {
+            assertEquals(1, itemDao.countItems());
+            final int deleted = itemDao.batchDeleteByIds(ids, 1);
+            assertEquals(countRows(), itemDao.countItems(), "The cache must not retain a row deleted by a second read of the IDs");
+            assertEquals(0, deleted);
+            assertEquals(List.of(1L), ids);
+        }
+    }
+
+    @Test
+    void batchSave_preservesCachedReadsWhenTheSnapshotLosesItsLastRow() throws SQLException {
+        final NoUpdateCountItemDao itemDao = JdbcUtil.createDao(NoUpdateCountItemDao.class, dataSource);
+        final List<CachedItem> items = new ArrayList<>(List.of(item(2))) {
+            @Override
+            public Object[] toArray() {
+                clear();
+                return super.toArray();
+            }
+        };
+
+        try (var scope = JdbcUtil.openDaoCacheScope();
+             Statement statement = keeper.createStatement()) {
+            assertEquals(1, itemDao.countItems());
+            // This external insert becomes visible to countItems only if the empty batch evicts the cached count.
+            statement.executeUpdate("INSERT INTO cache_tx_item (id, name) VALUES (3, 'other')");
+            itemDao.batchSave(items, 1);
+            assertEquals(2, countRows());
+            assertEquals(1, itemDao.countItems());
+        }
+    }
+
     // Round 17 review (tests): a write whose propagation leaves the transaction (NOT_SUPPORTED) commits on its own, so it
     // invalidates the cache right away, also when the transaction then rolls back.
     @ParameterizedTest(name = "spring={0}")
@@ -1537,6 +1630,27 @@ class DaoCacheTransactionTest extends TestBase {
         public void setName(final String name) {
             this.name = name;
         }
+    }
+
+    public interface ObservedDao extends NonUpdateCrudDao<CachedItem, Long, ObservedDao> {
+        Jdbc.Handler<ObservedDao> OBSERVE = Jdbc.HandlerFactory.createForAfterInvoke((result, proxy, args, signature) -> {
+            if (signature._1.getName().equals("getId")) {
+                assertEquals(result, args[0]);
+            } else {
+                assertEquals(2L, args[0]);
+                args[0] = 99L; // A deferred update must have captured its own argument slots by now.
+            }
+        });
+
+        @Handler(qualifier = "OBSERVE")
+        @CacheResult(enabled = true)
+        @Query("SELECT id FROM cache_tx_item WHERE id = :id")
+        long getId(@Bind("id") long id) throws SQLException;
+
+        @Handler(qualifier = "OBSERVE")
+        @RefreshCache
+        @Query("INSERT INTO cache_tx_item (id, name) VALUES (:id, 'x')")
+        void addItem(@Bind("id") long id) throws SQLException;
     }
 
     public interface CachedItemDao extends NonUpdateCrudDao<CachedItem, Long, CachedItemDao> {

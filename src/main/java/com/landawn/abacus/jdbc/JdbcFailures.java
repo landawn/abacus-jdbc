@@ -21,9 +21,10 @@ import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 
 import com.landawn.abacus.exception.UncheckedInterruptedException;
+import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.util.Throwables;
 
-/** Preserves the first failure while JDBC cleanup, transaction callbacks and rollback actions finish. */
+/** Preserves failures while JDBC cleanup, transaction callbacks and rollback actions finish. */
 final class JdbcFailures {
     private JdbcFailures() {
     }
@@ -83,6 +84,22 @@ final class JdbcFailures {
     }
 
     /**
+     * Reports a cleanup failure when the caller is already propagating {@code primary}, if present.
+     * An ordinary cleanup failure is suppressed on it. A {@link VirtualMachineError} takes precedence
+     * over a non-VM failure, preserving that failure as suppressed. With no pending failure the
+     * cleanup failure itself propagates.
+     *
+     * @param primary the failure already propagating, or {@code null} after success
+     * @param cleanup the failure raised by cleanup
+     */
+    static void propagateCleanupFailure(final Throwable primary, final Throwable cleanup) {
+        final Throwable failure = mergePreservingVmError(primary, cleanup);
+        if (failure != primary) {
+            throw rethrow(failure);
+        }
+    }
+
+    /**
      * Runs a diagnostic about {@code failure}, which the caller throws (itself or wrapped) right afterwards. An appender
      * failure is attached to {@code failure} as suppressed, except a {@link VirtualMachineError}, which is thrown at once
      * with {@code failure} suppressed, unless {@code failure} is a {@code VirtualMachineError} itself.
@@ -94,15 +111,7 @@ final class JdbcFailures {
         try {
             JdbcUtil.logSafely(diagnostic);
         } catch (final Throwable logError) { //NOSONAR - an ordinary appender Error must not replace failure
-            // WHY: logCapturingError(diagnostic, failure) attached an OutOfMemoryError/StackOverflowError of the appender to
-            // failure as suppressed, and the caller then threw failure (or a wrapper of it), so an ordinary failure handler
-            // continued after a VM failure. Before these failures were captured, logSafely let it propagate.
-            if (logError instanceof final VirtualMachineError vmError && !(failure instanceof VirtualMachineError)) {
-                addSuppressed(vmError, failure);
-                throw vmError;
-            }
-
-            addSuppressed(failure, logError);
+            propagateCleanupFailure(failure, logError);
         }
     }
 
@@ -137,6 +146,31 @@ final class JdbcFailures {
         }
     }
 
+    /** JDBC iterators can attach a close failure to the unchecked wrapper after it was created. */
+    static SQLException sqlCause(final UncheckedSQLException wrapper) {
+        final SQLException cause = wrapper.getCause();
+        copyAdditionalSuppressed(wrapper, cause, cause);
+        return cause;
+    }
+
+    /** Abacus wrappers copy the cause's suppressed exceptions at construction. Preserve only new ones when replacing the wrapper. */
+    static void copyAdditionalSuppressed(final Throwable wrapper, final Throwable cause, final Throwable target) {
+        final Throwable[] original = cause.getSuppressed();
+        outer: for (final Throwable failure : wrapper.getSuppressed()) {
+            if (failure == cause) {
+                continue;
+            }
+            for (final Throwable prior : original) {
+                if (failure == prior) {
+                    continue outer;
+                }
+            }
+            // A try-with-resources close can have attached an interruption directly to the
+            // wrapper. Preserve the thread's interrupt request when dropping that wrapper.
+            addSuppressed(target, failure);
+        }
+    }
+
     /** A driver may reuse one failure for several calls. Self-suppression would mask it with an IllegalArgumentException. */
     static void addSuppressed(final Throwable primary, final Throwable secondary) {
         if (primary != secondary) {
@@ -149,7 +183,8 @@ final class JdbcFailures {
      * Uses an owned JDBC resource or LOB input and closes it once. A close failure is part of the operation
      * and propagates on success. Some drivers rethrow a stored failure while closing a statement
      * or draining its cursor. Ordinary try-with-resources would suppress it on itself and lose
-     * the original failure.
+     * the original failure. If both operations fail, the action failure is primary unless only
+     * the close throws a {@link VirtualMachineError}. The other distinct failure is suppressed.
      *
      * <p><b>Checked-exception contract on {@code resource.close()}:</b> Because {@link AutoCloseable#close()}
      * declares {@link Exception}, callers must supply a resource whose {@code close()} throws only
@@ -175,30 +210,23 @@ final class JdbcFailures {
             primary = failure;
             throw failure;
         } finally {
-            if (resource != null) {
-                try {
-                    resource.close();
-                } catch (final Throwable cleanup) { // NOSONAR
-                    if (primary == null) {
-                        throw rethrow(cleanup);
-                    }
-                    addSuppressed(primary, cleanup);
-                }
+            final Throwable failure = closeAndMerge(resource, primary);
+            if (failure != primary) {
+                throw rethrow(failure);
             }
         }
     }
 
-    /** Either failure can be absent. An interruption propagated as the primary failure is left to its caller. */
-    static <T extends Throwable> T withSuppressed(final T first, final T next) {
-        if (first == null) {
-            return next;
+    /** Keep the first failure across successive closes, allowing a VM error to take precedence. */
+    static Throwable closeAndMerge(final AutoCloseable resource, final Throwable primary) {
+        if (resource != null) {
+            try {
+                resource.close();
+            } catch (final Throwable cleanup) { // NOSONAR - a driver can throw an undeclared checked exception
+                return mergePreservingVmError(primary, cleanup);
+            }
         }
-
-        if (next != null) {
-            addSuppressed(first, next);
-        }
-
-        return first;
+        return primary;
     }
 
     /**

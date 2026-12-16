@@ -723,7 +723,8 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * @param entity the entity to refresh (must not be {@code null} and must have its ID populated)
      * @param propNamesToRefresh mapped property or column names to reload, excluding joins. Equivalent spellings
-     *         are merged once in encounter order. Must be nonempty.
+     *         are merged once in encounter order. Must be nonempty. The collection is copied once,
+     *         before the DAO's entity class is resolved.
      * @return {@code true} if the matching database row was found and {@code entity} was updated;
      *         {@code false} if no matching row exists
      * @throws IllegalArgumentException if {@code entity} is {@code null}, {@code propNamesToRefresh} is {@code null} or empty,
@@ -806,9 +807,11 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}).
      * Only the specified properties will be reloaded and copied into the input entities in place.
      *
-     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}
+     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}. The collection is
+     *         copied once, before the DAO's entity class is resolved.
      * @param propNamesToRefresh mapped property or column names to reload, excluding joins. Equivalent spellings
-     *         are merged once in encounter order. Must be nonempty.
+     *         are merged once in encounter order. Must be nonempty. The collection is copied once,
+     *         before the DAO's entity class is resolved.
      * @return the number of entities (input elements) that were updated from a matching database row, or {@code 0} if {@code entities} is {@code null} or empty.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element,
@@ -846,9 +849,11 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * including repeated IDs across batches. Only requested properties are changed, so
      * selecting just non-ID properties preserves the original spelling of each ID.</p>
      *
-     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}
+     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}. The collection is
+     *         copied once, before the DAO's entity class is resolved.
      * @param propNamesToRefresh mapped property or column names to reload, excluding joins. Equivalent spellings
-     *         are merged once in encounter order. Must be nonempty.
+     *         are merged once in encounter order. Must be nonempty. The collection is copied once,
+     *         before the DAO's entity class is resolved.
      * @param batchSize maximum number of distinct, matchable IDs per query, including follow-up queries
      * @return the number of entities (input elements) that were updated from a matching database row, or {@code 0} if {@code entities} is {@code null} or empty.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.

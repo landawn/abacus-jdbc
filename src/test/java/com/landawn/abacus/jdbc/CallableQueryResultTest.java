@@ -14,14 +14,747 @@ import static org.mockito.Mockito.when;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLXML;
 import java.sql.Statement;
 import java.sql.Types;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
 
+import com.landawn.abacus.exception.DuplicateResultException;
+import com.landawn.abacus.type.Type;
+import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.RowDataset;
+
 class CallableQueryResultTest extends CallableQueryTestSupport {
+
+    @ParameterizedTest
+    @ValueSource(strings = { "single", "singleNonNull", "unique", "uniqueNonNull", "advance", "suppliedType" })
+    void scalarReadFailureReleasesOnlyClassMappedHandles(final String mode) throws SQLException {
+        final java.sql.Array value = mock(java.sql.Array.class);
+        final ResultSet rows = resultWithHandle(value);
+        final SQLException read = new SQLException("read");
+        final SQLException cleanup = new SQLException("free");
+        Mockito.doThrow(cleanup).when(value).free();
+        stubResults(rows);
+
+        final Throwable thrown;
+        if (mode.startsWith("unique")) {
+            when(rows.next()).thenReturn(true, true, false);
+            thrown = assertThrows(DuplicateResultException.class, () -> {
+                if (mode.equals("unique")) {
+                    callableQuery.queryForUniqueValue(Object.class);
+                } else {
+                    callableQuery.queryForUniqueNonNull(Object.class);
+                }
+            });
+        } else {
+            if (mode.equals("advance")) {
+                when(rows.next()).thenReturn(true).thenThrow(read);
+            } else {
+                Mockito.doThrow(read).when(rows).close();
+            }
+            thrown = assertThrows(SQLException.class, () -> {
+                switch (mode) {
+                    case "advance" -> callableQuery.queryForUniqueValue(Object.class);
+                    case "single" -> callableQuery.queryForSingleValue(Object.class);
+                    case "singleNonNull" -> callableQuery.queryForSingleNonNull(Object.class);
+                    case "suppliedType" -> {
+                        final Type<?> custom = mock(Type.class);
+                        Mockito.doReturn(value).when(custom).get(rows, 1);
+                        callableQuery.queryForSingleValue(custom);
+                    }
+                    default -> throw new AssertionError(mode);
+                }
+            });
+            assertSame(read, thrown);
+        }
+        verify(rows).close();
+        final boolean custom = mode.equals("suppliedType");
+        verify(value, Mockito.times(custom ? 0 : 1)).free();
+        assertEquals(custom ? List.of() : List.of(cleanup), List.of(thrown.getSuppressed()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void scalarHandlesTransferOnlyAfterQueryClose(final boolean closeFails) throws SQLException {
+        final SQLXML value = mock(SQLXML.class);
+        stubResults(resultWithHandle(value));
+        if (closeFails) {
+            final IllegalStateException failure = new IllegalStateException("close");
+            callableQuery.onClose(() -> {
+                throw failure;
+            });
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> callableQuery.queryForUniqueNonNull(Object.class)));
+            verify(value).free();
+        } else {
+            assertSame(value, callableQuery.queryForSingleValue(Object.class).get());
+            verify(value, never()).free();
+            value.free();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "first", "firstBi", "all", "allBi", "two", "three" })
+    void failedCloseWithoutOutParametersReleasesOnlyBuiltInDatasets(final String mode) throws SQLException {
+        final java.sql.Array array = mock(java.sql.Array.class);
+        final SQLXML xml = mock(SQLXML.class);
+        final java.sql.Array callerOwned = mock(java.sql.Array.class);
+        final Dataset supplied = new RowDataset(List.of("item"), List.of(List.of(callerOwned)));
+        final Jdbc.BiResultExtractor<Dataset> custom = (rs, labels) -> supplied;
+        final Jdbc.BiResultExtractor<Dataset> dataset = Jdbc.BiResultExtractor.TO_DATASET;
+        final ResultSet first = resultWithHandle(array);
+        final IllegalStateException close = new IllegalStateException("close");
+        final SQLException free = new SQLException("free");
+        Mockito.doThrow(free).when(array).free();
+        stubResults(first, resultSetWithZeroColumns(), resultWithHandle(xml));
+        callableQuery.onClose(() -> {
+            throw close;
+        });
+
+        assertSame(close, assertThrows(IllegalStateException.class, () -> {
+            switch (mode) {
+                case "first" -> callableQuery.query();
+                case "firstBi" -> callableQuery.query(dataset);
+                case "all" -> callableQuery.queryAllResultSets();
+                case "allBi" -> callableQuery.queryAllResultSets(dataset);
+                case "two" -> callableQuery.query2ResultSets(dataset, custom);
+                case "three" -> callableQuery.query3ResultSets(dataset, custom, dataset);
+                default -> throw new AssertionError(mode);
+            }
+        }));
+        assertEquals(List.of(free), List.of(close.getSuppressed()));
+        verify(first).close();
+        verify(array).free();
+        verify(callerOwned, never()).free();
+        verify(xml, Mockito.times(mode.startsWith("all") || "three".equals(mode) ? 1 : 0)).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "first", "later", "close", "reusable" })
+    void failedReadWithoutOutParametersReleasesEarlierHandles(final String mode) throws SQLException {
+        final SQLXML xml = mock(SQLXML.class);
+        final java.sql.Array array = mock(java.sql.Array.class);
+        final ResultSet first = resultWithHandle(xml);
+        final SQLException failure = new SQLException(mode);
+        if ("later".equals(mode)) {
+            final ResultSet second = resultWithHandle(array);
+            stubResults(first, second);
+            when(second.getObject(2)).thenThrow(failure);
+            assertSame(failure, assertThrows(SQLException.class, callableQuery::queryAllResultSets));
+            verify(array).free();
+            verify(second).close();
+        } else {
+            stubResults(first);
+            if ("first".equals(mode)) {
+                when(first.getObject(2)).thenThrow(failure);
+            } else if ("close".equals(mode)) {
+                Mockito.doThrow(failure).when(first).close();
+            } else {
+                callableQuery.closeAfterExecution(false);
+                when(callableStatement.getMoreResults()).thenThrow(failure).thenReturn(false);
+            }
+            assertSame(failure, assertThrows(SQLException.class, callableQuery::query));
+        }
+        verify(first).close();
+        verify(xml).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "first", "all", "allBi", "two", "three" })
+    void deliveredDatasetWithoutOutParametersRetainsHandles(final String mode) throws SQLException {
+        final SQLXML xml = mock(SQLXML.class);
+        stubResults(resultWithHandle(xml));
+        final Jdbc.BiResultExtractor<Dataset> dataset = Jdbc.BiResultExtractor.TO_DATASET;
+        final Dataset received = switch (mode) {
+            case "first" -> callableQuery.query();
+            case "all" -> callableQuery.queryAllResultSets().getFirst();
+            case "allBi" -> callableQuery.queryAllResultSets(dataset).getFirst();
+            case "two" -> callableQuery.query2ResultSets(dataset, dataset)._1;
+            case "three" -> callableQuery.query3ResultSets(dataset, dataset, dataset)._1;
+            default -> throw new AssertionError(mode);
+        };
+        assertSame(xml, received.get(0, 0));
+        verify(xml, never()).free();
+        xml.free();
+    }
+
+    @Test
+    void failedScalarDeliveryLeavesTheContentsOfADriverValueAlone() throws SQLException {
+        final SQLXML nested = mock(SQLXML.class);
+        final Dataset value = new RowDataset(List.of("item"), List.of(List.of(nested)));
+        final ResultSet rows = resultWithHandle(value);
+        final SQLException read = new SQLException("close");
+        Mockito.doThrow(read).when(rows).close();
+        stubResults(rows);
+
+        assertSame(read, assertThrows(SQLException.class, () -> callableQuery.queryForSingleNonNull(Object.class)));
+        verify(nested, never()).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "first", "firstBi", "all", "allBi", "two", "three" })
+    void failedOutGetterReleasesBuiltInDatasetCells(final String mode) throws SQLException {
+        final java.sql.Array array = mock(java.sql.Array.class);
+        final ResultSet rows = resultWithHandle(array);
+        stubResults(rows);
+        final SQLException failure = new SQLException("output");
+        callableQuery.registerOutParameter(1, Types.INTEGER);
+        when(callableStatement.getInt(1)).thenThrow(failure);
+        final Jdbc.BiResultExtractor<Dataset> dataset = Jdbc.BiResultExtractor.TO_DATASET;
+
+        assertSame(failure, assertThrows(SQLException.class, () -> {
+            switch (mode) {
+                case "first" -> callableQuery.queryAndGetOutParameters();
+                case "firstBi" -> callableQuery.queryAndGetOutParameters(dataset);
+                case "all" -> callableQuery.queryAllResultSetsAndGetOutParameters();
+                case "allBi" -> callableQuery.queryAllResultSetsAndGetOutParameters(dataset);
+                case "two" -> callableQuery.query2ResultSetsAndGetOutParameters(dataset, dataset);
+                case "three" -> callableQuery.query3ResultSetsAndGetOutParameters(dataset, dataset, dataset);
+                default -> throw new AssertionError(mode);
+            }
+        }));
+        verify(array).free();
+        verify(rows).close();
+    }
+
+    @Test
+    void incompleteLaterResultReleasesBothEarlierAndPartialRows() throws SQLException {
+        final java.sql.Array array = mock(java.sql.Array.class);
+        final SQLXML xml = mock(SQLXML.class);
+        final ResultSet first = resultWithHandle(array);
+        final ResultSet second = resultWithHandle(xml);
+        stubResults(first, second);
+        final SQLException failure = new SQLException("second column");
+        when(second.getObject(2)).thenThrow(failure);
+
+        assertSame(failure, assertThrows(SQLException.class, callableQuery::queryAllResultSetsAndGetOutParameters));
+        verify(array).free();
+        verify(xml).free();
+        verify(first).close();
+        verify(second).close();
+    }
+
+    @Test
+    void failedDrainReleasesTheFirstDataset() throws SQLException {
+        final SQLXML xml = mock(SQLXML.class);
+        stubResults(resultWithHandle(xml));
+        final SQLException failure = new SQLException("drain");
+        when(callableStatement.getMoreResults()).thenThrow(failure).thenReturn(false);
+
+        assertSame(failure, assertThrows(SQLException.class, callableQuery::queryAndGetOutParameters));
+        verify(xml).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "first", "all", "two", "three" })
+    void failedCloseLeavesApplicationExtractorsResultsWithTheirOwner(final String mode) throws SQLException {
+        final SQLXML callerOwned = mock(SQLXML.class);
+        final Dataset supplied = new RowDataset(List.of("item"), List.of(List.of(callerOwned)));
+        final Jdbc.BiResultExtractor<Dataset> custom = (rs, labels) -> supplied;
+        final java.sql.Array fromSecond = mock(java.sql.Array.class);
+        final java.sql.Array fromThird = mock(java.sql.Array.class);
+        final SQLXML output = mock(SQLXML.class);
+        stubResults(resultSetWithZeroColumns(), resultWithHandle(fromSecond), resultWithHandle(fromThird));
+        final IllegalStateException close = new IllegalStateException("close");
+        when(callableStatement.getSQLXML(1)).thenReturn(output);
+        callableQuery.registerOutParameter(1, Types.SQLXML).onClose(() -> {
+            throw close;
+        });
+
+        assertSame(close, assertThrows(IllegalStateException.class, () -> {
+            switch (mode) {
+                case "first" -> callableQuery.queryAndGetOutParameters(rs -> supplied);
+                case "all" -> callableQuery.queryAllResultSetsAndGetOutParameters(custom);
+                case "two" -> callableQuery.query2ResultSetsAndGetOutParameters(custom, Jdbc.BiResultExtractor.TO_DATASET);
+                case "three" -> callableQuery.query3ResultSetsAndGetOutParameters(custom, Jdbc.BiResultExtractor.TO_DATASET, Jdbc.BiResultExtractor.TO_DATASET);
+                default -> throw new AssertionError(mode);
+            }
+        }));
+        verify(callerOwned, never()).free();
+        verify(output).free();
+        verify(fromSecond, Mockito.times("two".equals(mode) || "three".equals(mode) ? 1 : 0)).free();
+        verify(fromThird, Mockito.times("three".equals(mode) ? 1 : 0)).free();
+    }
+
+    @Test
+    void deliveredBuiltInDatasetRetainsItsHandles() throws SQLException {
+        final SQLXML xml = mock(SQLXML.class);
+        stubResults(resultWithHandle(xml));
+        when(xml.getString()).thenReturn("<ok/>");
+
+        final SQLXML delivered = callableQuery.queryAndGetOutParameters()._1.get(0, 0);
+
+        verify(callableStatement).close();
+        verify(xml, never()).free();
+        assertSame(xml, delivered);
+        assertEquals("<ok/>", delivered.getString());
+        delivered.free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(classes = { Object[].class, List.class, java.util.Map.class })
+    void classMappedRowsReleaseEarlierColumnsAfterAGetterFails(final Class<?> rowType) throws SQLException {
+        final java.sql.Array handle = mock(java.sql.Array.class);
+        final ResultSet rows = resultWithHandle(handle);
+        final SQLException read = new SQLException("read");
+        final SQLException free = new SQLException("free");
+        when(rows.getObject(2)).thenThrow(read);
+        Mockito.doThrow(free).when(handle).free();
+        stubResults(rows);
+
+        assertSame(read, assertThrows(SQLException.class, () -> callableQuery.list(rowType)));
+        assertEquals(List.of(free), List.of(read.getSuppressed()));
+        verify(rows).close();
+        verify(handle).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "first", "limited", "all", "out", "allOut" })
+    @SuppressWarnings("deprecation")
+    void classMappedListsReleaseUndeliveredScalarHandles(final String mode) throws SQLException {
+        final java.sql.Array array = mock(java.sql.Array.class);
+        final SQLXML xml = mock(SQLXML.class);
+        final ResultSet rows = resultWithHandle(array);
+        when(rows.getMetaData().getColumnCount()).thenReturn(1);
+        when(rows.next()).thenReturn(true, true, false);
+        when(rows.getObject(1)).thenReturn(array, xml);
+        stubResults(rows);
+        final IllegalStateException close = new IllegalStateException("close");
+        callableQuery.onClose(() -> {
+            throw close;
+        });
+        assertSame(close, assertThrows(IllegalStateException.class, () -> {
+            switch (mode) {
+                case "first" -> callableQuery.list(Object.class);
+                case "limited" -> callableQuery.list(Object.class, 1);
+                case "all" -> callableQuery.listAllResultSets(Object.class);
+                case "out" -> callableQuery.listAndGetOutParameters(Object.class);
+                case "allOut" -> callableQuery.listAllResultSetsAndGetOutParameters(Object.class);
+                default -> throw new AssertionError(mode);
+            }
+        }));
+        verify(array).free();
+        verify(xml, Mockito.times("limited".equals(mode) ? 0 : 1)).free();
+        verify(rows).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "find", "builder", "list", "filter", "all", "withOut", "allOut", "singleExtractor", "biExtractor", "tuple", "tupleOut" })
+    void cleanupTreatsASingleColumnAsOpaqueEvenWhenItContainsACollection(final String mode) throws SQLException {
+        final SQLXML nested = mock(SQLXML.class);
+        final java.sql.Array direct = mock(java.sql.Array.class);
+        final ResultSet rows = resultWithHandle(List.of(nested));
+        when(rows.getMetaData().getColumnCount()).thenReturn(1);
+        when(rows.next()).thenReturn(true, true, false);
+        when(rows.getObject(1)).thenReturn(List.of(nested), direct);
+        final boolean tuple = mode.startsWith("tuple");
+        final SQLXML second = mock(SQLXML.class);
+        if (tuple) {
+            stubResults(rows, resultWithHandle(second));
+        } else {
+            stubResults(rows);
+        }
+        final IllegalStateException close = new IllegalStateException("close");
+        callableQuery.onClose(() -> {
+            throw close;
+        });
+        final var scalar = Jdbc.BiResultExtractor.toList(Object.class);
+        final var mapped = Jdbc.BiResultExtractor.toList(Object[].class);
+        assertSame(close, assertThrows(IllegalStateException.class, () -> {
+            switch (mode) {
+                case "find" -> callableQuery.findFirstOrNull(Object.class);
+                case "builder" -> callableQuery.findFirst(Jdbc.BiRowMapper.builder().to(Object.class));
+                case "list" -> callableQuery.list(Object.class);
+                case "filter" -> callableQuery.list((rs, labels) -> true, Jdbc.BiRowMapper.to(Object.class));
+                case "all" -> callableQuery.listAllResultSets(Object.class);
+                case "withOut" -> callableQuery.listAndGetOutParameters(Object.class);
+                case "allOut" -> callableQuery.listAllResultSetsAndGetOutParameters(Object.class);
+                case "singleExtractor" -> callableQuery.query(Jdbc.ResultExtractor.toList(Object.class));
+                case "biExtractor" -> callableQuery.query(Jdbc.BiResultExtractor.toList(Jdbc.BiRowMapper.to(Object.class)));
+                case "tuple" -> callableQuery.query2ResultSets(scalar, mapped);
+                case "tupleOut" -> callableQuery.query2ResultSetsAndGetOutParameters(scalar, mapped);
+                default -> throw new AssertionError(mode);
+            }
+        }));
+        verify(nested, never()).free();
+        verify(direct, Mockito.times("find".equals(mode) || "builder".equals(mode) ? 0 : 1)).free();
+        verify(second, Mockito.times(tuple ? 1 : 0)).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "advance", "close", "listRow" })
+    void scalarCellsRemainOpaqueOnCursorFailures(final String stage) throws SQLException {
+        final SQLXML nested = mock(SQLXML.class);
+        final ResultSet rows = resultWithHandle(java.util.Map.of("nested", nested));
+        when(rows.getMetaData().getColumnCount()).thenReturn(1);
+        stubResults(rows);
+        final SQLException failure = new SQLException(stage);
+        if ("close".equals(stage)) {
+            Mockito.doThrow(failure).when(rows).close();
+        } else {
+            when(rows.next()).thenReturn(true).thenThrow(failure);
+        }
+        assertSame(failure, assertThrows(SQLException.class, () -> {
+            if ("listRow".equals(stage)) {
+                callableQuery.list(List.class);
+            } else {
+                callableQuery.list(Object.class);
+            }
+        }));
+        verify(nested, never()).free();
+        verify(rows).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "row", "cursor", "drain", "out", "later" })
+    void failedListReadReleasesTheCurrentAndEarlierScalarRows(final String mode) throws SQLException {
+        final SQLXML xml = mock(SQLXML.class);
+        final java.sql.Array array = mock(java.sql.Array.class);
+        final ResultSet rows = resultWithHandle(xml);
+        final ResultSet more = resultWithHandle(array);
+        when(rows.getMetaData().getColumnCount()).thenReturn(1);
+        when(more.getMetaData().getColumnCount()).thenReturn(1);
+        stubResults(rows, more);
+        final SQLException failure = new SQLException(mode);
+        switch (mode) {
+            case "row" -> when(rows.next()).thenReturn(true).thenThrow(failure);
+            case "cursor" -> Mockito.doThrow(failure).when(rows).close();
+            case "drain" -> when(callableStatement.getMoreResults()).thenThrow(failure).thenReturn(false);
+            case "out" -> {
+                callableQuery.registerOutParameter(1, Types.INTEGER);
+                when(callableStatement.getInt(1)).thenThrow(failure);
+            }
+            case "later" -> when(more.next()).thenReturn(true).thenThrow(failure);
+            default -> throw new AssertionError(mode);
+        }
+        if ("later".equals(mode)) {
+            assertSame(failure, assertThrows(SQLException.class, () -> callableQuery.listAllResultSetsAndGetOutParameters(Object.class)));
+            verify(array).free();
+        } else {
+            assertSame(failure, assertThrows(SQLException.class, () -> callableQuery.listAndGetOutParameters(Object.class)));
+        }
+        verify(xml).free();
+        verify(rows).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "single", "labels", "all", "out", "two", "three", "twoOut", "threeOut", "default", "mapped", "converter", "filtered", "mapperOut",
+            "factory" })
+    void listExtractorsReleaseOnlyRowsTheyOwnOnCloseFailure(final String mode) throws SQLException {
+        final java.sql.Array first = mock(java.sql.Array.class);
+        final SQLXML third = mock(SQLXML.class);
+        final SQLXML borrowed = mock(SQLXML.class);
+        final Jdbc.BiResultExtractor<List<Object[]>> rows = Jdbc.BiResultExtractor.toList(Object[].class);
+        final Jdbc.BiResultExtractor<List<SQLXML>> custom = (rs, labels) -> List.of(borrowed);
+        stubResults(resultWithHandle(first), resultSetWithZeroColumns(), resultWithHandle(third));
+        final IllegalStateException close = new IllegalStateException("close");
+        callableQuery.onClose(() -> {
+            throw close;
+        });
+
+        assertSame(close, assertThrows(IllegalStateException.class, () -> {
+            switch (mode) {
+                case "single" -> callableQuery.query(Jdbc.ResultExtractor.toList(Object[].class));
+                case "labels" -> callableQuery.query(rows);
+                case "all" -> callableQuery.queryAllResultSets(rows);
+                case "out" -> callableQuery.queryAndGetOutParameters(rows);
+                case "two" -> callableQuery.query2ResultSets(rows, custom);
+                case "three" -> callableQuery.query3ResultSets(rows, custom, rows);
+                case "twoOut" -> callableQuery.query2ResultSetsAndGetOutParameters(rows, custom);
+                case "threeOut" -> callableQuery.query3ResultSetsAndGetOutParameters(rows, custom, rows);
+                case "default" -> callableQuery.list();
+                case "converter" -> callableQuery.list(Jdbc.BiRowMapper.toMap(key -> key));
+                case "mapped" -> callableQuery.list(Jdbc.BiRowMapper.to(java.util.Map.class));
+                case "filtered" -> callableQuery.list((rs, labels) -> true, Jdbc.BiRowMapper.TO_LIST);
+                case "mapperOut" -> callableQuery.listAndGetOutParameters(Jdbc.BiRowMapper.TO_LINKED_HASH_MAP);
+                case "factory" -> callableQuery.query(Jdbc.BiResultExtractor.toList(Jdbc.BiRowMapper.TO_ARRAY));
+                default -> throw new AssertionError(mode);
+            }
+        }));
+        verify(first).free();
+        verify(third, Mockito.times(mode.equals("all") || mode.startsWith("three") ? 1 : 0)).free();
+        verify(borrowed, never()).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void standaloneListExtractorsReleasePartialRowsAndTransferCompletedRows(final boolean labels) throws SQLException {
+        final SQLXML partial = mock(SQLXML.class);
+        final java.sql.Array complete = mock(java.sql.Array.class);
+        final ResultSet failed = resultWithHandle(partial);
+        final ResultSet ok = resultWithHandle(complete);
+        final SQLException read = new SQLException("advance");
+        when(failed.next()).thenReturn(true).thenThrow(read);
+        final Jdbc.BiResultExtractor<List<Object[]>> bi = Jdbc.BiResultExtractor.toList(Object[].class);
+        final Jdbc.ResultExtractor<List<Object[]>> extractor = labels ? rs -> bi.apply(rs, List.of("item", "note"))
+                : Jdbc.ResultExtractor.toList(Object[].class);
+
+        assertSame(read, assertThrows(SQLException.class, () -> extractor.apply(failed)));
+        verify(partial).free();
+        verify(failed, never()).close();
+        assertSame(complete, extractor.apply(ok).get(0)[0]);
+        verify(complete, never()).free();
+        verify(ok, never()).close();
+        complete.free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "cursor", "query", "free" })
+    void firstFatalFailureWinsWhenMultipleSingleRowCleanupsFail(final String stage) throws SQLException {
+        final SQLXML value = mock(SQLXML.class);
+        final ResultSet rows = resultWithHandle(value);
+        stubResults(rows);
+        final InternalError fatal = new InternalError(stage);
+        final SQLException read = new SQLException("advance");
+        final SQLException cursor = new SQLException("cursor close");
+        final IllegalStateException queryClose = new IllegalStateException("query close");
+        final SQLException release = new SQLException("free");
+        when(rows.next()).thenReturn(true).thenThrow(read);
+        Mockito.doThrow(stage.equals("cursor") ? fatal : cursor).when(rows).close();
+        Mockito.doThrow(stage.equals("free") ? fatal : release).when(value).free();
+        callableQuery.onClose(() -> {
+            if (stage.equals("query")) {
+                throw fatal;
+            }
+            throw queryClose;
+        });
+
+        assertSame(fatal, assertThrows(InternalError.class, () -> callableQuery.findOnlyOneOrNull()));
+        verify(value).free();
+        verify(rows).close();
+        // The read failure is known before both closes, so the row is released first.
+        final InOrder order = Mockito.inOrder(value, rows, callableStatement);
+        order.verify(value).free();
+        order.verify(rows).close();
+        order.verify(callableStatement).close();
+        if (stage.equals("cursor")) {
+            assertEquals(List.of(read, queryClose), List.of(fatal.getSuppressed()));
+            assertEquals(List.of(release), List.of(read.getSuppressed()));
+        } else if (stage.equals("query")) {
+            assertEquals(List.of(read), List.of(fatal.getSuppressed()));
+            assertEquals(List.of(release, cursor), List.of(read.getSuppressed()));
+        } else {
+            assertEquals(List.of(read, cursor, queryClose), List.of(fatal.getSuppressed()));
+            assertEquals(List.of(), List.of(read.getSuppressed()));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "duplicate", "advance", "close", "query", "filtered", "custom", "builder", "builderScalar" })
+    @SuppressWarnings("deprecation")
+    void singleRowFailuresReleaseOnlyUndeliveredBuiltInRows(final String mode) throws SQLException {
+        final SQLXML handle = mock(SQLXML.class);
+        final ResultSet rows = resultWithHandle(handle);
+        final SQLException failure = new SQLException("read");
+        final SQLException cleanup = new SQLException("free");
+        Mockito.doThrow(cleanup).when(handle).free();
+        stubResults(rows);
+
+        final Throwable thrown;
+        if (mode.equals("duplicate") || mode.equals("custom")) {
+            when(rows.next()).thenReturn(true, true, false);
+            final Jdbc.BiRowMapper<SQLXML> borrowed = (rs, labels) -> handle;
+            thrown = assertThrows(DuplicateResultException.class, () -> {
+                if (mode.equals("custom")) {
+                    callableQuery.findOnlyOneOrNull(borrowed);
+                } else {
+                    callableQuery.findOnlyOne();
+                }
+            });
+        } else if (mode.equals("advance")) {
+            when(rows.next()).thenReturn(true).thenThrow(failure);
+            thrown = assertThrows(SQLException.class, () -> callableQuery.findOnlyOneOrNull(Object[].class));
+            assertSame(failure, thrown);
+        } else if (mode.equals("close")) {
+            Mockito.doThrow(failure).when(rows).close();
+            thrown = assertThrows(SQLException.class, () -> callableQuery.findFirst(List.class));
+            assertSame(failure, thrown);
+        } else {
+            when(rows.getMetaData().getColumnCount()).thenReturn(1);
+            final IllegalStateException close = new IllegalStateException("close");
+            callableQuery.onClose(() -> {
+                throw close;
+            });
+            thrown = assertThrows(IllegalStateException.class, () -> {
+                switch (mode) {
+                    case "query" -> callableQuery.findFirstOrNull(Object.class);
+                    case "filtered" -> callableQuery.findFirstOrNull((rs, labels) -> true, Jdbc.BiRowMapper.TO_MAP);
+                    case "builder" -> callableQuery.findOnlyOne(Jdbc.BiRowMapper.builder().to(java.util.Map.class));
+                    case "builderScalar" -> callableQuery.findFirst(Jdbc.BiRowMapper.builder().to(Object.class));
+                    default -> throw new AssertionError(mode);
+                }
+            });
+            assertSame(close, thrown);
+        }
+
+        verify(rows).close();
+        final boolean custom = mode.equals("custom");
+        verify(handle, Mockito.times(custom ? 0 : 1)).free();
+        assertEquals(custom ? List.of() : List.of(cleanup), List.of(thrown.getSuppressed()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "first", "only", "cursor", "custom", "customGetter" })
+    void singleRowReadsPreserveDeliveredValuesAndBorrowedHandles(final String mode) throws SQLException {
+        final SQLXML handle = mock(SQLXML.class);
+        final ResultSet rows = resultWithHandle(handle);
+        stubResults(rows);
+        final ResultSet nested = mock(ResultSet.class);
+        switch (mode) {
+            case "first" -> assertSame(handle, callableQuery.findFirst().get().get("item"));
+            case "only" -> assertSame(handle, callableQuery.findOnlyOneOrNull(Object[].class)[0]);
+            case "cursor" -> {
+                // Row mappers may return a separate cursor. Only result extractors reject a bare ResultSet.
+                when(rows.getMetaData().getColumnCount()).thenReturn(1);
+                when(rows.getObject(1)).thenReturn(nested);
+                assertSame(nested, callableQuery.findFirstOrNull(Object.class));
+            }
+            case "custom" -> assertSame(nested, callableQuery.findFirstOrNull((rs, labels) -> nested));
+            case "customGetter" -> {
+                // A configured callback can return an application-owned handle.
+                final Jdbc.BiRowMapper<Object[]> mapper = Jdbc.BiRowMapper.builder((rs, i) -> handle).to(Object[].class);
+                when(rows.next()).thenReturn(true, true, false);
+                assertThrows(DuplicateResultException.class, () -> callableQuery.findOnlyOne(mapper));
+            }
+            default -> throw new AssertionError(mode);
+        }
+        verify(rows).close();
+        verify(handle, never()).free();
+        verify(nested, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "first", "all", "out", "allOut" })
+    void customRowMappersRetainTheirScalarHandles(final String mode) throws SQLException {
+        final SQLXML borrowed = mock(SQLXML.class);
+        final Jdbc.BiRowMapper<SQLXML> custom = (cursor, labels) -> borrowed;
+        stubResults(resultWithHandle("input"));
+        final IllegalStateException close = new IllegalStateException("close");
+        callableQuery.onClose(() -> {
+            throw close;
+        });
+        assertSame(close, assertThrows(IllegalStateException.class, () -> {
+            switch (mode) {
+                case "first" -> callableQuery.list(custom);
+                case "all" -> callableQuery.listAllResultSets(custom);
+                case "out" -> callableQuery.listAndGetOutParameters(custom);
+                case "allOut" -> callableQuery.listAllResultSetsAndGetOutParameters(custom);
+                default -> throw new AssertionError(mode);
+            }
+        }));
+        verify(borrowed, never()).free();
+    }
+
+    private void stubResults(final ResultSet first, final ResultSet... rest) throws SQLException {
+        // Use a driver that advances with getMoreResults() even if a mock cursor reports isClosed() == false.
+        final java.sql.DatabaseMetaData metadata = mock(java.sql.DatabaseMetaData.class);
+        when(callableStatement.getConnection().getMetaData()).thenReturn(metadata);
+        when(metadata.getDatabaseProductName()).thenReturn("H2");
+        when(metadata.supportsMultipleOpenResults()).thenReturn(false);
+        when(callableStatement.execute()).thenReturn(true);
+        when(callableStatement.getResultSet()).thenReturn(first, rest);
+        when(callableStatement.getMoreResults()).thenReturn(rest.length > 0, rest.length > 1, false);
+        when(callableStatement.getUpdateCount()).thenReturn(-1);
+    }
+
+    private static ResultSet resultWithHandle(final Object handle) throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(rs.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(2);
+        when(metadata.getColumnLabel(1)).thenReturn("item");
+        when(metadata.getColumnLabel(2)).thenReturn("note");
+        when(rs.next()).thenReturn(true, false);
+        when(rs.getObject(1)).thenReturn(handle);
+        return rs;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "execute", "first", "all", "two", "three", "list" })
+    void queryCloseFailureReleasesAllUndeliveredOutputHandles(final String mode) throws SQLException {
+        final java.sql.Array array = mock(java.sql.Array.class);
+        final SQLXML xml = mock(SQLXML.class);
+        final IllegalStateException close = new IllegalStateException("close");
+        final SQLException free = new SQLException("array");
+        when(callableStatement.execute()).thenReturn(false);
+        when(callableStatement.getUpdateCount()).thenReturn(-1);
+        when(callableStatement.getArray(1)).thenReturn(array);
+        when(callableStatement.getSQLXML("xml")).thenReturn(xml);
+        Mockito.doThrow(free).when(array).free();
+        callableQuery.registerOutParameter(1, Types.ARRAY).registerOutParameter("xml", Types.SQLXML).onClose(() -> {
+            throw close;
+        });
+
+        final Jdbc.BiResultExtractor<String> extractor = (rs, labels) -> "row";
+        assertSame(close, assertThrows(IllegalStateException.class, () -> {
+            switch (mode) {
+                case "execute" -> callableQuery.executeAndGetOutParameters();
+                case "first" -> callableQuery.queryAndGetOutParameters();
+                case "all" -> callableQuery.queryAllResultSetsAndGetOutParameters();
+                case "two" -> callableQuery.query2ResultSetsAndGetOutParameters(extractor, extractor);
+                case "three" -> callableQuery.query3ResultSetsAndGetOutParameters(extractor, extractor, extractor);
+                case "list" -> callableQuery.listAndGetOutParameters(String.class);
+                default -> throw new AssertionError(mode);
+            }
+        }));
+        assertEquals(List.of(free), List.of(close.getSuppressed()));
+        verify(callableStatement).close();
+        verify(array).free();
+        verify(xml).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void fatalOutputReleaseAfterFailedClosePreservesBothFailures(final boolean withResultSet) throws SQLException {
+        final SQLXML xml = mock(SQLXML.class);
+        final java.sql.Array array = mock(java.sql.Array.class);
+        final IllegalStateException close = new IllegalStateException("close");
+        final InternalError fatal = new InternalError("free");
+        if (withResultSet) {
+            stubResults(resultWithHandle(array));
+        } else {
+            when(callableStatement.execute()).thenReturn(false);
+            when(callableStatement.getUpdateCount()).thenReturn(-1);
+        }
+        when(callableStatement.getSQLXML(1)).thenReturn(xml);
+        Mockito.doThrow(fatal).when(xml).free();
+        callableQuery.registerOutParameter(1, Types.SQLXML).onClose(() -> {
+            throw close;
+        });
+
+        if (withResultSet) {
+            assertSame(fatal, assertThrows(InternalError.class, callableQuery::queryAndGetOutParameters));
+            verify(array).free();
+        } else {
+            assertSame(fatal, assertThrows(InternalError.class, callableQuery::executeAndGetOutParameters));
+        }
+        assertEquals(List.of(close), List.of(fatal.getSuppressed()));
+        verify(xml).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void deliveredOutputHandlesBelongToTheCaller(final boolean automaticClose) throws SQLException {
+        final java.sql.Array array = mock(java.sql.Array.class);
+        final SQLXML xml = mock(SQLXML.class);
+        when(callableStatement.execute()).thenReturn(false);
+        when(callableStatement.getUpdateCount()).thenReturn(-1);
+        when(callableStatement.getArray(1)).thenReturn(array);
+        when(callableStatement.getSQLXML(2)).thenReturn(xml);
+        try (CallableQuery query = callableQuery.closeAfterExecution(automaticClose)) {
+            query.registerOutParameter(1, Types.ARRAY).registerOutParameter(2, Types.SQLXML);
+            final Jdbc.OutParamResult outputs = query.executeAndGetOutParameters();
+            assertSame(array, outputs.getOutParamValue(1));
+            assertSame(xml, outputs.getOutParamValue(2));
+        }
+        verify(array, never()).free();
+        verify(xml, never()).free();
+    }
 
     // --- queryAndGetOutParameters() - delegation (L2414) ---
 

@@ -68,6 +68,64 @@ class RollbackActionLogTest extends TestBase {
     }
 
     @Test
+    void reportingFailuresPreserveTheFatalErrorAndContinueRestoringIds() {
+        final RollbackActionLog log = new RollbackActionLog();
+        final AssertionError first = new AssertionError("first warning");
+        final InternalError fatal = new InternalError("fatal warning");
+        final AtomicInteger calls = new AtomicInteger();
+        log.add(calls::incrementAndGet);
+        log.add(() -> {
+            throw new IllegalStateException("older");
+        });
+        log.add(() -> {
+            throw new IllegalStateException("newer");
+        });
+
+        assertSame(fatal, assertThrows(InternalError.class, () -> log.runNewestFirst(failure -> {
+            throw "older".equals(failure.getMessage()) ? fatal : first;
+        })));
+        assertEquals(1, calls.get());
+        assertEquals("older", fatal.getSuppressed()[0].getMessage());
+        assertSame(first, fatal.getSuppressed()[1]);
+        assertEquals("newer", first.getSuppressed()[0].getMessage());
+    }
+
+    @Test
+    void reportingAnActionFailureCannotHideItsFatalError() {
+        final RollbackActionLog log = new RollbackActionLog();
+        final InternalError fatal = new InternalError("restore");
+        final AssertionError warning = new AssertionError("warning");
+        log.add(() -> {
+            throw fatal;
+        });
+
+        assertSame(fatal, assertThrows(InternalError.class, () -> log.runNewestFirst(failure -> {
+            throw warning;
+        })));
+        assertArrayEquals(new Throwable[] { warning }, fatal.getSuppressed());
+    }
+
+    @Test
+    void cancellingAReservationPromotesAFatalErrorAndCompletesOtherCancellations() {
+        final var reservation = new RollbackActionLog.SavepointReservation(new Object());
+        final AssertionError first = new AssertionError("first");
+        final InternalError fatal = new InternalError("fatal");
+        final AtomicInteger done = new AtomicInteger();
+        reservation.onCancellation(() -> {
+            throw first;
+        });
+        reservation.onCancellation(() -> {
+            throw fatal;
+        });
+        reservation.onCancellation(done::incrementAndGet);
+
+        assertSame(fatal, assertThrows(InternalError.class, reservation::cancel));
+        assertArrayEquals(new Throwable[] { first }, fatal.getSuppressed());
+        reservation.cancel();
+        assertEquals(1, done.get());
+    }
+
+    @Test
     void partialCollectionReleasesBothSnapshotsOfTheMissingEntity() throws Exception {
         final Key first = key(1L, 2);
         final Key second = key(3L, 4);

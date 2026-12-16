@@ -44,6 +44,40 @@ import com.landawn.abacus.query.SqlDialect.ProductInfo;
 
 class JdbcUtilMetadataTest extends JdbcUtilTestSupport {
 
+    @Test
+    void unavailableMetadataUsesTheSameDateFallbackAsADetachedStatement() throws SQLException {
+        when(mockResultSet.getStatement()).thenReturn(mockStatement);
+        when(mockStatement.getConnection()).thenReturn(mockConnection);
+        when(mockConnection.getMetaData()).thenReturn(null);
+
+        assertTrue(JdbcUtil.checkDateType(mockStatement));
+        assertTrue(JdbcUtil.checkDateType(mockResultSet));
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "PostgreSQL,false", "Oracle,true" })
+    void dateConversionUsesOnlyTheProductName(final String product, final boolean convert) throws SQLException {
+        when(mockResultSet.getStatement()).thenReturn(mockStatement);
+        when(mockStatement.getConnection()).thenReturn(mockConnection);
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn(product);
+        when(mockDatabaseMetaData.getDatabaseProductVersion()).thenThrow(new SQLException("no version available"));
+
+        assertEquals(convert, JdbcUtil.checkDateType(mockResultSet));
+        verify(mockDatabaseMetaData, never()).getDatabaseProductVersion();
+    }
+
+    @Test
+    void productNameFailurePropagatesFromTheStatementAndFallsBackForTheCursor() throws SQLException {
+        final SQLException failure = new SQLException("product name unavailable");
+        when(mockResultSet.getStatement()).thenReturn(mockStatement);
+        when(mockStatement.getConnection()).thenReturn(mockConnection);
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenThrow(failure);
+
+        assertSame(failure, assertThrows(UncheckedSQLException.class, () -> JdbcUtil.checkDateType(mockStatement)).getCause());
+        assertTrue(JdbcUtil.checkDateType(mockResultSet));
+        verify(mockDatabaseMetaData, never()).getDatabaseProductVersion();
+    }
+
     @Tag("integration")
     @ParameterizedTest
     @ValueSource(booleans = { false, true })

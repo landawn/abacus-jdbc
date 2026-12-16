@@ -66,6 +66,7 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
@@ -994,12 +995,18 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         m2.add(e1);
         assertFalse(m2.isUnmodified());
 
+        // Obtaining an iterator or a view is not a change; writing through it is.
         final BatchUpsert.ValidatedBatchList<SimpleEntity> m3 = BatchUpsert.ValidatedBatchList.copyAndValidate(set);
-        m3.listIterator();
+        final ListIterator<SimpleEntity> m3It = m3.listIterator();
+        assertTrue(m3.isUnmodified());
+        m3It.next();
+        m3It.set(e2);
         assertFalse(m3.isUnmodified());
 
         final BatchUpsert.ValidatedBatchList<SimpleEntity> m4 = BatchUpsert.ValidatedBatchList.copyAndValidate(set);
-        m4.subList(0, 1);
+        final List<SimpleEntity> m4View = m4.subList(0, 1);
+        assertTrue(m4.isUnmodified());
+        m4View.set(0, e2);
         assertFalse(m4.isUnmodified());
 
         // All 4 batchUpsert methods on CrudDao & UncheckedCrudDao declare DuplicateResultException.
@@ -1718,8 +1725,8 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
                 BatchUpsert.ValidatedBatchList::removeFirst, BatchUpsert.ValidatedBatchList::removeLast, l -> l.removeRange(0, 1), l -> l.subList(0, 1).clear(),
                 l -> l.removeAll(List.of(a)), l -> l.retainAll(List.of(a)), l -> l.removeIf(e -> e.getId() == 1L), BatchUpsert.ValidatedBatchList::clear,
                 l -> l.replaceAll(e -> c), l -> l.sort(Comparator.comparing(SimpleEntity::getId)), l -> l.add(1, c), l -> l.addFirst(c), l -> l.addLast(c),
-                l -> l.addAll(List.of(c)), l -> l.addAll(1, List.of(c)), l -> l.listIterator(1), l -> l.reversed().set(0, c), l -> l.reversed().add(c),
-                l -> l.reversed().addFirst(c), l -> l.reversed().removeLast(), l -> {
+                l -> l.addAll(List.of(c)), l -> l.addAll(1, List.of(c)), l -> l.reversed().set(0, c), l -> l.reversed().add(c), l -> l.reversed().addFirst(c),
+                l -> l.reversed().removeLast(), l -> {
                     final Iterator<SimpleEntity> it = l.reversed().iterator();
                     it.next();
                     it.remove();
@@ -1727,12 +1734,42 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
                     final Iterator<SimpleEntity> it = l.iterator();
                     it.next();
                     it.remove();
+                }, l -> {
+                    final ListIterator<SimpleEntity> it = l.listIterator(1);
+                    it.next();
+                    it.set(c);
+                }, l -> l.listIterator(1).add(c), l -> {
+                    final ListIterator<SimpleEntity> it = l.listIterator(1);
+                    it.previous();
+                    it.remove();
+                }, l -> l.subList(0, 2).set(0, c), l -> l.subList(1, 2).add(c), l -> l.subList(0, 1).remove(0), l -> l.subList(0, 2).addAll(List.of(c)),
+                l -> l.subList(0, 2).removeIf(e -> e.getId() == 2L), l -> l.subList(0, 2).replaceAll(e -> c),
+                l -> l.subList(0, 2).sort(Comparator.comparing(SimpleEntity::getId)), l -> l.subList(0, 2).subList(0, 1).clear(), l -> {
+                    final ListIterator<SimpleEntity> it = l.subList(0, 2).listIterator();
+                    it.next();
+                    it.set(c);
                 });
         for (final Consumer<BatchUpsert.ValidatedBatchList<SimpleEntity>> mutator : mutators) {
             final BatchUpsert.ValidatedBatchList<SimpleEntity> vbl = BatchUpsert.ValidatedBatchList.copyAndValidate(List.of(a, b));
             assertTrue(vbl.isUnmodified());
             mutator.accept(vbl);
             assertFalse(vbl.isUnmodified(), "every mutator must mark ValidatedBatchList modified");
+        }
+
+        // Reads, including those AbstractList implements through listIterator(), and merely obtaining an iterator or a view,
+        // keep the list reusable without the second copy and null scan.
+        final List<Consumer<BatchUpsert.ValidatedBatchList<SimpleEntity>>> readers = List.of(l -> l.indexOf(b), l -> l.lastIndexOf(a),
+                l -> l.equals(List.of(a, b)), l -> l.hashCode(), l -> l.contains(c), l -> l.toString(), l -> l.listIterator(1), l -> {
+                    final ListIterator<SimpleEntity> it = l.listIterator(2);
+                    it.previous();
+                    it.previous();
+                }, l -> l.subList(0, 1), l -> l.subList(0, 2).indexOf(b), l -> l.subList(0, 2).get(1), l -> l.reversed().get(0), l -> l.reversed().indexOf(a),
+                l -> l.stream().count());
+        for (final Consumer<BatchUpsert.ValidatedBatchList<SimpleEntity>> reader : readers) {
+            final BatchUpsert.ValidatedBatchList<SimpleEntity> vbl = BatchUpsert.ValidatedBatchList.copyAndValidate(List.of(a, b));
+            reader.accept(vbl);
+            assertTrue(vbl.isUnmodified(), "a read must not mark ValidatedBatchList modified");
+            assertEquals(List.of(a, b), vbl);
         }
 
         // H2 end-to-end tests for CrudDao, UncheckedCrudDao, and MutatingBatchUpsertCrudDao.
@@ -2469,11 +2506,11 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         }
     }
 
-    // --- 25. JoinEntityReadOps.loadJoinEntitiesIfAbsent(Collection, String, Collection) zero-allocation & filtering ---
+    // --- 25. JoinEntityReadOps.loadJoinEntitiesIfAbsent(Collection, String, Collection) snapshot reuse & filtering ---
 
     @SuppressWarnings("unchecked")
     @Test
-    public void testLoadJoinEntitiesIfAbsentCollectionListZeroAllocationAndFiltering() throws SQLException {
+    public void testLoadJoinEntitiesIfAbsentReusesTheOwnerSnapshotAndFiltersMissingOwners() throws SQLException {
         final RevParentDao checked = mock(RevParentDao.class, CALLS_REAL_METHODS);
         doReturn(RevParent.class).when(checked).targetEntityClass();
 
@@ -2483,8 +2520,12 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         for (final JoinEntityReadOps<RevParent, ?> dao : List.<JoinEntityReadOps<RevParent, ?>> of(checked, unchecked)) {
             doNothing().when(dao).loadJoinEntities(anyCollection(), eq("ones"), any());
 
-            // 1) All absent in a List -> zero-allocation fast path passes the exact same List reference.
-            final List<RevParent> allAbsent = List.of(new RevParent(1L), new RevParent(2L));
+            // 1) The snapshot retains the original owners and is reused without a second list allocation.
+            final RevParent first = new RevParent(1L);
+            final List<RevParent> source = new ArrayList<>(List.of(first, new RevParent(2L)));
+            final List<RevParent> allAbsent = DaoUtil.snapshotJoinOwners(source);
+            source.clear();
+            assertSame(first, allAbsent.getFirst());
             dao.loadJoinEntitiesIfAbsent(allAbsent, "ones", List.of("label"));
             verify(dao).loadJoinEntities(same(allAbsent), eq("ones"), eq(List.of("label")));
 
@@ -2527,21 +2568,32 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         }
     }
 
-    // --- 26. JoinEntityReadOps.distinctJoinEntityPropNames exact-class fast path vs custom HashSet subclass ---
+    // --- 26. JoinEntityReadOps.snapshotJoinEntityPropNames exact-class fast path vs custom HashSet subclass ---
 
     @Test
-    public void testDistinctJoinEntityPropNamesExactClassFastPathVsCustomSubclass() {
+    public void testSnapshotJoinEntityPropNamesExactClassFastPathVsCustomSubclass() {
+        // An exact HashSet/LinkedHashSet is already duplicate-free, so it is only copied (in its iteration order), never
+        // re-hashed; the copy is independent of the caller's set.
         final HashSet<String> exactHashSet = new HashSet<>(List.of("ones", "twos"));
-        assertSame(exactHashSet, JoinEntityReadOps.distinctJoinEntityPropNames(exactHashSet));
+        final List<String> hashSetOrder = List.copyOf(exactHashSet);
+        final Collection<String> hashSetSnapshot = JoinEntityReadOps.snapshotJoinEntityPropNames(exactHashSet);
+        assertNotSame(exactHashSet, hashSetSnapshot);
+        assertEquals(hashSetOrder, List.copyOf(hashSetSnapshot));
+        exactHashSet.add("threes");
+        exactHashSet.remove("ones");
+        assertEquals(hashSetOrder, List.copyOf(hashSetSnapshot));
 
-        final LinkedHashSet<String> exactLinkedHashSet = new LinkedHashSet<>(List.of("ones", "twos"));
-        assertSame(exactLinkedHashSet, JoinEntityReadOps.distinctJoinEntityPropNames(exactLinkedHashSet));
+        final LinkedHashSet<String> exactLinkedHashSet = new LinkedHashSet<>(List.of("twos", "ones"));
+        final Collection<String> linkedSnapshot = JoinEntityReadOps.snapshotJoinEntityPropNames(exactLinkedHashSet);
+        assertNotSame(exactLinkedHashSet, linkedSnapshot);
+        exactLinkedHashSet.clear();
+        assertEquals(List.of("twos", "ones"), List.copyOf(linkedSnapshot));
 
         // Anonymous subclass of HashSet is NOT exact HashSet.class and must be copied into a fresh LinkedHashSet.
         final HashSet<String> customHashSetSubclass = new HashSet<>(List.of("ones", "twos")) {
             private static final long serialVersionUID = 1L;
         };
-        final Collection<String> copiedSubclass = JoinEntityReadOps.distinctJoinEntityPropNames(customHashSetSubclass);
+        final Collection<String> copiedSubclass = JoinEntityReadOps.snapshotJoinEntityPropNames(customHashSetSubclass);
         assertNotSame(customHashSetSubclass, copiedSubclass);
         assertEquals(Set.of("ones", "twos"), new HashSet<>(copiedSubclass));
 
@@ -2550,7 +2602,7 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
         identitySet.add(new String("ones"));
         identitySet.add(new String("ones"));
         assertEquals(2, identitySet.size());
-        final Collection<String> deduped = JoinEntityReadOps.distinctJoinEntityPropNames(identitySet);
+        final Collection<String> deduped = JoinEntityReadOps.snapshotJoinEntityPropNames(identitySet);
         assertEquals(List.of("ones"), new ArrayList<>(deduped));
     }
 

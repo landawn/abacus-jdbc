@@ -26,21 +26,89 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.RandomAccess;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.jdbc.JdbcUtilStreamBindingTest.EncodedInput;
 import com.landawn.abacus.query.ParsedSql;
 import com.landawn.abacus.util.EntityId;
+import com.landawn.abacus.util.Holder;
 
 @Tag("2025")
 public class JdbcUtilRepeatedStreamTest extends TestBase {
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void positionalRowsCaptureMutableHoldersBeforeAdvancing(final boolean batch, final boolean randomAccess) throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final InputStream first = new ByteArrayInputStream(new byte[] { 1 });
+        final InputStream second = new ByteArrayInputStream(new byte[] { 2 });
+        final Holder<InputStream> holder = Holder.of(first);
+        class LazyRow extends AbstractList<Holder<InputStream>> {
+            @Override
+            public Holder<InputStream> get(final int index) {
+                holder.setValue(index == 0 ? first : second);
+                return holder;
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+        }
+        class IndexedRow extends LazyRow implements RandomAccess {
+        }
+        final List<?> row = randomAccess ? new IndexedRow() : new LazyRow();
+        final String sql = "INSERT INTO sample VALUES (?, ?)";
+        if (batch) {
+            final Connection connection = mock(Connection.class);
+            when(connection.prepareStatement(sql)).thenReturn(stmt);
+            JdbcUtil.prepareBatchStmt(connection, sql, List.of(row));
+            verify(stmt).addBatch();
+        } else {
+            JdbcUtil.setParameters(ParsedSql.parse(sql), stmt, new Object[] { row });
+        }
+
+        verify(stmt).setBinaryStream(1, first);
+        verify(stmt).setBinaryStream(2, second);
+    }
+
+    @Test
+    void differentNamesCanReuseAMutableHolderWithoutReplacingEarlierValues() throws Exception {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final InputStream first = new ByteArrayInputStream(new byte[] { 1 });
+        final InputStream second = new ByteArrayInputStream(new byte[] { 2 });
+        final Holder<InputStream> holder = Holder.of(first);
+        final Map<String, Object> row = new java.util.HashMap<>(Map.of("a", holder, "b", holder)) {
+            @Override
+            public Object get(final Object key) {
+                if ("b".equals(key)) {
+                    holder.setValue(second);
+                }
+                return super.get(key);
+            }
+        };
+
+        JdbcUtil.setParameters(ParsedSql.parse("select :a, :b, :a"), stmt, new Object[] { row });
+
+        final ArgumentCaptor<InputStream> inputs = ArgumentCaptor.forClass(InputStream.class);
+        verify(stmt, times(3)).setBinaryStream(anyInt(), inputs.capture());
+        final List<InputStream> bound = inputs.getAllValues();
+        assertEquals(1, bound.get(0).read());
+        assertSame(second, bound.get(1), "The unshared value stays lazy");
+        assertEquals(1, bound.get(2).read());
+        assertEquals(2, second.read());
+    }
+
     @Tag("integration")
     @Test
     void directAndBatchExecutionReplayNamedStreamsAndReaders() throws Exception {

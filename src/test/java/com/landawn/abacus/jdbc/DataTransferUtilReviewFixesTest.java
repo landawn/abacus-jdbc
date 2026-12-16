@@ -222,6 +222,24 @@ class DataTransferUtilReviewFixesTest extends DataTransferUtilTestSupport {
     }
 
     @Test
+    void exportCsv_fatalFlushAfterReadFailureRetainsBothFailures() throws SQLException {
+        final SQLException read = new SQLException("cursor error");
+        final InternalError fatal = new InternalError("flush error");
+        final Writer writer = new java.io.StringWriter() {
+            @Override
+            public void write(final char[] buffer, final int offset, final int length) {
+                throw fatal;
+            }
+        };
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
+        when(mockResultSet.next()).thenThrow(read);
+
+        assertSame(fatal, assertThrows(InternalError.class, () -> DataTransferUtil.exportCsv(mockResultSet, writer)));
+        assertEquals(List.of(read), List.of(fatal.getSuppressed()));
+    }
+
+    @Test
     void exportCsv_recycleDistinctWrapperOfSameIOExceptionDoesNotAttachDuplicate() throws Exception {
         final IOException sharedCause = new IOException("broken pipe");
         final Writer writer = new Writer() {
@@ -974,7 +992,7 @@ class DataTransferUtilReviewFixesTest extends DataTransferUtilTestSupport {
         verify(mockResultSet, never()).getStatement();
     }
 
-    // ---- 10. importDataWithValidatedColumnTypes eager Type[] resolution & empty-map fast path ----
+    // ---- 10. Eager Type[] resolution and empty-map fast path ----
 
     @SuppressWarnings("rawtypes")
     @Test
@@ -988,9 +1006,9 @@ class DataTransferUtilReviewFixesTest extends DataTransferUtilTestSupport {
 
         assertEquals(4, DataTransferUtil.importData(dataset, mockPreparedStatement, spyMap));
 
-        // Eagerly looked up once per column (not 4x per row), and no containsKey() during binding.
-        verify(spyMap, times(1)).get("id");
-        verify(spyMap, times(1)).get("name");
+        // Resolve the single entry once, without consulting the caller's key-comparison rules for each column.
+        verify(spyMap, times(1)).entrySet();
+        verify(spyMap, never()).get(any());
         verify(spyMap, never()).containsKey(any());
         verify(mockPreparedStatement, times(4)).setLong(anyInt(), anyLong());
         verify(mockPreparedStatement, times(4)).setString(anyInt(), anyString());

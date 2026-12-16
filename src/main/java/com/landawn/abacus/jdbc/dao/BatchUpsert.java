@@ -16,22 +16,19 @@
 package com.landawn.abacus.jdbc.dao;
 
 import java.sql.SQLException;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.List;
-import java.util.ListIterator;
 import java.util.Map;
 import java.util.Objects;
+import java.util.RandomAccess;
 import java.util.Set;
-import java.util.function.Consumer;
 import java.util.function.Predicate;
-import java.util.function.UnaryOperator;
 
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.jdbc.JdbcUtil;
@@ -87,188 +84,124 @@ final class BatchUpsert<T> {
     }
 
     /**
-     * Single-pass snapshot of a non-list input collection that validates all elements are non-null
-     * during the copy, avoiding a redundant copy and null scan when {@link CrudDao#batchUpsert(Collection, int)}
-     * delegates to {@link CrudDao#batchUpsert(Collection, Collection, int)}. Tracks mutations so any override that
-     * mutates the received list triggers re-validation.
+     * Validates non-list input while copying it for the three-argument batchUpsert overload.
+     * That overload can be overridden, so it receives a mutable view, never the backing list.
+     * AbstractList routes mutations from iterators and views through the indexed methods below.
      *
      * @param <T> the entity element type
      */
-    static final class ValidatedBatchList<T> extends ArrayList<T> {
-        private static final long serialVersionUID = 1L;
+    static final class ValidatedBatchList<T> extends AbstractList<T> implements RandomAccess {
+        private ArrayList<T> elements;
         private boolean modified;
+        private boolean shared;
 
-        private ValidatedBatchList(final int initialCapacity) {
-            super(initialCapacity);
+        private ValidatedBatchList(final ArrayList<T> elements) {
+            this.elements = elements;
         }
 
         static <T> ValidatedBatchList<T> copyAndValidate(final Collection<? extends T> entities) {
-            final ValidatedBatchList<T> list = new ValidatedBatchList<>(entities.size());
+            final ArrayList<T> list = new ArrayList<>(entities.size());
             copyNonNullEntities(entities, list);
-            list.modified = false; // Only mutations after handing the validated snapshot to an override invalidate it.
-            return list;
+            return new ValidatedBatchList<>(list);
         }
 
         boolean isUnmodified() {
             return !modified;
         }
 
-        void markConsumed() {
+        private ArrayList<T> takeSnapshot() {
+            modified = true; // A retained view must be revalidated on the next call.
+            shared = true;
+            return elements;
+        }
+
+        private ArrayList<T> writable() {
             modified = true;
+            if (shared) {
+                // A DAO callback can still mutate this view after lookup keys have been read.
+                // Detach on the first write so a later merge cannot target the wrong row.
+                elements = new ArrayList<>(elements);
+                shared = false;
+            }
+            return elements;
+        }
+
+        @Override
+        public int size() {
+            return elements.size();
+        }
+
+        @Override
+        public T get(final int index) {
+            return elements.get(index);
         }
 
         @Override
         public T set(final int index, final T element) {
-            modified = true;
-            return super.set(index, element);
-        }
-
-        @Override
-        public boolean add(final T e) {
-            modified = true;
-            return super.add(e);
+            return writable().set(index, element);
         }
 
         @Override
         public void add(final int index, final T element) {
-            modified = true;
-            super.add(index, element);
-        }
-
-        @Override
-        public void addFirst(final T element) {
-            modified = true;
-            super.addFirst(element);
-        }
-
-        @Override
-        public void addLast(final T element) {
-            modified = true;
-            super.addLast(element);
+            writable().add(index, element);
+            modCount++;
         }
 
         @Override
         public boolean addAll(final Collection<? extends T> c) {
-            modified = true;
-            return super.addAll(c);
+            return addAll(size(), c);
         }
 
         @Override
         public boolean addAll(final int index, final Collection<? extends T> c) {
-            modified = true;
-            return super.addAll(index, c);
+            if (writable().addAll(index, c)) {
+                modCount++;
+                return true;
+            }
+            return false;
         }
 
         @Override
         public T remove(final int index) {
-            modified = true;
-            return super.remove(index);
-        }
-
-        @Override
-        public boolean remove(final Object o) {
-            modified = true;
-            return super.remove(o);
-        }
-
-        @Override
-        public T removeFirst() {
-            modified = true;
-            return super.removeFirst();
-        }
-
-        @Override
-        public T removeLast() {
-            modified = true;
-            return super.removeLast();
+            final T removed = writable().remove(index);
+            modCount++;
+            return removed;
         }
 
         @Override
         protected void removeRange(final int fromIndex, final int toIndex) {
-            modified = true;
-            super.removeRange(fromIndex, toIndex);
+            // Clearing an empty view is not a structural change to the parent list.
+            if (fromIndex == toIndex) {
+                Objects.checkFromToIndex(fromIndex, toIndex, size());
+                return;
+            }
+            writable().subList(fromIndex, toIndex).clear();
+            modCount++;
         }
 
         @Override
         public boolean removeAll(final Collection<?> c) {
-            modified = true;
-            return super.removeAll(c);
+            return removeIf(c::contains);
         }
 
         @Override
         public boolean retainAll(final Collection<?> c) {
-            modified = true;
-            return super.retainAll(c);
+            Objects.requireNonNull(c);
+            return removeIf(element -> !c.contains(element));
         }
 
         @Override
         public boolean removeIf(final Predicate<? super T> filter) {
-            modified = true;
-            return super.removeIf(filter);
+            if (writable().removeIf(filter)) {
+                modCount++;
+                return true;
+            }
+            return false;
         }
 
-        @Override
-        public void clear() {
-            modified = true;
-            super.clear();
-        }
-
-        @Override
-        public void replaceAll(final UnaryOperator<T> operator) {
-            modified = true;
-            super.replaceAll(operator);
-        }
-
-        @Override
-        public void sort(final Comparator<? super T> c) {
-            modified = true;
-            super.sort(c);
-        }
-
-        @Override
-        public Iterator<T> iterator() {
-            final Iterator<T> delegate = super.iterator();
-            return new Iterator<>() {
-                @Override
-                public boolean hasNext() {
-                    return delegate.hasNext();
-                }
-
-                @Override
-                public T next() {
-                    return delegate.next();
-                }
-
-                @Override
-                public void remove() {
-                    modified = true;
-                    delegate.remove();
-                }
-
-                @Override
-                public void forEachRemaining(final Consumer<? super T> action) {
-                    delegate.forEachRemaining(action);
-                }
-            };
-        }
-
-        @Override
-        public ListIterator<T> listIterator() {
-            modified = true;
-            return super.listIterator();
-        }
-
-        @Override
-        public ListIterator<T> listIterator(final int index) {
-            modified = true;
-            return super.listIterator(index);
-        }
-
-        @Override
-        public List<T> subList(final int fromIndex, final int toIndex) {
-            modified = true;
-            return super.subList(fromIndex, toIndex);
-        }
+        // listIterator and subList are deliberately not overridden: a write through an iterator or a view already reaches
+        // set, add, remove or removeRange above. Marking the list modified when a view was merely obtained made read-only
+        // calls (indexOf, lastIndexOf, equals) force a second copy and null scan of the whole input.
     }
 
     private static <T> void copyNonNullEntities(final Collection<? extends T> entities, final ArrayList<T> list) {
@@ -288,18 +221,17 @@ final class BatchUpsert<T> {
         // A Collection need not iterate in the same order twice. Pairing keys from one iteration with the
         // payloads from another can update the wrong row, even before generated IDs change a filtered view.
         final List<T> input;
+        final boolean shared;
         final T first;
         if (entities == null || entities.isEmpty()) {
             input = List.of();
+            shared = false;
             first = null;
         } else if (entities instanceof final ValidatedBatchList<?> validated && validated.isUnmodified()) {
-            // WHY: CrudDao.batchUpsert(Collection, int) already snapshotted and null-checked this
-            // non-List collection in one pass; reuse it directly to avoid a second copy and scan,
-            // and mark it consumed so a retained reference can never skip validation on a later call.
-            validated.markConsumed();
             @SuppressWarnings("unchecked")
-            final List<T> reused = (List<T>) validated;
+            final List<T> reused = (List<T>) validated.takeSnapshot();
             input = reused;
+            shared = true;
             first = reused.getFirst();
         } else {
             // The three-argument batchUpsert override can observe the hand-off list. Revalidate a
@@ -307,25 +239,26 @@ final class BatchUpsert<T> {
             final ArrayList<T> copied = new ArrayList<>(entities.size());
             copyNonNullEntities(entities, copied);
             input = copied;
+            shared = false;
             first = copied.isEmpty() ? null : copied.getFirst();
         }
-        N.checkArgNotEmpty(matchPropNames, cs.matchPropNames);
+        final List<String> names = DaoUtil.snapshotMatchPropNames(matchPropNames);
         N.checkArgPositive(batchSize, cs.batchSize);
 
         final Class<T> target = dao.targetEntityClass();
         if (target == null && first == null) {
             // A custom implementation can omit the entity class. With no input, only the spelling can be checked.
-            for (final String name : matchPropNames) {
+            for (final String name : names) {
                 if (Strings.isBlank(name)) {
-                    throw new IllegalArgumentException("'matchPropNames' cannot contain a null, empty or blank property name: " + matchPropNames);
+                    throw new IllegalArgumentException("'matchPropNames' cannot contain a null, empty or blank property name: " + names);
                 }
             }
 
             return new ArrayList<>();
         }
 
-        final BatchUpsert<T> operation = new BatchUpsert<>(dao, batchSize, target != null ? target : first.getClass(), matchPropNames);
-        return input.isEmpty() ? new ArrayList<>() : DaoUtil.executeUpsert(dao, input.size() > 1, () -> operation.write(input, operation.match(input)));
+        final BatchUpsert<T> operation = new BatchUpsert<>(dao, batchSize, target != null ? target : first.getClass(), names);
+        return input.isEmpty() ? new ArrayList<>() : DaoUtil.executeUpsert(dao, input.size() > 1, () -> operation.write(input, operation.match(input), shared));
     }
 
     // Count actual stored rows before verification adds alternate lookup keys for the same row.
@@ -569,11 +502,11 @@ final class BatchUpsert<T> {
         return new IllegalStateException("The batch lookup returned additional rows for a match key. Use unique match columns.");
     }
 
-    private List<T> write(final List<T> input, final Matches<T> matches) throws SQLException {
+    private List<T> write(final List<T> input, final Matches<T> matches, final boolean shared) throws SQLException {
         if (matches.storedRows == 0) {
             // Both batchUpsert and batchInsert can be overridden. Keep their lists separate from
             // the result while sharing the entities so generated IDs remain visible to the caller.
-            final List<T> result = input instanceof ValidatedBatchList ? new ArrayList<>(input) : input;
+            final List<T> result = shared ? new ArrayList<>(input) : input;
             dao.batchInsert(new ArrayList<>(result), batchSize);
             return result;
         }
@@ -616,8 +549,11 @@ final class BatchUpsert<T> {
             }
         }
 
-        if (!updates.isEmpty()) {
-            dao.batchUpdate(updates, batchSize);
+        // Several inputs can merge into one row. Capture the distinct update count before
+        // a batchUpdate override can resize its argument.
+        final int expectedUpdates = updates.size();
+        if (expectedUpdates > 0 && dao.batchUpdate(updates, batchSize) > expectedUpdates) {
+            throw new DuplicateResultException("More records updated than expected for ID properties " + idNames);
         }
 
         if (!nullableIds.isEmpty()) {

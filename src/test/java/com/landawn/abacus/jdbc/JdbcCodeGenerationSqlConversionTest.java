@@ -26,6 +26,30 @@ import com.landawn.abacus.util.function.QuadFunction;
 class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupport {
 
     @ParameterizedTest
+    @ValueSource(strings = { "PostgreSQL", "DuckDB", "CockroachDB" })
+    void escapeStringContinuationsKeepSqlDelimitersInsideTheValue(final String product) throws SQLException {
+        final String value = "E'first'\n 'second'\n 'it\\'s ), still text'";
+        assertEquals("UPDATE records SET note = " + value + ", score = ? WHERE id = ?", JdbcCodeGenerationUtil
+                .convertInsertSqlToUpdateSql(dataSourceReporting(product), "INSERT INTO records(note, score) VALUES (" + value + ", ?)", "id = ?"));
+    }
+
+    @Test
+    void escapeStringContinuationsInsideSubscriptsPreserveBracketBalance() throws SQLException {
+        final String expression = "items[length(e'first' -- continued\r\n 'it\\'s ] here')]";
+        final int bracket = expression.indexOf('[');
+        assertTrue(JdbcCodeGenerationUtil.startsArrayExpression(expression, bracket, 0, bracket, SqlCommentStyle.NESTED_BLOCKS, false));
+        assertEquals("UPDATE records SET note = " + expression + ", score = 2 WHERE id = 7", JdbcCodeGenerationUtil
+                .convertInsertSqlToUpdateSql(dataSourceReporting("PostgreSQL"), "INSERT INTO records(note, score) VALUES (" + expression + ", 2)", "id = 7"));
+    }
+
+    @Test
+    void escapeStringContinuationRequiresAClosingQuoteAfterAnEscapedApostrophe() throws SQLException {
+        final DataSource source = dataSourceReporting("PostgreSQL");
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(source,
+                "INSERT INTO records(note, score) VALUES (E'first'\n 'dangling\\', 2)", "id = 7"));
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = { "values_col[1 + /* ], ignored */ 2]", "values_col[1 -- ]\r\n + 1]", "values_col[fn(1, nested[2])]", "values_col[$tag$]$tag$]",
             "values_col[\"]\"]", "values_col['a]b']", "values_col[`odd]`]", "values_col[$1]" })
     void startsArrayExpression_ignoresDelimitersInsideSubscriptTokens(final String sql) {

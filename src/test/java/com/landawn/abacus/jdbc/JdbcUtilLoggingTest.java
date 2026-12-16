@@ -591,6 +591,7 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
     @Test
     public void testCallWithSqlLogDisabled_RestoresStateChangedByCallable() {
         JdbcUtil.enableSqlLog(321);
+        final SqlLogConfig original = JdbcUtil.sqlLogConfig();
 
         final String result = JdbcUtil.callWithSqlLogDisabled(() -> {
             JdbcUtil.enableSqlLog(9);
@@ -600,6 +601,7 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
         assertEquals("result", result);
         assertTrue(JdbcUtil.isSqlLogEnabled());
         assertEquals(321, JdbcUtil.isSQLLogEnabled_TL.get().maxSqlLogLength);
+        assertSame(original, JdbcUtil.sqlLogConfig());
     }
 
     // callWithSqlLogDisabled when log already disabled

@@ -205,6 +205,15 @@ public class DaoFunctionalInterfaceNullValidationTest extends TestBase {
         }
     }
 
+    @Test
+    public void parallelJoinDefaultsCheckTheOwnerBeforeCastingAPropertyName() throws Exception {
+        final JoinNullUserDao dao = mock(JoinNullUserDao.class, Mockito.CALLS_REAL_METHODS);
+        for (final String name : List.of("loadJoinEntities", "loadJoinEntitiesIfAbsent", "deleteJoinEntities")) {
+            final Method method = JoinNullUserDao.class.getMethod(name, Object.class, Collection.class, boolean.class);
+            assertInvalidArgument(method, dao, new Object[] { null, List.of(1), true }, "entity");
+        }
+    }
+
     private static void assertInvalidArgument(final Method method, final Object target, final Object[] args, final String parameterName) {
         final InvocationTargetException failure = assertThrows(InvocationTargetException.class, () -> method.invoke(target, args), method.toGenericString());
         assertTrue(failure.getCause() instanceof IllegalArgumentException, () -> method + ": " + failure.getCause());

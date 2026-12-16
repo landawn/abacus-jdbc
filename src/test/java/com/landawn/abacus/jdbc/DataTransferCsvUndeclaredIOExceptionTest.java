@@ -232,9 +232,15 @@ class DataTransferCsvUndeclaredIOExceptionTest extends DataTransferUtilTestSuppo
         }
     }
 
-    // After a failed import every close failure, also an undeclared checked exception, is suppressed on the import's failure, which
-    // stays primary; a suppressed InterruptedException re-sets the interrupt flag. An undeclared checked exception replaced the
-    // import's failure.
+    @Test
+    void closeCsvFileReader_preservesImportFailureOnFatalClose() {
+        final SQLException read = new SQLException("read failed");
+        final InternalError fatal = new InternalError("close failed");
+        assertSame(fatal, assertThrows(InternalError.class, () -> closeCsvFileReader(readerFailingOnClose(fatal), read)));
+        assertEquals(List.of(read), List.of(fatal.getSuppressed()));
+    }
+
+    // Ordinary close failures are suppressed on the import failure. A suppressed interruption restores the interrupt flag.
     @ParameterizedTest(name = "{0}")
     @MethodSource("closeFailures")
     void closeCsvFileReader_afterFailedImport_suppressesTheCloseFailure(final String name, final Throwable closeFailure) throws Throwable {

@@ -703,7 +703,10 @@ public final class DBLock implements AutoCloseable {
      * even if SQL logging or parameter cleanup is still in progress.
      * If an error prevents delivery of the code after the INSERT succeeds,
      * this instance stops renewing the lease and attempts to release that row.
-     * A release failure is suppressed on the original error.</p>
+     * A release exception is suppressed on the original failure. A release {@link Error} is also
+     * suppressed on an original {@code Error}, but it is thrown in place of an original exception,
+     * which is then suppressed on it, and no further attempt is made. A {@link VirtualMachineError}
+     * during cleanup takes precedence over an earlier non-VM failure.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -763,8 +766,7 @@ public final class DBLock implements AutoCloseable {
         long attempts = 0;
         Exception lastException = null;
 
-        // Host name is process-constant; resolve and bound it once instead of on every retry attempt
-        // (IOUtil.getHostName() can perform an InetAddress/DNS lookup).
+        // IOUtil caches successful lookups, but may recover from a temporary failure between acquisitions.
         final String hostName = boundHostName(IOUtil.getHostName());
 
         JdbcUtil.logSafely(() -> logger.debug("Trying to acquire DB lock(target={}, liveTime={}, timeout={}, retryInterval={})", target, liveTime, timeout,
@@ -986,7 +988,7 @@ public final class DBLock implements AutoCloseable {
         try {
             releaseLock(target, code);
         } catch (final Throwable cleanupFailure) { // NOSONAR - a failed release leaves the lease to expire
-            JdbcFailures.addSuppressed(failure, cleanupFailure);
+            handleCleanupFailure(failure, cleanupFailure);
         }
     }
 
@@ -1157,7 +1159,8 @@ public final class DBLock implements AutoCloseable {
      * <p>An {@link Error} while stopping the refresh task propagates after the release attempt.
      * An error during release stops the loop and propagates, suppressed on the cancellation error
      * if both steps failed. Logging errors are deferred until cleanup finishes and are suppressed
-     * on a cancellation or release error. Calling this method on an already closed instance does not
+     * on a cancellation or release error. A {@link VirtualMachineError} takes precedence over
+     * earlier non-VM failures. Calling this method on an already closed instance does not
      * raise {@link IllegalStateException}. Cancelling the refresh task does not wait for a refresh run that is
      * already in flight; interruption is requested and the run may overlap the lock release that follows, which is harmless
      * because a refresh only updates rows that still exist. A refresh failing with an exception once this method has begun
@@ -1295,7 +1298,7 @@ public final class DBLock implements AutoCloseable {
             try {
                 conn.close();
             } catch (final Throwable closeFailure) { // NOSONAR
-                handleCloseFailure(e, closeFailure);
+                handleCleanupFailure(e, closeFailure);
             }
 
             throw e;
@@ -1312,22 +1315,22 @@ public final class DBLock implements AutoCloseable {
     private static void closeLockResources(final PreparedStatement stmt, final Connection conn, final Throwable failure) {
         try {
             JdbcUtil.closeQuietly(stmt, conn);
-        } catch (final Error closing) {
-            handleCloseFailure(failure, closing);
+        } catch (final Throwable closing) { // NOSONAR - a warning appender can throw an undeclared failure
+            handleCleanupFailure(failure, closing);
         }
     }
 
-    // A close Error must not hide an earlier driver Error or get swallowed by the retry loop when
-    // either connection setup or statement execution failed with an ordinary exception.
-    private static void handleCloseFailure(final Throwable failure, final Throwable closing) {
-        if (closing instanceof final Error error && !(failure instanceof Error)) {
+    // Never retry an ordinary exception if cleanup also failed with an Error. Among errors, keep
+    // the first one unless a later VM failure would otherwise be hidden by a recoverable driver error.
+    private static void handleCleanupFailure(final Throwable failure, final Throwable cleanup) {
+        if (cleanup instanceof final Error error && !(failure instanceof Error)) {
             if (failure != null) {
                 JdbcFailures.addSuppressed(error, failure);
             }
             throw error;
         }
 
-        JdbcFailures.addSuppressed(failure, closing);
+        JdbcFailures.propagateCleanupFailure(failure, cleanup);
     }
 
     private enum LockOperation {
@@ -1410,8 +1413,8 @@ public final class DBLock implements AutoCloseable {
                 // an independent attempt with fresh resources.
                 try {
                     close();
-                } catch (final Error closeFailure) {
-                    handleCloseFailure(e, closeFailure);
+                } catch (final Throwable closeFailure) { // NOSONAR - preserve the execution failure even if logging fails
+                    handleCleanupFailure(e, closeFailure);
                 }
                 throw e;
             }
@@ -1427,8 +1430,9 @@ public final class DBLock implements AutoCloseable {
         }
 
         /**
-         * Closes the statement and connection opened by {@link #execute(String, String, LockInfo)}, if any. Close failures other than
-         * an {@link Error} are ignored, because every executed update has already been committed. Idempotent.
+         * Closes the statement and connection opened by {@link #execute(String, String, LockInfo)}, if any.
+         * Ordinary driver exceptions are logged as for {@link JdbcUtil#closeQuietly(java.sql.Statement, Connection)}.
+         * Driver errors and failures that escape the warning logger propagate. Idempotent.
          */
         @Override
         public void close() {

@@ -400,6 +400,25 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
     }
 
     @Test
+    @Tag("integration")
+    void aTrailingLineCommentCannotHideTheImportTerminator(@TempDir final Path directory) throws IOException {
+        final String type = "java.util.SortedMap // first spelling";
+        final String member = "static java.util.Map.entry " + "\\u002f\\u002f" + " factory";
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                EntityCodeConfig.builder()
+                        .classNamesToImport(List.of(type + "\r\n", "java.util.SortedMap", member, "static java.util.Map.entry",
+                                "java.util.// an internal comment\nSortedSet", "java.util./* // */Objects"))
+                        .build());
+
+        assertTrue(code.contains("import " + type + "\n;"), code);
+        assertTrue(code.contains("import " + member + "\n;"), code);
+        assertTrue(code.contains("import java.util.// an internal comment\nSortedSet;"), code);
+        assertTrue(code.contains("import java.util./* // */Objects;"), code);
+        assertEquals(1, code.lines().filter(line -> line.contains("SortedMap")).count());
+        assertEquals("", compileWith(directory, code), code);
+    }
+
+    @Test
     void deduplicatesImportsIgnoringWhitespaceButRetainsTheFirstSpelling() {
         final String type = "java \t. math.  BigDecimal";
         final String member = "static  java.util . Objects . requireNonNull";

@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
 
@@ -64,6 +65,86 @@ class AbstractQueryLogFailureTest extends TestBase {
         verify(statement).close();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void update_closeAndDiagnosticFail_preservesTheExecutionFailureUnlessTheVmFails(final boolean fatal) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final SQLException execution = new SQLException("update");
+        final IllegalStateException close = new IllegalStateException("close");
+        final Error diagnostic = fatal ? new InternalError("appender") : new AssertionError("appender");
+        when(statement.executeUpdate()).thenThrow(execution);
+        final PreparedQuery query = new PreparedQuery(statement).onClose(() -> {
+            throw close;
+        });
+
+        withLoggerThrowingErrorOn(AbstractQuery.class, "Failed to close Query", failures, () -> diagnostic,
+                () -> assertSame(fatal ? diagnostic : execution, assertThrows(Throwable.class, query::update)));
+
+        assertEquals(1, failures.get());
+        assertArrayEquals(fatal ? new Throwable[] { close } : new Throwable[] { close, diagnostic }, execution.getSuppressed());
+        assertArrayEquals(fatal ? new Throwable[] { execution } : new Throwable[0], diagnostic.getSuppressed());
+        verify(statement).close();
+    }
+
+    @Test
+    void update_fatalCloseFollowedByFatalDiagnostic_keepsTheFirstVmError() throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final SQLException execution = new SQLException("update");
+        final InternalError close = new InternalError("close");
+        final StackOverflowError diagnostic = new StackOverflowError("appender");
+        when(statement.executeUpdate()).thenThrow(execution);
+        final PreparedQuery query = new PreparedQuery(statement).onClose(() -> {
+            throw close;
+        });
+
+        withLoggerThrowingErrorOn(AbstractQuery.class, "Failed to close Query", failures, () -> diagnostic,
+                () -> assertSame(close, assertThrows(InternalError.class, query::update)));
+
+        assertEquals(1, failures.get());
+        assertArrayEquals(new Throwable[] { execution, diagnostic }, close.getSuppressed());
+        verify(statement).close();
+    }
+
+    @Test
+    void close_clearParametersWarningAndCloseFail_preservesTheDiagnosticAndBothDriverFailures() throws SQLException {
+        final CallableStatement statement = mock(CallableStatement.class);
+        final SQLException clear = new SQLException("clear parameters");
+        final AssertionError diagnostic = new AssertionError("appender");
+        final AssertionError close = new AssertionError("close");
+        doThrow(clear).when(statement).clearParameters();
+        doThrow(close).when(statement).close();
+        final CallableQuery query = new CallableQuery(statement);
+
+        withLoggerThrowingErrorOn(AbstractQuery.class, "Failed to clear parameters", failures, () -> diagnostic,
+                () -> assertSame(diagnostic, assertThrows(AssertionError.class, query::close)));
+
+        assertEquals(1, failures.get());
+        assertArrayEquals(new Throwable[] { clear, close }, diagnostic.getSuppressed());
+        verify(statement).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void update_callableCleanupLoggerThrowsVmError_keepsTheFirstVmError(final boolean fatalExecution) throws SQLException {
+        final CallableStatement statement = mock(CallableStatement.class);
+        final Throwable execution = fatalExecution ? new StackOverflowError("update") : new SQLException("update");
+        final SQLException clear = new SQLException("clear parameters");
+        final InternalError diagnostic = new InternalError("appender");
+        final AtomicInteger releases = new AtomicInteger();
+        when(statement.executeUpdate()).thenThrow(execution);
+        doThrow(clear).when(statement).clearParameters();
+        final CallableQuery query = new CallableQuery(statement).onClose(releases::incrementAndGet);
+
+        withLoggerThrowingErrorOn(AbstractQuery.class, "Failed to clear parameters", failures, () -> diagnostic,
+                () -> assertSame(fatalExecution ? execution : diagnostic, assertThrows(VirtualMachineError.class, query::update)));
+
+        assertEquals(1, failures.get());
+        assertEquals(1, releases.get());
+        assertArrayEquals(fatalExecution ? new Throwable[] { clear } : new Throwable[] { clear, execution }, diagnostic.getSuppressed());
+        assertArrayEquals(fatalExecution ? new Throwable[] { diagnostic } : new Throwable[0], execution.getSuppressed());
+        verify(statement).close();
+    }
+
     @Test
     void failedCancellationDiagnosticDoesNotEscapeCancel() throws SQLException {
         final PreparedStatement statement = mock(PreparedStatement.class);
@@ -81,24 +162,65 @@ class AbstractQueryLogFailureTest extends TestBase {
         verify(statement).close();
     }
 
-    @Test
-    void failedStreamingProbeClosesTheAcquiredCursorOfAReusableProcedure() throws SQLException {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void cancel_cleanupAndDiagnosticFail_onlyPropagatesVmFailures(final boolean fatal) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final IllegalStateException close = new IllegalStateException("close");
+        final Error diagnostic = fatal ? new InternalError("appender") : new AssertionError("appender");
+        final PreparedQuery query = new PreparedQuery(statement).onClose(() -> {
+            throw close;
+        });
+        final AtomicReference<Runnable> queued = new AtomicReference<>();
+        final var future = query.callAsync(q -> 1, queued::set);
+
+        withLoggerThrowingErrorOn(AbstractQuery.class, "after asynchronous task cancellation", failures, () -> diagnostic, () -> {
+            if (fatal) {
+                assertSame(diagnostic, assertThrows(InternalError.class, () -> future.cancel(false)));
+                assertArrayEquals(new Throwable[] { close }, diagnostic.getSuppressed());
+            } else {
+                assertTrue(future.cancel(false));
+            }
+        });
+
+        queued.get().run();
+        assertEquals(1, failures.get());
+        assertTrue(future.isCancelled());
+        verify(statement).close();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "true,false", "false,true", "true,true" })
+    void failedStreamingProbeClosesTheAcquiredCursorOfAReusableProcedure(final boolean fatalClose, final boolean fatalDrain) throws SQLException {
         final CallableStatement statement = mock(CallableStatement.class);
         final ResultSet rows = mock(ResultSet.class);
         final AssertionError diagnostic = new AssertionError("appender");
-        final SQLException close = new SQLException("cursor");
+        final Throwable close = fatalClose ? new InternalError("cursor") : new SQLException("cursor");
+        final StackOverflowError drain = new StackOverflowError("drain");
         when(statement.execute()).thenReturn(true);
         when(statement.getResultSet()).thenReturn(rows);
         when(statement.getUpdateCount()).thenReturn(-1);
         when(statement.getFetchSize()).thenThrow(new SQLException("driver"));
         doThrow(close).when(rows).close();
+        if (fatalDrain) {
+            when(statement.getMoreResults()).thenThrow(drain);
+        }
 
         try (CallableQuery query = new CallableQuery(statement).closeAfterExecution(false)) {
+            final Throwable first = fatalClose ? close : diagnostic;
             withLoggerThrowingErrorOn(AbstractQuery.class, "Failed to identify Connector/J", failures, () -> diagnostic,
-                    () -> assertSame(diagnostic, assertThrows(AssertionError.class, query::exists)));
+                    () -> assertSame(fatalDrain && !fatalClose ? drain : first, assertThrows(Error.class, query::exists)));
             assertEquals(1, failures.get());
             verify(rows).close();
-            assertArrayEquals(new Throwable[] { close }, diagnostic.getSuppressed());
+            verify(statement).getMoreResults();
+            if (fatalClose) {
+                assertArrayEquals(fatalDrain ? new Throwable[] { diagnostic, drain } : new Throwable[] { diagnostic }, close.getSuppressed());
+            } else {
+                assertArrayEquals(new Throwable[] { close }, diagnostic.getSuppressed());
+                if (fatalDrain) {
+                    assertArrayEquals(new Throwable[] { diagnostic }, drain.getSuppressed());
+                }
+            }
         }
     }
 

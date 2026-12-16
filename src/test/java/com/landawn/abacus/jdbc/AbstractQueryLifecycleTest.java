@@ -36,6 +36,17 @@ import org.mockito.Mockito;
 class AbstractQueryLifecycleTest extends AbstractQueryTestSupport {
 
     @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void builtInDatasetExtractorsAcceptAnAbsentCursor(final boolean labels) throws SQLException {
+        when(preparedStatement.executeQuery()).thenReturn(null);
+
+        final var dataset = labels ? query.query(Jdbc.BiResultExtractor.TO_DATASET) : query.query();
+        assertEquals(0, dataset.size());
+        assertTrue(dataset.columnNames().isEmpty());
+        verify(preparedStatement).close();
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = { 5, 10 })
     void largeResult_cappedHintDoesNotReduceOrReapplyTheCurrentFetchSize(final int rowLimit) throws SQLException {
         when(preparedStatement.getFetchSize()).thenReturn(10);
@@ -46,12 +57,15 @@ class AbstractQueryLifecycleTest extends AbstractQueryTestSupport {
     }
 
     @Test
-    void handleSecondaryError_keepsTheFirstVmErrorWhenBothFailuresAreFatal() {
+    void close_keepsTheFirstVmErrorWhenResetAndCloseAreBothFatal() throws SQLException {
         final OutOfMemoryError primary = new OutOfMemoryError("simulated primary");
         final StackOverflowError secondary = new StackOverflowError("simulated cleanup");
+        when(preparedStatement.getFetchSize()).thenReturn(10);
+        query.setFetchSize(20);
+        doThrow(primary).when(preparedStatement).setFetchSize(10);
+        doThrow(secondary).when(preparedStatement).close();
 
-        AbstractQuery.handleSecondaryError(primary, secondary);
-
+        assertSame(primary, assertThrows(OutOfMemoryError.class, query::close));
         assertArrayEquals(new Throwable[] { secondary }, primary.getSuppressed());
     }
 
@@ -351,6 +365,65 @@ class AbstractQueryLifecycleTest extends AbstractQueryTestSupport {
         assertEquals(4, handlerCalls.get());
         assertArrayEquals(new Throwable[] { secondFailure, thirdFailure }, firstFailure.getSuppressed());
         assertNull(query.closeHandler);
+        verify(preparedStatement).close();
+    }
+
+    @Test
+    void close_vmFailureInMiddleHandler_keepsStatementAndHandlerFailuresAndRunsRemainingHandlers() throws SQLException {
+        final AssertionError statementFailure = new AssertionError("statement");
+        final IllegalStateException handlerFailure = new IllegalStateException("handler");
+        final InternalError fatal = new InternalError("fatal handler");
+        final AtomicInteger releases = new AtomicInteger();
+        doThrow(statementFailure).when(preparedStatement).close();
+        query.onClose(releases::incrementAndGet).onClose(() -> {
+            throw fatal;
+        }).onClose(() -> {
+            throw handlerFailure;
+        });
+
+        assertSame(fatal, assertThrows(InternalError.class, query::close));
+        assertArrayEquals(new Throwable[] { handlerFailure, statementFailure }, fatal.getSuppressed());
+        assertEquals(1, releases.get());
+        verify(preparedStatement).close();
+        assertDoesNotThrow(query::close);
+    }
+
+    @Test
+    void queryForInt_fatalCursorCloseAfterFailedRead_keepsReadFailureAndClosesStatement() throws SQLException {
+        final ResultSet rows = Mockito.mock(ResultSet.class);
+        final SQLException read = new SQLException("read");
+        final InternalError fatal = new InternalError("cursor close");
+        when(preparedStatement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenThrow(read);
+        doThrow(fatal).when(rows).close();
+
+        assertSame(fatal, assertThrows(InternalError.class, query::queryForInt));
+        assertArrayEquals(new Throwable[] { read }, fatal.getSuppressed());
+        verify(rows).close();
+        verify(preparedStatement).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void stream_failedReadAndFatalClose_propagatesVmFailureAfterClosingCursor(final boolean cursorFails) throws SQLException {
+        final ResultSet rows = Mockito.mock(ResultSet.class);
+        final IllegalStateException read = new IllegalStateException("read");
+        final AssertionError cursor = new AssertionError("cursor");
+        final InternalError fatal = new InternalError("close");
+        when(preparedStatement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenThrow(read);
+        if (cursorFails) {
+            doThrow(cursor).when(rows).close();
+        }
+        query.onClose(() -> {
+            throw fatal;
+        });
+
+        try (var stream = query.stream(rs -> rs.getString(1))) {
+            assertSame(fatal, assertThrows(InternalError.class, stream::first));
+        }
+        assertArrayEquals(cursorFails ? new Throwable[] { cursor, read } : new Throwable[] { read }, fatal.getSuppressed());
+        verify(rows).close();
         verify(preparedStatement).close();
     }
 

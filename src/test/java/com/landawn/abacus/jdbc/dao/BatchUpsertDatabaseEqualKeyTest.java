@@ -578,6 +578,25 @@ class BatchUpsertDatabaseEqualKeyTest extends TestBase {
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
+    void nonUniqueStoredIdCannotOverwriteAnotherRowAfterMatchingByCode(final boolean unchecked) throws SQLException {
+        execute("DROP TABLE deq_nid");
+        execute("CREATE TABLE deq_nid(id BIGINT, code VARCHAR_IGNORECASE(50), name VARCHAR(50))");
+        execute("INSERT INTO deq_nid VALUES(8, 'abc', 'old-1'), (8, 'def', 'old-2')");
+        final CrudDao<DeqNid, Long, ?> dao = unchecked ? JdbcUtil.createDao(UncheckedDeqNidDao.class, ds) : JdbcUtil.createDao(DeqNidDao.class, ds);
+        final DeqNid first = new DeqNid();
+        first.setCode("abc");
+        first.setName("first");
+        final DeqNid alias = new DeqNid();
+        alias.setCode("ABC");
+        alias.setName("second");
+
+        // Both inputs resolve to the same row, so a count of two means the by-ID UPDATE also wrote 'def'.
+        assertThrows(DuplicateResultException.class, () -> dao.batchUpsert(List.of(first, alias), List.of("code"), 1));
+        assertEquals(List.of("8/abc/old-1", "8/def/old-2"), query("SELECT id, code, name FROM deq_nid ORDER BY name"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     void ambiguousMatchCannotUpdateMultipleRowsWithNullIds(final boolean unchecked) throws SQLException {
         execute("DROP TABLE deq_nid");
         execute("CREATE TABLE deq_nid(id BIGINT, code VARCHAR_IGNORECASE(50), name VARCHAR(50))");

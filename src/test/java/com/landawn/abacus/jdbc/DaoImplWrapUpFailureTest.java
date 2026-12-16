@@ -298,7 +298,7 @@ public class DaoImplWrapUpFailureTest extends TestBase {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "connection", "statement", "cursor", "blob", "clob", "array", "xml" })
+    @ValueSource(strings = { "connection", "statement", "cursor", "blob", "clob", "array", "xml", "ref" })
     void neitherCacheSharesAJdbcHandle(final String kind) {
         final FailingUpdateCache cache = new FailingUpdateCache();
         final RefreshDao dao = JdbcUtil.createDao(RefreshDao.class, dataSource, JdbcUtil.DaoCreationOptions.builder().cache(cache).build());
@@ -532,6 +532,7 @@ public class DaoImplWrapUpFailureTest extends TestBase {
                 case "clob" -> mock(java.sql.Clob.class);
                 case "array" -> mock(java.sql.Array.class);
                 case "xml" -> mock(java.sql.SQLXML.class);
+                case "ref" -> mock(java.sql.Ref.class);
                 default -> throw new AssertionError(kind);
             });
         }

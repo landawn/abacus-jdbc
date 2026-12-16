@@ -69,11 +69,12 @@ import com.landawn.abacus.util.RegExUtil;
  * returned safely. Such a batch INSERT may return {@code void}, {@code Void}, or {@code List<ID>}; raw lists and incompatible
  * element types are rejected. The ID type is the one declared by a {@code CrudDao}; for a DAO that declares none
  * it is the entity's id property type ({@link com.landawn.abacus.util.EntityId EntityId} for a composite id).
- * An INSERT whose statement argument cannot be the DAO entity (e.g. scalar arguments for the entity's table or an audit
- * table) keeps any return type and returns the generated key converted to it (a batch
- * INSERT returns the keys as a {@code List}); when it returns {@code void} or {@code Void}, no generated keys are requested.
+ * For an INSERT whose arguments cannot be DAO entities (such as scalars or batch rows declared as {@code T[]}),
+ * the generated key is converted to the declared key type. A batch INSERT returns a {@code List} of keys.
+ * For these non-entity INSERTs, {@code void} and {@code Void} request no generated keys.
  * The proxy resolves the INSERT destination after substituting fragments, using the connection's namespace
- * and identifier case rules. For the DAO's own table it requests the ID columns by name even with scalar arguments.
+ * and identifier case rules. When a key is needed for the DAO's own table, the proxy requests the ID
+ * columns by name even with scalar arguments.
  * For another destination whose key is returned, a single primary-key column is selected only if JDBC reports it as
  * auto-incremented or generated. Otherwise,
  * complete column metadata must identify exactly one identity column, or (when there are no identities) exactly one
@@ -91,6 +92,9 @@ import com.landawn.abacus.util.RegExUtil;
  * columns when automatic selection is unsuitable. Other-table keys are read independently of the DAO's ID type or
  * custom ID extractor, and converted to the declared return type (the element type for {@code Optional} or {@code List});
  * unset-key checks likewise use that returned value. Inserts into the DAO's own table retain its ID extraction.
+ * When the statement binds the whole entity as a single value, a placeholder named {@code :id} still
+ * refers to the entity. The proxy assigns a returned key without first comparing it to the ID property.
+ * Binding the value or recording rollback state may still read the original ID.
  * On a DAO whose entity class has no id property, every INSERT method must return {@code void} or {@code Void}. Each of
  * those return-type rules is enforced at DAO creation and a violation fails with
  * {@code UnsupportedOperationException}.</p>
@@ -115,6 +119,22 @@ import com.landawn.abacus.util.RegExUtil;
  * <p><b>&#9888; Warning:</b> A method returning a stream transfers ownership of its JDBC resources to
  * the caller. Consume it in try-with-resources or close it explicitly. Database failures raised while
  * the stream is consumed are reported as unchecked SQL exceptions.</p>
+ *
+ * <p>Free any {@link java.sql.Array} or {@link java.sql.SQLXML} handles returned as single values,
+ * in datasets or as cells in array, list or map rows. This includes optional rows and collections of
+ * rows. The proxy skips caching these results. If a read or cache inspection fails, or a handler
+ * rejects the result, the proxy releases the original query-owned handles. A handle bound as an
+ * input remains the caller's responsibility if the driver returns the same object, including
+ * during lazy stream consumption. Keep those inputs valid until the stream closes. This also
+ * applies to {@link java.sql.Blob} and {@link java.sql.Clob} locators converted to bytes or text.
+ * The proxy does not walk bean properties or the contents of a vendor object read as a single
+ * column.</p>
+ *
+ * <p>In an eager collection, a {@link java.util.Set} can reject an equal row and a repeated
+ * map key can overwrite a column value. The query releases these discarded handles only
+ * if no returned row refers to the same objects. If a custom collection's iterator
+ * fails during cleanup, the proxy attempts indexed access or a snapshot where
+ * available. It can release only the handles it can reach.</p>
  *
  * <p><b>&#9888; Warning:</b> SQL fragments are textual substitutions, not bind parameters. Never place
  * untrusted input in a fragment; validate against an application-controlled allowlist. Fetch size and
@@ -471,6 +491,13 @@ public @interface Query {
      * {@code UnsupportedOperationException}. Conversely, {@link BindList @BindList} is <em>not</em> supported
      * on a procedure call, also failing with {@code UnsupportedOperationException}.</p>
      *
+     * <p>The same ownership rules apply to procedure results with or without OUT parameters. Free
+     * any {@link java.sql.Array} and {@link java.sql.SQLXML} handles returned in the
+     * {@link com.landawn.abacus.jdbc.Jdbc.OutParamResult}, including materialized cursor cells.
+     * These handles also prevent caching. If reading another output fails or an after-invocation
+     * handler rejects the result, the proxy frees query-owned handles and preserves inputs.
+     * A handle shared by a result row and an OUT value is released once.</p>
+     *
      * @return {@code true} if the SQL is a stored procedure call; {@code false} (default) otherwise
      * @see OutParameter
      * @see OutParameters
@@ -540,7 +567,8 @@ public @interface Query {
      * into their own table, a key count mismatch or a list of only unset keys leaves the entities' IDs
      * unchanged and returns their existing IDs. Other inserts return the keys in driver order or an empty
      * list if all are unset. For multiple rows, a failed conversion to the declared key type rolls back
-     * the batch.</p>
+     * the batch. An INSERT that omits the ID property can assign the returned key without first
+     * comparing it with an unassigned ID. Recording rollback state can still read the original ID.</p>
      *
      * <p>Batch UPDATE and DELETE throw {@link ArithmeticException} if the sum across all chunks exceeds
      * {@link Long#MAX_VALUE}, or exceeds {@link Integer#MAX_VALUE} for an {@code int} or {@code Integer}
@@ -549,12 +577,17 @@ public @interface Query {
      *
      * <p>Parameter requirements:</p>
      * <ul>
-     *   <li>Exactly one {@code Collection} parameter supplies the batch rows: entities/Maps
-     *       (or single values/{@code Object[]}/{@code List} rows) whose properties bind to the
-     *       named parameters, one element per batch row</li>
+     *   <li>Exactly one {@code Collection} parameter supplies the rows, one element per batch row.
+     *       With named SQL, entities and maps bind properties by name. Reference arrays (including {@code T[]}) and
+     *       collections supply values in parameter order unless {@link #collectionAsSingleParameter()}
+     *       is enabled. A single value can also supply a row. The DAO takes a shallow snapshot of
+     *       the rows and any {@link SqlFragmentList} arguments before routing or expanding the SQL.
+     *       Keep the row objects and fragment elements stable during execution.</li>
      *   <li>For an INSERT that can write generated IDs back to DAO entities, a batch declared to hold
      *       entities or containing any DAO entity must consist entirely of non-null DAO entities. Mixing
-     *       entities with maps or other rows fails before any chunk executes.</li>
+     *       entities with maps or other rows fails before any chunk executes. The DAO uses the
+     *       collection's declared element type, including a method type variable's collection bound.
+     *       The original rows receive any generated IDs in encounter order.</li>
      *   <li>An optional second {@code int} parameter overrides {@link #batchSize()} at call time</li>
      *   <li>No other statement parameters are supported; {@link SqlFragment} and {@link SqlFragmentList}
      *       parameters may additionally supply SQL text shared by the batch</li>
@@ -897,9 +930,9 @@ public @interface Query {
      * the number of network round trips.
      *
      * <p>All groups of a multi-row batch share one transaction. Smaller batches can reduce driver
-     * buffering without changing the transaction boundary. The caller's input collection remains
-     * live until the operation completes. Generated keys and entity-ID snapshots needed for rollback
-     * can also grow with the full input size.</p>
+     * buffering without changing the transaction boundary. The DAO retains one reference per
+     * input row across the whole call. Generated keys and entity-ID snapshots needed for
+     * rollback can also grow with the full input size.</p>
      *
      * <p>A {@link com.landawn.abacus.query.SqlMapper#BATCH_SIZE} attribute on an externally mapped SQL entry overrides this value, and
      * an optional second {@code int} statement parameter overrides both at invocation time.

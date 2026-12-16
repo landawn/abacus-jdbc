@@ -16,8 +16,10 @@
 package com.landawn.abacus.jdbc;
 
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.SequencedCollection;
 import java.util.function.Function;
 
 import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.DollarQuoteMode;
@@ -47,12 +49,15 @@ final class MappedSelect {
     }
 
     /**
-     * Applies the table mapping before the query predicates. The normal property and expression path
-     * needs no copy. Use explicit aliases only when the SQL builder needs a different property spelling.
+     * Applies the table mapping before the query predicates. Ordered projections need no extra copy
+     * unless the SQL builder needs a different property spelling.
      */
     static SP build(final Dsl dsl, final BeanInfo bean, final Collection<String> names, final Function<SqlBuilder, SqlBuilder> from,
             final Function<SqlBuilder, SP> finish) {
-        String[] requestedNames = null;
+        // A second iterator over an unordered collection can yield a different prefix. Mixing
+        // that prefix with this iterator's remaining names can duplicate or omit columns.
+        final int size = names.size();
+        String[] requestedNames = size < 2 || names instanceof SequencedCollection<?> ? null : new String[size];
         String[] canonicalNames = null;
         boolean hasUnmapped = false;
         int index = 0;
@@ -64,29 +69,27 @@ final class MappedSelect {
                 hasUnmapped = true;
             }
 
-            if (canonicalNames != null) {
-                requestedNames[index] = name;
-                canonicalNames[index] = canonical;
-            } else if (canonical != null && !canonical.equals(name)) {
-                final int size = names.size();
+            if (canonicalNames == null && canonical != null && !canonical.equals(name)) {
                 if (size == 1) {
                     return finish.apply(from.apply(column(dsl, name, canonical)));
                 }
 
                 // Before the first mismatch, the original spelling works for both raw expressions
                 // and mapped properties. Reuse it rather than resolving the earlier names again.
-                requestedNames = new String[size];
-                canonicalNames = new String[size];
-                int prev = 0;
-                for (final String earlier : names) {
-                    if (prev == index) {
-                        break;
+                if (requestedNames == null) {
+                    requestedNames = new String[size];
+                    final Iterator<String> earlier = names.iterator();
+                    for (int prev = 0; prev < index; prev++) {
+                        requestedNames[prev] = earlier.next();
                     }
-                    requestedNames[prev] = earlier;
-                    canonicalNames[prev] = earlier;
-                    prev++;
                 }
+                canonicalNames = requestedNames.clone();
+            }
+
+            if (requestedNames != null) {
                 requestedNames[index] = name;
+            }
+            if (canonicalNames != null) {
                 canonicalNames[index] = canonical;
             }
 
@@ -94,7 +97,7 @@ final class MappedSelect {
         }
 
         if (canonicalNames == null) {
-            return finish.apply(from.apply(dsl.select(names)));
+            return finish.apply(from.apply(requestedNames == null ? dsl.select(names) : dsl.select(requestedNames)));
         }
 
         return hasUnmapped ? mixed(dsl, requestedNames, canonicalNames, from, finish) : withAliases(dsl, requestedNames, canonicalNames, from, finish);
@@ -304,7 +307,7 @@ final class MappedSelect {
         for (int i = start; i < len;) {
             final char ch = sql.charAt(i);
             if (ch == '\'' || ch == '"' || ch == '`') {
-                i = skipQuotedToken(sql, i, len, escapes);
+                i = skipQuotedToken(sql, i, len, escapes, SqlCommentStyle.MYSQL);
                 if (i > len) {
                     return false;
                 }
@@ -384,7 +387,8 @@ final class MappedSelect {
      *
      * <p>When {@code fromClause} is {@code null}, returns the end offset of the first top-level {@code SELECT} keyword
      * (used to step past a leading {@code WITH} CTE). When {@code fromClause} is non-{@code null}, returns the start
-     * offset of the first top-level occurrence of {@code fromClause} honoring trailing word boundaries.</p>
+     * offset of the first top-level occurrence of {@code fromClause} that ends a projection.
+     * The {@code FROM} in {@code IS [NOT] DISTINCT FROM} belongs to the comparison.</p>
      */
     private static int scanOuter(final String sql, final int start, final int initialPrevStart, final int initialPrevEnd, final String fromClause,
             final SqlScanDialect dialect) {
@@ -399,13 +403,18 @@ final class MappedSelect {
         int i = start;
         int depth = 0;
         int arrayDepth = 0;
+        int thirdLastToken = -1;
+        int secondLastToken = -1;
         int previousTokenStart = initialPrevStart;
         int previousTokenEnd = initialPrevEnd;
 
         while (i < len) {
             if (fromClause != null && depth == 0 && arrayDepth == 0 && sql.startsWith(fromClause, i)) {
                 final int after = i + fromLength;
-                if (!endsWithWord || after == len || !isWordChar(sql.charAt(after))) {
+                // In "id IS DISTINCT FROM items.id" even the table name matches the FROM clause.
+                final boolean comparison = matchesKeyword(sql, previousTokenStart, "DISTINCT") && (matchesKeyword(sql, secondLastToken, "IS")
+                        || matchesKeyword(sql, secondLastToken, "NOT") && matchesKeyword(sql, thirdLastToken, "IS"));
+                if (!comparison && (!endsWithWord || after == len || !isWordChar(sql.charAt(after)))) {
                     return i;
                 }
             }
@@ -421,6 +430,9 @@ final class MappedSelect {
                 i = afterComment;
                 continue;
             }
+
+            thirdLastToken = secondLastToken;
+            secondLastToken = previousTokenStart;
 
             // A SQLite bind name can contain unmatched quotes, comment markers and '(' in its suffix.
             final int parameterEnd = commentStyle == SqlCommentStyle.SQLITE ? JdbcCodeGenerationUtil.skipSqliteParameter(sql, i) : i;
@@ -450,7 +462,7 @@ final class MappedSelect {
                 previousTokenStart = i;
                 previousTokenEnd = ++i;
             } else if (ch == '\'' || ch == '"' || ch == '`' || ch == '[') {
-                final int end = skipQuotedToken(sql, i, len, dialect.escapes());
+                final int end = skipQuotedToken(sql, i, len, dialect.escapes(), commentStyle);
                 previousTokenStart = i;
                 previousTokenEnd = end;
                 i = end;
@@ -510,8 +522,8 @@ final class MappedSelect {
         return i;
     }
 
-    private static int skipQuotedToken(final String sql, final int i, final int len, final StringEscapes escapes) {
-        final int end = JdbcCodeGenerationUtil.findSqlQuoteEnd(sql, i, escapes);
+    private static int skipQuotedToken(final String sql, final int i, final int len, final StringEscapes escapes, final SqlCommentStyle commentStyle) {
+        final int end = JdbcCodeGenerationUtil.findSqlQuotedTokenEnd(sql, i, escapes, commentStyle);
         // Distinguish a missing delimiter from one at the very end when resolving conflicting MySQL scans.
         return end < 0 ? len + 1 : end + 1;
     }

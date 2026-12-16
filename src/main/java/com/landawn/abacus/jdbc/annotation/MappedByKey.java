@@ -29,8 +29,8 @@ import java.util.Map;
  * <p>The annotation extracts the value of the specified key from each result row and
  * uses it as the map key. The key must be a property (a getter or a public field) of the DAO's <i>target entity
  * class</i> (for example, {@code id} or {@code email}); SQL column labels must map to that
- * property, and the map's value type must be the target entity type (or a supertype) — plain
- * row-map values such as {@code Map<String, Object>} are not supported. Rows sharing the same
+ * property. The map's value type may be a supertype of the target entity. Even with a declaration
+ * such as {@code Map<String, Object>} for a string key, each value is a target entity. Rows sharing the same
  * key value are merged into a single entity (the same merge {@link MergedById} performs), so
  * duplicate keys never overwrite each other.</p>
  *

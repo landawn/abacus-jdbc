@@ -9,7 +9,6 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.io.PrintWriter;
-import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -17,11 +16,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,9 +32,9 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
+import com.landawn.abacus.annotation.AccessFieldByMethod;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.jdbc.annotation.CacheResult;
@@ -70,11 +67,13 @@ class DaoPerformanceRegressionTest {
         peer = null;
     }
 
+    @AccessFieldByMethod
     @Table("perf_row")
     public static class Row {
         @Id
         private long id;
         private String name;
+        private transient boolean accessed;
 
         public Row() {
         }
@@ -85,6 +84,7 @@ class DaoPerformanceRegressionTest {
         }
 
         public long getId() {
+            accessed = true;
             return id;
         }
 
@@ -93,6 +93,7 @@ class DaoPerformanceRegressionTest {
         }
 
         public String getName() {
+            accessed = true;
             return name;
         }
 
@@ -126,15 +127,14 @@ class DaoPerformanceRegressionTest {
             }
             rows.add(new Row(0, "generated"));
             rows.add(new Row(20_000, "last"));
-            final TrackingRows input = new TrackingRows(rows);
-            final TrackingSource tracking = new TrackingSource(source, input);
+            final TrackingSource tracking = new TrackingSource(source, rows);
             final WriteDao dao = JdbcUtil.createDao(WriteDao.class, tracking);
 
             if (insert) {
-                assertEquals(13, dao.batchInsert(input, 3).size());
+                assertEquals(13, dao.batchInsert(rows, 3).size());
                 assertTrue(rows.get(11).getId() > 0);
             } else {
-                dao.batchSave(input, 3);
+                dao.batchSave(rows, 3);
                 assertEquals(0, rows.get(11).getId());
             }
 
@@ -157,7 +157,7 @@ class DaoPerformanceRegressionTest {
                 rows.add(new Row(0, "generated-" + i));
             }
             rows.add(new Row(10_000, "generated-0"));
-            final TrackingSource tracking = new TrackingSource(source, new TrackingRows(rows));
+            final TrackingSource tracking = new TrackingSource(source, rows);
             final WriteDao dao = JdbcUtil.createDao(WriteDao.class, tracking);
 
             assertThrows(SQLException.class, () -> dao.batchInsert(tracking.rows, 2));
@@ -178,7 +178,7 @@ class DaoPerformanceRegressionTest {
                 rows.add(new Row(0, "generated-" + i));
             }
             rows.add(new Row(10_000, "explicit"));
-            final TrackingSource tracking = new TrackingSource(source, new TrackingRows(rows));
+            final TrackingSource tracking = new TrackingSource(source, rows);
             // Too many/few keys can balance in either order across chunks, and still pair in run order.
             tracking.generatedKeys = switch (mode) {
                 case "matching-extra-first" -> new long[][] { { 9001, 9002, 9003 }, { 9004 }, { 9005 } };
@@ -207,7 +207,7 @@ class DaoPerformanceRegressionTest {
             }
             rows.add(new Row(10_000, "explicit"));
             rows.add(new Row(0, "keyed"));
-            final TrackingSource tracking = new TrackingSource(source, new TrackingRows(rows));
+            final TrackingSource tracking = new TrackingSource(source, rows);
             // The first run's two executions return no keys; later executions return the database's keys.
             tracking.generatedKeys = new long[][] { {}, {} };
             final WriteDao dao = JdbcUtil.createDao(WriteDao.class, tracking);
@@ -224,7 +224,7 @@ class DaoPerformanceRegressionTest {
     // produced through the long-ID table above, and whether a discarded run was reported is only visible in the log.
 
     @Test
-    void nullKeyReturnedAheadOfItsEntityIsQueuedAndPaired() throws Exception {
+    void nullKeyReturnedAheadOfItsEntityIsPairedInOrder() {
         final Logger logger = warnEnabledLogger();
         // The first chunk of two entities returns three keys; the extra null key belongs to the next chunk's first entity.
         final List<Pair<Object, Object>> assignments = pairOneRun(List.of("e0", "e1", "e2", "e3"), 2, List.of(Arrays.asList(1L, 2L, null), List.of(4L)),
@@ -235,7 +235,7 @@ class DaoPerformanceRegressionTest {
     }
 
     @Test
-    void runWithOnlyDefaultKeysIsDiscardedWithoutWarning() throws Exception {
+    void runWithOnlyDefaultKeysIsDiscardedWithoutWarning() {
         final Logger logger = warnEnabledLogger();
 
         assertTrue(pairOneRun(List.of("e0", "e1", "e2"), 2, List.of(List.of(0L, 0L), List.of(0L)), logger).isEmpty());
@@ -246,7 +246,7 @@ class DaoPerformanceRegressionTest {
     }
 
     @Test
-    void runWithMismatchedKeyCountIsDiscardedWithWarning() throws Exception {
+    void runWithMismatchedKeyCountIsDiscardedWithWarning() {
         final Logger logger = warnEnabledLogger();
 
         assertTrue(pairOneRun(List.of("e0", "e1", "e2"), 2, List.of(List.of(1L), List.of(2L)), logger).isEmpty());
@@ -263,39 +263,34 @@ class DaoPerformanceRegressionTest {
         return Mockito.mockingDetails(logger).getInvocations().stream().filter(it -> it.getMethod().getName().equals("warn")).count();
     }
 
-    /**
-     * Inserts {@code entities} as one same-shape run split into chunks of {@code chunkSize}, with the k-th chunk returning
-     * {@code keysPerChunk.get(k)}, and returns the assignments the run keeps.
-     */
-    @SuppressWarnings("unchecked")
-    private static List<Pair<Object, Object>> pairOneRun(final List<Object> entities, final int chunkSize, final List<List<Object>> keysPerChunk,
-            final Logger logger) throws Exception {
-        final Class<?> type = Class.forName(DaoImpl.class.getName() + "$DeferredIdAssignments");
-        final Constructor<?> constructor = type.getDeclaredConstructor(Collection.class, List.class);
-        final Method insertChunk = Arrays.stream(type.getDeclaredMethods()).filter(it -> it.getName().equals("insertChunk")).findFirst().orElseThrow();
-        final Method finishRun = type.getDeclaredMethod("finishRun", Logger.class);
-        constructor.setAccessible(true);
-        insertChunk.setAccessible(true);
-        finishRun.setAccessible(true);
+    @Test
+    void excessKeysFromOneRunCannotDisplaceAValidLaterRun() {
+        final Logger logger = warnEnabledLogger();
+        final List<Object> entities = List.of("explicit", "generated");
+        final DaoImpl.DeferredIdAssignments deferred = new DaoImpl.DeferredIdAssignments(entities);
 
-        final NamedQuery query = mock(NamedQuery.class);
-        when(query.addBatchParameters(ArgumentMatchers.anyCollection())).thenReturn(query);
-        final Iterator<List<Object>> keys = keysPerChunk.iterator();
-        Mockito.<List<Object>> when(query.batchInsert(ArgumentMatchers.<Jdbc.BiRowMapper<Object>> any(), ArgumentMatchers.any()))
-                .thenAnswer(invocation -> keys.next());
-        final Jdbc.BiRowMapper<Object> keyExtractor = (rs, columnLabels) -> rs.getObject(1);
-        final com.landawn.abacus.util.function.Predicate<Object> isDefaultId = id -> id == null || Long.valueOf(0).equals(id);
+        deferred.addChunk(1, List.of(1L, 2L, 3L), id -> false);
+        deferred.finishRun(logger);
+        deferred.addChunk(1, List.of(4L), id -> false);
+        deferred.finishRun(logger);
+
+        final Map<Object, Object> assigned = new LinkedHashMap<>();
+        final List<Object> ids = deferred.apply(true, row -> assigned.getOrDefault(row, 17L), (id, row) -> assigned.put(row, id), null);
+        assertEquals(List.of(17L, 4L), ids);
+        assertEquals(Map.of("generated", 4L), assigned);
+        assertEquals(1, warnings(logger));
+    }
+
+    private static List<Pair<Object, Object>> pairOneRun(final List<Object> entities, final int chunkSize, final List<List<Object>> keysPerChunk,
+            final Logger logger) {
+        final DaoImpl.DeferredIdAssignments deferred = new DaoImpl.DeferredIdAssignments(entities);
+        for (int from = 0; from < entities.size(); from += chunkSize) {
+            deferred.addChunk(Math.min(chunkSize, entities.size() - from), keysPerChunk.get(from / chunkSize), id -> id == null || Long.valueOf(0).equals(id));
+        }
+        deferred.finishRun(logger);
 
         final List<Pair<Object, Object>> assignments = new ArrayList<>();
-        final Object deferred = constructor.newInstance(entities, assignments);
-
-        for (int from = 0; from < entities.size(); from += chunkSize) {
-            insertChunk.invoke(deferred, query, new ArrayList<>(entities.subList(from, Math.min(from + chunkSize, entities.size()))), keyExtractor,
-                    isDefaultId);
-        }
-
-        finishRun.invoke(deferred, logger);
-
+        deferred.apply(false, row -> row, (id, row) -> assignments.add(Pair.of(id, row)), null);
         return assignments;
     }
 
@@ -549,48 +544,9 @@ class DaoPerformanceRegressionTest {
         }
     }
 
-    // A List guarantees an encounter order, so binding can stream from this iterator after validation.
-    // DaoBatchInsertViewTest covers non-list inputs, which must first capture one order for generated keys.
-    private static final class TrackingRows extends AbstractList<Row> {
-        final List<Row> values;
-        int progress;
-
-        TrackingRows(final List<Row> values) {
-            this.values = values;
-        }
-
-        @Override
-        public Row get(final int index) {
-            return values.get(index);
-        }
-
-        @Override
-        public int size() {
-            return values.size();
-        }
-
-        @Override
-        public Iterator<Row> iterator() {
-            progress = 0;
-            final Iterator<Row> iterator = values.iterator();
-            return new Iterator<>() {
-                @Override
-                public boolean hasNext() {
-                    return iterator.hasNext();
-                }
-
-                @Override
-                public Row next() {
-                    progress++;
-                    return iterator.next();
-                }
-            };
-        }
-    }
-
     private static final class TrackingSource implements DataSource {
         final JdbcDataSource delegate;
-        final TrackingRows rows;
+        final List<Row> rows;
         final List<Long> originalIds;
         final List<Integer> batchSizes = new ArrayList<>();
         final List<String> submittedNames = new ArrayList<>();
@@ -599,10 +555,10 @@ class DaoPerformanceRegressionTest {
         boolean idsUnchangedAtCommit;
         long[][] generatedKeys;
 
-        TrackingSource(final JdbcDataSource delegate, final TrackingRows rows) {
+        TrackingSource(final JdbcDataSource delegate, final List<Row> rows) {
             this.delegate = delegate;
             this.rows = rows;
-            originalIds = rows.values.stream().map(Row::getId).toList();
+            originalIds = rows.stream().map(Row::getId).toList();
         }
 
         @Override
@@ -610,11 +566,15 @@ class DaoPerformanceRegressionTest {
             final Connection connection = delegate.getConnection();
             return (Connection) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { Connection.class }, (proxy, method, args) -> {
                 if (method.getName().equals("commit")) {
-                    idsUnchangedAtCommit = originalIds.equals(rows.values.stream().map(Row::getId).toList());
+                    idsUnchangedAtCommit = originalIds.equals(rows.stream().map(Row::getId).toList());
                 }
                 final Object result = invoke(method, connection, args);
                 if (method.getName().equals("prepareStatement")) {
-                    prepares++;
+                    // Validation reads every ID before opening the statements. Track subsequent access to
+                    // the actual entities, whether binding iterates the caller's list or a snapshot of it.
+                    if (prepares++ == 0) {
+                        rows.forEach(row -> row.accessed = false);
+                    }
                     return trackStatement((PreparedStatement) result, (Connection) proxy);
                 }
                 return result;
@@ -637,7 +597,7 @@ class DaoPerformanceRegressionTest {
                             names.add((String) parameters.values().stream().filter(String.class::isInstance).findFirst().orElseThrow());
                         } else if (name.equals("executeBatch")) {
                             if (firstExecutionProgress < 0) {
-                                firstExecutionProgress = rows.progress;
+                                firstExecutionProgress = (int) rows.stream().filter(row -> row.accessed).count();
                             }
                             execution[0] = batchSizes.size();
                             batchSizes.add(names.size());

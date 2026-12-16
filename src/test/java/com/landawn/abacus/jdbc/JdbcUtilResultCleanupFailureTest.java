@@ -40,6 +40,140 @@ import com.landawn.abacus.exception.UncheckedSQLException;
 
 class JdbcUtilResultCleanupFailureTest extends JdbcUtilTestSupport {
 
+    @ParameterizedTest
+    @ValueSource(strings = { "log", "parameters", "batch", "largeBatch" })
+    void failedExecutionStillReportsFatalCleanupWithoutLookingForResults(final String step) throws SQLException {
+        final SQLException failure = new SQLException("execution failed");
+        final InternalError fatal = new InternalError(step);
+        when(mockPreparedStatement.getUpdateCount()).thenReturn(-1);
+
+        if (step.equals("log") || step.equals("parameters")) {
+            when(mockPreparedStatement.execute()).thenThrow(failure);
+            if (step.equals("log")) {
+                JdbcUtil.setSqlLogHandler((sql, start, end) -> {
+                    throw fatal;
+                });
+            } else {
+                doThrow(fatal).when(mockPreparedStatement).clearParameters();
+            }
+            assertSame(fatal, assertThrows(InternalError.class, () -> JdbcUtil.execute(mockPreparedStatement, true)));
+            verify(mockPreparedStatement).clearParameters();
+        } else {
+            doThrow(fatal).when(mockPreparedStatement).clearBatch();
+            if (step.equals("batch")) {
+                when(mockPreparedStatement.executeBatch()).thenThrow(failure);
+                assertSame(fatal, assertThrows(InternalError.class, () -> JdbcUtil.executeBatch(mockPreparedStatement)));
+            } else {
+                when(mockPreparedStatement.executeLargeBatch()).thenThrow(failure);
+                assertSame(fatal, assertThrows(InternalError.class, () -> JdbcUtil.executeLargeBatch(mockPreparedStatement)));
+            }
+            verify(mockPreparedStatement).clearBatch();
+        }
+
+        assertArrayEquals(new Throwable[] { failure }, fatal.getSuppressed());
+        verify(mockPreparedStatement, never()).getResultSet();
+        verify(mockPreparedStatement, never()).getUpdateCount();
+        verify(mockPreparedStatement, never()).getMoreResults();
+        verify(mockPreparedStatement, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void fatalUndeliveredCursorCloseTakesPrecedenceAndCompletesCleanup(final boolean query) throws SQLException {
+        final AssertionError diagnostic = new AssertionError("logging failed");
+        final InternalError fatal = new InternalError("cursor close");
+        JdbcUtil.setSqlLogHandler((sql, start, end) -> {
+            throw diagnostic;
+        });
+        when(mockPreparedStatement.execute()).thenReturn(true);
+        when(mockPreparedStatement.getResultSet()).thenReturn(mockResultSet);
+        when(mockPreparedStatement.getUpdateCount()).thenReturn(-1);
+        doThrow(fatal).when(mockResultSet).close();
+
+        if (query) {
+            assertSame(fatal, assertThrows(InternalError.class, () -> JdbcUtil.executeQuery(mockPreparedStatement)));
+        } else {
+            assertSame(fatal, assertThrows(InternalError.class, () -> JdbcUtil.execute(mockPreparedStatement, true)));
+            verify(mockPreparedStatement).getMoreResults();
+        }
+        assertArrayEquals(new Throwable[] { diagnostic }, fatal.getSuppressed());
+        verify(mockResultSet).close();
+        verify(mockPreparedStatement).clearParameters();
+        verify(mockPreparedStatement, never()).close();
+    }
+
+    @Test
+    void quietCloseFinishesAllResourcesAndPreservesTheFirstVmError() throws SQLException {
+        final LinkageError cursor = new LinkageError("result set");
+        final InternalError statement = new InternalError("statement");
+        final InternalError connection = new InternalError("connection");
+        doThrow(cursor).when(mockResultSet).close();
+        doThrow(statement).when(mockStatement).close();
+        doThrow(connection).when(mockConnection).close();
+
+        assertSame(statement, assertThrows(InternalError.class, () -> JdbcUtil.closeQuietly(mockResultSet, mockStatement, mockConnection)));
+        assertArrayEquals(new Throwable[] { cursor, connection }, statement.getSuppressed());
+        verify(mockConnection).close();
+    }
+
+    @Test
+    void explicitClosePreservesTheFirstVmErrorAndStillClosesTheConnection() throws SQLException {
+        final SQLException cursor = new SQLException("result set");
+        final InternalError statement = new InternalError("statement");
+        final InternalError connection = new InternalError("connection");
+        doThrow(cursor).when(mockResultSet).close();
+        doThrow(statement).when(mockStatement).close();
+        doThrow(connection).when(mockConnection).close();
+
+        assertSame(statement, assertThrows(InternalError.class, () -> JdbcUtil.close(mockResultSet, mockStatement, mockConnection)));
+        assertArrayEquals(new Throwable[] { cursor, connection }, statement.getSuppressed());
+        verify(mockConnection).close();
+    }
+
+    @Test
+    void failedStatementLookupDoesNotHideFatalCursorClose() throws SQLException {
+        final SQLException lookup = new SQLException("statement lookup");
+        final InternalError close = new InternalError("cursor close");
+        when(mockResultSet.getStatement()).thenThrow(lookup);
+        doThrow(close).when(mockResultSet).close();
+
+        assertSame(close, assertThrows(InternalError.class, () -> JdbcUtil.close(mockResultSet, true)));
+        assertArrayEquals(new Throwable[] { lookup }, close.getSuppressed());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failedLobReadDoesNotHideFatalFree(final boolean binary) throws SQLException {
+        final SQLException failure = new SQLException("cannot read length");
+        final InternalError fatal = new InternalError("cannot release locator");
+        if (binary) {
+            when(mockBlob.length()).thenThrow(failure);
+            doThrow(fatal).when(mockBlob).free();
+            assertSame(fatal, assertThrows(InternalError.class, () -> JdbcUtil.blobToString(mockBlob)));
+        } else {
+            when(mockClob.length()).thenThrow(failure);
+            doThrow(fatal).when(mockClob).free();
+            assertSame(fatal, assertThrows(InternalError.class, () -> JdbcUtil.clobToString(mockClob)));
+        }
+        assertArrayEquals(new Throwable[] { failure }, fatal.getSuppressed());
+    }
+
+    @Test
+    void batchRollbackFailureTakesPrecedenceBeforeStatementClose() throws SQLException {
+        final SQLException failure = new SQLException("batch");
+        final InternalError fatal = new InternalError("rollback");
+        final LinkageError close = new LinkageError("statement");
+        when(mockConnection.getAutoCommit()).thenReturn(true);
+        when(mockPreparedStatement.executeBatch()).thenThrow(failure);
+        doThrow(fatal).when(mockConnection).rollback();
+        doThrow(close).when(mockPreparedStatement).close();
+
+        assertSame(fatal, assertThrows(InternalError.class, () -> JdbcUtil.executeBatchUpdate(mockConnection, "INSERT INTO t VALUES (?)", List.of(1, 2))));
+        assertArrayEquals(new Throwable[] { failure, close }, fatal.getSuppressed());
+        verify(mockConnection, never()).setAutoCommit(true);
+        verify(mockPreparedStatement).close();
+    }
+
     @Test
     void discardRemainingResults_propagatesTheLastCloseErrorAfterReadingToTheEnd() throws SQLException {
         final LinkageError failure = new LinkageError("last cursor");

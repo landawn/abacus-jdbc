@@ -21,6 +21,8 @@ import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.exception.UncheckedSQLException;
 
@@ -61,6 +63,69 @@ class TransactionAppenderVirtualMachineErrorTest {
         assertEquals(SqlTransaction.Status.ROLLED_BACK, tx.status());
         verify(conn).rollback();
         verify(conn).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void fatalResetDiagnosticRetainsTheCommitActionAndIsolationFailures(final boolean fatalIsolation) throws SQLException {
+        final Connection conn = mock(Connection.class);
+        final SqlTransaction tx = JdbcUtil.beginTransaction(dataSource(conn));
+        final AssertionError action = new AssertionError("commit action");
+        final SQLException reset = new SQLException("auto-commit");
+        final StackOverflowError diagnostic = new StackOverflowError("reset warning");
+        final Error isolation = fatalIsolation ? new InternalError("isolation") : new AssertionError("isolation");
+        tx.context().addCommitAction(null, () -> {
+            throw action;
+        });
+        doThrow(reset).when(conn).setAutoCommit(true);
+        doThrow(isolation).when(conn).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+
+        withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to reset autoCommit", new AtomicInteger(), () -> diagnostic,
+                () -> assertSame(fatalIsolation ? isolation : diagnostic, assertThrows(VirtualMachineError.class, tx::commit)));
+
+        // A fatal driver failure takes priority over a fatal warning. An ordinary reset failure
+        // stays on the action that was already propagating when cleanup began.
+        if (fatalIsolation) {
+            assertEquals(List.of(diagnostic, action), List.of(isolation.getSuppressed()));
+            assertEquals(List.of(reset), List.of(diagnostic.getSuppressed()));
+            assertEquals(0, action.getSuppressed().length);
+        } else {
+            assertEquals(List.of(reset, action), List.of(diagnostic.getSuppressed()));
+            assertEquals(List.of(isolation), List.of(action.getSuppressed()));
+            assertEquals(0, isolation.getSuppressed().length);
+        }
+        assertEquals(SqlTransaction.Status.COMMITTED, tx.status());
+        verify(conn).close();
+    }
+
+    @Test
+    void runOutsideTransaction_fatalRollbackDiagnosticPropagatesAfterRestoringTheOuterScope() throws SQLException {
+        final Connection outerConn = mock(Connection.class);
+        final Connection leakedConn = mock(Connection.class);
+        final DataSource ds = dataSource(outerConn);
+        when(ds.getConnection()).thenReturn(outerConn, leakedConn);
+        final IllegalArgumentException commandFailure = new IllegalArgumentException("callback failed");
+        final StackOverflowError logError = new StackOverflowError("appender");
+
+        try (SqlTransaction outer = JdbcUtil.beginTransaction(ds)) {
+            withLoggerThrowingErrorOn(SqlTransaction.class, "has been rolled back successfully", new AtomicInteger(), () -> logError, () -> {
+                final var actual = assertThrows(StackOverflowError.class, () -> outer.runOutsideTransaction(() -> {
+                    JdbcUtil.beginTransaction(ds);
+                    throw commandFailure;
+                }));
+                assertSame(logError, actual);
+            });
+            assertEquals(2, logError.getSuppressed().length);
+            assertInstanceOf(IllegalStateException.class, logError.getSuppressed()[0]);
+            assertSame(commandFailure, logError.getSuppressed()[1]);
+            assertEquals(0, commandFailure.getSuppressed().length);
+            assertSame(outer.context(), SqlTransaction.CreatedBy.JDBC_UTIL.current(ds));
+            assertTrue(JdbcUtil.isSpringTransactionalUsed(ds));
+            verify(leakedConn).rollback();
+            verify(leakedConn).close();
+            outer.commit();
+        }
+        verify(outerConn).commit();
     }
 
     @Test

@@ -1900,12 +1900,13 @@ class QueryEngineReviewFixesTest extends TestBase {
         final List<Object> rows = Arrays.asList("a", null, "b", 42);
 
         try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :x"));
-             MockedStatic<Type> types = Mockito.mockStatic(Type.class, Mockito.CALLS_REAL_METHODS)) {
+             MockedStatic<JdbcUtil> jdbc = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
             nq.addBatchParameters(rows.iterator());
 
-            // String type cached across the interleaved null; Integer triggers a fresh lookup.
-            types.verify(() -> Type.of(String.class), times(1));
-            types.verify(() -> Type.of(Integer.class), times(1));
+            // Count only parameter lookups. First-use initialization in abacus-common can also call Type.of(String.class).
+            jdbc.verify(() -> JdbcUtil.runtimeParameterType("a"));
+            jdbc.verify(() -> JdbcUtil.runtimeParameterType("b"), never());
+            jdbc.verify(() -> JdbcUtil.runtimeParameterType(42));
         }
 
         final InOrder order = inOrder(ps);

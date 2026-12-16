@@ -58,6 +58,10 @@ import com.landawn.abacus.util.Throwables;
  * including when iteration ends early. An executor can run tasks on another thread, where the caller's
  * thread-bound transaction is unavailable.</p>
  *
+ * <p>Built-in reads and updates use the selected columns and update-map entries captured before
+ * a cache lookup or SQL dialect lookup can call an overridden {@code dataSource()}. The copies
+ * are shallow. Keep mapped objects and the values in an update map stable during the call.</p>
+ *
  * <p><b>Usage examples</b></p>
  * <pre>{@code
  * public interface UserDao extends Dao<User, UserDao> {
@@ -414,7 +418,8 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
 
     /**
      * Inserts the entity if no row matches the given properties. Otherwise, updates the matching row.
-     * Repeated names and column aliases for the same property produce a single match predicate.
+     * The DAO captures the match names before reading property values. Repeated names and
+     * column aliases for the same property produce a single match predicate.
      *
      * <p>A {@code null} match value is matched with {@code IS NULL}, so an existing row holding {@code NULL} in that
      * column is found and updated; the by-id lookups never match a {@code null} id component (see
@@ -453,16 +458,16 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     default T upsert(final T entity, final Collection<String> matchPropNames) throws IllegalArgumentException, IllegalStateException, UncheckedSQLException,
             SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(entity, cs.entity);
-        N.checkArgNotEmpty(matchPropNames, cs.matchPropNames);
+        final List<String> names = DaoUtil.snapshotMatchPropNames(matchPropNames);
 
         // WHY: a null match value renders IS NULL on purpose, the rule batchUpsert documents as well. An upsert matches by
         // values and must be repeatable; the by-id rule (DaoUtil.entityIdToCondition: a null component matches no row) would
         // insert a duplicate on every upsert of an entity holding null for a nullable key column, as most databases allow
         // several NULLs in a unique column. For NOT NULL key columns both rules match no row. The other values are bound with
         // their property types and resolved to canonical property names (see DaoUtil.typedAllEqual).
-        final Set<String> canonicalMatchPropNames = N.newHashSet(matchPropNames.size());
+        final Set<String> canonicalMatchPropNames = N.newHashSet(names.size());
         @SuppressWarnings("deprecation")
-        final Condition cond = DaoUtil.typedAllEqual(entity, matchPropNames, targetEntityClass(), canonicalMatchPropNames);
+        final Condition cond = DaoUtil.typedAllEqual(entity, names, targetEntityClass(), canonicalMatchPropNames);
 
         // WHY: carry canonical match property names through upsert(entity, cond) so mergeAndUpdate preserves
         // stored match column values (matching CrudDao.batchUpsert) without bypassing overrides of upsert(T, Condition).

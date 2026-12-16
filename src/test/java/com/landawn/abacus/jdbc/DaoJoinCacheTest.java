@@ -21,6 +21,9 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
+
+import javax.sql.DataSource;
 
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterAll;
@@ -32,7 +35,9 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.AdditionalAnswers;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -51,6 +56,7 @@ import com.landawn.abacus.jdbc.dao.ReadOnlyCrudJoinEntityHelper;
 import com.landawn.abacus.jdbc.dao.UncheckedCrudDao;
 import com.landawn.abacus.jdbc.dao.UncheckedCrudJoinEntityHelper;
 import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.util.Throwables;
 
 @Tag("2025")
 @Tag("integration")
@@ -93,6 +99,26 @@ class DaoJoinCacheTest {
 
     @CacheResult(enabled = true, filter = "get.*")
     public interface SharedParents extends ReadOnlyCrudDao<Parent, Long, SharedParents>, ReadOnlyCrudJoinEntityHelper<Parent, Long, SharedParents> {
+    }
+
+    @CacheResult(enabled = true, filter = "batchGet")
+    public interface SharedBatchReads extends ReadOnlyCrudDao<Parent, Long, SharedBatchReads>, ReadOnlyCrudJoinEntityHelper<Parent, Long, SharedBatchReads> {
+    }
+
+    private static final ThreadLocal<Supplier<DataSource>> BATCH_ROUTE = new ThreadLocal<>();
+
+    @CacheResult(enabled = true, filter = "batchGet")
+    public interface RoutedBatchReads extends ReadOnlyCrudDao<Parent, Long, RoutedBatchReads>, ReadOnlyCrudJoinEntityHelper<Parent, Long, RoutedBatchReads> {
+        @Override
+        default DataSource dataSource() {
+            return BATCH_ROUTE.get().get();
+        }
+
+        @Override
+        @CacheResult(enabled = true)
+        default Parent getOrNull(final Long id, final Collection<String> columns, final Collection<Class<?>> joins) throws SQLException {
+            return ReadOnlyCrudJoinEntityHelper.super.getOrNull(id, columns, joins);
+        }
     }
 
     @CacheResult(enabled = true, filter = "get.*")
@@ -647,6 +673,183 @@ class DaoJoinCacheTest {
         assertEquals(1L, first.id);
         assertNull(first.children);
         assertSame(first, dao.getOrNull(1L, true));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void theCacheGuardAndTheParentReadUseTheSameJoinSelection(final boolean forwarding) throws SQLException {
+        final var options = JdbcUtil.DaoCreationOptions.builder().cache(Jdbc.DaoCache.createByMap()).build();
+        BATCH_ROUTE.set(() -> source);
+        try {
+            final ReadOnlyCrudJoinEntityHelper<Parent, Long, ?> dao;
+            final List<Class<?>> joins;
+            if (forwarding) {
+                dao = JdbcUtil.createDao(RoutedBatchReads.class, source, options);
+                joins = new ArrayList<>();
+                BATCH_ROUTE.set(() -> {
+                    BATCH_ROUTE.set(() -> source);
+                    joins.add(Child.class);
+                    return source;
+                });
+            } else {
+                dao = JdbcUtil.createDao(SharedParents.class, source, options);
+                // A live selection may become nonempty just after the cache guard checked it.
+                joins = new ArrayList<>() {
+                    @Override
+                    public boolean isEmpty() {
+                        final boolean empty = super.isEmpty();
+                        if (empty) {
+                            add(Child.class);
+                        }
+                        return empty;
+                    }
+                };
+            }
+
+            final Parent plain = dao.getOrNull(1L, null, joins);
+            assertEquals(List.of(Child.class), joins);
+            assertNull(plain.children, "A cacheable parent read must not acquire associations during routing");
+            assertEquals(1, dao.getOrNull(1L, null, joins).children.size());
+            assertEquals(1, children.deleteById(10L));
+            assertTrue(dao.getOrNull(1L, null, joins).children.isEmpty());
+        } finally {
+            BATCH_ROUTE.remove();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "get,false", "get,true", "getOrNull,false", "getOrNull,true", "joins,false", "joins,true" })
+    void customCacheLookupCannotReplaceAnIdOrEnableJoinsAfterTheGuard(final String operation, final boolean scoped) throws SQLException {
+        final Jdbc.DaoCache delegate = Jdbc.DaoCache.createByMap();
+        final Jdbc.DaoCache cache = Mockito.mock(Jdbc.DaoCache.class, AdditionalAnswers.delegatesTo(delegate));
+        final boolean joins = operation.equals("joins");
+        final List<Object> seen = new ArrayList<>();
+        Mockito.doAnswer(invocation -> {
+            final Object[] args = invocation.getArgument(2);
+            final Object hit = delegate.get(invocation.getArgument(0), invocation.getArgument(1), args, invocation.getArgument(3));
+            final int index = joins ? 2 : 0;
+            seen.add(args[index]);
+            // Even a callback that violates the read-only contract must not redirect SQL on a miss.
+            args[index] = joins ? List.of(Child.class) : 2L;
+            return hit;
+        })
+                .when(cache)
+                .get(Mockito.anyString(), Mockito.any(), Mockito.argThat(args -> args.length == (joins ? 3 : 1)),
+                        Mockito.argThat(signature -> signature._1.getName().equals(joins ? "getOrNull" : operation)));
+
+        final SharedParents dao = JdbcUtil.createDao(SharedParents.class, source, JdbcUtil.DaoCreationOptions.builder().cache(cache).build());
+        final Throwables.Supplier<Parent, SQLException> read = switch (operation) {
+            case "get" -> () -> dao.get(1L).get();
+            case "getOrNull" -> () -> dao.getOrNull(1L);
+            case "joins" -> () -> dao.getOrNull(1L, null, List.of());
+            default -> throw new AssertionError(operation);
+        };
+        try (var scope = scoped ? JdbcUtil.openDaoCacheScope(cache) : null) {
+            final Parent parent = read.get();
+            assertEquals(1L, parent.id);
+            assertNull(parent.children);
+            assertSame(parent, read.get(), "The entry under the original key must match the requested read");
+            assertEquals(joins ? List.of(List.of(), List.of()) : List.of(1L, 1L), seen);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void sharedCacheMissCannotChangeTheIdsUsedByTheNestedParentRead(final boolean replaceArgument) throws SQLException {
+        final List<Long> ids = new ArrayList<>(List.of(1L));
+        final List<String> lookups = new ArrayList<>();
+        final Map<String, Object> entries = new HashMap<>();
+        final Jdbc.DaoCache cache = Mockito.mock(Jdbc.DaoCache.class);
+        // Only intercept the four-argument join helper. The nested parent lookup must use its original selection.
+        Mockito.doAnswer(invocation -> {
+            final String key = invocation.getArgument(0);
+            lookups.add(key);
+            if (lookups.size() == 1) {
+                if (replaceArgument) {
+                    final Object[] args = invocation.getArgument(2);
+                    args[0] = List.of(2L);
+                } else {
+                    ids.set(0, 2L);
+                }
+            }
+            return entries.get(key);
+        }).when(cache).get(Mockito.anyString(), Mockito.any(), Mockito.argThat(args -> args.length == 4), Mockito.any());
+        Mockito.doAnswer(invocation -> {
+            final Object[] args = invocation.getArgument(5);
+            assertEquals(List.of(1L), args[0]);
+            entries.put(invocation.getArgument(0), invocation.getArgument(1));
+            return true;
+        })
+                .when(cache)
+                .put(Mockito.anyString(), Mockito.any(), Mockito.anyLong(), Mockito.anyLong(), Mockito.any(), Mockito.argThat(args -> args.length == 4),
+                        Mockito.any());
+
+        final SharedBatchReads dao = JdbcUtil.createDao(SharedBatchReads.class, source, JdbcUtil.DaoCreationOptions.builder().cache(cache).build());
+        final List<Parent> result = dao.batchGet(ids, null, false, 1);
+        assertEquals(List.of(replaceArgument ? 1L : 2L), ids);
+        assertEquals(1L, result.getFirst().id);
+        final String key = lookups.getFirst();
+        assertSame(result, entries.get(key));
+        assertSame(result, dao.batchGet(new ArrayList<>(List.of(1L)), null, false, 1));
+        assertEquals(List.of(key, key), lookups);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void customReadCacheUsesTheRequestedIdsAfterRouting(final boolean scoped, final boolean hit) throws SQLException {
+        final List<Long> ids = new ArrayList<>(List.of(1L));
+        final Map<List<?>, Object> entries = new HashMap<>();
+        final List<Parent> cached = List.of(parents.getOrNull(1L));
+        if (hit) {
+            entries.put(List.of(1L), cached);
+            entries.put(List.of(2L), List.of(parents.getOrNull(2L)));
+        }
+
+        // A custom cache can derive a key from the arguments. Ignore the nested three-argument parent lookup.
+        final Jdbc.DaoCache cache = Mockito.mock(Jdbc.DaoCache.class);
+        final List<List<?>> lookups = new ArrayList<>();
+        Mockito.doAnswer(invocation -> {
+            final Object[] args = invocation.getArgument(2);
+            final List<?> key = List.copyOf((Collection<?>) args[0]);
+            lookups.add(key);
+            return entries.get(key);
+        }).when(cache).get(Mockito.anyString(), Mockito.any(), Mockito.argThat(args -> args.length == 4), Mockito.any());
+        final Answer<Boolean> put = invocation -> {
+            // The shared cache also takes expiry settings. Both overloads end in args and the method signature.
+            final Object[] args = invocation.getArgument(invocation.getArguments().length - 2);
+            entries.put(List.copyOf((Collection<?>) args[0]), invocation.getArgument(1));
+            return true;
+        };
+        Mockito.doAnswer(put).when(cache).put(Mockito.anyString(), Mockito.any(), Mockito.any(), Mockito.argThat(args -> args.length == 4), Mockito.any());
+        Mockito.doAnswer(put)
+                .when(cache)
+                .put(Mockito.anyString(), Mockito.any(), Mockito.anyLong(), Mockito.anyLong(), Mockito.any(), Mockito.argThat(args -> args.length == 4),
+                        Mockito.any());
+
+        BATCH_ROUTE.set(() -> source);
+        try {
+            final RoutedBatchReads dao = JdbcUtil.createDao(RoutedBatchReads.class, source, JdbcUtil.DaoCreationOptions.builder().cache(cache).build());
+            BATCH_ROUTE.set(() -> {
+                ids.set(0, 2L);
+                return source;
+            });
+            try (var scope = scoped ? JdbcUtil.openDaoCacheScope(cache) : null) {
+                final List<Parent> result = dao.batchGet(ids, null, false, 1);
+                assertEquals(List.of(2L), ids);
+                assertEquals(List.of(List.of(1L)), lookups);
+                assertEquals(1L, result.getFirst().id);
+                if (hit) {
+                    assertSame(cached, result);
+                } else {
+                    assertSame(result, entries.get(List.of(1L)));
+                    assertEquals(1, entries.size());
+                }
+                assertSame(result, dao.batchGet(List.of(1L), null, false, 1));
+                assertEquals(List.of(List.of(1L), List.of(1L)), lookups);
+            }
+        } finally {
+            BATCH_ROUTE.remove();
+        }
     }
 
     @ParameterizedTest

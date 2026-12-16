@@ -310,7 +310,7 @@ class DaoImplQueryValidationTest extends TestBase {
                 Arguments.of(MergedWrongOperationDao.class, IllegalArgumentException.class, "QueryOperation for method annotated by @MergedById"),
                 Arguments.of(MergedWrongReturnDao.class, IllegalArgumentException.class, "annotated by @MergedById must be"),
                 Arguments.of(MergedWildcardReturnDao.class, IllegalArgumentException.class,
-                        "annotated by @MergedById must be: Optional/List/Collection with a concrete (non-wildcard) element type that is Record or a supertype"),
+                        "annotated by @MergedById must be: Optional/List/Collection/Iterable with a concrete (non-wildcard) element type that is Record or a supertype"),
                 Arguments.of(PrefixWildcardReturnDao.class, IllegalArgumentException.class,
                         "annotated by @PrefixFieldMapping must be: Optional/List/Collection/Stream with a concrete (non-wildcard) element type that is Record or a supertype"),
                 Arguments.of(PrefixObjectListDao.class, IllegalArgumentException.class,

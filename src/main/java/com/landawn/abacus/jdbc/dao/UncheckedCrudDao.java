@@ -87,8 +87,9 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
     }
 
     /**
-     * Inserts the entity if no row matches all specified properties. Otherwise merges its non-null non-ID
-     * properties into the matched row. See {@link CrudDao#upsert(Object, Collection)} for matching and transaction behavior.
+     * Inserts the entity if no row matches all specified properties. An update keeps the stored ID and
+     * match values and copies non-null values from the remaining properties.
+     * See {@link CrudDao#upsert(Object, Collection)} for matching and transaction behavior.
      *
      * @param entity the entity to insert or merge
      * @param matchPropNames mapped property or column names identifying one row

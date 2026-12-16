@@ -10,6 +10,7 @@ import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -26,6 +27,58 @@ import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.query.SqlDialect.ProductInfo;
 
 class JdbcCodeGenerationSqlTest extends JdbcCodeGenerationUtilTestSupport {
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void updateCapturesKeysAndExclusionsBeforeAcquiringConnection(final boolean named) throws SQLException {
+        final List<String> keys = new ArrayList<>(List.of("id"));
+        final List<String> excluded = new ArrayList<>(List.of("createdAt"));
+        final DataSource source = Mockito.mock(DataSource.class);
+        when(source.getConnection()).thenAnswer(invocation -> {
+            keys.clear();
+            excluded.clear();
+            return connection;
+        });
+
+        final String sql = named ? JdbcCodeGenerationUtil.generateNamedUpdateSql(source, "order_history", excluded, keys, null)
+                : JdbcCodeGenerationUtil.generateUpdateSql(source, "order_history", excluded, keys, null);
+
+        assertEquals(named ? "UPDATE order_history SET status = :status WHERE id = :id" : "UPDATE order_history SET status = ? WHERE id = ?", sql);
+        Mockito.verify(connection).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void updateRetainsCompositeKeyOrderWhileReadingMetadata(final boolean named) throws SQLException {
+        final List<String> keys = new ArrayList<>(List.of("createdAt", "id", "created_at", "id", "created_at"));
+        when(resultSet.getMetaData()).thenAnswer(invocation -> {
+            keys.clear();
+            return resultSetMetaData;
+        });
+
+        final String sql = named ? JdbcCodeGenerationUtil.generateNamedUpdateSql(connection, "order_history", null, keys, "status <> 'old'")
+                : JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", null, keys, "status <> 'old'");
+
+        assertEquals(named ? "UPDATE order_history SET status = :status WHERE created_at = :createdAt AND id = :id AND (status <> 'old')"
+                : "UPDATE order_history SET status = ? WHERE created_at = ? AND id = ? AND (status <> 'old')", sql);
+        Mockito.verify(connection, Mockito.never()).close();
+    }
+
+    @Test
+    void selectAndInsertCaptureExclusionsBeforeTheMetadataProbe() throws SQLException {
+        final List<String> excluded = new ArrayList<>(List.of("createdAt"));
+        when(preparedStatement.executeQuery()).thenAnswer(invocation -> {
+            excluded.clear();
+            return resultSet;
+        });
+
+        assertEquals("SELECT id, status FROM order_history", JdbcCodeGenerationUtil.generateSelectSql(connection, "order_history", excluded, null));
+        excluded.add("createdAt");
+        assertEquals("INSERT INTO order_history(id, status) VALUES (?, ?)", JdbcCodeGenerationUtil.generateInsertSql(connection, "order_history", excluded));
+        excluded.add("createdAt");
+        assertEquals("INSERT INTO order_history(id, status) VALUES (:id, :status)",
+                JdbcCodeGenerationUtil.generateNamedInsertSql(connection, "order_history", excluded));
+    }
 
     @Test
     void generateSql_connectionOverloadsIncludeAllColumnsAndLeaveConnectionOpen() throws SQLException {
@@ -75,11 +128,21 @@ class JdbcCodeGenerationSqlTest extends JdbcCodeGenerationUtilTestSupport {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "\r\n", "\r", "\n" })
+    @ValueSource(strings = { "\r\n", "\n" })
     public void additionalConditionWithAnEarlierCommentKeepsItsFormatting(final String lineBreak) {
         final String condition = "status = 'OPEN' -- open" + lineBreak + "OR status = 'READY'";
         assertEquals("UPDATE order_history SET status = ? WHERE id = ? AND (" + condition + ")",
                 JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", List.of("created_at"), List.of("id"), condition));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "\r", "\rOR status = 'READY'" })
+    public void aBareCarriageReturnMayStillBePartOfTheComment(final String suffix) {
+        final String condition = "status = 'OPEN' -- open" + suffix;
+        assertEquals("UPDATE order_history SET status = ? WHERE id = ? AND (" + condition + "\n)",
+                JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", List.of("created_at"), List.of("id"), condition));
+        assertEquals("UPDATE order_history SET status = :status WHERE id = :id AND (" + condition + "\n)",
+                JdbcCodeGenerationUtil.generateNamedUpdateSql(connection, "order_history", List.of("created_at"), List.of("id"), condition));
     }
 
     @Test

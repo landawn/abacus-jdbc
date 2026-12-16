@@ -14,8 +14,9 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.EnumMap;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -40,12 +41,16 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.Column;
 import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.exception.DuplicateResultException;
+import com.landawn.abacus.jdbc.annotation.Bind;
 import com.landawn.abacus.jdbc.annotation.NonDBOperation;
 import com.landawn.abacus.jdbc.annotation.PerfLog;
 import com.landawn.abacus.jdbc.annotation.Query;
+import com.landawn.abacus.jdbc.annotation.SqlFragment;
 import com.landawn.abacus.jdbc.annotation.SqlLogEnabled;
 import com.landawn.abacus.jdbc.annotation.Transactional;
 import com.landawn.abacus.jdbc.dao.CrudDao;
@@ -72,7 +77,8 @@ class DaoImplTransactionIntegrationTest extends TestBase {
         try (Statement statement = keeper.createStatement()) {
             statement.execute("CREATE TABLE transaction_record (id BIGINT PRIMARY KEY)");
             statement.execute("CREATE TABLE generated_record (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(10))");
-            statement.execute("CREATE TABLE binary_record (id VARBINARY(16) PRIMARY KEY, name VARCHAR(10))");
+            statement.execute("CREATE TABLE payload_record (id BIGINT AUTO_INCREMENT PRIMARY KEY, payload VARCHAR(255))");
+            statement.execute("CREATE TABLE binary_record (id VARBINARY(16) DEFAULT RANDOM_UUID() DEFAULT ON NULL PRIMARY KEY, name VARCHAR(10))");
             statement.execute("CREATE TABLE atomic_record (id BIGINT PRIMARY KEY, name VARCHAR(3))");
             statement.execute("CREATE TABLE atomic_child (id BIGINT PRIMARY KEY, record_id BIGINT REFERENCES atomic_record (id))");
         }
@@ -90,6 +96,7 @@ class DaoImplTransactionIntegrationTest extends TestBase {
         try (Statement statement = keeper.createStatement()) {
             statement.executeUpdate("DELETE FROM transaction_record");
             statement.executeUpdate("DELETE FROM generated_record");
+            statement.executeUpdate("DELETE FROM payload_record");
             statement.executeUpdate("DELETE FROM binary_record");
             statement.executeUpdate("DELETE FROM atomic_child");
             statement.executeUpdate("DELETE FROM atomic_record");
@@ -1401,6 +1408,286 @@ class DaoImplTransactionIntegrationTest extends TestBase {
         }
     }
 
+    @Test
+    void nestedCacheScopesCannotReplaceAnInsertWhilePreparingAnOuterCacheKey() throws SQLException {
+        final GeneratedRecord requested = generated("original");
+        final GeneratedRecord replacement = generated("changed");
+        final List<GeneratedRecord> rows = new ArrayList<>(List.of(requested));
+        final Jdbc.DaoCache custom = Mockito.mock(Jdbc.DaoCache.class);
+        try (var outer = JdbcUtil.openDaoCacheScope(custom);
+             var inner = JdbcUtil.openDaoCacheScope();
+             MockedStatic<JdbcUtil> jdbc = Mockito.mockStatic(JdbcUtil.class, invocation -> {
+                 if ("createCacheKey".equals(invocation.getMethod().getName())) {
+                     // Serializing a custom cache key may call application code even when the inner cache is built in.
+                     rows.set(0, replacement);
+                 }
+                 return invocation.callRealMethod();
+             })) {
+            generatedDao.batchInsert(rows);
+        }
+
+        assertSame(replacement, rows.getFirst());
+        assertNotNull(requested.getId());
+        assertNull(replacement.getId());
+        try (var query = JdbcUtil.prepareQuery(dataSource, "SELECT name FROM generated_record")) {
+            assertEquals(List.of("original"), query.list(String.class));
+        }
+    }
+
+    @Test
+    void generatedKeysDoNotRequireReadingUnassignedScalarIdsAfterCommit() throws SQLException {
+        final FailingSetterDao dao = JdbcUtil.createDao(FailingSetterDao.class, dataSource);
+        final FailingSetterRecord first = FailingSetterRecord.named("first");
+        final FailingSetterRecord second = FailingSetterRecord.named("second");
+        first.requireAssignedId = true;
+        second.requireAssignedId = true;
+
+        // The statement binds names only. Neither getter is valid before the generated ID is assigned.
+        final List<Long> ids = dao.insertAll(List.of(first, second));
+        assertNotNull(first.getId());
+        assertNotNull(second.getId());
+        assertEquals(List.of(first.getId(), second.getId()), ids);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "positional", "object", "named", "explicit" })
+    void wholeBeanInsertDoesNotReadTheGeneratedIdBeforeAssignment(final String mode) throws SQLException {
+        final PayloadDao dao = JdbcUtil.createDao(PayloadDao.class, dataSource);
+        final PayloadRecord record = new PayloadRecord("first");
+
+        final Long id = switch (mode) {
+            case "positional" -> dao.insertPositional(record);
+            case "object" -> dao.insertObject(record);
+            case "named" -> dao.insertNamed(record);
+            default -> dao.insertBound(record);
+        };
+
+        assertEquals(id, record.getId());
+        assertStoredPayload(record);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "positional", "named", "implicit" })
+    void wholeBeanBatchInsertAssignsEachGeneratedIdWithoutReadingItFirst(final String mode) throws SQLException {
+        final PayloadDao dao = JdbcUtil.createDao(PayloadDao.class, dataSource);
+        final List<PayloadRecord> rows = List.of(new PayloadRecord("first"), new PayloadRecord("second"));
+
+        final List<Long> ids = switch (mode) {
+            case "positional" -> dao.insertPositionalRows(rows);
+            case "named" -> dao.insertNamedRows(rows);
+            default -> dao.insertRows(rows);
+        };
+
+        assertEquals(rows.stream().map(PayloadRecord::getId).toList(), ids);
+        for (final PayloadRecord row : rows) {
+            assertStoredPayload(row);
+        }
+    }
+
+    private void assertStoredPayload(final PayloadRecord row) throws SQLException {
+        try (var query = JdbcUtil.prepareQuery(dataSource, "SELECT payload FROM payload_record WHERE id = ?")) {
+            final String json = query.setLong(1, row.getId()).queryForString().orElse("");
+            assertTrue(json.contains(row.getPayload()), json);
+        }
+    }
+
+    interface PayloadDao extends CrudDao<PayloadRecord, Long, PayloadDao> {
+        @Query(value = "INSERT INTO payload_record (payload) VALUES (?)", collectionAsSingleParameter = true)
+        Long insertPositional(PayloadRecord row) throws SQLException;
+
+        @Query("INSERT INTO payload_record (payload) VALUES (?)")
+        Long insertObject(Object row) throws SQLException;
+
+        // The :id placeholder receives the entire serialized row.
+        @Query(value = "INSERT INTO payload_record (payload) VALUES (:id)", collectionAsSingleParameter = true)
+        Long insertNamed(PayloadRecord row) throws SQLException;
+
+        @Query("INSERT INTO payload_record (payload) VALUES (:id)")
+        Long insertBound(@Bind("id") PayloadRecord row) throws SQLException;
+
+        @Query(value = "INSERT INTO payload_record (payload) VALUES (?)", batch = true, collectionAsSingleParameter = true)
+        List<Long> insertPositionalRows(List<PayloadRecord> rows) throws SQLException;
+
+        @Query(value = "INSERT INTO payload_record (payload) VALUES (:id)", batch = true, batchSize = 1, collectionAsSingleParameter = true)
+        List<Long> insertNamedRows(List<PayloadRecord> rows) throws SQLException;
+
+        @Query(value = "INSERT INTO payload_record (payload) VALUES (?)", batch = true)
+        List<Long> insertRows(List<PayloadRecord> rows) throws SQLException;
+    }
+
+    @Table(name = "payload_record")
+    @com.landawn.abacus.annotation.AccessFieldByMethod
+    @lombok.Setter
+    public static class PayloadRecord {
+        @Id
+        @JsonXmlField(direction = JsonXmlField.Direction.DESERIALIZE_ONLY)
+        private Long id;
+        @lombok.Getter
+        private String payload;
+
+        public PayloadRecord() {
+        }
+
+        PayloadRecord(final String payload) {
+            this.payload = payload;
+        }
+
+        public Long getId() {
+            if (id == null) {
+                throw new IllegalStateException("Payload ID is not assigned yet");
+            }
+            return id;
+        }
+    }
+
+    @Test
+    void expandedInsertDecidesWhetherToCompareBinaryIdsForEachCall() throws SQLException {
+        final FragmentInsertDao inserts = JdbcUtil.createDao(FragmentInsertDao.class, dataSource);
+        final byte[] explicit = { 3, 9 };
+        final BinaryRecord row = binary(explicit, "explicit");
+        assertArrayEquals(explicit, inserts.insertWithFragment(row, ":id"));
+        assertSame(explicit, row.getId());
+
+        final BinaryRecord generated = binary(null, "generated");
+        generated.requireAssignedId = true;
+        assertArrayEquals(inserts.insertWithFragment(generated, "DEFAULT"), generated.getId());
+        assertEquals(16, generated.getId().length);
+        assertEquals(2, binaryDao.count(Filters.isNotNull("id")));
+    }
+
+    public interface FragmentInsertDao extends CrudDao<BinaryRecord, byte[], FragmentInsertDao> {
+        @Query(value = "INSERT INTO binary_record (id, name) VALUES ({key}, :name)", fragmentsContainNamedParameters = true)
+        byte[] insertWithFragment(BinaryRecord record, @SqlFragment("key") String key) throws SQLException;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void suppliedSqlResolvesTheIdPlaceholderAgainstTheRuntimeBean(final boolean batch) throws SQLException {
+        final AliasedBinaryRecord input = new AliasedBinaryRecord();
+        input.setIncomingName("aliased");
+        final BinaryRecord record = input;
+        record.requireAssignedId = true;
+        final String sql = "INSERT INTO binary_record (name) VALUES (:ID)";
+
+        final byte[] generated = batch ? binaryDao.batchInsert(sql, List.of(record), 1).getFirst() : binaryDao.insert(sql, record);
+
+        assertEquals(16, generated.length);
+        assertArrayEquals(generated, record.getId());
+        try (var query = JdbcUtil.prepareQuery(dataSource, "SELECT name FROM binary_record WHERE id = ?")) {
+            assertEquals(List.of("aliased"), query.setBytes(1, generated).list(String.class));
+        }
+    }
+
+    // Explicit column names on the runtime class take precedence over derived spellings of id.
+    @lombok.Getter
+    @lombok.Setter
+    public static class AliasedBinaryRecord extends BinaryRecord {
+        @Column(name = "ID")
+        private String incomingName;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void generatedKeyComparisonsFollowTheBeanPlanForEachChunk(final boolean aliasFirst) throws SQLException {
+        final AliasedBinaryRecord alias = new AliasedBinaryRecord();
+        alias.setIncomingName("ABC");
+        alias.setName("alias");
+        ((BinaryRecord) alias).requireAssignedId = true;
+        final byte[] id = { 9, 7 };
+        final BinaryRecord plain = binary(id, "plain");
+        final List<BinaryRecord> rows = aliasFirst ? List.of(alias, plain) : List.of(plain, alias);
+
+        final List<byte[]> ids = binaryDao.batchInsert("INSERT INTO binary_record (id, name) VALUES (CAST(:ID AS VARBINARY), :name)", rows, 1);
+
+        assertEquals(2, ids.size());
+        assertSame(id, plain.getId(), "The ordinary bean binds its ID and should retain the caller's array");
+        assertArrayEquals(new byte[] { 65, 66, 67 }, alias.getId());
+        assertArrayEquals(rows.getFirst().getId(), ids.getFirst());
+        assertArrayEquals(rows.getLast().getId(), ids.getLast());
+    }
+
+    @Test
+    void eachChunkUsesItsFirstBeanToResolveTheIdParameter() throws SQLException {
+        final BinaryRecord plain = binary(new byte[] { 1 }, "plain");
+        final AliasedBinaryRecord alias = new AliasedBinaryRecord();
+        final byte[] explicit = { 2 };
+        alias.setId(explicit);
+        alias.setName("alias");
+        alias.setIncomingName("unused");
+
+        final List<byte[]> ids = binaryDao.batchInsert("INSERT INTO binary_record (id, name) VALUES (:ID, :name)", List.of(plain, alias), 2);
+
+        assertArrayEquals(explicit, ids.getLast());
+        assertSame(explicit, alias.getId());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "columns", "sql", "literal", "annotated" })
+    void generatedBinaryKeyIsWrittenToASingleEntityWithoutReadingAnUnassignedId(final String mode) throws SQLException {
+        final BinaryRecord row = binary(null, "single");
+        row.requireAssignedId = true;
+        final byte[] id = switch (mode) {
+            case "columns" -> binaryDao.insert(row, List.of("name"));
+            case "sql" -> binaryDao.insert("INSERT INTO binary_record (name) VALUES (:name)", row);
+            case "literal" -> binaryDao.insert("INSERT INTO binary_record (name) VALUES ('fixed')", row);
+            default -> binaryDao.insertOne(row);
+        };
+        assertEquals(16, id.length);
+        assertArrayEquals(id, row.getId());
+        assertEquals(1, binaryDao.count(Filters.isNotNull("id")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "columns", "sql", "literal", "annotated" })
+    void generatedBinaryKeysDoNotRequireReadingUnassignedIdsAfterCommit(final String mode) throws SQLException {
+        final BinaryRecord first = binary(null, "first");
+        final BinaryRecord second = binary(null, "second");
+        first.requireAssignedId = true;
+        second.requireAssignedId = true;
+        final List<BinaryRecord> rows = List.of(first, second);
+
+        final List<byte[]> ids = switch (mode) {
+            case "columns" -> binaryDao.batchInsert(rows, List.of("name"), 1);
+            case "sql" -> binaryDao.batchInsert("INSERT INTO binary_record (name) VALUES (:name)", rows, 1);
+            case "literal" -> binaryDao.batchInsert("INSERT INTO binary_record (name) VALUES ('fixed')", rows, 1);
+            default -> binaryDao.insertAll(rows);
+        };
+        assertEquals(2, ids.size());
+        assertEquals(16, first.getId().length);
+        assertEquals(16, second.getId().length);
+        assertArrayEquals(ids.getFirst(), first.getId());
+        assertArrayEquals(ids.getLast(), second.getId());
+        assertEquals(2, binaryDao.count(Filters.isNotNull("id")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "mixed", "named", "annotated" })
+    void batchInsertPreservesExplicitArraysAlongsideGeneratedKeys(final String mode) throws SQLException {
+        final byte[] suppliedId = { 42 };
+        final BinaryRecord explicit = binary(suppliedId, "a");
+        final BinaryRecord generated = binary(null, "b");
+        final List<BinaryRecord> rows = List.of(generated, explicit);
+
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource);
+        try {
+            final List<byte[]> ids = switch (mode) {
+                case "mixed" -> binaryDao.batchInsert(rows, 1);
+                case "named" -> binaryDao.batchInsert(rows, List.of("id", "name"), 1);
+                default -> binaryDao.insertAllWithIds(rows);
+            };
+
+            assertEquals(16, generated.getId().length);
+            assertArrayEquals(generated.getId(), ids.getFirst());
+            assertArrayEquals(suppliedId, ids.getLast());
+            assertSame(suppliedId, explicit.getId());
+        } finally {
+            transaction.rollbackIfNotCommitted();
+        }
+
+        assertNull(generated.getId());
+        assertSame(suppliedId, explicit.getId());
+    }
+
     private static BinaryRecord binary(final byte[] id, final String name) {
         final BinaryRecord record = new BinaryRecord();
         record.setId(id);
@@ -1777,6 +2064,7 @@ class DaoImplTransactionIntegrationTest extends TestBase {
         /** How many reads of the ID fail, one after the other, right after a failed setter. */
         static final AtomicInteger GETTER_FAILURES_AFTER_SETTER = new AtomicInteger();
         private static final AtomicInteger getterFailures = new AtomicInteger();
+        private transient boolean requireAssignedId;
 
         @Id
         Long id;
@@ -1789,6 +2077,9 @@ class DaoImplTransactionIntegrationTest extends TestBase {
         }
 
         public Long getId() {
+            if (requireAssignedId && id == null) {
+                throw new IllegalStateException("ID is not assigned yet");
+            }
             if (getterFailures.get() > 0 && getterFailures.getAndDecrement() > 0) {
                 throw new IllegalStateException("the ID getter failed");
             }
@@ -1915,11 +2206,17 @@ class DaoImplTransactionIntegrationTest extends TestBase {
     }
 
     interface BinaryDao extends CrudDao<BinaryRecord, byte[], BinaryDao> {
+        @Query("INSERT INTO binary_record (name) VALUES (:name)")
+        byte[] insertOne(BinaryRecord record) throws SQLException;
+
         @Query("INSERT INTO binary_record (id, name) VALUES (:id, :name)")
         byte[] insertOneWithId(BinaryRecord record) throws SQLException;
 
         @Query(value = "INSERT INTO binary_record (id, name) VALUES (:id, :name)", batch = true)
         List<byte[]> insertAllWithIds(List<BinaryRecord> records) throws SQLException;
+
+        @Query(value = "INSERT INTO binary_record (name) VALUES (:name)", batch = true)
+        List<byte[]> insertAll(List<BinaryRecord> records) throws SQLException;
     }
 
     interface AtomicDao extends CrudDao<AtomicRecord, Long, AtomicDao> {
@@ -1955,12 +2252,17 @@ class DaoImplTransactionIntegrationTest extends TestBase {
 
     /** Hands out and stores its ID array as it is, without copying it. */
     @Table("binary_record")
+    @com.landawn.abacus.annotation.AccessFieldByMethod
     public static class BinaryRecord {
+        private transient boolean requireAssignedId;
         @Id
         private byte[] id;
         private String name;
 
         public byte[] getId() {
+            if (requireAssignedId && id == null) {
+                throw new IllegalStateException("Binary ID is not assigned yet");
+            }
             return id;
         }
 

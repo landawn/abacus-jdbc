@@ -21,6 +21,8 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.AbstractCollection;
+import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
@@ -103,6 +105,31 @@ class MappedSelectTest {
         assertEquals(MappedSelect.column(PSC, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(), singleAlias.query());
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "OWNERCODE", "ownerCode", "COUNT(*)" })
+    void projectionUsesOneEncounterOrderEvenIfIteratorsDisagree(final String secondColumn) {
+        final List<String> firstOrder = List.of("id", secondColumn);
+        final AbstractCollection<String> names = new AbstractCollection<>() {
+            private boolean first = true;
+
+            @Override
+            public Iterator<String> iterator() {
+                final List<String> order = first ? firstOrder : firstOrder.reversed();
+                first = false;
+                return order.iterator();
+            }
+
+            @Override
+            public int size() {
+                return firstOrder.size();
+            }
+        };
+
+        final SP expected = MappedSelect.build(PSC, ITEM_BEAN, firstOrder, sb -> sb.from("items", SampleItem.class), SqlBuilder::build);
+        final SP actual = MappedSelect.build(PSC, ITEM_BEAN, names, sb -> sb.from("items", SampleItem.class), SqlBuilder::build);
+        assertEquals(expected.query(), actual.query());
+    }
+
     @Test
     void mixedRendersEachColumnOnceAndPreservesOrderForDuplicatesAndRawExpressions() {
         final AtomicInteger fromCalls = new AtomicInteger();
@@ -172,6 +199,22 @@ class MappedSelectTest {
         final SP subqueryResult = MappedSelect.build(PSC, ITEM_BEAN, List.of(subqueryExpr, "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
                 SqlBuilder::build);
         assertEquals("SELECT " + subqueryExpr + ", " + expectedCol1 + " FROM items", subqueryResult.query());
+    }
+
+    @Test
+    void mixedKeepsComparisonsWithColumnsOfTheSameTableIntact() {
+        final Dsl pg = dslFor("PostgreSQL", "16");
+        assertMixedExpression(pg, "id IS DISTINCT FROM items.id AS changed");
+        assertMixedExpression(pg, "id IS NOT DISTINCT FROM items.id AS unchanged");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "id iS /* note */ nOt\nDiStInCt FROM items.id AS unchanged", "items.distinct" })
+    void mixedRecognizesOnlyTheComparisonTokensBeforeFrom(final String expression) {
+        final String mapped = stripSelectFrom(MappedSelect.column(PSC, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(), " FROM items");
+        final SP result = MappedSelect.build(PSC, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                sb -> new SP(sb.build().query().replace("COUNT(*)", expression), ImmutableList.empty()));
+        assertEquals("SELECT " + expression + ", " + mapped + " FROM items", result.query());
     }
 
     @Test
@@ -320,6 +363,13 @@ class MappedSelectTest {
         assertMixedExpression(h2, "1 + colE'path\\'");
         assertMixedExpression(h2, "E'path\\' AS a");
         assertMixedWithPredicate(h2, "E'path\\' AS a", "E'path\\' AS a");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "PostgreSQL", "DuckDB", "CockroachDB" })
+    void mixed_skipsFromInsideContinuedEscapeString(final String product) {
+        // The continuation inherits E from the first segment. Its escaped quote does not end the literal.
+        assertMixedExpression(dslFor(product, "16"), "E'line'\n'it\\'s FROM items' AS note");
     }
 
     @ParameterizedTest
@@ -664,6 +714,7 @@ class MappedSelectTest {
                 Arguments.of("SQLite", "3", ":p((field)"), Arguments.of("SQLite", "3", "@p(--)"), Arguments.of("SQLite", "3", "#p(/*)"),
                 Arguments.of("H2", "2", "1 ||\u3000$$ ) SELECT 9 FROM items$$"), Arguments.of("H2", "2", "1 ||\u00a0$$ ) SELECT 9 FROM items$$"),
                 Arguments.of("PostgreSQL", "16", "E'it\\'s ) SELECT'"), Arguments.of("PostgreSQL", "16", "e'it\\'s ) SELECT' /* a /* ) SELECT */ b */"),
+                Arguments.of("PostgreSQL", "16", "e'line' -- next\n'it\\'s ) SELECT x FROM items'"),
                 Arguments.of("PostgreSQL", "16", "6 # 3 /* division / ) SELECT */"), Arguments.of("DuckDB", "1", "7 // 2"),
                 Arguments.of("H2", "2", "10 / 2 /* outer /* ) SELECT */ end */"), Arguments.of("Oracle", "19", "NQ'[it's ) SELECT]'"),
                 Arguments.of("Oracle", "19", "Q'{it's ) SELECT}'"));
@@ -727,7 +778,8 @@ class MappedSelectTest {
             assertThrows(IllegalStateException.class, () -> MappedSelect.build(PSC, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"),
                     sb -> sb.from("items", SampleItem.class), sb -> new SP(eofSql, ImmutableList.empty())), eofSql);
         }
-        for (final String pgEofSql : List.of("SELECT E'abc\\", "SELECT /* outer /* inner */", "SELECT $", "SELECT #{missing FROM items")) {
+        for (final String pgEofSql : List.of("SELECT E'abc\\", "SELECT E'first'\n'it\\'s FROM items", "SELECT /* outer /* inner */", "SELECT $",
+                "SELECT #{missing FROM items")) {
             assertThrows(IllegalStateException.class, () -> MappedSelect.build(pgDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"),
                     sb -> sb.from("items", SampleItem.class), sb -> new SP(pgEofSql, ImmutableList.empty())), pgEofSql);
         }

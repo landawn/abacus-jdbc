@@ -38,7 +38,10 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  * connection of its own and committed on its own, and may continue after another task fails: partial database deletion is
  * therefore possible unless the application supplies stronger coordination. Inside a transaction on the DAO's data source,
  * they delete as the sequential overloads do, on the calling thread, in the transaction, stopping at the first failure.
- * A join property name listed more than once in a collection is deleted once.</p>
+ * A join property name listed more than once in a collection is deleted once. Deletes retain the
+ * validated names and owners even if a routing or executor callback changes the supplied collections.
+ * An empty property selection at the time of the copy returns zero after argument validation
+ * and does not start a transaction. Keep the join key values on the owners stable until deletion finishes.</p>
  *
  * <p>Within a {@link com.landawn.abacus.jdbc.JdbcUtil#openDaoCacheScope() cache scope}, a join
  * delete invalidates entries for the source and referenced tables, including any junction tables
@@ -282,7 +285,7 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
     default int deleteJoinEntities(final T entity, final Collection<String> joinEntityPropNames, final boolean inParallel) throws IllegalArgumentException,
             IllegalStateException, RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException, ArithmeticException {
         if (inParallel) {
-            return deleteJoinEntities(entity, joinEntityPropNames, executor());
+            return deleteJoinEntities(entity, JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
         } else {
             return deleteJoinEntities(entity, joinEntityPropNames);
         }
@@ -409,7 +412,7 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException,
             ArithmeticException {
         if (inParallel) {
-            return deleteJoinEntities(entities, joinEntityPropNames, executor());
+            return deleteJoinEntities(DaoUtil.snapshotJoinOwners(entities), JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
         } else {
             return deleteJoinEntities(entities, joinEntityPropNames);
         }
@@ -649,7 +652,7 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
     default int deleteAllJoinEntities(final Collection<T> entities, final boolean inParallel) throws IllegalArgumentException, IllegalStateException,
             RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException, ArithmeticException {
         if (inParallel) {
-            return deleteAllJoinEntities(entities, executor());
+            return deleteAllJoinEntities(DaoUtil.snapshotJoinOwners(entities), executor());
         } else {
             return deleteAllJoinEntities(entities);
         }

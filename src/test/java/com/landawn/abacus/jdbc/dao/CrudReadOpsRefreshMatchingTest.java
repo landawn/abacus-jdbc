@@ -3,9 +3,12 @@ package com.landawn.abacus.jdbc.dao;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -14,6 +17,13 @@ import static org.mockito.Mockito.verify;
 
 import java.math.BigDecimal;
 import java.sql.SQLException;
+import java.util.AbstractCollection;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 
 import org.junit.jupiter.api.Tag;
@@ -48,6 +58,41 @@ class CrudReadOpsRefreshMatchingTest {
 
         assertEquals(List.of(first), dao.batchGet(List.of("alpha", "missing", "ALPHA"), List.of("id", "label"), 1));
         verify(dao, times(3)).list(anyCollection(), any(Condition.class));
+    }
+
+    @Test
+    void batchRefresh_rejectsANullFirstRowBeforeConsultingTheDao() {
+        assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(Collections.singletonList(null), 1));
+        verify(dao, never()).targetEntityClass();
+    }
+
+    @Test
+    void batchRefresh_groupsRepeatedTargetsInOneTraversal() throws SQLException {
+        final Row first = new Row("a", "first");
+        final Row second = new Row("b", "second");
+        final Row repeated = new Row("a", "repeated");
+        final List<Row> rows = List.of(first, second, repeated, new Row(null, "skip"));
+        final var input = new AbstractCollection<Row>() {
+            int traversals;
+
+            @Override
+            public Iterator<Row> iterator() {
+                traversals++;
+                return rows.iterator();
+            }
+
+            @Override
+            public int size() {
+                return rows.size();
+            }
+        };
+        doReturn(Row.class).when(dao).targetEntityClass();
+        doReturn(List.of(new Row("A", "alpha")), List.of(new Row("b", "beta"))).when(dao).list(anyCollection(), any(Condition.class));
+
+        assertEquals(3, dao.batchRefresh(input, List.of("id", "label"), 1));
+        assertEquals(1, input.traversals);
+        assertEquals(List.of(new Row("A", "alpha"), new Row("b", "beta"), new Row("A", "alpha"), new Row(null, "skip")), rows);
+        verify(dao, times(2)).list(anyCollection(), any(Condition.class));
     }
 
     @Test
@@ -180,6 +225,120 @@ class CrudReadOpsRefreshMatchingTest {
         assertEquals("old", target.getLabel());
     }
 
+    // targetEntityClass() is overridable and runs before the names are read: the names must be copied before it.
+    private static <D extends CrudReadOps<Row, String, ?>> D clearingSelectionOnClassLookup(final D dao, final List<String> selection) {
+        doAnswer(invocation -> {
+            selection.clear();
+            return Row.class;
+        }).when(dao).targetEntityClass();
+        return dao;
+    }
+
+    @Test
+    void refresh_selectionClearedByTheEntityClassCallback_stillRefreshesTheRequestedProperties() throws SQLException {
+        final List<String> live = new ArrayList<>(List.of("label"));
+        clearingSelectionOnClassLookup(dao, live);
+        doReturn(new Row("a", "new")).when(dao).getOrNull(eq("a"), anyCollection());
+        final Row target = new Row("a", "old");
+
+        assertTrue(dao.refresh(target, live));
+
+        assertTrue(live.isEmpty());
+        assertEquals("new", target.getLabel());
+        verify(dao).getOrNull(eq("a"), eq(new LinkedHashSet<>(List.of("label"))));
+    }
+
+    @Test
+    void refresh_uncheckedTwin_usesTheSameSnapshot() {
+        final UncheckedRowDao unchecked = mock(UncheckedRowDao.class, CALLS_REAL_METHODS);
+        final List<String> live = new ArrayList<>(List.of("label"));
+        clearingSelectionOnClassLookup(unchecked, live);
+        doReturn(new Row("a", "new")).when(unchecked).getOrNull(eq("a"), anyCollection());
+        final Row target = new Row("a", "old");
+
+        assertTrue(unchecked.refresh(target, live));
+        assertEquals("new", target.getLabel());
+    }
+
+    @Test
+    void batchRefresh_selectionClearedByTheEntityClassCallback_countsOnlyRealRefreshes() throws SQLException {
+        final List<String> live = new ArrayList<>(List.of("label"));
+        clearingSelectionOnClassLookup(dao, live);
+        doReturn(List.of(new Row("a", "new"))).when(dao).list(anyCollection(), any(Condition.class));
+        final Row target = new Row("a", "old");
+
+        assertEquals(1, dao.batchRefresh(List.of(target), live, 10));
+
+        assertTrue(live.isEmpty());
+        assertEquals("new", target.getLabel());
+    }
+
+    @Test
+    void batchRefresh_emptyEntities_validatesTheNamesTheCallbackWouldHaveRemoved() {
+        final List<String> live = new ArrayList<>(List.of("noSuchProperty"));
+        clearingSelectionOnClassLookup(dao, live);
+
+        assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(List.of(), live, 10));
+
+        final UncheckedRowDao unchecked = mock(UncheckedRowDao.class, CALLS_REAL_METHODS);
+        final List<String> uncheckedLive = new ArrayList<>(List.of("noSuchProperty"));
+        clearingSelectionOnClassLookup(unchecked, uncheckedLive);
+
+        assertThrows(IllegalArgumentException.class, () -> unchecked.batchRefresh(List.of(), uncheckedLive, 10));
+    }
+
+    // The entities are also read after targetEntityClass(): they must be copied before it, null elements included.
+    private static <D extends CrudReadOps<Row, String, ?>> D runningOnClassLookup(final D dao, final Runnable callback) {
+        doAnswer(invocation -> {
+            callback.run();
+            return Row.class;
+        }).when(dao).targetEntityClass();
+        return dao;
+    }
+
+    @Test
+    void batchRefresh_entitiesClearedByTheEntityClassCallback_stillRefreshesEveryRequestedEntity() throws SQLException {
+        final Row first = new Row("a", "old");
+        final Row second = new Row("b", "old");
+        final List<Row> live = new ArrayList<>(List.of(first, second));
+        runningOnClassLookup(dao, live::clear);
+        doReturn(List.of(new Row("a", "new a"), new Row("b", "new b"))).when(dao).list(anyCollection(), any(Condition.class));
+
+        assertEquals(2, dao.batchRefresh(live, selection, 10));
+
+        assertTrue(live.isEmpty());
+        assertEquals("new a", first.getLabel());
+        assertEquals("new b", second.getLabel());
+    }
+
+    @Test
+    void batchRefresh_entityReplacedByTheEntityClassCallback_refreshesOnlyTheRequestedEntities() {
+        final UncheckedRowDao unchecked = mock(UncheckedRowDao.class, CALLS_REAL_METHODS);
+        final Row first = new Row("a", "old");
+        final Row second = new Row("b", "old");
+        final Row substitute = new Row("b", "substitute");
+        final List<Row> live = new ArrayList<>(List.of(first, second));
+        runningOnClassLookup(unchecked, () -> live.set(1, substitute));
+        doReturn(List.of(new Row("a", "new a"), new Row("b", "new b"))).when(unchecked).list(anyCollection(), any(Condition.class));
+
+        assertEquals(2, unchecked.batchRefresh(live, selection, 10));
+
+        assertEquals(List.of(first, substitute), live);
+        assertEquals("new a", first.getLabel());
+        assertEquals("new b", second.getLabel());
+        assertEquals("substitute", substitute.getLabel());
+    }
+
+    @Test
+    void batchRefresh_snapshotKeepsTheNullElementCheck() throws SQLException {
+        final List<Row> withNull = new ArrayList<>(Arrays.asList(new Row("a", "old"), null));
+        doReturn(Row.class).when(dao).targetEntityClass();
+
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(withNull, selection, 10));
+        assertEquals("An element of 'entities' cannot be null", failure.getMessage());
+        verify(dao, never()).list(anyCollection(), any(Condition.class));
+    }
+
     private interface DecimalDao extends ReadOnlyCrudDao<DecimalRow, BigDecimal, DecimalDao> {
     }
 
@@ -193,6 +352,9 @@ class CrudReadOpsRefreshMatchingTest {
     }
 
     private interface RowDao extends ReadOnlyCrudDao<Row, String, RowDao> {
+    }
+
+    private interface UncheckedRowDao extends UncheckedReadOnlyCrudDao<Row, String, UncheckedRowDao> {
     }
 
     @Data

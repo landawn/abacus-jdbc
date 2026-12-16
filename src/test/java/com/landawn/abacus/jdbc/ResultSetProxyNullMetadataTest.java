@@ -161,6 +161,21 @@ class ResultSetProxyNullMetadataTest extends TestBase {
         verify(metadata).getColumnCount();
     }
 
+    @Test
+    void getObject_oracleDateAfterTextWithoutMetadata_preservesTimeByLabel() throws SQLException {
+        final Timestamp timestamp = Timestamp.valueOf("2026-10-15 08:09:10");
+        final ResultSet delegate = mock(ResultSet.class);
+        when(delegate.findColumn("value")).thenReturn(1);
+        when(delegate.getObject(1)).thenReturn("text", new oracle.sql.DATE(timestamp), "tail");
+        when(delegate.getTimestamp(1)).thenReturn(timestamp);
+
+        final ResultSet proxy = ResultSetProxy.wrap(delegate);
+        assertEquals("text", proxy.getObject("value"));
+        assertSame(timestamp, proxy.getObject("value"));
+        assertEquals("tail", proxy.getObject("value"));
+        verify(delegate).findColumn("value");
+    }
+
     // BUG FIX: without metadata an oracle.sql.TIMESTAMP/TIMESTAMPTZ/TIMESTAMPLTZ/DATE value was returned raw by label and by
     // index. 4.10.0 converted Oracle timestamps by label; the conversion needs no metadata, so it applies to both forms.
     @Test

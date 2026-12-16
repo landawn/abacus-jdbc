@@ -1481,19 +1481,31 @@ public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupp
         assertTrue(result.contains("copy.second = this.second;"), result);
     }
 
-    @Test
-    public void testGenerateEntityClass_RelationalInitializerDoesNotHideFollowingField() throws SQLException {
+    @ParameterizedTest
+    @ValueSource(strings = { "true", "\">::\".isEmpty()", "'>' == 0", "Integer.MAX_VALUE > .5" })
+    void relationalInitializerDoesNotHideFollowingField(final String secondInitializer) throws SQLException {
         setupFullGenerateEntityClassMock();
         final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
                 .generateCopyMethod(true)
                 .className("OrderHistory")
-                .additionalClassBodySource("    private boolean first = Integer.MIN_VALUE < 2, second = true;")
+                .additionalClassBodySource("    private boolean first = Integer.MIN_VALUE < 2, second = " + secondInitializer + ";")
                 .build();
 
         final String result = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", "SELECT * FROM order_history WHERE 1 > 2", config);
 
         assertTrue(result.contains("copy.first = this.first;"), result);
         assertTrue(result.contains("copy.second = this.second;"), result);
+    }
+
+    @Test
+    void parameterizedEnclosingTypeInMethodReferenceKeepsAllDeclarators() {
+        final String body = "public static class Outer<K, V> { public class Inner { public int size() { return 1; } } }\n"
+                + "private java.util.function.ToIntFunction<Outer<String, Long>.Inner> size = Outer<String, Long>.Inner::size, other;";
+        final var config = JdbcCodeGenerationUtil.EntityCodeConfig.builder().generateCopyMethod(true).additionalClassBodySource(body).build();
+
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+        assertTrue(code.contains("copy.size = this.size;"), code);
+        assertTrue(code.contains("copy.other = this.other;"), code);
     }
 
     @Test
@@ -1720,6 +1732,58 @@ public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupp
         final String result = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", "SELECT * FROM order_history WHERE 1 > 2",
                 JdbcCodeGenerationUtil.EntityCodeConfig.builder().className("Id").build());
         assertTrue(result.contains("public class Id {"), result);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "java.util./* legacy */Date", "java.util." + (char) 92 + "u0044ate" })
+    void importChecksUseJavaTokensAndKeepTheFirstSpelling(final String dateImport) {
+        final var config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .classNamesToImport(List.of(dateImport, "java.util.Date", "jakarta.persistence./* other family */Column"))
+                .build();
+
+        final String source = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+        assertEquals(List.of("import " + dateImport + ";"), source.lines().filter(line -> line.startsWith("import java.util.")).toList());
+        assertTrue(source.contains("import com.landawn.abacus.annotation.Column;"), source);
+        assertFalse(source.contains("jakarta.persistence"), source);
+
+        config.setClassName("Date").setClassNamesToImport(List.of(dateImport));
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config));
+        assertTrue(failure.getMessage().contains("collides with the imported type 'java.util.Date'"), failure.getMessage());
+    }
+
+    @Test
+    void onlyAStaticallyImportedTypeConflictsWithTheEntityName() {
+        final var config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .className("Entry")
+                .classNamesToImport(List.of("static java.util.Map.Entry"))
+                .build();
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config));
+        assertTrue(failure.getMessage().contains("static java.util.Map.Entry"), failure.getMessage());
+
+        config.setClassName("entry").setClassNamesToImport(List.of("static java.util.Map.entry"));
+        final String source = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+        assertTrue(source.contains("import static java.util.Map.entry;"), source);
+        assertTrue(source.contains("public class entry {"), source);
+    }
+
+    public static final class SharedNames {
+        public static final int KEY = 1;
+
+        static final class KEY {
+        }
+    }
+
+    @Test
+    void staticImportOfAFieldCanShareTheNameOfAnInaccessibleType() {
+        final String target = "static " + SharedNames.class.getCanonicalName() + ".KEY";
+        final var config = JdbcCodeGenerationUtil.EntityCodeConfig.builder().className("KEY").classNamesToImport(List.of(target)).build();
+        final String source = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+        assertTrue(source.contains("import " + target + ";"), source);
+
+        config.setPackageName(SharedNames.class.getPackageName());
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config));
     }
 
     // A java.lang field type is emitted by its simple name, so a class of the same name (derived from a table named "object"

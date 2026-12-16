@@ -55,9 +55,11 @@ import java.sql.SQLException;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.time.LocalDate;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -70,6 +72,8 @@ import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.springframework.context.ApplicationContext;
 
@@ -348,6 +352,79 @@ class JdbcCoreReviewFixesTest {
         final Object[] row = new Object[] { null, null, "keep" };
         extractor.accept(rs, row);
         assertArrayEquals(new Object[] { 12L, "alice", "keep" }, row);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void explicitRowExtractorUsesTheLabelsReadWhenTheViewChangesWidth(final boolean grow) throws SQLException {
+        final List<String> current = grow ? List.of("id", "name") : List.of("id");
+        final List<String> labels = new AbstractList<>() {
+            private boolean iterating;
+
+            @Override
+            public int size() {
+                return iterating ? current.size() : (grow ? 1 : 2);
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                // The view changes between reporting its width and supplying the first label.
+                iterating = true;
+                return current.iterator();
+            }
+
+            @Override
+            public String get(final int index) {
+                return current.get(index);
+            }
+        };
+
+        final RowExtractor extractor = RowExtractor.forType(ChildBean.class, labels);
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.getObject(1)).thenReturn("42");
+        when(rs.getString(2)).thenReturn("alice");
+        final Object[] row = new Object[current.size()];
+        extractor.accept(rs, row);
+
+        assertArrayEquals(grow ? new Object[] { 42L, "alice" } : new Object[] { 42L }, row);
+        verify(rs, never()).getMetaData();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void emptyRowExtractorSnapshotUsesMetadataAndCopiesPrefixes(final boolean initiallyNonempty) throws SQLException {
+        final List<String> labels = new AbstractList<>() {
+            private boolean nonempty = initiallyNonempty;
+
+            @Override
+            public int size() {
+                // A live view can lose its last label before the factory reads it.
+                final int previousSize = nonempty ? 1 : 0;
+                nonempty = false;
+                return previousSize;
+            }
+
+            @Override
+            public String get(final int index) {
+                throw new IndexOutOfBoundsException(index);
+            }
+        };
+        final Map<String, String> prefixes = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        prefixes.put("c", "child");
+        final RowExtractor extractor = RowExtractor.forType(ParentBean.class, labels, prefixes);
+        prefixes.clear();
+
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(rs.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("C.id");
+        when(rs.getObject(1)).thenReturn("42");
+        final Object[] row = new Object[1];
+        extractor.accept(rs, row);
+
+        assertEquals(42L, row[0]);
+        verify(rs).getMetaData();
     }
 
     @Test

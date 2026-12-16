@@ -24,16 +24,50 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.query.ParsedSql;
+import com.landawn.abacus.util.Holder;
 
 @Tag("2025")
 public class NamedQueryRepeatedStreamTest extends TestBase {
+
+    @Test
+    void setParameters_mapLookupReplacesHeldReader_replaysTheFirstReaderForEveryOccurrence() throws Exception {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final List<String> bindings = new ArrayList<>();
+        doAnswer(call -> {
+            bindings.add(readString(call.getArgument(1, Reader.class)));
+            return null;
+        }).when(statement).setCharacterStream(anyInt(), any(Reader.class));
+
+        final Holder<Reader> holder = Holder.of(new StringReader("first"));
+        final Reader replacement = new StringReader("replacement");
+        final Map<String, Object> row = new HashMap<>() {
+            @Override
+            public Object get(final Object key) {
+                if ("title".equals(key)) {
+                    holder.setValue(replacement);
+                }
+                return super.get(key);
+            }
+        };
+        row.put("payload", holder);
+        row.put("title", "text");
+
+        try (NamedQuery query = new NamedQuery(statement, ParsedSql.parse("select :payload, :title, :payload"))) {
+            query.setParameters(row);
+        }
+
+        assertEquals(List.of("first", "first"), bindings);
+        assertEquals("replacement", readString(replacement));
+    }
 
     @Tag("integration")
     @Test

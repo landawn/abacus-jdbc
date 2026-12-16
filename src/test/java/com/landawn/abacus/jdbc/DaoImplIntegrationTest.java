@@ -4116,6 +4116,53 @@ public class DaoImplIntegrationTest extends TestBase {
         }
     }
 
+    @com.landawn.abacus.jdbc.annotation.CacheResult(enabled = true, serialization = com.landawn.abacus.jdbc.annotation.CacheSerialization.JSON, filter = "cached")
+    public interface CachedMappedBaseDao extends NonUpdateCrudDao<MappedBaseRow, Long, CachedMappedBaseDao> {
+        @Query("SELECT id, first_name AS name FROM user_account WHERE id = ?")
+        @com.landawn.abacus.jdbc.annotation.MappedByKey
+        Map<Number, MappedBase> cachedMap(long id) throws SQLException;
+
+        @Query("SELECT id, first_name AS name FROM user_account WHERE id = ?")
+        @com.landawn.abacus.jdbc.annotation.MergedById("id")
+        List<MappedBase> cachedList(long id) throws SQLException;
+
+        @Query("SELECT id, first_name AS name FROM user_account WHERE id = ?")
+        @com.landawn.abacus.jdbc.annotation.MergedById("id")
+        Optional<MappedBase> cachedOptional(long id) throws SQLException;
+    }
+
+    @Test
+    public void testJsonCachedMappedByKeyRetainsConcreteKeyAndValue() throws SQLException {
+        final CachedMappedBaseDao cached = JdbcUtil.createDao(CachedMappedBaseDao.class, ds);
+        final long id = dao.insert(newUser("map", "Mapped", 22));
+        ((MappedBaseRow) cached.cachedMap(id).get(id)).setName("changed");
+        dao.deleteById(id);
+
+        final Map<Number, MappedBase> copy = cached.cachedMap(id);
+        assertEquals(Long.class, copy.keySet().iterator().next().getClass());
+        assertEquals("map", ((MappedBaseRow) copy.get(id)).getName());
+    }
+
+    @Test
+    public void testJsonCachedMergedListRetainsConcreteEntity() throws SQLException {
+        final CachedMappedBaseDao cached = JdbcUtil.createDao(CachedMappedBaseDao.class, ds);
+        final long id = dao.insert(newUser("list", "Mapped", 22));
+        ((MappedBaseRow) cached.cachedList(id).getFirst()).setName("changed");
+        dao.deleteById(id);
+
+        assertEquals("list", ((MappedBaseRow) cached.cachedList(id).getFirst()).getName());
+    }
+
+    @Test
+    public void testJsonCachedMergedOptionalRetainsConcreteEntity() throws SQLException {
+        final CachedMappedBaseDao cached = JdbcUtil.createDao(CachedMappedBaseDao.class, ds);
+        final long id = dao.insert(newUser("optional", "Mapped", 22));
+        ((MappedBaseRow) cached.cachedOptional(id).get()).setName("changed");
+        dao.deleteById(id);
+
+        assertEquals("optional", ((MappedBaseRow) cached.cachedOptional(id).get()).getName());
+    }
+
     // @MappedByKey returns a Map keyed by the named column value.
     @Test
     public void testMappedByKey() throws SQLException {

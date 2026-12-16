@@ -72,6 +72,84 @@ class TransactionCallbackIsolationTest {
     }
 
     @Test
+    void unsynchronizedSavepointRollbackReportsFatalRestorationAfterRunningEveryParticipant() throws SQLException {
+        final DataSource first = mock(DataSource.class);
+        final DataSource second = mock(DataSource.class);
+        final ConnectionHolder holder = new ConnectionHolder(mock(Connection.class), true);
+        final var owner = SpringTransactionOwners.began(new Object(), holder, () -> false, "shared holder");
+        final Object nested = new Object();
+        final AtomicInteger calls = new AtomicInteger();
+        final InternalError fatal = new InternalError("ID setter");
+
+        TransactionSynchronizationManager.bindResource(first, holder);
+        TransactionSynchronizationManager.bindResource(second, holder);
+        try (SqlTransaction a = JdbcUtil.beginTransaction(first);
+             SqlTransaction b = JdbcUtil.beginTransaction(second)) {
+            owner.forEachParticipantLog(true, log -> {
+                log.mark(nested);
+                log.add(() -> {
+                    if (calls.incrementAndGet() == 1) {
+                        throw fatal;
+                    }
+                    throw new AssertionError("ordinary setter error");
+                });
+            });
+
+            // With synchronization disabled, this is the last opportunity to report a fatal failure.
+            assertSame(fatal, assertThrows(InternalError.class,
+                    () -> owner.forEachParticipantLog(false, log -> log.completeNestedRollback(nested, JdbcUtil.SpringRollbackActions::logSavepointFailure))));
+            assertEquals(2, calls.get());
+            // The other participant's ordinary Error is kept too, suppressed on the VM error.
+            assertEquals(1, fatal.getSuppressed().length);
+            assertEquals("ordinary setter error", fatal.getSuppressed()[0].getMessage());
+            b.commit();
+            a.commit();
+        } finally {
+            owner.completed();
+            TransactionSynchronizationManager.unbindResource(second);
+            TransactionSynchronizationManager.unbindResource(first);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void deferredParticipantRollbackReportsFatalActionErrorsWhenTheSavepointReservationIsCancelled(final boolean fatal) throws SQLException {
+        final DataSource ds = mock(DataSource.class);
+        final ConnectionHolder holder = new ConnectionHolder(mock(Connection.class), true);
+        final var owner = SpringTransactionOwners.began(new Object(), holder, () -> false, "deferred rollback");
+        final Object scope = new Object();
+        final var reservation = new RollbackActionLog.SavepointReservation(scope);
+        final AtomicInteger actions = new AtomicInteger();
+        final Error error = fatal ? new InternalError("deferred ID setter") : new AssertionError("deferred ID setter");
+
+        TransactionSynchronizationManager.bindResource(ds, holder);
+        try (SqlTransaction participant = JdbcUtil.beginTransaction(ds)) {
+            participant.context().addRollbackAction(actions::incrementAndGet);
+            participant.context().addRollbackAction(() -> {
+                throw error;
+            });
+            // A pending nested begin on another manager initially protects these earlier actions.
+            owner.forEachParticipantLog(true, log -> log.mark(reservation));
+            participant.rollbackIfNotCommitted();
+            assertEquals(0, actions.get());
+            assertEquals(SqlTransaction.Status.ROLLED_BACK, participant.status());
+
+            if (fatal) {
+                assertSame(error, assertThrows(InternalError.class, reservation::cancel));
+            } else {
+                reservation.cancel();
+            }
+            assertEquals(1, actions.get());
+            reservation.cancel();
+            assertEquals(1, actions.get());
+        } finally {
+            owner.completed();
+            TransactionSynchronizationManager.unbindResource(ds);
+            java.lang.ref.Reference.reachabilityFence(scope);
+        }
+    }
+
+    @Test
     void completedNestedSavepointCannotConsumeWorkRegisteredByItsOwnRollbackCallback() {
         final var log = new RollbackActionLog();
         final Object nested = new Object();
@@ -112,8 +190,9 @@ class TransactionCallbackIsolationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = { true, false })
-    void savepointCallbacksCanOpenOtherTransactionsWithoutSkippingSiblingParticipants(final boolean warningFails) throws SQLException {
+    @CsvSource({ "false,false", "true,false", "true,true" })
+    void savepointCallbacksCanOpenOtherTransactionsWithoutSkippingSiblingParticipants(final boolean warningFails, final boolean fatalSecondWarning)
+            throws SQLException {
         final DataSource first = mock(DataSource.class);
         final DataSource second = mock(DataSource.class);
         final DataSource other = mock(DataSource.class);
@@ -140,18 +219,18 @@ class TransactionCallbackIsolationTest {
                 });
             });
 
-            final List<AssertionError> warnings = new ArrayList<>();
+            final List<Error> warnings = new ArrayList<>();
             final Runnable rollback = () -> owner.forEachParticipantLog(false, log -> log.completeNestedRollback(nested, failure -> {
-                final AssertionError warning = new AssertionError("failed warning");
+                final Error warning = fatalSecondWarning && !warnings.isEmpty() ? new InternalError("fatal warning") : new AssertionError("failed warning");
                 warnings.add(warning);
                 throw warning;
             }));
             if (warningFails) {
-                final AssertionError failure = assertThrows(AssertionError.class, rollback::run);
+                final Error failure = assertThrows(Error.class, rollback::run);
                 assertEquals(2, warnings.size());
-                assertSame(warnings.getFirst(), failure);
+                assertSame(fatalSecondWarning ? warnings.getLast() : warnings.getFirst(), failure);
                 assertEquals("ID setter", failure.getSuppressed()[0].getMessage());
-                assertSame(warnings.getLast(), failure.getSuppressed()[1]);
+                assertSame(fatalSecondWarning ? warnings.getFirst() : warnings.getLast(), failure.getSuppressed()[1]);
             } else {
                 rollback.run();
             }

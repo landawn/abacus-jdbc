@@ -260,6 +260,8 @@ class JdbcCodeGenerationFieldParsingTest extends JdbcCodeGenerationUtilTestSuppo
                 Arguments.of("boolean a = x < y, b = y > x", List.of("a", "b")),
                 Arguments.of("boolean a = x < y, b = y > z[0], c = Objects::isNull == null", List.of("a", "b", "c")),
                 Arguments.of("boolean a = x < y[0], b = y[1] > x", List.of("a", "b")),
+                Arguments.of("boolean a = x < y, b = \">::\".isEmpty()", List.of("a", "b")),
+                Arguments.of("ToIntFunction<Outer<String, Long>.Inner> a = Outer<String, Long>.Inner::size, b", List.of("a", "b")),
                 Arguments.of("java.util.function.Supplier<Object> s = a < b ? Gen::of : Gen::<String, Integer>of, t = c > d ? null : s", List.of("s", "t")));
     }
 

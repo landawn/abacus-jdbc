@@ -585,6 +585,176 @@ class SpringRollbackActionsTest extends TestBase {
         assertEquals(List.of("last"), calls);
     }
 
+    @Test
+    void commitReportsTheFirstVmErrorAfterRunningAllCallbacks() {
+        final var ordinary = new AssertionError("first action");
+        final var fatal = new InternalError("second action");
+        assertTrue(SpringRollbackActions.registerCommitAction(source, null, () -> {
+            throw ordinary;
+        }));
+        assertTrue(SpringRollbackActions.registerCommitAction(source, null, () -> {
+            throw fatal;
+        }));
+        assertTrue(SpringRollbackActions.registerCommitAction(source, null, () -> calls.add("last")));
+
+        actions.afterCommit();
+        assertEquals(List.of("last"), calls);
+        assertSame(fatal, assertThrows(InternalError.class, () -> actions.afterCompletion(TransactionSynchronization.STATUS_COMMITTED)));
+        assertEquals(List.of(ordinary), List.of(fatal.getSuppressed()));
+    }
+
+    @Test
+    void rollbackOnlyMarkReportsTheFirstVmErrorAfterRunningAllCallbacks() {
+        final var ordinary = new AssertionError("first undo");
+        final var fatal = new InternalError("second undo");
+        final ConnectionHolder holder = new ConnectionHolder(mock(Connection.class), true);
+        TransactionSynchronizationManager.bindResource(source, holder);
+        try {
+            onRollback("last");
+            assertTrue(SpringRollbackActions.register(source, () -> {
+                throw fatal;
+            }));
+            assertTrue(SpringRollbackActions.register(source, () -> {
+                throw ordinary;
+            }));
+
+            assertSame(fatal, SpringRollbackActions.markRollbackOnly(source));
+            assertEquals(List.of(ordinary), List.of(fatal.getSuppressed()));
+            assertTrue(holder.isRollbackOnly());
+            assertEquals(List.of("last"), calls);
+            actions.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK);
+            assertEquals(List.of("last"), calls);
+        } finally {
+            TransactionSynchronizationManager.unbindResource(source);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void rollbackDefersVmErrorUntilCompletionEvenAtASavepoint(final boolean savepoint) {
+        final var fatal = new InternalError("rollback action");
+        final Object point = new Object();
+        if (savepoint) {
+            actions.savepoint(point);
+        }
+        onRollback("last");
+        assertTrue(SpringRollbackActions.register(source, () -> {
+            throw fatal;
+        }));
+
+        if (savepoint) {
+            actions.savepointRollback(point);
+            assertEquals(List.of("last"), calls);
+        }
+        assertSame(fatal, assertThrows(InternalError.class, () -> actions.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK)));
+        assertEquals(List.of("last"), calls);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "rolledBack", "unknownOutcome", "manualSavepoint", "nestedScope" })
+    void rollbackPropagatesAnOrdinaryActionErrorAfterTheRemainingActions(final String path) {
+        final var failure = new AssertionError("ID setter");
+        final Object held = new Object();
+        final var scope = holding(held);
+        final boolean unknownOutcome = "unknownOutcome".equals(path);
+        if (unknownOutcome) {
+            // An unknown outcome undoes only the work on a connection marked rollback-only.
+            final ConnectionHolder marked = new ConnectionHolder(mock(Connection.class), true);
+            marked.setRollbackOnly();
+            TransactionSynchronizationManager.bindResource(source, marked);
+        }
+        try {
+            onRollback("outer");
+            if ("nestedScope".equals(path)) {
+                SpringRollbackActions.preparingNestedScope(owner, scope);
+            }
+            if (path.endsWith("Savepoint") || "nestedScope".equals(path)) {
+                actions.savepoint(held);
+            }
+            onRollback("first");
+            assertTrue(SpringRollbackActions.register(source, () -> {
+                throw failure;
+            }));
+            assertTrue(SpringRollbackActions.register(source, () -> {
+                throw new IllegalStateException("logged only");
+            }));
+            onRollback("last");
+
+            if ("manualSavepoint".equals(path)) {
+                // Returns normally: Spring rolls the database back to the savepoint only after this callback.
+                actions.savepointRollback(held);
+                assertEquals(List.of("last", "first"), calls);
+            } else if ("nestedScope".equals(path)) {
+                SpringRollbackActions.nestedScopeStarted(owner, scope, true);
+                actions.savepointRollback(held);
+                assertTrue(calls.isEmpty());
+                actions.nestedScopeRolledBack(scope);
+                assertEquals(List.of("last", "first"), calls);
+            }
+
+            final int status = unknownOutcome ? TransactionSynchronization.STATUS_UNKNOWN : TransactionSynchronization.STATUS_ROLLED_BACK;
+            assertSame(failure, assertThrows(AssertionError.class, () -> actions.afterCompletion(status)));
+            assertEquals(0, failure.getSuppressed().length);
+            assertEquals(List.of("last", "first", "outer"), calls);
+        } finally {
+            if (unknownOutcome) {
+                TransactionSynchronizationManager.unbindResource(source);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void theFirstOrdinaryRollbackActionErrorIsPrimaryUnlessAVmErrorFollows(final boolean fatalLater) {
+        final var first = new AssertionError("newest undo");
+        final Error later = fatalLater ? new InternalError("oldest undo") : new NoClassDefFoundError("oldest undo");
+        final Object point = new Object();
+        assertTrue(SpringRollbackActions.register(source, () -> {
+            calls.add("oldest");
+            throw later;
+        }));
+        actions.savepoint(point);
+        onRollback("middle");
+        assertTrue(SpringRollbackActions.register(source, () -> {
+            throw first;
+        }));
+
+        actions.savepointRollback(point);
+        assertEquals(List.of("middle"), calls);
+
+        final Error thrown = assertThrows(Error.class, () -> actions.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK));
+        assertEquals(List.of("middle", "oldest"), calls);
+        if (fatalLater) {
+            assertSame(later, thrown);
+            assertEquals(List.of(first), List.of(later.getSuppressed()));
+        } else {
+            assertSame(first, thrown);
+            assertEquals(List.of(later), List.of(first.getSuppressed()));
+        }
+    }
+
+    @Test
+    void unsynchronizedNestedRollbackThrowsAnOrdinaryActionErrorAfterTheRemainingActions() {
+        final var log = new RollbackActionLog();
+        final Object nested = new Object();
+        final var failure = new AssertionError("ID setter");
+        log.add(() -> calls.add("outer"));
+        log.mark(nested);
+        log.add(() -> calls.add("first"));
+        log.add(() -> {
+            throw failure;
+        });
+        log.add(() -> {
+            throw new IllegalStateException("logged only");
+        });
+        log.add(() -> calls.add("last"));
+
+        // SYNCHRONIZATION_NEVER: reported from afterRollback, once the database savepoint rollback succeeded.
+        assertSame(failure, assertThrows(AssertionError.class, () -> log.completeNestedRollback(nested, JdbcUtil.SpringRollbackActions::logSavepointFailure)));
+        assertEquals(0, failure.getSuppressed().length);
+        assertEquals(List.of("last", "first"), calls);
+    }
+
     private void resumeOuterTransaction() {
         TransactionSynchronizationManager.clearSynchronization();
         TransactionSynchronizationManager.initSynchronization();

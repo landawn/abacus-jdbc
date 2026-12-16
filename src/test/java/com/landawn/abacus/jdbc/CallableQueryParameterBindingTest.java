@@ -43,9 +43,11 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -53,6 +55,8 @@ import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
+
+import com.landawn.abacus.util.Holder;
 
 class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
 
@@ -88,6 +92,30 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
             assertArrayEquals(new byte[] { 1, 2, 3 }, copy.readAllBytes());
         }
         assertEquals(-1, text.read(), "the original reader must remain open");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void mapLookaheadCannotReplaceTheCurrentProcedureInput() throws SQLException {
+        final Reader first = new StringReader("first");
+        final Reader second = new StringReader("second");
+        final Holder<Reader> holder = Holder.of(first);
+        final Map<String, Holder<Reader>> parameters = Mockito.mock(Map.class);
+        final Set<Map.Entry<String, Holder<Reader>>> entries = Mockito.mock(Set.class);
+        final Iterator<Map.Entry<String, Holder<Reader>>> iterator = Mockito.mock(Iterator.class);
+        when(parameters.entrySet()).thenReturn(entries);
+        when(entries.iterator()).thenReturn(iterator);
+        when(iterator.next()).thenReturn(Map.entry("a", holder)).thenReturn(Map.entry("b", holder));
+        // A lazy map can prefetch its next value in hasNext() using the same holder.
+        when(iterator.hasNext()).thenReturn(true).thenAnswer(invocation -> {
+            holder.setValue(second);
+            return true;
+        }).thenReturn(false);
+
+        callableQuery.setParameters(parameters);
+
+        verify(callableStatement).setCharacterStream("a", first);
+        verify(callableStatement).setCharacterStream("b", second);
     }
 
     @Test

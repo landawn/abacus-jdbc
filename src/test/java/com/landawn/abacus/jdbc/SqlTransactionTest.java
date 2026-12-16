@@ -36,6 +36,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
 import org.mockito.InOrder;
 import org.mockito.Mock;
@@ -3430,11 +3432,11 @@ public class SqlTransactionTest extends TestBase {
 
     // Round 14 review: an Error thrown by Connection.abort (a driver written before JDBC 4.1 throws AbstractMethodError, as jTDS
     // does) skipped the release: the connection was never closed, and kept the transaction's work and its locks. It is released
-    // all the same now; a LinkageError from the abort is logged, as an unsupported abort is, and another Error is attached to the
-    // rollback failure.
+    // all the same now. A LinkageError from the abort is logged as an unsupported abort, an ordinary error is
+    // attached to the rollback failure, and a VirtualMachineError takes precedence over that failure.
     @Test
     public void testAFailedRollbackReleasesTheConnectionWhenItsAbortThrowsAnError() throws SQLException {
-        for (final Error abortError : new Error[] { new AbstractMethodError("abort"), new InternalError("abort") }) {
+        for (final Error abortError : new Error[] { new AbstractMethodError("abort"), new AssertionError("abort"), new InternalError("abort") }) {
             Mockito.reset(connection);
             when(connection.getAutoCommit()).thenReturn(true);
             when(connection.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
@@ -3442,11 +3444,17 @@ public class SqlTransactionTest extends TestBase {
             doThrow(abortError).when(connection).abort(ArgumentMatchers.any());
 
             final SqlTransaction tran = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
-            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, tran::rollbackIfNotCommitted);
+            if (abortError instanceof VirtualMachineError) {
+                assertSame(abortError, assertThrows(VirtualMachineError.class, tran::rollbackIfNotCommitted));
+                assertEquals(1, abortError.getSuppressed().length);
+                assertEquals("rollback failed", assertInstanceOf(UncheckedSQLException.class, abortError.getSuppressed()[0]).getCause().getMessage());
+            } else {
+                final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, tran::rollbackIfNotCommitted);
+                assertEquals(!(abortError instanceof LinkageError), List.of(thrown.getSuppressed()).contains(abortError));
+            }
 
             assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, tran.status());
             verify(connection).close();
-            assertEquals(!(abortError instanceof LinkageError), List.of(thrown.getSuppressed()).contains(abortError));
             assertNull(TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
         }
     }
@@ -3829,6 +3837,118 @@ public class SqlTransactionTest extends TestBase {
         verify(connection, never()).commit();
         verify(connection).close();
         assertDoesNotThrow(outer::rollbackIfNotCommitted);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void completionPromotesTheFirstFatalCallbackErrorAndStillRunsTheRemainingActions(final boolean commit) throws SQLException {
+        final SqlTransaction tx = JdbcUtil.beginTransaction(dataSource);
+        final AssertionError ordinary = new AssertionError("ordinary callback");
+        final StackOverflowError fatal = new StackOverflowError("fatal callback");
+        final InternalError later = new InternalError("later fatal callback");
+        final AtomicInteger ran = new AtomicInteger();
+        final Runnable first = () -> {
+            throw ordinary;
+        };
+        final Runnable second = () -> {
+            throw fatal;
+        };
+        final Runnable third = () -> {
+            throw later;
+        };
+
+        if (commit) {
+            tx.context().addCommitAction(null, first);
+            tx.context().addCommitAction(null, second);
+            tx.context().addCommitAction(null, third);
+            tx.context().addCommitAction(null, ran::incrementAndGet);
+        } else {
+            tx.context().addRollbackAction(ran::incrementAndGet);
+            tx.context().addRollbackAction(third);
+            tx.context().addRollbackAction(second);
+            tx.context().addRollbackAction(first);
+        }
+
+        assertSame(fatal, assertThrows(StackOverflowError.class, commit ? tx::commit : tx::rollbackIfNotCommitted));
+        assertArrayEquals(new Throwable[] { ordinary, later }, fatal.getSuppressed());
+        assertEquals(1, ran.get());
+        assertEquals(commit ? SqlTransaction.Status.COMMITTED : SqlTransaction.Status.ROLLED_BACK, tx.status());
+        verify(connection).close();
+    }
+
+    @Test
+    void fatalRollbackActionFailurePreservesTheDriverFailureAndFinishesCleanup() throws SQLException {
+        final SqlTransaction tx = JdbcUtil.beginTransaction(dataSource);
+        final SQLException rollback = new SQLException("rollback failed");
+        final StackOverflowError fatal = new StackOverflowError("restore ID");
+        doThrow(rollback).when(connection).rollback();
+        tx.context().addRollbackAction(() -> {
+            throw fatal;
+        });
+
+        assertSame(fatal, assertThrows(StackOverflowError.class, tx::rollbackIfNotCommitted));
+        assertEquals(1, fatal.getSuppressed().length);
+        assertSame(rollback, assertInstanceOf(UncheckedSQLException.class, fatal.getSuppressed()[0]).getCause());
+        assertEquals(0, fatal.getSuppressed()[0].getSuppressed().length);
+        assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, tx.status());
+        verify(connection).close();
+    }
+
+    @Test
+    void fatalConnectionResetAfterCommitPreservesTheActionFailureAndStillReleasesTheConnection() throws SQLException {
+        final SqlTransaction tx = JdbcUtil.beginTransaction(dataSource);
+        final AssertionError action = new AssertionError("cache invalidation");
+        final InternalError fatal = new InternalError("reset failed");
+        doThrow(fatal).when(connection).setAutoCommit(true);
+        tx.context().addCommitAction(null, () -> {
+            throw action;
+        });
+
+        assertSame(fatal, assertThrows(InternalError.class, tx::commit));
+        assertArrayEquals(new Throwable[] { action }, fatal.getSuppressed());
+        assertEquals(SqlTransaction.Status.COMMITTED, tx.status());
+        verify(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+        verify(connection).close();
+    }
+
+    @Test
+    void fatalResetDuringInitialSetupStillRestoresIsolation() throws SQLException {
+        final SQLException setup = new SQLException("initial isolation");
+        final InternalError fatal = new InternalError("restore auto-commit");
+        doThrow(setup).when(connection).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+        doThrow(fatal).when(connection).setAutoCommit(true);
+
+        assertSame(fatal, assertThrows(InternalError.class, () -> JdbcUtil.beginTransaction(dataSource, IsolationLevel.SERIALIZABLE)));
+        assertArrayEquals(new Throwable[] { setup }, fatal.getSuppressed());
+        verify(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+        verify(connection).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void failedNestedSetupPropagatesFatalRestorationOrRollbackActionErrors(final boolean fatalRestore) throws SQLException {
+        try (SqlTransaction outer = JdbcUtil.beginTransaction(dataSource)) {
+            final SQLException setup = new SQLException("nested isolation");
+            final InternalError fatal = new InternalError("fatal cleanup");
+            final AtomicInteger ran = new AtomicInteger();
+            doThrow(setup).when(connection).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+            doThrow(fatalRestore ? fatal : new AssertionError("restore failed")).doNothing()
+                    .when(connection)
+                    .setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            outer.context().addRollbackAction(ran::incrementAndGet);
+            if (!fatalRestore) {
+                outer.context().addRollbackAction(() -> {
+                    throw fatal;
+                });
+            }
+
+            assertSame(fatal, assertThrows(InternalError.class, () -> JdbcUtil.beginTransaction(dataSource, IsolationLevel.SERIALIZABLE)));
+            assertSame(setup, assertInstanceOf(UncheckedSQLException.class, fatal.getSuppressed()[0]).getCause());
+            assertEquals(1, ran.get());
+            assertEquals(SqlTransaction.Status.MARKED_ROLLBACK, outer.status());
+        }
+        verify(connection).rollback();
+        verify(connection).close();
     }
 
     // An Error thrown by a rollback action (an OutOfMemoryError or a LinkageError while putting generated IDs back) was logged

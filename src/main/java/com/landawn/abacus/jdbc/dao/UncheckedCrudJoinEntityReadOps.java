@@ -40,7 +40,10 @@ import com.landawn.abacus.util.u.Optional;
  * corresponding {@code @JoinedBy} properties of the entity instance returned by each {@code get},
  * {@code getOrNull}, and {@code batchGet} method. When a method accepts a collection of join entity classes,
  * a {@code null} or empty collection results in no join entities being loaded, and a class listed more than once is
- * loaded once. All requested keys are checked before loading the first batch of associations.</p>
+ * loaded once. Reads capture the selected classes and columns before querying the parent. Joined
+ * batch reads also retain the requested IDs across routing callbacks. These snapshots are shallow.
+ * Keep mutable ID values stable throughout the call. All requested keys are checked before
+ * loading the first batch of associations.</p>
  *
  * <p>When joins are requested, the helper bypasses result caches for the parent lookup and the
  * assembled result. This keeps the in-place changes isolated from a cached parent and lets the

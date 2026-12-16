@@ -1,9 +1,11 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -20,6 +22,47 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 @Tag("2025")
 class ResultSetProxyCacheLifecycleTest {
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void getObject_dateAfterTextInGenericColumn_reusesMetadataAndPreservesOtherTypes(final boolean byLabel) throws SQLException {
+        final ResultSet delegate = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final Date date = Date.valueOf("2026-10-11");
+        final Timestamp timestamp = Timestamp.valueOf("2026-10-11 12:34:56.123456789");
+        when(delegate.getMetaData()).thenReturn(metadata).thenThrow(new SQLException("metadata requested twice"));
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnClassName(1)).thenReturn(Object.class.getName());
+        when(delegate.findColumn("value")).thenReturn(1);
+        when(delegate.getObject(1)).thenReturn("text", date, timestamp);
+
+        final ResultSet proxy = ResultSetProxy.wrap(delegate);
+        assertSame("text", proxy.getObject(1));
+        assertSame(date, byLabel ? proxy.getObject("value") : proxy.getObject(1));
+        assertSame(timestamp, proxy.getObject(1));
+        verify(delegate).getMetaData();
+    }
+
+    @Test
+    void mixedOracleTimestampsAfterTextKeepTheGenericGetter() throws SQLException {
+        final ResultSet delegate = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final Timestamp plain = Timestamp.valueOf("2026-10-11 12:34:56.123456789");
+        final Timestamp zoned = Timestamp.valueOf("2026-10-11 02:34:56");
+        when(delegate.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(delegate.findColumn("value")).thenReturn(1);
+        when(delegate.getObject(1)).thenReturn("first", new oracle.sql.TIMESTAMP(plain), new oracle.sql.TIMESTAMPLTZ(), "last");
+        when(delegate.getTimestamp(1)).thenReturn(zoned);
+
+        final ResultSet proxy = ResultSetProxy.wrap(delegate);
+        assertEquals("first", proxy.getObject(1));
+        assertEquals(plain, proxy.getObject(1));
+        assertSame(zoned, proxy.getObject("value"));
+        assertEquals("last", proxy.getObject("value"));
+        verify(metadata, never()).getColumnClassName(1);
+        verify(delegate).getTimestamp(1);
+    }
+
     @Test
     void aDateReadUsesOneMetadataSnapshotEvenWhenTheWrapperIsClosed() throws Exception {
         final ResultSet delegate = mock(ResultSet.class);

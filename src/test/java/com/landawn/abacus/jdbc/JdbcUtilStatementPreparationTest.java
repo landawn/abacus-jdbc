@@ -1,8 +1,11 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -19,6 +22,66 @@ import org.junit.jupiter.params.provider.ValueSource;
 import com.landawn.abacus.query.ParsedSql;
 
 class JdbcUtilStatementPreparationTest extends JdbcUtilTestSupport {
+
+    @ParameterizedTest
+    @ValueSource(strings = { "plainNames", "plainIndexes", "namedNames", "namedIndexes", "parsedNames", "parsedIndexes" })
+    void generatedKeyColumnsAreCapturedBeforeConnectionAcquisition(final String variant) throws SQLException {
+        final String sql = "INSERT INTO sample VALUES (?)";
+        final String named = "INSERT INTO sample VALUES (:value)";
+        final String[] names = { "id" };
+        final int[] indexes = { 1 };
+        when(mockDataSource.getConnection()).thenAnswer(call -> {
+            names[0] = "version";
+            indexes[0] = 2;
+            return mockConnection;
+        });
+        when(mockConnection.prepareStatement(eq(sql), any(String[].class))).thenReturn(mockPreparedStatement);
+        when(mockConnection.prepareStatement(eq(sql), any(int[].class))).thenReturn(mockPreparedStatement);
+
+        try (var query = switch (variant) {
+            case "plainNames" -> JdbcUtil.prepareQuery(mockDataSource, sql, names);
+            case "plainIndexes" -> JdbcUtil.prepareQuery(mockDataSource, sql, indexes);
+            case "namedNames" -> JdbcUtil.prepareNamedQuery(mockDataSource, named, names);
+            case "namedIndexes" -> JdbcUtil.prepareNamedQuery(mockDataSource, named, indexes);
+            case "parsedNames" -> JdbcUtil.prepareNamedQuery(mockDataSource, ParsedSql.parse(named), names);
+            default -> JdbcUtil.prepareNamedQuery(mockDataSource, ParsedSql.parse(named), indexes);
+        }) {
+            if (variant.endsWith("Names")) {
+                verify(mockConnection).prepareStatement(sql, new String[] { "id" });
+            } else {
+                verify(mockConnection).prepareStatement(sql, new int[] { 1 });
+            }
+        }
+        verify(mockPreparedStatement).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void driversCannotModifyReusableGeneratedKeyColumns(final boolean parsed) throws SQLException {
+        final String sql = "INSERT INTO sample VALUES (?)";
+        final ParsedSql named = ParsedSql.parse("INSERT INTO sample VALUES (:value)");
+        final String[] names = { "id" };
+        final int[] indexes = { 1 };
+
+        when(mockConnection.prepareStatement(sql, names)).thenAnswer(call -> {
+            call.getArgument(1, String[].class)[0] = "ID";
+            return mockPreparedStatement;
+        });
+        when(mockConnection.prepareStatement(sql, indexes)).thenAnswer(call -> {
+            call.getArgument(1, int[].class)[0] = 0;
+            return mockPreparedStatement;
+        });
+
+        if (parsed) {
+            JdbcUtil.prepareStatement(mockConnection, named, names);
+            JdbcUtil.prepareStatement(mockConnection, named, indexes);
+        } else {
+            JdbcUtil.prepareStatement(mockConnection, sql, names);
+            JdbcUtil.prepareStatement(mockConnection, sql, indexes);
+        }
+        assertArrayEquals(new String[] { "id" }, names);
+        assertArrayEquals(new int[] { 1 }, indexes);
+    }
 
     @ParameterizedTest
     @ValueSource(ints = { 0, 1, 2 })

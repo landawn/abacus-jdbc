@@ -68,23 +68,20 @@ final class PositionalBindings {
         }
     }
 
-    @SuppressWarnings("unchecked")
     void add(final Object value, final Type<?> type) throws SQLException {
-        // The handler belongs to this position. Replacing it with the value's runtime type
-        // would discard property conversions and change the way a typed null is sent.
-        // WHY unwrap built-in holders here: holder-wrapped InputStream/Reader values (e.g., Optional<InputStream>,
-        // Holder<Reader>, or Optional<Object> holding a stream) must be unwrapped before usesBuiltInStreamBinding
-        // and PendingBindings.add so repeated positional streams are buffered and replayed consistently.
-        final Object boundValue;
-        final Type<Object> handler;
+        // Unwrap before checking for shared streams, keeping custom handlers and typed nulls intact.
         if (Jdbc.needsHolderUnwrap(value, type)) {
             final Jdbc.UnwrappedParameter unwrapped = Jdbc.unwrapBuiltInHolder(value, type);
-            boundValue = unwrapped.value();
-            handler = unwrapped.type();
+            addUnwrapped(unwrapped.value(), unwrapped.type());
         } else {
-            boundValue = value;
-            handler = (Type<Object>) type;
+            addUnwrapped(value, type);
         }
+    }
+
+    /** A named value may already have been unwrapped when the source was read. */
+    @SuppressWarnings("unchecked")
+    void addUnwrapped(final Object boundValue, final Type<?> type) throws SQLException {
+        final Type<Object> handler = (Type<Object>) type;
         final boolean stream = JdbcUtil.usesBuiltInStreamBinding(boundValue, handler);
         if (pending == null && !stream) {
             bind(next++, boundValue, handler);
@@ -97,11 +94,10 @@ final class PositionalBindings {
     }
 
     private void bind(final int index, final Object value, final Type<Object> handler) throws SQLException {
-        if (handler == null) {
-            statement.setObject(index, value);
-        } else {
-            Jdbc.setUnwrappedTypedParameter(statement, index, handler, value);
+        if (query != null) {
+            query.observeBinding(value);
         }
+        Jdbc.setUnwrappedTypedParameter(statement, index, handler, value);
     }
 
     /** Adds one {@code @BindList} expansion. Keep the common primitive arrays unboxed on the direct path. */

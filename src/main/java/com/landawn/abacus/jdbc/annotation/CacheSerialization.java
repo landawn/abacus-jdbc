@@ -28,7 +28,12 @@ import com.landawn.abacus.annotation.Beta;
  * {@code Long}, {@code Float}, {@code Double}, {@code Character}), exact {@link java.math.BigInteger}, exact
  * {@link java.math.BigDecimal}, {@link java.util.UUID}, {@code Enum} constants, primitive optional wrappers
  * ({@code OptionalInt}/{@code OptionalLong}/{@code OptionalDouble} and their Abacus counterparts), empty
- * {@code Optional}/{@code Nullable} wrappers, and present-{@code null} {@code Nullable} wrappers. Other values—including
+ * {@code Optional}/{@code Nullable} wrappers, and present-{@code null} {@code Nullable} wrappers.
+ * A {@link com.landawn.abacus.jdbc.Jdbc.OutParamResult} can also be shared when every value belongs to
+ * this list. Its definitions and keys are immutable. The copying strategies isolate mutable output
+ * values whether returned directly, combined with result sets or wrapped in an optional or nullable
+ * value. Results with live JDBC output handles bypass caching.
+ * Other values—including
  * {@link com.landawn.abacus.util.Immutable} marker implementations (such as {@code ImmutableList},
  * {@code ImmutableEntry}, or user-defined {@code Immutable} types), which may wrap mutable elements or state—are copied
  * through the selected strategy, except that {@link #JSON} additionally shares {@code java.time} values and top-level
@@ -99,7 +104,11 @@ public enum CacheSerialization {
      *
      * <p>The top-level copy is rebuilt as the value's runtime class, using the element, key/value or wrapped types
      * declared by the DAO method's generic return type (for example {@code List<User>},
-     * {@code Map<Long, User>} or {@code u.Optional<User>}). Where the declared return type does not resolve these
+     * {@code Map<Long, User>} or {@code u.Optional<User>}). For {@link MappedByKey} and {@link MergedById},
+     * the copy uses the DAO entity type and, for a map, its key property's type even when the method
+     * declares supertypes. A procedure that returns rows alongside output parameters uses each
+     * tuple component's declared row type, including nested lists for multiple result sets.
+     * Where the declared return type does not resolve these
      * types beyond {@code Object} (for example, it uses a type variable of the method, or one the DAO interface does
      * not bind), the value held by an optional/nullable wrapper uses its runtime class, and collection elements and
      * map keys/values use their common runtime class when all non-null values have the same class. Otherwise the
@@ -118,8 +127,9 @@ public enum CacheSerialization {
      * ({@code Map<String, List<? extends T>>}). Only a bean whose class the JSON parser cannot construct (an anonymous
      * class, or one without a no-argument constructor, an all-arguments constructor or a builder) comes back as a
      * {@code Map} of its properties there, also when all the beans are of that class, and so does such a bean held by
-     * an optional/nullable wrapper whose value type is not resolved. A position declared as a concrete bean class is
-     * read as that class, whatever subclass an element has; a bean in any other unresolved position below the
+     * an optional/nullable wrapper whose value type is not resolved. Outside the mapped and merged results
+     * described above, a position declared as a concrete bean class is read as that class, whatever subclass
+     * an element has. A bean in any other unresolved position below the
      * top-level container keeps the serializer's defaults (generally a {@code Map}). So do the elements of an array of
      * a type variable that the DAO interface binds to an abstract class or an interface ({@code List<T[]>}), which is
      * read as an {@code Object[]}.</p>

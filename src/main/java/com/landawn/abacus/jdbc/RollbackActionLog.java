@@ -186,6 +186,7 @@ final class RollbackActionLog {
      * stop the remaining ones: its failure (any {@code Throwable}, also a checked exception thrown without being declared)
      * is passed to {@code failureHandler}, after restoring the thread's interrupt flag for an {@link InterruptedException}.
      * If the handler itself fails, its first failure is rethrown after all actions have been attempted.
+     * A {@link VirtualMachineError} from a failed handler or the action it could not report takes precedence.
      *
      * @param failureHandler receives the failure of each action that throws
      */
@@ -313,6 +314,12 @@ final class RollbackActionLog {
      * @param failureHandler receives the failure of each action that throws
      */
     void runNewestFirstSinceNewestMark(final Object tag, final Consumer<? super Throwable> failureHandler) {
+        runNewestFirstSinceNewestMark(tag, failureHandler, failureHandler);
+    }
+
+    // A pending savepoint can outlive the participant whose rollback initiated these actions.
+    void runNewestFirstSinceNewestMark(final Object tag, final Consumer<? super Throwable> failureHandler,
+            final Consumer<? super Throwable> deferredFailureHandler) {
         if (marks == 0) {
             runNewestFirst(tag, failureHandler);
             return;
@@ -326,7 +333,7 @@ final class RollbackActionLog {
                     // A participant with local actions detaches this log permanently on rollback. If a
                     // listener aborted begin and this was another manager's savepoint, finish the rollback
                     // when that reservation is cancelled. Synchronized logs still follow the owner's outcome.
-                    mark.onCancellation(() -> runNewestFirstSinceNewestMark(null, failureHandler));
+                    mark.onCancellation(() -> runNewestFirstSinceNewestMark(null, deferredFailureHandler));
                 }
                 runMatching(entries.subList(i + 1, entries.size()), it -> it == tag, failureHandler);
                 return;
@@ -388,10 +395,8 @@ final class RollbackActionLog {
                 } catch (final Throwable failure) { // NOSONAR
                     // The actions are already detached. If a diagnostic callback aborts this loop, the
                     // remaining entities would keep generated IDs for rows that were just rolled back.
-                    if (failure != e) {
-                        failure.addSuppressed(e);
-                    }
-                    reportingFailure = JdbcFailures.withSuppressed(reportingFailure, failure);
+                    final Throwable unreported = JdbcFailures.mergePreservingVmError(failure, e);
+                    reportingFailure = JdbcFailures.mergePreservingVmError(reportingFailure, unreported);
                 }
             }
         }
@@ -402,6 +407,20 @@ final class RollbackActionLog {
 
     /** A registered action and its tag. */
     private record Entry(Object tag, Runnable action) {
+    }
+
+    private static void runCancellations(final List<Runnable> pending) {
+        Throwable failure = null;
+        for (final Runnable cancellation : pending) {
+            try {
+                cancellation.run();
+            } catch (final Throwable e) { //NOSONAR - finish every participant's deferred rollback
+                failure = JdbcFailures.mergePreservingVmError(failure, e);
+            }
+        }
+        if (failure != null) {
+            throw JdbcFailures.rethrow(failure);
+        }
     }
 
     /**
@@ -435,17 +454,7 @@ final class RollbackActionLog {
             if (cancellations != null) {
                 final List<Runnable> pending = cancellations;
                 cancellations = null;
-                Throwable failure = null;
-                for (final Runnable cancellation : pending) {
-                    try {
-                        cancellation.run();
-                    } catch (final Throwable e) { //NOSONAR
-                        failure = JdbcFailures.withSuppressed(failure, e);
-                    }
-                }
-                if (failure != null) {
-                    throw JdbcFailures.rethrow(failure);
-                }
+                runCancellations(pending);
             }
         }
 
@@ -515,17 +524,7 @@ final class RollbackActionLog {
             if (cancellations != null) {
                 final List<Runnable> pending = cancellations;
                 cancellations = null;
-                Throwable failure = null;
-                for (final Runnable cancellation : pending) {
-                    try {
-                        cancellation.run();
-                    } catch (final Throwable e) {
-                        failure = JdbcFailures.withSuppressed(failure, e);
-                    }
-                }
-                if (failure != null) {
-                    throw JdbcFailures.rethrow(failure);
-                }
+                runCancellations(pending);
             }
         }
 
@@ -813,9 +812,12 @@ final class RollbackActionLog {
          * first getter that failed left nothing recorded, so a rollback put back the captured IDs of every entity, overwriting
          * those the application had set since.
          *
-         * @throws RuntimeException the first failure to read an entity's ID values (later ones attached to it), once every
-         *         entity has been recorded; also a checked exception a getter throws without declaring it, rethrown as it is
-         * @throws Error the first such {@code Error}, likewise
+         * <p>After visiting all entities, the first failure is rethrown with later failures suppressed.
+         * A {@link VirtualMachineError} takes precedence over ordinary failures.</p>
+         *
+         * @throws RuntimeException if the primary failure is a runtime exception. An undeclared checked exception
+         *         also propagates unchanged
+         * @throws Error if the primary failure is an error
          */
         void recordWrittenValues() {
             final Object[] written = new Object[idValues.length];
@@ -833,7 +835,7 @@ final class RollbackActionLog {
                         // so a rollback put back the captured IDs of every entity, also those the application had set since.
                         // A getter failure implies at least one ID part. Mark the entire entity in its first slot.
                         written[i * idPropInfos.length] = UNKNOWN;
-                        firstFailure = JdbcFailures.withSuppressed(firstFailure, e);
+                        firstFailure = JdbcFailures.mergePreservingVmError(firstFailure, e);
                     }
                 }
             }
@@ -852,7 +854,8 @@ final class RollbackActionLog {
          * An entity whose written values could not be read is also left alone (see {@link #recordWrittenValues()}).
          * A failing accessor does not prevent restoring other eligible properties or entities, also one throwing a checked
          * exception it does not declare (Kotlin, a sneaky throw). The first failure is rethrown as it is after the remaining
-         * restorations have been attempted, with later failures suppressed.
+         * restorations have been attempted, with later failures suppressed. A {@link VirtualMachineError}
+         * takes precedence over ordinary failures.
          */
         @Override
         public void run() {
@@ -875,23 +878,25 @@ final class RollbackActionLog {
                     }
                 } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                     // Without a readable current ID, this entity cannot safely be distinguished from an application edit.
-                    firstFailure = JdbcFailures.withSuppressed(firstFailure, e);
+                    firstFailure = JdbcFailures.mergePreservingVmError(firstFailure, e);
                     continue;
                 }
 
+                // Reuse the verified values until a setter runs. A composite-ID setter can reset
+                // another part even if it throws, so read the remaining parts from the entity then.
+                boolean verified = writtenValues != null;
                 for (int j = 0; j < idPropInfos.length; j++) {
                     try {
-                        // holdsWrittenValues already verified the whole key. A second getter call may
-                        // allocate a defensive copy of a binary ID, or even fail after the successful read.
-                        final Object current = writtenValues == null ? idPropInfos[j].getPropValue(entity) : writtenValues[offset + j];
+                        final Object current = verified ? writtenValues[offset + j] : idPropInfos[j].getPropValue(entity);
                         final Object original = idValues[offset + j];
                         if (!sameIdValue(current, original)) {
+                            verified = false;
                             idPropInfos[j].setPropValue(entity, original);
                         }
                     } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                         // One batch snapshot covers many IDs; a broken accessor must not leave all later IDs assigned. WHY
                         // Throwable: an undeclared checked exception of an accessor skipped the remaining IDs and entities.
-                        firstFailure = JdbcFailures.withSuppressed(firstFailure, e);
+                        firstFailure = JdbcFailures.mergePreservingVmError(firstFailure, e);
                     }
                 }
             }

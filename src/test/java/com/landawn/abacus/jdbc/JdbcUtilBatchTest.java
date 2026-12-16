@@ -9,15 +9,20 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.AbstractCollection;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.RandomAccess;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -28,6 +33,209 @@ import org.junit.jupiter.params.provider.ValueSource;
 import com.landawn.abacus.exception.UncheckedSQLException;
 
 class JdbcUtilBatchTest extends JdbcUtilTestSupport {
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void emptyRowSnapshotDoesNotBorrowOrPrepare(final boolean large, final boolean borrow) throws SQLException {
+        final List<Integer> rows = new ArrayList<>(List.of(1)) {
+            @Override
+            public Object[] toArray() {
+                // Simulate a live view losing its last row between the initial emptiness check and the snapshot.
+                clear();
+                return super.toArray();
+            }
+        };
+        final String sql = "INSERT INTO sample VALUES (?)";
+
+        final long count;
+        if (borrow) {
+            count = large ? JdbcUtil.executeLargeBatchUpdate(mockDataSource, sql, rows, 1) : JdbcUtil.executeBatchUpdate(mockDataSource, sql, rows, 1);
+        } else {
+            count = large ? JdbcUtil.executeLargeBatchUpdate(mockConnection, sql, rows, 1) : JdbcUtil.executeBatchUpdate(mockConnection, sql, rows, 1);
+        }
+
+        assertEquals(0, count);
+        verifyNoInteractions(mockDataSource, mockConnection, mockPreparedStatement);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "prepare", "call", "execute", "large" })
+    void parameterlessBatchesUseOnlyTheNumberOfRows(final String route) throws SQLException {
+        final List<?> repetitions = new AbstractList<>() {
+            @Override
+            public int size() {
+                return 3;
+            }
+
+            @Override
+            public Object get(final int index) {
+                throw new AssertionError("A parameterless batch has no values to fetch");
+            }
+        };
+        final String sql = "INSERT INTO sample DEFAULT VALUES";
+        final var stmt = route.equals("call") ? mockCallableStatement : mockPreparedStatement;
+
+        switch (route) {
+            case "prepare" -> assertSame(stmt, JdbcUtil.prepareBatchStmt(mockConnection, sql, repetitions));
+            case "call" -> assertSame(stmt, JdbcUtil.prepareBatchCall(mockConnection, "{call test_proc()}", repetitions));
+            case "execute" -> {
+                when(stmt.executeBatch()).thenReturn(new int[] { 1, 1 }, new int[] { 1 });
+                assertEquals(3, JdbcUtil.executeBatchUpdate(mockConnection, sql, repetitions, 2));
+            }
+            case "large" -> {
+                when(stmt.executeLargeBatch()).thenReturn(new long[] { 1, 1 }, new long[] { 1 });
+                assertEquals(3, JdbcUtil.executeLargeBatchUpdate(mockConnection, sql, repetitions, 2));
+            }
+            default -> throw new AssertionError(route);
+        }
+        verify(stmt, org.mockito.Mockito.times(3)).addBatch();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void singleRowBatchKeepsTheValidatedRowWhenStatementPreparationAddsRows(final boolean large, final boolean borrow) throws SQLException {
+        final List<Integer> rows = new ArrayList<>(List.of(1));
+        final String sql = "INSERT INTO sample VALUES (?)";
+        when(mockConnection.prepareStatement(sql)).thenAnswer(call -> {
+            rows.set(0, 2);
+            rows.add(3);
+            return mockPreparedStatement;
+        });
+        stubBatchCounts(large, 1);
+
+        final long count;
+        if (borrow) {
+            count = large ? JdbcUtil.executeLargeBatchUpdate(mockDataSource, sql, rows, 1) : JdbcUtil.executeBatchUpdate(mockDataSource, sql, rows, 1);
+        } else {
+            count = large ? JdbcUtil.executeLargeBatchUpdate(mockConnection, sql, rows, 1) : JdbcUtil.executeBatchUpdate(mockConnection, sql, rows, 1);
+        }
+
+        assertEquals(1, count);
+        verify(mockPreparedStatement).setInt(1, 1);
+        verify(mockPreparedStatement).addBatch();
+        verify(mockConnection, never()).setAutoCommit(anyBoolean());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void batchUsesTheSameRowReferencesForValidationAndBinding(final boolean large) throws SQLException {
+        final List<Integer> rows = new ArrayList<>(Arrays.asList(1, null, 3));
+        final String sql = "INSERT INTO sample VALUES (?)";
+        when(mockConnection.prepareStatement(sql)).thenAnswer(call -> {
+            rows.set(1, 99);
+            return mockPreparedStatement;
+        });
+        stubBatchCounts(large, 1, 1, 1);
+
+        final long count = large ? JdbcUtil.executeLargeBatchUpdate(mockConnection, sql, rows) : JdbcUtil.executeBatchUpdate(mockConnection, sql, rows);
+        assertEquals(3, count);
+        verify(mockPreparedStatement).setObject(1, null);
+        verify(mockPreparedStatement, never()).setInt(1, 99);
+    }
+
+    @Test
+    void namedValidationCannotDowngradeMultipleRowsToAutoCommit() throws SQLException {
+        final List<Map<String, Integer>> rows = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final Map<String, Integer> first = new LinkedHashMap<>() {
+            @Override
+            public boolean containsKey(final Object key) {
+                rows.removeIf(row -> row != this);
+                return super.containsKey(key);
+            }
+        };
+        first.put("v", 1);
+        rows.add(first);
+        rows.add(Map.of("v", 2));
+        when(mockConnection.getAutoCommit()).thenReturn(true);
+        stubBatchCounts(false, 1, 1);
+
+        assertEquals(2, JdbcUtil.executeBatchUpdate(mockConnection, "UPDATE sample SET v = :v", rows));
+        verify(mockConnection).setAutoCommit(false);
+        verify(mockPreparedStatement).setInt(1, 2);
+        verify(mockConnection).commit();
+        verify(mockConnection).setAutoCommit(true);
+    }
+
+    @Test
+    void collectionAndNamedRowsShareOnlyTheCurrentParameterValues() throws SQLException {
+        final List<?> rows = List.of(List.of(1, "one"), Map.of("v", "mapped"), Arrays.asList(null, 2, "unused"), Map.of("v", 3));
+        final var order = org.mockito.Mockito.inOrder(mockPreparedStatement);
+
+        JdbcUtil.executeBatchUpdate(mockConnection, "UPDATE data SET a = :v, b = :v", rows, 2);
+
+        order.verify(mockPreparedStatement).setInt(1, 1);
+        order.verify(mockPreparedStatement).setString(2, "one");
+        order.verify(mockPreparedStatement).addBatch();
+        order.verify(mockPreparedStatement).setString(1, "mapped");
+        order.verify(mockPreparedStatement).setString(2, "mapped");
+        order.verify(mockPreparedStatement).addBatch();
+        order.verify(mockPreparedStatement).executeBatch();
+        order.verify(mockPreparedStatement).setObject(1, null);
+        order.verify(mockPreparedStatement).setInt(2, 2);
+        order.verify(mockPreparedStatement).addBatch();
+        order.verify(mockPreparedStatement).setInt(1, 3);
+        order.verify(mockPreparedStatement).setInt(2, 3);
+        order.verify(mockPreparedStatement).addBatch();
+        order.verify(mockPreparedStatement).executeBatch();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void incompleteCollectionCannotReuseTheEndOfThePreviousRow(final boolean randomAccess) throws SQLException {
+        class ShrinkingList extends AbstractList<Integer> implements RandomAccess {
+            private int remaining = 2;
+
+            @Override
+            public Integer get(final int index) {
+                java.util.Objects.checkIndex(index, remaining);
+                remaining = 1;
+                return 3;
+            }
+
+            @Override
+            public int size() {
+                return remaining;
+            }
+        }
+
+        final var shrinking = randomAccess ? new ShrinkingList() : new AbstractCollection<Integer>() {
+            @Override
+            public int size() {
+                return 2;
+            }
+
+            @Override
+            public Iterator<Integer> iterator() {
+                return List.of(3).iterator();
+            }
+        };
+
+        final var error = assertThrows(IllegalArgumentException.class,
+                () -> JdbcUtil.executeBatchUpdate(mockConnection, "INSERT INTO sample VALUES (?, ?)", List.of(List.of(1, 2), shrinking)));
+        assertTrue(error.getMessage().contains("only 1"));
+        verify(mockPreparedStatement, never()).setInt(1, 3);
+        verify(mockPreparedStatement, never()).executeBatch();
+    }
+
+    @Test
+    void aFailingGetterOnAFullWidthRowKeepsItsOriginalError() throws SQLException {
+        final IndexOutOfBoundsException failure = new IndexOutOfBoundsException("computed cell");
+        class ComputedRow extends AbstractList<Integer> implements RandomAccess {
+            @Override
+            public Integer get(final int index) {
+                throw failure;
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+        }
+
+        assertSame(failure, assertThrows(IndexOutOfBoundsException.class,
+                () -> JdbcUtil.executeBatchUpdate(mockConnection, "INSERT INTO sample VALUES (?, ?)", List.of(new ComputedRow()))));
+        verify(mockPreparedStatement, never()).addBatch();
+    }
 
     @Test
     void namedBatchRebindsRepeatedParametersWhenTheValueBecomesNullOrChangesType() throws SQLException {

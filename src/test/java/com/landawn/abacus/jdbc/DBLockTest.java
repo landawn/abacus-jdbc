@@ -1592,6 +1592,67 @@ public class DBLockTest extends TestBase {
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
+    void cleanupDiagnosticCannotMaskLockExecutionFailure(final boolean release) throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final InternalError execution = new InternalError("execution");
+        final SQLException close = new SQLException("close");
+        final Throwable diagnostic = new Throwable("undeclared appender failure");
+        if (release) {
+            when(fixture.preparedStatement.executeUpdate()).thenThrow(execution);
+        } else {
+            when(fixture.preparedStatement.executeUpdate()).thenReturn(0).thenThrow(execution);
+        }
+        doThrow(close).when(fixture.connection).close();
+
+        try (DBLock lock = fixture.lock;
+             var jdbc = mockStatic(JdbcUtil.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+            // Deliver the appender's throwable at the logging boundary, before Log4j can wrap it.
+            final AtomicInteger failures = new AtomicInteger();
+            jdbc.when(() -> JdbcUtil.logSafely(any(Runnable.class))).thenAnswer(invocation -> {
+                invocation.callRealMethod();
+                if (failures.getAndSet(0) > 0) {
+                    throw diagnostic;
+                }
+                return null;
+            });
+            FailingLogAppender.withAppender(JdbcUtil.class, "Failed to close Connection", failures, () -> {
+            }, () -> assertSame(execution, assertThrows(InternalError.class, () -> {
+                if (release) {
+                    lock.unlock("resource", "code");
+                } else {
+                    lock.tryLock("resource", 0);
+                }
+            })));
+        }
+        assertEquals(List.of(diagnostic), List.of(execution.getSuppressed()));
+        assertEquals(List.of(close), List.of(diagnostic.getSuppressed()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void tryLock_vmErrorDuringCleanup_preservesTheEarlierError(final boolean insertCommitted) throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final LinkageError earlier = new LinkageError("driver failure");
+        final StackOverflowError fatal = new StackOverflowError("cleanup failure");
+        if (insertCommitted) {
+            // Returning the INSERT's connection fails, then deleting the undelivered lease fails.
+            when(fixture.preparedStatement.executeUpdate()).thenReturn(0, 1).thenThrow(fatal);
+            doThrow(earlier).doNothing().when(fixture.connection).close();
+        } else {
+            when(fixture.preparedStatement.executeUpdate()).thenReturn(0).thenThrow(earlier);
+            doThrow(fatal).when(fixture.connection).close();
+        }
+
+        try (DBLock lock = fixture.lock) {
+            assertSame(fatal, assertThrows(StackOverflowError.class, () -> lock.tryLock("resource", 0)));
+            assertEquals(List.of(earlier), List.of(fatal.getSuppressed()));
+            assertTrue(targetCodePool(lock).isEmpty());
+            verify(fixture.connection, times(insertCommitted ? 2 : 1)).close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     void closeErrorIsNeverRetriedAfterAnOrdinaryLockFailure(final boolean duringInsert) throws Exception {
         final LockFixture fixture = newLockFixture();
         final SQLException execution = new SQLException("failed update");
@@ -1651,6 +1712,65 @@ public class DBLockTest extends TestBase {
         assertEquals(List.of(release), List.of(closing.getSuppressed()));
         assertTrue(targetCodePool(fixture.lock).isEmpty());
         verify(fixture.connection, times(2)).close();
+    }
+
+    // The INSERT is committed, then an ordinary exception (here from SQL logging) prevents delivery of the code. If deleting
+    // that row fails with an Error, the Error is thrown with the exception suppressed, and the acquisition is not retried.
+    @Test
+    void releaseErrorAfterCommittedInsertReplacesAnOrdinaryFailureAndStopsRetrying() throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final SQLException logging = new SQLException("SQL logging failed after the INSERT");
+        final NoClassDefFoundError release = new NoClassDefFoundError("driver class unloaded");
+        when(fixture.preparedStatement.executeUpdate()).thenReturn(0, 1).thenThrow(release);
+
+        try (var jdbc = mockStatic(JdbcUtil.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+            jdbc.when(() -> JdbcUtil.executeUpdateWithCount(any(PreparedStatement.class), any())).thenAnswer(invocation -> {
+                final Object result = invocation.callRealMethod();
+                // Only the INSERT reports its execution to DBLock's InsertExecution.
+                if ("InsertExecution".equals(invocation.getArgument(1).getClass().getSimpleName())) {
+                    throw logging;
+                }
+                return result;
+            });
+
+            assertSame(release, assertThrows(NoClassDefFoundError.class, () -> fixture.lock.tryLock("resource", 60_000L, 1_000L, 0L)));
+        }
+
+        assertEquals(List.of(logging), List.of(release.getSuppressed()));
+        assertEquals(0, logging.getSuppressed().length);
+        assertTrue(targetCodePool(fixture.lock).isEmpty());
+        // Expired-row cleanup, INSERT and the failed release only: no second attempt.
+        verify(fixture.preparedStatement, times(3)).executeUpdate();
+        verify(fixture.connection, times(2)).close();
+    }
+
+    // The code is registered, then an ordinary exception prevents its delivery. A release Error is thrown in its place as well.
+    @Test
+    void releaseErrorAfterRegistrationReplacesAnOrdinaryDeliveryFailure() throws Exception {
+        final java.util.concurrent.atomic.AtomicReference<DBLock> lockRef = new java.util.concurrent.atomic.AtomicReference<>();
+        final IllegalStateException delivery = new IllegalStateException("clock failed after registration");
+        // Fail the clock read that rechecks the registered lease before the code is returned.
+        final LockFixture fixture = newLockFixture(() -> {
+            final DBLock lock = lockRef.get();
+            final boolean registered;
+            try {
+                registered = lock != null && !targetCodePool(lock).isEmpty();
+            } catch (final Exception e) {
+                throw new AssertionError(e);
+            }
+            if (registered) {
+                throw delivery;
+            }
+            return System.currentTimeMillis();
+        });
+        lockRef.set(fixture.lock);
+        final NoClassDefFoundError release = new NoClassDefFoundError("driver class unloaded");
+        when(fixture.preparedStatement.executeUpdate()).thenReturn(0, 1).thenThrow(release);
+
+        assertSame(release, assertThrows(NoClassDefFoundError.class, () -> fixture.lock.tryLock("resource", 60_000L, 1_000L, 0L)));
+        assertEquals(List.of(delivery), List.of(release.getSuppressed()));
+        assertTrue(targetCodePool(fixture.lock).isEmpty());
+        verify(fixture.preparedStatement, times(3)).executeUpdate();
     }
 
     @Test

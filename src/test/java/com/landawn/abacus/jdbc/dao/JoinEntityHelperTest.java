@@ -15,6 +15,7 @@ import static org.mockito.Mockito.when;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.concurrent.Executor;
 
@@ -494,7 +495,7 @@ public class JoinEntityHelperTest extends TestBase {
         TestJoinDao dao = Mockito.mock(TestJoinDao.class, Mockito.CALLS_REAL_METHODS);
         List<TestEntity> entities = List.of(new TestEntity());
         when(dao.executor()).thenReturn(Runnable::run);
-        doNothing().when(dao).loadAllJoinEntities(ArgumentMatchers.same(entities), ArgumentMatchers.<java.util.concurrent.Executor> any());
+        doNothing().when(dao).loadAllJoinEntities(ArgumentMatchers.eq(entities), ArgumentMatchers.<java.util.concurrent.Executor> any());
 
         dao.loadAllJoinEntities(entities, true);
 
@@ -1448,6 +1449,24 @@ public class JoinEntityHelperTest extends TestBase {
         verify(dao).loadJoinEntities(entities, "orders", null);
     }
 
+    @Test
+    public void testLoadJoinEntitiesIfAbsentKeepsSparseMissingOwnersInOrder() throws SQLException {
+        final TestJoinDao dao = Mockito.mock(TestJoinDao.class, Mockito.CALLS_REAL_METHODS);
+        final TestEntity first = new TestEntity();
+        final TestEntity last = new TestEntity();
+        final TestEntity loaded = new TestEntity();
+        loaded.setOrders(List.of());
+        final List<TestEntity> owners = new ArrayList<>(List.of(first, first));
+        owners.addAll(java.util.Collections.nCopies(1024, loaded));
+        owners.add(last);
+        owners.add(loaded);
+
+        dao.loadJoinEntitiesIfAbsent(owners, "orders", null);
+
+        verify(dao).loadJoinEntities(List.of(first, first, last), "orders", null);
+        assertEquals(1028, owners.size());
+    }
+
     // loadJoinEntitiesIfAbsent(entities, String, Collection<String>) - no entity has null, skips
     @Test
     public void testloadJoinEntitiesIfAbsent_CollectionEntity_PropName_SelectProps_PropertyNotNull_Skips() throws SQLException {
@@ -1726,6 +1745,7 @@ public class JoinEntityHelperTest extends TestBase {
         when(dao.targetTableName()).thenReturn("test");
 
         try (MockedStatic<DaoUtil> daoUtil = Mockito.mockStatic(DaoUtil.class)) {
+            daoUtil.when(() -> DaoUtil.snapshotArguments(ArgumentMatchers.any())).thenCallRealMethod();
             daoUtil.when(
                     () -> DaoUtil.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
                     .thenReturn(List.of("orders"));
@@ -1748,6 +1768,8 @@ public class JoinEntityHelperTest extends TestBase {
         when(dao.targetTableName()).thenReturn("test");
 
         try (MockedStatic<DaoUtil> daoUtil = Mockito.mockStatic(DaoUtil.class)) {
+            daoUtil.when(() -> DaoUtil.snapshotJoinOwners(entities)).thenCallRealMethod();
+            daoUtil.when(() -> DaoUtil.snapshotArguments(ArgumentMatchers.any())).thenCallRealMethod();
             daoUtil.when(
                     () -> DaoUtil.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
                     .thenReturn(List.of("orders"));
@@ -1780,6 +1802,7 @@ public class JoinEntityHelperTest extends TestBase {
         when(dao.targetTableName()).thenReturn("test");
 
         try (MockedStatic<DaoUtil> daoUtil = Mockito.mockStatic(DaoUtil.class)) {
+            daoUtil.when(() -> DaoUtil.snapshotArguments(ArgumentMatchers.any())).thenCallRealMethod();
             daoUtil.when(
                     () -> DaoUtil.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
                     .thenReturn(List.of("orders"));
@@ -1802,6 +1825,8 @@ public class JoinEntityHelperTest extends TestBase {
         when(dao.targetTableName()).thenReturn("test");
 
         try (MockedStatic<DaoUtil> daoUtil = Mockito.mockStatic(DaoUtil.class)) {
+            daoUtil.when(() -> DaoUtil.snapshotJoinOwners(entities)).thenCallRealMethod();
+            daoUtil.when(() -> DaoUtil.snapshotArguments(ArgumentMatchers.any())).thenCallRealMethod();
             // Keep the routing callback live while stubbing the join metadata.
             daoUtil.when(() -> DaoUtil.callPinned(ArgumentMatchers.same(dao), ArgumentMatchers.any())).thenCallRealMethod();
             daoUtil.when(
@@ -1931,6 +1956,7 @@ public class JoinEntityHelperTest extends TestBase {
             daoUtil.when(
                     () -> DaoUtil.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
                     .thenReturn(List.of("orders"));
+            daoUtil.when(() -> DaoUtil.snapshotJoinOwners(entities)).thenCallRealMethod();
             doReturn(5).when(dao).deleteJoinEntities(entities, "orders");
 
             int result = dao.deleteJoinEntities(entities, String.class);
@@ -1973,6 +1999,7 @@ public class JoinEntityHelperTest extends TestBase {
             daoUtil.when(() -> DaoUtil.rollbackIfNotCommitted(ArgumentMatchers.any(), ArgumentMatchers.any())).thenCallRealMethod();
             daoUtil.when(() -> DaoUtil.withPinnedDataSource(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any())).thenCallRealMethod();
             jdbcUtil.when(() -> JdbcUtil.beginTransaction(dataSource)).thenReturn(tran);
+            daoUtil.when(() -> DaoUtil.snapshotJoinOwners(entities)).thenCallRealMethod();
             doReturn(2).when(dao).deleteJoinEntities(entities, "orders");
             doReturn(3).when(dao).deleteJoinEntities(entities, "addresses");
 
@@ -2089,7 +2116,7 @@ public class JoinEntityHelperTest extends TestBase {
     public void testDeleteJoinEntities_Entities_PropNames_SingleProp() throws SQLException {
         TestJoinDao dao = Mockito.mock(TestJoinDao.class, Mockito.CALLS_REAL_METHODS);
         List<TestEntity> entities = List.of(new TestEntity());
-        doReturn(5).when(dao).deleteJoinEntities(ArgumentMatchers.same(entities), ArgumentMatchers.anyString());
+        doReturn(5).when(dao).deleteJoinEntities(entities, "orders");
 
         int result = dao.deleteJoinEntities(entities, List.of("orders"));
 
@@ -2396,6 +2423,33 @@ public class JoinEntityHelperTest extends TestBase {
             verify(dao).loadJoinEntities(entity, "orders");
             verify(dao).loadJoinEntities(entity, "addresses");
         }
+    }
+
+    @Test
+    public void testJoinClassSelectionSurvivesParentLookupCallbacks() throws SQLException {
+        final TestJoinDao dao = Mockito.mock(TestJoinDao.class, Mockito.CALLS_REAL_METHODS);
+        final TestEntity entity = new TestEntity();
+        final List<TestEntity> entities = List.of(entity);
+        final Condition cond = Mockito.mock(Condition.class);
+        final List<Class<?>> single = new ArrayList<>(List.of(String.class));
+        final Collection<Class<?>> several = new LinkedHashSet<>(List.of(String.class, Integer.class));
+
+        when(dao.findFirst((Collection<String>) null, cond)).thenAnswer(call -> {
+            single.set(0, Long.class);
+            return Optional.of(entity);
+        });
+        when(dao.list((Collection<String>) null, cond)).thenAnswer(call -> {
+            several.clear();
+            return entities;
+        });
+        doNothing().when(dao).loadJoinEntities(eq(entity), ArgumentMatchers.<Class<?>> any());
+        doNothing().when(dao).loadJoinEntities(eq(entities), ArgumentMatchers.<Class<?>> any());
+
+        assertSame(entity, dao.findFirst(null, single, cond).orElseThrow());
+        assertSame(entities, dao.list(null, several, cond));
+        verify(dao).loadJoinEntities(entity, String.class);
+        verify(dao).loadJoinEntities(entities, String.class);
+        verify(dao).loadJoinEntities(entities, Integer.class);
     }
 
     @Test

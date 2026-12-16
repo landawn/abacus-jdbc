@@ -124,6 +124,24 @@ class DaoImplWriteBindingTest extends DaoImplAnnotatedQueryTestSupport {
         verify(connection).close();
     }
 
+    @Test
+    void deleteById_resolvesTheArrayComponentDeclaredByAnIntermediateDao() throws SQLException {
+        final BinaryLineDao dao = create(BinaryLineDao.class);
+        when(statement.executeUpdate()).thenReturn(1);
+
+        assertEquals(1, dao.deleteById(new Byte[] { 2, 3 }));
+
+        verify(statement).setBytes(1, new byte[] { 2, 3 });
+        verify(statement).close();
+    }
+
+    @Test
+    void arrayIdsRequireAResolvedCompatibleComponentType() {
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> create(ArrayIdDao.class)).getMessage().contains("Failed to resolve"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> create(WrongArrayIdDao.class)).getMessage().contains("id property type"));
+        verifyNoInteractions(statement);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
     void delete_entityOrConditionBindsOnlyTheIdentifier(final boolean byEntity) throws SQLException {
@@ -220,5 +238,21 @@ class DaoImplWriteBindingTest extends DaoImplAnnotatedQueryTestSupport {
     }
 
     public interface PlainLineDao extends Dao<Line, PlainLineDao> {
+    }
+
+    @Data
+    public static class BinaryLine {
+        @Id
+        private Byte[] id;
+        private String description;
+    }
+
+    public interface ArrayIdDao<K> extends CrudDao<BinaryLine, K[], ArrayIdDao<K>> {
+    }
+
+    public interface BinaryLineDao extends ArrayIdDao<Byte> {
+    }
+
+    public interface WrongArrayIdDao extends ArrayIdDao<String> {
     }
 }

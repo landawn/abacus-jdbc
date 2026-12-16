@@ -154,8 +154,16 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * {@link java.util.stream.BaseStream} or an Abacus stream fails with {@link UnsupportedOperationException}.
  * If a broader return type or a value holder hides a live result, the caller receives that result and
  * both caches skip it. Both caches also skip input streams, readers and JDBC handles (connections,
- * statements, result sets, large objects, SQL arrays and SQL XML), including inside optionals.
- * Each call receives its own result to consume, close or free.</p>
+ * statements, result sets, large objects, SQL references, arrays and SQL XML), including inside optionals
+ * and procedure outputs returned alone or as the final tuple element. A live handle in a cursor
+ * output or a generated {@link Query} result also excludes the entire result from caching.
+ * This includes datasets, individual rows and collections of scalar, array, list or map rows,
+ * with or without OUT parameters. If a generated query reads a collection, map, object array,
+ * dataset or mutable holder as a single column, the caches skip the result because that value
+ * may conceal a live handle. The check does not inspect application bean properties.
+ * Each call receives its own result to consume, close or free. If inspection of a generated row
+ * fails, the proxy releases the undelivered JDBC handles it can recover from the row, excluding
+ * any handles the caller supplied as inputs.</p>
  *
  * <p>The built-in {@link com.landawn.abacus.jdbc.Jdbc.DefaultDaoCache} requires positive
  * {@link #maxLiveTimeMillis()} and {@link #maxIdleTimeMillis()}. Other implementations can accept zero.
@@ -193,7 +201,8 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * A cache created by {@link com.landawn.abacus.jdbc.Jdbc.DaoCache#createByMap()} ignores both
  * time limits. Arrange invalidation with {@link RefreshCache} when writes can change cached results.
  * The proxy checks {@link #minSize()} and {@link #maxSize()} before storing a collection,
- * object array, map or dataset in either DAO cache.</p>
+ * object array, map or dataset in the DAO-level cache. A thread-local cache scope applies
+ * its own admission rules.</p>
  *
  * <p>When DAO cache scopes are nested, the innermost active scope handles reads and each distinct
  * cache receives write invalidations. A scope opened by {@code JdbcUtil.openDaoCacheScope()}
@@ -291,7 +300,7 @@ public @interface CacheResult {
     long maxIdleTimeMillis() default JdbcUtil.DEFAULT_CACHE_MAX_IDLE_TIME;
 
     /**
-     * Specifies the minimum size requirement for caching results.
+     * Specifies the minimum result size for the DAO-level cache.
      * Results with fewer elements than this value will not be cached.
      * The size bound applies to {@code Collection} and object-array results (their element count),
      * {@code Map} results (their entry count) and {@code Dataset} results (their row count); any other
@@ -314,7 +323,7 @@ public @interface CacheResult {
     int minSize() default 0;
 
     /**
-     * Specifies the maximum size limit for caching results.
+     * Specifies the maximum result size for the DAO-level cache.
      * Results with more elements than this value will not be cached.
      * The size bound applies to {@code Collection} and object-array results (their element count),
      * {@code Map} results (their entry count) and {@code Dataset} results (their row count); any other
@@ -351,7 +360,9 @@ public @interface CacheResult {
      * on an explicit deeply-immutable allowlist: {@code null}, {@code String}, boxed primitives, exact
      * {@link java.math.BigInteger}, exact {@link java.math.BigDecimal}, {@link java.util.UUID}, {@code Enum} constants,
      * primitive optional wrappers, empty {@code Optional}/{@code Nullable} wrappers, and present-{@code null}
-     * {@code Nullable} wrappers. All other values—including types implementing {@link com.landawn.abacus.util.Immutable}
+     * {@code Nullable} wrappers. A {@link com.landawn.abacus.jdbc.Jdbc.OutParamResult} containing only
+     * these immutable values can also be shared. Its definitions and index or name keys are immutable.
+     * All other values—including types implementing {@link com.landawn.abacus.util.Immutable}
      * (such as {@code ImmutableList}, {@code ImmutableEntry}, or user-defined {@code Immutable} types), which may hold
      * mutable elements or state—are copied through the selected serializer, except that {@link CacheSerialization#JSON}
      * additionally shares {@code java.time} values and top-level {@code Optional}/{@code Nullable} wrappers holding an

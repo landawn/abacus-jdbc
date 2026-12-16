@@ -345,9 +345,11 @@ import com.landawn.abacus.util.Throwables;
  * Spring alone, manual savepoints, and actions from already-committed participating scopes cannot restore IDs.</p>
  *
  * <p>If marking the owner fails, IDs follow Spring's outcome when synchronization is enabled. Otherwise
- * they stay on the entities. A failing action is logged and the remaining actions still run. A completion
- * call rethrows the first {@link Error} from its actions after cleanup. Spring logs errors raised in its
- * own completion callback.</p>
+ * they stay on the entities. A failing rollback action is logged and the remaining actions still run.
+ * When rollback succeeds, a completion call rethrows the first action {@link Error} after cleanup.
+ * When rollback fails, ordinary action failures are suppressed on the rollback failure. A
+ * {@link VirtualMachineError} during completion takes precedence over ordinary failures and retains them
+ * as suppressed exceptions. Spring logs errors raised in its own completion callback.</p>
  *
  * <p><b>Completion scenarios</b></p>
  * <p>In the samples, {@code tran} is the outermost scope, begun by the first {@code JdbcUtil.beginTransaction(dataSource)}
@@ -558,8 +560,8 @@ import com.landawn.abacus.util.Throwables;
  * tran.commit(); // throws UncheckedSQLException
  * }</pre></td>
  *     <td>{@link UncheckedSQLException}. The transaction is rolled back automatically: the status is
- *         {@link Status#ROLLED_BACK}, or {@link Status#FAILED_ROLLBACK} if that rollback fails too (its failure is
- *         suppressed on the commit's). The actions registered to run after the commit run all the same, because the
+ *         {@link Status#ROLLED_BACK}, or {@link Status#FAILED_ROLLBACK} if that rollback fails too (ordinary rollback
+ *         failures are suppressed on the commit failure). The actions registered to run after the commit run all the same, because the
  *         database may have committed with only the acknowledgement lost. The generated IDs of the transaction's inserts are
  *         put back with the rollback, as a failed commit usually rolled the work back (a constraint checked at commit, a
  *         serialization failure); in the rare case of a lost acknowledgement, the entities lose the IDs of rows that exist.
@@ -968,13 +970,15 @@ public final class SqlTransaction implements AutoCloseable {
      * (see row 27 of the completion scenarios).</p>
      *
      * <p>After a successful database commit, this library runs its actions registered to run after the commit (such as the
-     * invalidation of DAO result caches). A failing one is logged; an {@link Error} thrown by one propagates from this method,
+     * invalidation of DAO result caches). Exceptions are logged. An {@link Error} thrown by an action propagates from this method,
      * once the connection has been cleaned up, although the work has been committed (the status is {@link Status#COMMITTED}).
      * So does any other failure of that cleanup, also a checked exception that a driver throws without declaring it: of
      * restoring the connection's auto-commit mode or isolation level (an {@link SQLException} there is only logged), or of
      * releasing the connection (an {@link Error} from closing it; other close failures are logged, and so is every failure of
      * releasing a connection acquired through Spring's {@code DataSourceUtils}, which Spring itself logs). Every step of the
-     * cleanup is attempted, the first failure propagating with the later ones attached to it as suppressed exceptions.</p>
+     * cleanup is attempted. The first failure propagates with later failures attached as suppressed exceptions.
+     * A {@link VirtualMachineError} during an action, rollback, logging or connection cleanup takes precedence
+     * over an ordinary failure, including a failed database commit.</p>
      *
      * <p>A commit of a scope that has completed throws {@link IllegalStateException}. {@code commit()} may be called only once
      * per scope, as in Spring: a repeated commit after a successful one throws too (it used to be ignored, and for a nested
@@ -1005,7 +1009,7 @@ public final class SqlTransaction implements AutoCloseable {
      * @throws UncheckedSQLException if an SQL error occurs while restoring the enclosing scope's isolation level (the scope
      *         then stays open, so its {@link #rollbackIfNotCommitted()} can complete it), committing, or rolling back a
      *         rollback-only transaction (why the commit failed is then attached as suppressed). A failed database commit
-     *         triggers an automatic rollback; any rollback failure is suppressed on the commit exception.
+     *         triggers an automatic rollback. Ordinary rollback failures are suppressed on the commit exception
      * @throws RuntimeException if this is the outermost scope of a participating transaction that is marked rollback-only,
      *         or in which a scope opened inside this one was never completed, and marking the Spring transaction rollback-only
      *         fails with another runtime exception (an {@link Error} from the mark propagates as well); the status is then
@@ -1034,7 +1038,8 @@ public final class SqlTransaction implements AutoCloseable {
      * outermost rollback behaves as after a commit (see {@link #commit()}): every step is attempted, and its first failure
      * other than an {@link SQLException} of restoring the auto-commit mode or isolation level (which is logged), such as an
      * {@link Error} from closing the connection or a checked exception the driver throws without declaring it, propagates,
-     * attached as a suppressed exception to the failure of the rollback, if any. A failure of the database {@code ROLLBACK}
+     * attached as a suppressed exception to the failure of the rollback, if any. A {@link VirtualMachineError}
+     * during a rollback action or cleanup takes precedence over ordinary failures. A failure of the database {@code ROLLBACK}
      * other than an {@link SQLException} propagates as it is (the status is then {@link Status#FAILED_ROLLBACK}).</p>
      *
      * <p>A rollback of a scope that has already completed (committed, rolled back, or exited by an enclosing scope) throws
@@ -1069,7 +1074,8 @@ public final class SqlTransaction implements AutoCloseable {
      * step is attempted, and its first failure other than an {@link SQLException} of restoring the auto-commit mode or
      * isolation level (which is logged), such as an {@link Error} from closing the connection or a checked exception the
      * driver throws without declaring it, propagates, attached as a suppressed exception to the failure of the rollback, if
-     * any. A failure of the database {@code ROLLBACK} other than an {@link SQLException} propagates as it is (the status is
+     * any. A {@link VirtualMachineError} during a rollback action or cleanup takes precedence over ordinary failures.
+     * A failure of the database {@code ROLLBACK} other than an {@link SQLException} propagates as it is (the status is
      * then {@link Status#FAILED_ROLLBACK}).</p>
      *
      * <p>For a transaction participating in a Spring-managed transaction, the outermost rollback issues no database
@@ -1116,7 +1122,9 @@ public final class SqlTransaction implements AutoCloseable {
      * Spring-managed transactions is also suspended for the transaction's data source while {@code cmd} runs, so those
      * connections come neither from a Spring transaction this transaction participates in nor, while Spring's transaction
      * synchronization is active, from Spring's binding of this transaction's own connection to the thread. Work on other
-     * data sources inside {@code cmd} still joins their Spring-managed transactions.
+     * data sources inside {@code cmd} still joins their Spring-managed transactions. If {@code cmd}
+     * leaves a transaction open, both suspensions remain in effect while it is rolled back, including
+     * during rollback callbacks.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1134,10 +1142,11 @@ public final class SqlTransaction implements AutoCloseable {
      *         was not closed. A rollback of that transaction is attempted (also when {@code cmd} throws), as by
      *         {@link #rollbackIfNotCommitted()} of its outermost scope; if it fails (the database {@code ROLLBACK} fails, or a
      *         participating transaction cannot mark its Spring-managed transaction rollback-only), that transaction ends in
-     *         {@link Status#FAILED_ROLLBACK}, and any failure the rollback throws is attached to the
-     *         {@code IllegalStateException} as a suppressed exception. The transactions unregistered for {@code cmd} are
-     *         registered again as described above. If {@code cmd} throws, the {@code IllegalStateException} (with any rollback
-     *         failure attached) is attached to its exception as a suppressed exception instead
+     *         {@link Status#FAILED_ROLLBACK}. The leak report includes rollback failures as suppressed exceptions.
+     *         If {@code cmd} throws, its exception carries the leak report as a suppressed exception.
+     *         A {@link VirtualMachineError} during cleanup takes precedence over ordinary failures and
+     *         carries the leak report and any ordinary command failure as suppressed exceptions.
+     *         The transactions unregistered for {@code cmd} are registered again as described above
      * @throws IllegalArgumentException if {@code cmd} is {@code null}
      * @throws E if the {@code Runnable} throws an exception
      */
@@ -1417,7 +1426,7 @@ public final class SqlTransaction implements AutoCloseable {
                 try {
                     action.accept(log);
                 } catch (final Throwable e) { //NOSONAR - propagate callbacks' undeclared failures after visiting every log
-                    failure = JdbcFailures.withSuppressed(failure, e);
+                    failure = JdbcFailures.mergePreservingVmError(failure, e);
                 }
             }
             if (failure != null) {

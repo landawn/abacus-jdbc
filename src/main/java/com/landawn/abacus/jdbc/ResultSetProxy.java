@@ -965,7 +965,8 @@ final class ResultSetProxy implements ResultSet {
      * {@link Clob} is still materialized (and freed), and an Oracle {@code TIMESTAMP}, {@code TIMESTAMPTZ},
      * {@code TIMESTAMPLTZ} or {@code DATE} value is still converted to a {@link Timestamp} (an Oracle {@code DATE} carries a
      * time of day); any other value is returned as the driver returns it. A missing or generic column class such as {@code java.util.Date}
-     * allows different types on later rows, so the proxy continues to read each value with {@code getObject}.</p>
+     * allows different types on later rows, so the proxy continues to read each value with {@code getObject}
+     * and uses the same metadata snapshot to distinguish dates from timestamps.</p>
      *
      * <p>The getter strategy cached for a column is shared with {@link #getObject(String)}: a label of that column adopts
      * it, and once this method has read the column count (on its first call), a label read that caches a strategy for a
@@ -996,7 +997,7 @@ final class ResultSetProxy implements ResultSet {
             if (closeCalled) {
                 // A close handler can leave the cursor usable. Preserve the driver's read and conversion
                 // behavior without rebuilding caches that may never get another close() to clear them.
-                return columnIndex <= 0 || columnIndex > columnCount ? delegate.getObject(columnIndex) : readUncached(columnIndex, null, metadata);
+                return columnIndex <= 0 || columnIndex > columnCount ? delegate.getObject(columnIndex) : readValue(columnIndex, null, metadata, null);
             }
             columnGetters = new ColumnGetter<?>[columnCount + 1];
         }
@@ -1005,8 +1006,7 @@ final class ResultSetProxy implements ResultSet {
             return delegate.getObject(columnIndex);
         }
 
-        final ColumnGetter<?> getter = columnGetters[columnIndex];
-        return getter != null ? getter.get(delegate, columnIndex) : readUncached(columnIndex, null, metaData);
+        return readValue(columnIndex, null, metaData, columnGetters[columnIndex]);
     }
 
     /**
@@ -1054,7 +1054,7 @@ final class ResultSetProxy implements ResultSet {
             final int index = delegate.findColumn(columnLabel);
             // A driver callback can close the wrapper while resolving the label.
             if (closeCalled) {
-                return readUncached(index, null, null);
+                return readValue(index, null, null, null);
             }
             if (columnGettersByLabel == null) {
                 columnGettersByLabel = columnGetters != null ? N.newHashMap(columnGetters.length - 1) : new HashMap<>();
@@ -1069,10 +1069,17 @@ final class ResultSetProxy implements ResultSet {
             label.getter = columnGetters[columnIndex];
         }
 
-        return label.getter != null ? label.getter.get(delegate, columnIndex) : readUncached(columnIndex, label, metaData);
+        return readValue(columnIndex, label, metaData, label.getter);
     }
 
-    private Object readUncached(final int columnIndex, final LabelGetter label, final ResultSetMetaData knownMetadata) throws SQLException {
+    private Object readValue(final int columnIndex, final LabelGetter label, final ResultSetMetaData knownMetadata, final ColumnGetter<?> cachedGetter)
+            throws SQLException {
+        // GET_OBJECT means the column can change type. Calling that getter directly on the delegate
+        // would bypass our metadata cache and return a raw Oracle DATE when metadata is unavailable.
+        if (cachedGetter != null && cachedGetter != ColumnGetter.GET_OBJECT) {
+            return cachedGetter.get(delegate, columnIndex);
+        }
+
         // Materialize and release a LOB before any further metadata access. A failed metadata lookup
         // after getObject() used to leave the driver handle unfreed, even though LOBs need no metadata.
         Object value = JdbcUtil.getColumnValue(delegate, columnIndex, false);
@@ -1090,6 +1097,11 @@ final class ResultSetProxy implements ResultSet {
             final boolean oracleDate = className.startsWith("oracle.sql.DATE");
 
             if (oracleTimestamp || zonedTimestamp || oracleDate || value instanceof Date) {
+                if (cachedGetter != null && (oracleTimestamp || zonedTimestamp)) {
+                    // A generic column needs no further getter selection to convert an Oracle timestamp.
+                    return convertWithoutMetadata(value, columnIndex);
+                }
+
                 // The index lookup may already have metadata that a closed wrapper cannot retain.
                 final ResultSetMetaData metadata = knownMetadata != null ? knownMetadata : cachedMetaData();
 
@@ -1124,12 +1136,14 @@ final class ResultSetProxy implements ResultSet {
             }
         }
 
-        if (label != null) {
-            label.getter = getter;
-        }
+        if (cachedGetter == null) {
+            if (label != null) {
+                label.getter = getter;
+            }
 
-        if (columnGetters != null && columnIndex > 0 && columnIndex < columnGetters.length) {
-            columnGetters[columnIndex] = getter;
+            if (columnGetters != null && columnIndex > 0 && columnIndex < columnGetters.length) {
+                columnGetters[columnIndex] = getter;
+            }
         }
 
         return value;

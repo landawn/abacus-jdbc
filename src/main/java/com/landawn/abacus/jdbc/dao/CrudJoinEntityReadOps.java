@@ -44,7 +44,10 @@ import com.landawn.abacus.util.u.Optional;
  * corresponding {@code @JoinedBy} properties of the entity instance returned by each {@code get},
  * {@code getOrNull}, and {@code batchGet} method. When a method accepts a collection of join entity classes,
  * a {@code null} or empty collection results in no join entities being loaded, and a class listed more than once is
- * loaded once. All requested keys are checked before loading the first batch of associations.</p>
+ * loaded once. Reads capture the selected classes and columns before querying the parent. Joined
+ * batch reads also retain the requested IDs across routing callbacks. These snapshots are shallow.
+ * Keep mutable ID values stable throughout the call. All requested keys are checked before
+ * loading the first batch of associations.</p>
  *
  * <p>When joins are requested, the helper bypasses result caches for the parent lookup and the
  * assembled result. This keeps the in-place changes isolated from a cached parent and lets the
@@ -415,10 +418,10 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(id, cs.id);
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
 
         final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);
-        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClass);
+        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, joinEntityClass);
 
         // WHY: pin dynamically routed dataSource() across parent query and join load so both read the same database.
         return JoinTasks.callPinned(this, () -> {
@@ -472,12 +475,11 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
     default T getOrNull(final ID id, final Collection<String> sourceSelectPropNames, final Collection<Class<?>> joinEntityClasses)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(id, cs.id);
-        N.checkElementNotNull(joinEntityClasses, cs.joinEntityClasses);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
-
         final Collection<Class<?>> distinctJoinEntityClasses = JoinEntityReadOps.distinctJoinEntityClasses(joinEntityClasses);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
+
         final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);
-        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, distinctJoinEntityClasses);
+        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, distinctJoinEntityClasses);
 
         if (N.isEmpty(distinctJoinEntityClasses)) {
             return crudReadOps.getOrNull(id, selectPropNames);
@@ -533,11 +535,10 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
     default T getOrNull(final ID id, final Collection<String> sourceSelectPropNames, final boolean includeAllJoinEntities)
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(id, cs.id);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
 
         final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);
-        final Collection<String> selectPropNames = includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceSelectPropNames)
-                : sourceSelectPropNames;
+        final Collection<String> selectPropNames = includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceColumns) : sourceColumns;
 
         if (!includeAllJoinEntities) {
             return crudReadOps.getOrNull(id, selectPropNames);
@@ -813,12 +814,13 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
             final int batchSize) throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgNotNull(joinEntityClass, cs.joinEntityClass);
         N.checkArgPositive(batchSize, cs.batchSize);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
+        final Collection<? extends ID> requestedIds = DaoUtil.snapshotArguments(ids);
         // WHY: resolved before the empty-ids return, which runs no SQL: it rejects invalid join metadata (IAE), and argument
         // validation precedes any early return (as before the empty-ids return was added).
-        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, joinEntityClass);
+        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, joinEntityClass);
 
-        if (N.isEmpty(ids)) {
+        if (N.isEmpty(requestedIds)) {
             return new ArrayList<>();
         }
 
@@ -826,7 +828,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
 
         // WHY: pin dynamically routed dataSource() across parent batchGet and join loads so all queries read the same database.
         return JoinTasks.callPinned(this, () -> {
-            final List<T> result = crudReadOps.batchGet(ids, selectPropNames, batchSize);
+            final List<T> result = crudReadOps.batchGet(requestedIds, selectPropNames, batchSize);
 
             JoinLoader.loadBatches(this, result, List.of(joinEntityClass), batchSize);
 
@@ -881,28 +883,28 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
     @Beta
     default List<T> batchGet(final Collection<? extends ID> ids, final Collection<String> sourceSelectPropNames, final Collection<Class<?>> joinEntityClasses,
             final int batchSize) throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
-        N.checkElementNotNull(joinEntityClasses, cs.joinEntityClasses);
-        N.checkArgPositive(batchSize, cs.batchSize);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
-
         final Collection<Class<?>> distinctJoinEntityClasses = JoinEntityReadOps.distinctJoinEntityClasses(joinEntityClasses);
+        N.checkArgPositive(batchSize, cs.batchSize);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
+        final Collection<? extends ID> requestedIds = distinctJoinEntityClasses.isEmpty() ? ids : DaoUtil.snapshotArguments(ids);
+
         // WHY: resolved before the empty-ids return, which runs no SQL: it rejects invalid join metadata (IAE), and argument
         // validation precedes any early return (as before the empty-ids return was added).
-        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceSelectPropNames, distinctJoinEntityClasses);
+        final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, distinctJoinEntityClasses);
 
-        if (N.isEmpty(ids)) {
+        if (N.isEmpty(requestedIds)) {
             return new ArrayList<>();
         }
 
         final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);
 
         if (N.isEmpty(distinctJoinEntityClasses)) {
-            return crudReadOps.batchGet(ids, selectPropNames, batchSize);
+            return crudReadOps.batchGet(requestedIds, selectPropNames, batchSize);
         }
 
         // WHY: pin dynamically routed dataSource() across parent batchGet and join loads so all queries read the same database.
         return JoinTasks.callPinned(this, () -> {
-            final List<T> result = crudReadOps.batchGet(ids, selectPropNames, batchSize);
+            final List<T> result = crudReadOps.batchGet(requestedIds, selectPropNames, batchSize);
 
             JoinLoader.loadBatches(this, result, distinctJoinEntityClasses, batchSize);
 
@@ -957,25 +959,25 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
     default List<T> batchGet(final Collection<? extends ID> ids, final Collection<String> sourceSelectPropNames, final boolean includeAllJoinEntities,
             final int batchSize) throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgPositive(batchSize, cs.batchSize);
-        DaoUtil.checkSelectPropNames(sourceSelectPropNames, cs.sourceSelectPropNames);
+        final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
+        final Collection<? extends ID> requestedIds = includeAllJoinEntities ? DaoUtil.snapshotArguments(ids) : ids;
         // WHY: resolved before the empty-ids return, which runs no SQL: it rejects invalid join metadata (IAE), and argument
         // validation precedes any early return (as before the empty-ids return was added).
-        final Collection<String> selectPropNames = includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceSelectPropNames)
-                : sourceSelectPropNames;
+        final Collection<String> selectPropNames = includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceColumns) : sourceColumns;
 
-        if (N.isEmpty(ids)) {
+        if (N.isEmpty(requestedIds)) {
             return new ArrayList<>();
         }
 
         final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);
 
         if (!includeAllJoinEntities) {
-            return crudReadOps.batchGet(ids, selectPropNames, batchSize);
+            return crudReadOps.batchGet(requestedIds, selectPropNames, batchSize);
         }
 
         // WHY: pin dynamically routed dataSource() across parent batchGet and join loads so all queries read the same database.
         return JoinTasks.callPinned(this, () -> {
-            final List<T> result = crudReadOps.batchGet(ids, selectPropNames, batchSize);
+            final List<T> result = crudReadOps.batchGet(requestedIds, selectPropNames, batchSize);
 
             JoinLoader.loadAllBatches(this, result, batchSize);
 

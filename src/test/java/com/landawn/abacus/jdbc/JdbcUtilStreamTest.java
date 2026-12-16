@@ -224,6 +224,91 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         assertEquals(1, list.get(1).size(), "second Dataset should have one row");
     }
 
+    @ParameterizedTest
+    @CsvSource({ "true,true", "true,false", "false,true", "false,false" })
+    void streamedDatasetCursorFailureHonorsExtractorOwnership(final boolean labels, final boolean builtIn) throws SQLException {
+        final java.sql.SQLXML handle = mock(java.sql.SQLXML.class);
+        final SQLException drain = new SQLException("drain");
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("item");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn(handle);
+        final ResultSet cursor = ResultSetProxy.wrap(mockResultSet, false, () -> {
+            throw drain;
+        });
+        final Jdbc.ResultExtractor<Dataset> single = builtIn ? Jdbc.ResultExtractor.TO_DATASET : JdbcUtil::extractData;
+        final Jdbc.BiResultExtractor<Dataset> bi = builtIn ? Jdbc.BiResultExtractor.TO_DATASET : (rs, names) -> JdbcUtil.extractData(rs);
+
+        try (Stream<Dataset> results = labels ? AbstractQuery.extractResults(Stream.of(cursor), bi) : AbstractQuery.extractResults(Stream.of(cursor), single)) {
+            assertSame(drain, assertThrows(UncheckedSQLException.class, results::toList).getCause());
+        }
+        verify(mockResultSet).getObject(1);
+        verify(handle, org.mockito.Mockito.times(builtIn ? 1 : 0)).free();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "true,true", "true,false", "false,true", "false,false" })
+    void streamedDatasetDeferredCloseFailureHonorsExtractorOwnership(final boolean labels, final boolean builtIn) throws SQLException {
+        final java.sql.Array handle = mock(java.sql.Array.class);
+        final IllegalStateException close = new IllegalStateException("close");
+        final AtomicReference<Stream<Dataset>> active = new AtomicReference<>();
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("item");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenAnswer(invocation -> {
+            // Traversal defers the physical close until the in-flight extraction has returned.
+            active.get().close();
+            return handle;
+        });
+        final Stream<ResultSet> source = Stream.of(mockResultSet).onClose(() -> {
+            throw close;
+        });
+        final Jdbc.ResultExtractor<Dataset> single = builtIn ? Jdbc.ResultExtractor.TO_DATASET : JdbcUtil::extractData;
+        final Jdbc.BiResultExtractor<Dataset> bi = builtIn ? Jdbc.BiResultExtractor.TO_DATASET : (rs, names) -> JdbcUtil.extractData(rs);
+
+        try (Stream<Dataset> results = labels ? AbstractQuery.extractResults(source, bi) : AbstractQuery.extractResults(source, single)) {
+            active.set(results);
+            assertSame(close, assertThrows(IllegalStateException.class, results::toList));
+        }
+        verify(mockResultSet).close();
+        verify(handle, org.mockito.Mockito.times(builtIn ? 1 : 0)).free();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "true,true", "true,false", "false,true", "false,false" })
+    void streamedListExtractorsReleaseRowsLostDuringClose(final boolean labels, final boolean deferred) throws SQLException {
+        final java.sql.Array handle = mock(java.sql.Array.class);
+        final IllegalStateException close = new IllegalStateException("close");
+        final SQLException drain = new SQLException("drain");
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("item");
+        when(mockResultSet.next()).thenReturn(true, false);
+        final ResultSet cursor = deferred ? mockResultSet : ResultSetProxy.wrap(mockResultSet, false, () -> {
+            throw drain;
+        });
+        final Stream<ResultSet> source = Stream.of(cursor).onClose(() -> {
+            if (deferred) {
+                throw close;
+            }
+        });
+
+        try (Stream<List<Object[]>> results = labels ? AbstractQuery.extractResults(source, Jdbc.BiResultExtractor.toList(Object[].class))
+                : AbstractQuery.extractResults(source, Jdbc.ResultExtractor.toList(Object[].class))) {
+            when(mockResultSet.getObject(1)).thenAnswer(invocation -> {
+                if (deferred) {
+                    results.close();
+                }
+                return handle;
+            });
+            if (deferred) {
+                assertSame(close, assertThrows(IllegalStateException.class, results::toList));
+            } else {
+                assertSame(drain, assertThrows(UncheckedSQLException.class, results::toList).getCause());
+            }
+        }
+        verify(handle).free();
+    }
+
     @Test
     void streamAllResultSets_biExtractor_receivesEachCursorsOwnLabelsAndClosesIt() throws SQLException {
         final ResultSet second = mock(ResultSet.class);
@@ -839,6 +924,94 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void closingDuringColumnReadReleasesTheUndeliveredHandle(final boolean named) throws SQLException {
+        final java.sql.SQLXML handle = mock(java.sql.SQLXML.class);
+        final SQLException cleanup = new SQLException("free");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.findColumn("item")).thenReturn(1);
+        doThrow(cleanup).when(handle).free();
+        try (Stream<Object> rows = named ? JdbcUtil.stream(mockResultSet, "item") : JdbcUtil.stream(mockResultSet, 1)) {
+            when(mockResultSet.getObject(1)).thenAnswer(invocation -> {
+                rows.close();
+                return handle;
+            });
+
+            final var iterator = Stream.iteratorWithoutCloseWarning(rows);
+            final NoSuchElementException failure = assertThrows(NoSuchElementException.class, iterator::next);
+            assertEquals(List.of(cleanup), List.of(failure.getSuppressed()));
+            assertFalse(iterator.hasNext());
+        }
+        verify(handle).free();
+        verify(mockResultSet, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "scalar", "array", "list", "map", "default", "filtered", "custom" })
+    void deferredQueryCloseFailureReleasesOnlyBuiltInRows(final String mode) throws SQLException {
+        final java.sql.Array handle = mock(java.sql.Array.class);
+        final IllegalStateException failure = new IllegalStateException("query close");
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("item");
+        when(mockResultSet.next()).thenReturn(true, false);
+        final PreparedQuery query = new PreparedQuery(mockPreparedStatement).onClose(() -> {
+            throw failure;
+        });
+
+        try (Stream<?> rows = switch (mode) {
+            case "scalar" -> query.stream(Object.class);
+            case "array" -> query.stream(Object[].class);
+            case "list" -> query.stream(List.class);
+            case "map" -> query.stream(java.util.Map.class);
+            case "default" -> query.stream();
+            case "filtered" -> query.stream((rs, labels) -> true, Jdbc.BiRowMapper.TO_ARRAY);
+            case "custom" -> query.stream((RowMapper<Object>) rs -> rs.getObject(1));
+            default -> throw new AssertionError(mode);
+        }) {
+            when(mockResultSet.getObject(1)).thenAnswer(invocation -> {
+                // The query can only run its close handler once this getter has returned.
+                rows.close();
+                return handle;
+            });
+            assertSame(failure, assertThrows(IllegalStateException.class, rows::toList));
+        }
+        verify(mockResultSet).getObject(1);
+        verify(mockResultSet).close();
+        verify(handle, org.mockito.Mockito.times("custom".equals(mode) ? 0 : 1)).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "scalar", "row", "rows", "biRows" })
+    void deferredCleanupDoesNotWalkTheContentsOfASingleColumn(final String mode) throws SQLException {
+        final java.sql.Array nested = mock(java.sql.Array.class);
+        final IllegalStateException failure = new IllegalStateException("query close");
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("item");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockPreparedStatement.execute()).thenReturn(true);
+        when(mockPreparedStatement.getResultSet()).thenReturn(mockResultSet);
+        when(mockPreparedStatement.getUpdateCount()).thenReturn(-1);
+        final PreparedQuery query = new PreparedQuery(mockPreparedStatement).onClose(() -> {
+            throw failure;
+        });
+        try (Stream<?> rows = switch (mode) {
+            case "scalar" -> query.stream(Object.class);
+            case "row" -> query.stream(List.class);
+            case "rows" -> query.streamAllResultSets(Jdbc.ResultExtractor.toList(Object.class));
+            case "biRows" -> query.streamAllResultSets(Jdbc.BiResultExtractor.toList(Object.class));
+            default -> throw new AssertionError(mode);
+        }) {
+            when(mockResultSet.getObject(1)).thenAnswer(invocation -> {
+                rows.close();
+                return List.of(nested);
+            });
+            assertSame(failure, assertThrows(IllegalStateException.class, rows::toList));
+        }
+        verify(mockResultSet).close();
+        verify(nested, never()).free();
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = { "findColumn", "fallback", "statement", "index", "object", "labels" })
     void closingDuringColumnResolutionDiscardsTheValue(final String stage) throws SQLException {
         when(mockResultSet.next()).thenReturn(true, false);
@@ -1210,6 +1383,45 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         when(mockStatement.getResultSet()).thenThrow(failure);
 
         assertSame(failure, assertThrows(SQLException.class, () -> JdbcUtil.nextResultSet(JdbcUtil.iterateAllResultSets(mockStatement, true))));
+    }
+
+    @Test
+    void unwrappingAnIteratorFailureRestoresTheInterruptionSuppressedDuringClose() {
+        final SQLException read = new SQLException("read");
+        final UncheckedSQLException wrapper = new UncheckedSQLException(read);
+        final InterruptedException interrupted = new InterruptedException("close");
+        wrapper.addSuppressed(interrupted);
+        @SuppressWarnings("unchecked")
+        final ObjIteratorEx<ResultSet> iterator = mock(ObjIteratorEx.class);
+        when(iterator.hasNext()).thenThrow(wrapper);
+
+        try {
+            assertSame(read, assertThrows(SQLException.class, () -> JdbcUtil.hasNextResultSet(iterator)));
+            assertEquals(List.of(interrupted), List.of(read.getSuppressed()));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void resultSetAdaptersRetainOnlyAdditionalSuppressedFailuresWhenUnwrapping() {
+        final SQLException read = new SQLException("read");
+        final SQLException prior = new SQLException("already recorded");
+        final SQLException close = new SQLException("close");
+        read.addSuppressed(prior);
+        final UncheckedSQLException wrapper = new UncheckedSQLException(read);
+        wrapper.addSuppressed(close);
+        wrapper.addSuppressed(read);
+        @SuppressWarnings("unchecked")
+        final ObjIteratorEx<ResultSet> iterator = mock(ObjIteratorEx.class);
+        when(iterator.hasNext()).thenThrow(wrapper);
+        when(iterator.next()).thenThrow(wrapper);
+
+        assertSame(read, assertThrows(SQLException.class, () -> JdbcUtil.hasNextResultSet(iterator)));
+        assertEquals(List.of(prior, close), List.of(read.getSuppressed()));
+        assertSame(read, assertThrows(SQLException.class, () -> JdbcUtil.nextResultSet(iterator)));
+        assertEquals(List.of(prior, close), List.of(read.getSuppressed()));
     }
 
     private ObjIteratorEx<Integer> closeableRowIterator(final int variant, final Runnable onClose) {

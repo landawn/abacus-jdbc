@@ -238,6 +238,37 @@ class AbstractQueryCleanupInterruptRestoreTest extends TestBase {
         return stmt;
     }
 
+    @Test
+    void closeAllResults_fatalIteratorClose_preservesTheInterruptedReadAndCompletesQueryCleanup() throws SQLException {
+        final InterruptedException read = new InterruptedException("read");
+        final InternalError iteratorFailure = new InternalError("iterator close");
+        final StackOverflowError handlerFailure = new StackOverflowError("handler");
+        final PreparedStatement statement = statementWithoutFurtherResults();
+        final PreparedQuery query = new PreparedQuery(statement).onClose(() -> {
+            throw handlerFailure;
+        });
+
+        assertSame(iteratorFailure,
+                assertThrows(InternalError.class, () -> query.closeAllResultsAndQueryIfAllowed(iteratorFailingOnClose(iteratorFailure), read)));
+
+        assertArrayEquals(new Throwable[] { read, handlerFailure }, iteratorFailure.getSuppressed());
+        assertTrue(Thread.currentThread().isInterrupted());
+        verify(statement).close();
+    }
+
+    @Test
+    void query2ResultSets_fatalDrainAfterAFailedRead_preservesTheReadFailure() throws SQLException {
+        final SQLException read = new SQLException("advance");
+        final InternalError drain = new InternalError("drain");
+        final PreparedStatement stmt = statementFailingAfterAnUpdateCount(read, drain);
+        try (PreparedQuery query = new PreparedQuery(stmt).closeAfterExecution(false)) {
+            assertSame(drain, assertThrows(InternalError.class, () -> query.query2ResultSets((rs, labels) -> "r1", (rs, labels) -> "r2")));
+            assertArrayEquals(new Throwable[] { read }, drain.getSuppressed());
+            assertFalse(query.isClosed);
+        }
+        verify(stmt).close();
+    }
+
     // The iterator's close rethrowing the primary InterruptedException itself leaves the interrupt flag alone.
     @Test
     void iteratorCloseRethrowingThePrimaryInterruptedExceptionDoesNotInterrupt() throws SQLException {

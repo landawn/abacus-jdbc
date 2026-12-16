@@ -33,6 +33,7 @@ import java.time.OffsetTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
@@ -44,6 +45,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.RandomAccess;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
@@ -376,8 +378,26 @@ public final class DaoUtil {
         return null;
     }
 
-    /** Pairs an extracted entity ID with its precomputed content-equality hash key for batch refresh. */
-    record RefreshId(Object id, Object key) {
+    /** One lookup and its eventual result for all refresh targets sharing an ID. */
+    static final class RefreshGroup<T> {
+        final Object id;
+        final Object key;
+        final T firstTarget;
+        List<T> additionalTargets;
+        T source;
+
+        RefreshGroup(final Object id, final Object key, final T target) {
+            this.id = id;
+            this.key = key;
+            firstTarget = target;
+        }
+
+        void add(final T target) {
+            if (additionalTargets == null) {
+                additionalTargets = new ArrayList<>(1);
+            }
+            additionalTargets.add(target);
+        }
     }
 
     // Column expressions have no property metadata. Use the normalizing reader for those and the
@@ -521,6 +541,14 @@ public final class DaoUtil {
         final PropInfo propInfo = entityInfo == null ? null : entityInfo.getPropInfo(idPropName);
 
         return propInfo == null ? value : TypedParameter.of(value, propInfo);
+    }
+
+    // A metadata callback or a computed getter can remove a later match column without
+    // triggering ConcurrentModificationException. A partial lookup could update the wrong row.
+    static List<String> snapshotMatchPropNames(final Collection<String> matchPropNames) {
+        final List<String> names = snapshotArguments(matchPropNames);
+        N.checkArgNotEmpty(names, cs.matchPropNames);
+        return names;
     }
 
     /**
@@ -1762,6 +1790,14 @@ public final class DaoUtil {
         checkSelectPropNames(joinSelectPropNames, "joinSelectPropNames");
     }
 
+    // Validate the same projection used to add required join keys and fetch the parent. In
+    // particular, clearing a restricted selection during routing would select every column.
+    static List<String> snapshotSourceSelectPropNames(final Collection<String> sourceSelectPropNames) {
+        final List<String> selection = snapshotArguments(sourceSelectPropNames);
+        checkSelectPropNames(selection, cs.sourceSelectPropNames);
+        return selection;
+    }
+
     /**
      * Checks all source keys before a load changes the first association or a delete opens a transaction scope.
      * See {@link JoinInfo#checkJoinKeys(Object)} for the permitted values.
@@ -2087,8 +2123,80 @@ public final class DaoUtil {
         return ignored;
     }
 
+    // An unmodifiable view may still have a caller-owned backing list. Only this private
+    // snapshot can be reused safely across overloads, batch execution and each property's load or delete task.
+    private static final class ArgumentSnapshot<T> extends AbstractList<T> implements RandomAccess {
+        private final Object[] elements;
+
+        ArgumentSnapshot(final Collection<T> arguments) {
+            elements = arguments.toArray();
+        }
+
+        static <T> List<T> copyOf(final Collection<T> arguments) {
+            if (arguments.isEmpty()) {
+                return List.of();
+            }
+
+            return arguments instanceof final ArgumentSnapshot<T> snapshot ? snapshot : new ArgumentSnapshot<>(arguments);
+        }
+
+        @Override
+        public int size() {
+            return elements.length;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public T get(final int index) {
+            return (T) elements[index];
+        }
+    }
+
+    /**
+     * Captures DAO collection arguments before a routing, validation, cache or executor callback.
+     * The snapshot preserves encounter order, duplicate values, and any null elements so that
+     * each overload performs its own validation in the usual order.
+     *
+     * @param <T> the element type
+     * @param arguments the requested values, possibly {@code null}
+     * @return an unmodifiable shallow snapshot, or {@code null} for a null input
+     */
+    @Internal
+    public static <T> List<T> snapshotArguments(final Collection<T> arguments) {
+        return arguments == null ? null : ArgumentSnapshot.copyOf(arguments);
+    }
+
+    /**
+     * Keeps the same owners in encounter order through join-key validation, routing and execution.
+     * The snapshot is shallow. Callers must keep the entities' join keys stable. It preserves
+     * null elements so each overload can still validate property names before checking owners.
+     * Check the returned list for emptiness before accessing the first owner. A live view can
+     * become empty while it is being copied.
+     *
+     * @param <T> the owner type
+     * @param entities the owners to process, or {@code null} for none
+     * @return an unmodifiable list of owners
+     */
+    @Internal
+    public static <T> List<T> snapshotJoinOwners(final Collection<T> entities) {
+        return entities == null ? List.of() : ArgumentSnapshot.copyOf(entities);
+    }
+
+    /**
+     * Validates every owner, even when no properties were selected. Returns the first
+     * owner, or {@code null} if no owners were supplied or remain at traversal time.
+     */
     static <T> T checkEntitiesNotNullAndGetFirst(final Collection<? extends T> entities) {
+        if (entities == null) {
+            return null;
+        }
+
         final Iterator<? extends T> it = entities.iterator();
+        // A live view can lose its last element between isEmpty() and iterator().
+        if (!it.hasNext()) {
+            return null;
+        }
+
         final T first = it.next();
         N.checkArgNotNull(first, "The first element in the specified collection 'entities' cannot be null");
 

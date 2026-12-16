@@ -13,6 +13,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -75,7 +76,42 @@ class JdbcCodeGenerationSelectorFallbackTest extends JdbcCodeGenerationUtilTestS
         return result;
     }
 
-    // ---- idFields (hasAnyMatchingFieldOrColumn and removeMatchingFieldOrColumn) ----
+    @Test
+    void exactExclusionDoesNotUseTheCallersCaseInsensitiveComparator() {
+        final Set<String> excluded = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        excluded.add("fullName");
+        final String code = generate(config().excludedFields(excluded).build());
+        assertEquals(List.of("id", "fullname", "other"), fieldsAnnotatedWith(code, "@Column("));
+        assertEquals(Set.of("fullName"), excluded);
+    }
+
+    @Test
+    void aConverterCannotChangeTheValidatedSelectionOrClassBodyMidGeneration() {
+        final List<String> excluded = new ArrayList<>(List.of("Other"));
+        final List<Tuple2<String, String>> typeArguments = new ArrayList<>(List.of(argument("FullName", "Original")));
+        final EntityCodeConfig config = config().excludedFields(excluded)
+                .fieldTypeAnnotationArguments(typeArguments)
+                .additionalClassBodySource("private long extra;")
+                .generateCopyMethod(true)
+                .build();
+        config.setFieldNameConverter((table, column) -> {
+            excluded.clear();
+            typeArguments.clear();
+            config.setAdditionalClassBodySource("private long replacement;");
+            return FIELD_NAMES.get(column);
+        });
+
+        final String first = generate(config);
+        assertEquals(List.of("id", "fullName", "fullname"), fieldsAnnotatedWith(first, "@Column("));
+        assertEquals(List.of("fullname"), fieldsAnnotatedWith(first, "@Type(name = \"Original\")"));
+        assertTrue(first.contains("private long extra;") && first.contains("copy.extra = this.extra;"), first);
+
+        final String next = generate(config);
+        assertEquals(List.of("id", "fullName", "fullname", "other"), fieldsAnnotatedWith(next, "@Column("));
+        assertTrue(next.contains("private long replacement;") && next.contains("copy.replacement = this.replacement;"), next);
+    }
+
+    // ---- idFields ----
 
     private List<String> idFieldsOf(final Collection<String> idFields) {
         return fieldsAnnotatedWith(generate(config().idFields(idFields).build()), "@Id\n");
@@ -101,7 +137,7 @@ class JdbcCodeGenerationSelectorFallbackTest extends JdbcCodeGenerationUtilTestS
         assertEquals(List.of(), idFieldsOf(List.of("full-name", "Fullname2")));
     }
 
-    // hasAnyMatchingFieldOrColumn decides whether the primary keys are looked up: a selector that exactly names a column
+    // An explicit match skips primary-key discovery. A selector that exactly names a column
     // selects only that column, so when that column is excluded it selects nothing (it must not fall back to another column
     // spelled like it), and the primary keys are auto-detected.
     @Test
@@ -134,7 +170,7 @@ class JdbcCodeGenerationSelectorFallbackTest extends JdbcCodeGenerationUtilTestS
         assertEquals(List.of("id"), fieldsAnnotatedWith(code, "@Id\n"));
     }
 
-    // ---- readOnlyFields and nonUpdatableFields (removeMatchingFieldOrColumn) ----
+    // ---- readOnlyFields and nonUpdatableFields ----
 
     @Test
     void aReadOnlyOrNonUpdatableSelectorExactlyNamingAFieldOrColumnSelectsOnlyThatOne() {
@@ -226,7 +262,7 @@ class JdbcCodeGenerationSelectorFallbackTest extends JdbcCodeGenerationUtilTestS
         assertEquals(List.of("fullName"), fieldsAnnotatedWith(generate(config.idFields(null).readOnlyFields(List.of("full_name")).build()), "@ReadOnly\n"));
     }
 
-    // ---- fieldTypeAnnotationArguments (findFieldTypeAnnotationArgument) ----
+    // ---- fieldTypeAnnotationArguments ----
 
     @SafeVarargs
     private String generateWithTypeArguments(final Tuple2<String, String>... arguments) {

@@ -49,6 +49,18 @@ import com.landawn.abacus.util.N;
  * With multiple managers, use {@code PROPAGATION_NESTED} for savepoints or create a manual savepoint
  * while its own manager controls synchronization.</p>
  *
+ * <p>Built-in batch writes capture the rows in encounter order before data source routing.
+ * Reordering or replacing entries in the input collection cannot redirect the write or change
+ * which entity receives a generated ID. The snapshot is shallow. Keep the entities and their
+ * key components stable during the operation. The batch size limits the rows sent per JDBC
+ * batch, while the snapshot holds references for the whole operation.</p>
+ *
+ * <p>When the INSERT binds a single ID property and the driver returns the same value, the DAO
+ * can leave the original ID in place. Arrays are compared by content. When the statement omits
+ * the ID, assignment of a generated key needs no comparison with an unassigned property.
+ * Choosing the default INSERT, generating an application ID or recording rollback state can
+ * still require reading the original ID.</p>
+ *
  * <p><b>ID semantics.</b> The entity class must declare one or more ID properties. A single ID
  * property maps directly to the {@code <ID>} type (for example {@code Long} or {@code String}). An inherited
  * generic ID is checked against the type resolved for the concrete entity. A composite key can use an
@@ -163,14 +175,14 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
     }
 
     /**
-     * Inserts {@code entity} if no row matches the specified properties. Otherwise, updates the matched row
-     * with the non-null values of the entity's non-ID properties.
+     * Inserts {@code entity} if no row matches the specified properties. An update keeps the stored ID and
+     * match values and copies non-null values from the remaining properties.
      * Repeated names and column aliases for the same property produce a single match predicate.
      *
      * <p>A {@code null} match value is matched with {@code IS NULL}, so an existing row holding {@code NULL} in that
      * column is found and updated; the by-id lookups never match a {@code null} id component (see
-     * <i>{@code null} key values</i> in the {@linkplain CrudDao class documentation}). When an existing row is
-     * updated, the stored values of the matched properties are preserved (matching {@link #batchUpsert(Collection, Collection)}).</p>
+     * <i>{@code null} key values</i> in the {@linkplain CrudDao class documentation}).
+     * {@link #batchUpsert(Collection, Collection)} follows the same matching rules.</p>
      *
      * <p>Inside a transaction, the lookup and the write run in one transaction scope, as {@link #upsert(Object, Condition)}
      * describes.</p>
@@ -272,7 +284,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * @throws SQLException if looking up an existing row or executing the required INSERT or UPDATE statement fails
      * @throws IllegalStateException if the batch lookup finds duplicate rows for one key, or the DAO
      *         cannot participate in a Spring transaction. See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
-     * @throws DuplicateResultException if a follow-up lookup or a match-column update affects multiple rows
+     * @throws DuplicateResultException if a follow-up lookup or a match-column update affects multiple rows,
+     *         or a by-ID batch reports more affected rows than updates
      * @throws UnsupportedOperationException if an entity is inserted while
      *         {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled, its ID is not set and
      *         {@link #generateId()} has not been overridden; or if an existing row is updated and the loaded class is an immutable bean
@@ -308,7 +321,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * @throws SQLException if looking up an existing row or executing the required INSERT or UPDATE statement fails
      * @throws IllegalStateException if the batch lookup finds duplicate rows for one key, or the DAO
      *         cannot participate in a Spring transaction. See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
-     * @throws DuplicateResultException if a follow-up lookup or a match-column update affects multiple rows
+     * @throws DuplicateResultException if a follow-up lookup or a match-column update affects multiple rows,
+     *         or a by-ID batch reports more affected rows than updates
      * @throws UnsupportedOperationException if an entity is inserted while
      *         {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled, its ID is not set and
      *         {@link #generateId()} has not been overridden; or if an existing row is updated and the loaded class is an immutable bean
@@ -316,7 +330,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
     default List<T> batchUpsert(final Collection<? extends T> entities, final int batchSize) throws IllegalArgumentException, UncheckedSQLException,
             SQLException, IllegalStateException, DuplicateResultException, UnsupportedOperationException {
         // Snapshot a non-list once (validating non-null in the same pass) so validation and delegation
-        // see the same order without copying or scanning twice. Overrides receive the original List.
+        // see the same order without copying or scanning twice. Delegate a List as received.
+        // A proxy may already have captured it before routing or calling an overridden targetEntityClass().
         final Collection<? extends T> input;
         final T first;
         if (N.isEmpty(entities)) {
@@ -376,7 +391,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * @throws SQLException if looking up an existing row or executing the required INSERT or UPDATE statement fails
      * @throws IllegalStateException if the batch lookup finds duplicate rows for one key, or the DAO
      *         cannot participate in a Spring transaction. See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
-     * @throws DuplicateResultException if a follow-up lookup or a match-column update affects multiple rows
+     * @throws DuplicateResultException if a follow-up lookup or a match-column update affects multiple rows,
+     *         or a by-ID batch reports more affected rows than updates
      * @throws UnsupportedOperationException if an entity is inserted while
      *         {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled, its ID is not set and
      *         {@link #generateId()} has not been overridden; or if an existing row is updated and the loaded class is an immutable bean
@@ -388,8 +404,9 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
 
     /**
      * Inserts new entities and updates rows identified by the given properties. Each input retains its
-     * position in the returned list. The DAO records the input order and match values before the first query.
-     * Do not mutate the entities or their key components during the call.
+     * position in the returned list. The DAO records the input order, match columns and match values before the first query.
+     * Subsequent changes to the input collection cannot reorder the writes. The snapshot contains
+     * references to the entities, so do not mutate the entities or their key components during the call.
      *
      * <p>A null component matches {@code IS NULL}. Arrays, text builders and atomic scalar values compare by content. Equal keys share one
      * lookup even across batch boundaries. The DAO uses additional queries to confirm matches when the
@@ -408,8 +425,9 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * <p>Each update keeps the loaded match values and ID, copying non-null values
      * from the other properties. A row with a null ID component is updated by the original match
      * columns because a nullable ID need not be unique. If a batch lookup cannot establish that such
-     * a match is unique, the DAO verifies it individually before writing. A unique constraint on the
-     * match columns also protects against concurrent inserts between lookup and update.</p>
+     * a match is unique, the DAO verifies it individually before writing. Enforce uniqueness on complete
+     * IDs and on the match columns. The DAO rejects a reported update total larger than the number of
+     * distinct by-ID updates, but drivers can omit counts or report {@code SUCCESS_NO_INFO}.</p>
      *
      * <p>Inputs matching one existing row merge into the same object in input order. The DAO writes
      * the final state of that object once. Use distinct keys for new rows under the database's comparison
@@ -421,7 +439,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      *
      * <p>For multiple inputs or within an existing transaction, one scope covers all lookups and writes.
      * A failure marks an enclosing transaction rollback-only. A single input outside a transaction follows
-     * {@link #upsert(Object, Condition)}. Generated IDs follow the rollback rules of {@link CrudDao},
+     * {@link #upsert(Object, Condition)}. With auto-commit enabled, an excessive update count can
+     * be detected only after the database has committed the update. Generated IDs follow the rollback rules of {@link CrudDao},
      * including the owning Spring transaction when tracking and synchronization are enabled.</p>
      *
      * <p><b>Usage examples</b></p>
@@ -447,7 +466,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * @throws SQLException if looking up an existing row or executing the required INSERT or UPDATE statement fails
      * @throws IllegalStateException if the batch lookup finds duplicate rows for one key, or the DAO
      *         cannot participate in a Spring transaction. See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
-     * @throws DuplicateResultException if a follow-up lookup or a match-column update affects multiple rows
+     * @throws DuplicateResultException if a follow-up lookup or a match-column update affects multiple rows,
+     *         or a by-ID batch reports more affected rows than updates
      * @throws UnsupportedOperationException if an entity is inserted while
      *         {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled, its ID is not set and
      *         {@link #generateId()} has not been overridden; or if an existing row is updated and the loaded class is an immutable bean

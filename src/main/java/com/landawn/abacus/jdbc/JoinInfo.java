@@ -814,13 +814,21 @@ public final class JoinInfo {
             referencedEntityKeyExtractor = referencedEntityKeyExtractorTmp;
         }
 
-        sourcePropNames = Collections.unmodifiableList(Stream.of(srcPropInfos).map(propInfo -> propInfo.name).toList());
-        normalizeJoinKeys = Stream.of(srcPropInfos)
-                .anyMatch(propInfo -> propInfo.clazz.isArray() || BigDecimal.class.isAssignableFrom(propInfo.clazz)
-                        || DaoUtil.hasIdentityKeyType(propInfo.clazz));
-        // Decimal scales are already handled by comparisonKey without an additional SQL lookup.
-        verifyKeyAliases = Stream.of(srcPropInfos).anyMatch(p -> !BigDecimal.class.equals(p.clazz) && DaoUtil.mayHaveKeyAliasesFor(p));
-        checkUnmatchedKeys = Stream.of(srcPropInfos).anyMatch(p -> DaoUtil.mayMatchOutsideHintFor(p));
+        final List<String> names = new ArrayList<>(srcPropInfos.length);
+        boolean normalize = false;
+        boolean verifyAliases = false;
+        boolean checkUnmatched = false;
+        for (final PropInfo prop : srcPropInfos) {
+            names.add(prop.name);
+            normalize = normalize || prop.clazz.isArray() || BigDecimal.class.isAssignableFrom(prop.clazz) || DaoUtil.hasIdentityKeyType(prop.clazz);
+            // Decimal scales are already handled by comparisonKey without an additional SQL lookup.
+            verifyAliases = verifyAliases || (!BigDecimal.class.equals(prop.clazz) && DaoUtil.mayHaveKeyAliasesFor(prop));
+            checkUnmatched = checkUnmatched || DaoUtil.mayMatchOutsideHintFor(prop);
+        }
+        sourcePropNames = Collections.unmodifiableList(names);
+        normalizeJoinKeys = normalize;
+        verifyKeyAliases = verifyAliases;
+        checkUnmatchedKeys = checkUnmatched;
     }
 
     /**
@@ -1306,7 +1314,8 @@ public final class JoinInfo {
      * based on the join key relationships.
      *
      * <p>The joined entities are grouped by their referenced join key and then assigned to the
-     * corresponding source entities. If the grouped value is assignable to the declared collection
+     * corresponding source entities. When there are no source entities, the joined entities are checked
+     * for nulls without reading their keys. If the grouped value is assignable to the declared collection
      * type, it is assigned directly (to the first source entity with that key; every other source entity with an equal
      * key receives its own collection); otherwise a new collection of the declared type is created and
      * populated. For a single-entity (non-collection,
@@ -1358,6 +1367,11 @@ public final class JoinInfo {
                     + "or have the framework load join entities via DaoImpl.");
         }
 
+        if (entities.isEmpty()) {
+            N.checkElementNotNull(joinPropEntities, cs.joinPropEntities);
+            return;
+        }
+
         // One entry per distinct join key, not per joined row: the keys that matter are bounded by the source entities,
         // so a one-to-many load of many rows for few sources does not allocate a table sized for every row.
         final Map<Object, List<Object>> groupedPropEntities = N.newHashMap(joinPropEntities == null ? 0 : Math.min(joinPropEntities.size(), entities.size()));
@@ -1387,12 +1401,13 @@ public final class JoinInfo {
      * Scalar associations take the first match, and map associations reject a second match.
      * A map-valued association retains the original source key.</p>
      *
-     * <p>A source entity whose extracted join key is {@code null}, contains a {@code null} component in a
-     * multi-column join, or has no corresponding entry in {@code groupedPropEntities} receives an empty collection or map,
-     * or {@code null} for a single-entity property. Thus each invocation replaces stale association
-     * values. The {@code entities} collection is iterated in its natural order and is not modified.
-     * A grouped list assignable to a collection-typed join property is assigned as it is to the first source entity
-     * matching its key; any further source entity with an equal key receives its own copy.</p>
+     * <p>When no group matches, the source entity receives an empty collection or map, or {@code null} for
+     * a single-entity property. A null key or a null component of a multi-column key counts as unmatched
+     * only with {@code @DaoConfig(allowNullOrDefaultJoinKeys = true)}. Otherwise it is rejected.
+     * The method visits {@code entities} in iteration order without modifying the collection.
+     * A list assignable to the join property is reused directly at most once per list identity, even
+     * if several keys refer to it. Further matches receive copies. For keys compared by content,
+     * the reusable list is the combined list created during regrouping.</p>
      *
      * <p>The source entities themselves are mutated in place as the iteration proceeds, and the operation
      * is not atomic. If it fails part way through &mdash; on a disallowed {@code null}/default join key, or
@@ -1429,11 +1444,12 @@ public final class JoinInfo {
     public void setJoinPropEntities(final Collection<?> entities, final Map<Object, List<Object>> groupedPropEntities)
             throws IllegalArgumentException, UnsupportedOperationException {
         N.checkArgNotNull(entities, cs.entities);
-        if (!entities.isEmpty()) {
-            N.checkArgNotNull(groupedPropEntities, cs.groupedPropEntities);
+        if (entities.isEmpty()) {
+            return;
         }
 
-        assignJoinPropEntities(entities, normalizeJoinKeys && !entities.isEmpty() ? groupByContentKey(groupedPropEntities) : groupedPropEntities, null);
+        N.checkArgNotNull(groupedPropEntities, cs.groupedPropEntities);
+        assignJoinPropEntities(entities, normalizeJoinKeys ? groupByContentKey(groupedPropEntities) : groupedPropEntities, null);
     }
 
     private boolean hasCompleteJoinKey(final Object joinKey) {
@@ -1457,11 +1473,8 @@ public final class JoinInfo {
 
         final boolean isCollectionProp = joinPropInfo.type.isCollection();
         final boolean isMapProp = joinPropInfo.type.isMap();
-        // Source entities with equal join keys (the same entity listed twice, or a join on a non-unique column) match one
-        // group: only the first one is given the group's list itself, so that mutating one's collection leaves the others'.
-        final Set<List<Object>> assignedGroups = isCollectionProp && entities.size() > 1 && !propEntitiesByKey.isEmpty()
-                ? Collections.newSetFromMap(new IdentityHashMap<>(Math.min(entities.size(), propEntitiesByKey.size())))
-                : null;
+        final int ownerCount = isCollectionProp ? entities.size() : 0;
+        Set<List<Object>> assignedGroups = null;
 
         int index = 0;
         for (final Object entity : entities) {
@@ -1472,14 +1485,16 @@ public final class JoinInfo {
             final List<Object> propEntities = matchedPropEntities == null ? N.emptyList() : matchedPropEntities;
 
             if (isCollectionProp) {
-                // A no-match entity must not receive the shared immutable N.emptyList(): callers may mutate
-                // the assigned join collection, so build a fresh mutable collection just like the matched path.
-                if (matchedPropEntities != null && joinPropInfo.clazz.isAssignableFrom(propEntities.getClass())
-                        && (assignedGroups == null || assignedGroups.add(matchedPropEntities))) {
-                    joinPropInfo.setPropValue(entity, propEntities);
-                } else {
-                    joinPropInfo.setPropValue(entity, copyJoinCollection(propEntities));
+                // Only the first owner may reuse a list. Avoid allocating the identity table when
+                // every owner needs a fresh collection (e.g. a Set property or no matching rows).
+                boolean reuse = joinPropInfo.clazz.isInstance(matchedPropEntities);
+                if (reuse && ownerCount > 1) {
+                    if (assignedGroups == null) {
+                        assignedGroups = Collections.newSetFromMap(new IdentityHashMap<>(Math.min(ownerCount, propEntitiesByKey.size())));
+                    }
+                    reuse = assignedGroups.add(matchedPropEntities);
                 }
+                joinPropInfo.setPropValue(entity, reuse ? propEntities : copyJoinCollection(propEntities));
             } else if (isMapProp) {
                 setJoinMap(entity, joinKey, propEntities);
             } else {

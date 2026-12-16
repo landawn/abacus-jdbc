@@ -2,6 +2,7 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -27,6 +28,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.util.stream.Stream;
 
 @Tag("2025")
@@ -314,6 +316,64 @@ class QueryStreamIteratorLifecycleTest {
             verify(statement).getMoreResults();
             verify(statement, times(autoClose ? 1 : 0)).close();
         }
+    }
+
+    @Test
+    void checkingForRowsDuringExecutionCannotExecuteTheStatementTwice() throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getInt(1)).thenReturn(42);
+        try (PreparedQuery query = new PreparedQuery(statement);
+             Stream<Integer> stream = query.stream(rs -> rs.getInt(1))) {
+            final Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(stream);
+            when(statement.executeQuery()).thenAnswer(invocation -> {
+                assertFalse(iterator.hasNext());
+                verify(rows, never()).next();
+                return rows;
+            }).thenThrow(new SQLException("recursive execution"));
+
+            assertEquals(42, iterator.next());
+            assertFalse(iterator.hasNext());
+            assertFalse(iterator.hasNext());
+            verify(rows).close();
+        }
+        verify(statement).executeQuery();
+        verify(rows, times(2)).next();
+        verify(rows).close();
+        verify(statement).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void reentrantCursorCloseAtEndOfRowsPreservesTheStatementFailure(final boolean directNext) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        final SQLException failure = new SQLException("statement failed after the last row");
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getInt(1)).thenReturn(42);
+        try (PreparedQuery query = new PreparedQuery(statement);
+             Stream<Integer> stream = query.stream(rs -> rs.getInt(1))) {
+            final Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(stream);
+            final ResultSetProxy cursor = ResultSetProxy.wrap(rows, false, () -> {
+                assertFalse(iterator.hasNext());
+                rows.close();
+                throw failure;
+            });
+            when(statement.executeQuery()).thenReturn(cursor);
+
+            assertEquals(42, iterator.next());
+            final UncheckedSQLException thrown = directNext ? assertThrows(UncheckedSQLException.class, iterator::next)
+                    : assertThrows(UncheckedSQLException.class, iterator::hasNext);
+            assertSame(failure, thrown.getCause());
+            assertFalse(iterator.hasNext());
+            assertThrows(NoSuchElementException.class, iterator::next);
+            verify(statement).close();
+        }
+        verify(statement).executeQuery();
+        verify(rows, times(2)).next();
+        verify(rows).close();
+        verify(statement).close();
     }
 
     @ParameterizedTest

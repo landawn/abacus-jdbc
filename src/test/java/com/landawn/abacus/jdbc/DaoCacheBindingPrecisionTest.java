@@ -538,7 +538,7 @@ class DaoCacheBindingPrecisionTest {
 
     @ParameterizedTest
     @ValueSource(classes = { java.sql.ResultSet.class, Statement.class, Connection.class, java.sql.Blob.class, java.sql.Clob.class, java.sql.Array.class,
-            java.sql.SQLXML.class })
+            java.sql.SQLXML.class, java.sql.Ref.class })
     void jdbcResourcesBypassCachingWithoutDriverCalls(final Class<?> type) {
         final Object resource = Mockito.mock(type);
         assertNull(key(resource));

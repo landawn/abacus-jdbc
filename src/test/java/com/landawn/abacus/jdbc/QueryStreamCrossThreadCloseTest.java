@@ -167,9 +167,10 @@ class QueryStreamCrossThreadCloseTest {
     @SuppressWarnings("unchecked")
     private static ObjIteratorEx<Integer> newQueryIterator() throws Exception {
         final Class<?> cls = Class.forName(AbstractQuery.class.getName() + "$QueryIterator");
-        final Constructor<?> constructor = cls.getDeclaredConstructor();
+        final Constructor<?> constructor = cls.getDeclaredConstructor(Jdbc.ResultShape.class, AbstractQuery.class);
         constructor.setAccessible(true);
-        return (ObjIteratorEx<Integer>) constructor.newInstance();
+        // The synthetic stream supplies plain integers and has no originating DAO query.
+        return (ObjIteratorEx<Integer>) constructor.newInstance(Jdbc.ResultShape.OTHER, null);
     }
 
     @SuppressWarnings("unchecked")

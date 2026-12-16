@@ -17,9 +17,12 @@ import java.io.StringWriter;
 import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -27,6 +30,8 @@ import java.util.List;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.exception.UncheckedInterruptedException;
@@ -34,6 +39,27 @@ import com.landawn.abacus.util.BufferedCsvWriter;
 import com.landawn.abacus.util.Objectory;
 
 class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
+
+    @Test
+    @Tag("integration")
+    void connectionExportRoundTripsQuotedAndMultilineValues(@TempDir final Path directory) throws Exception {
+        final File file = directory.resolve("rows.csv").toFile();
+        final List<String> labels = List.of("one, two", "a \"quoted\" value", "line\nbreak", "", "text \\ \u03b2");
+        try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:")) {
+            JdbcUtil.executeUpdate(conn, "CREATE TABLE source_rows(id INT GENERATED ALWAYS AS IDENTITY, label VARCHAR(64))");
+            JdbcUtil.executeUpdate(conn, "CREATE TABLE restored(id INT PRIMARY KEY, label VARCHAR(64))");
+            JdbcUtil.executeBatchUpdate(conn, "INSERT INTO source_rows(label) VALUES (?)", labels);
+
+            assertEquals(labels.size(), DataTransferUtil.exportCsv(conn, "SELECT id, label FROM source_rows ORDER BY id", file));
+            assertFalse(conn.isClosed());
+            assertEquals(labels.size(),
+                    DataTransferUtil.importCsvFrom(file)
+                            .parameterSetter((query, row) -> query.setInt(1, Integer.parseInt(row[0])).setString(2, row[1]))
+                            .batchSize(2)
+                            .to(conn, "INSERT INTO restored VALUES (?, ?)"));
+            assertEquals(labels, JdbcUtil.prepareQuery(conn, "SELECT label FROM restored ORDER BY id").list(String.class));
+        }
+    }
 
     @Test
     void statementExportToFile_keepsResultSetOrderAndLeavesStatementOpen(@TempDir final Path directory) throws Exception {
@@ -49,6 +75,76 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
         assertEquals("id,name\n7,seven", Files.readString(file).replace("\"", ""));
         verify(mockResultSet).close();
         verify(mockPreparedStatement, never()).close();
+    }
+
+    @Test
+    void statementExportUsesColumnsSelectedBeforeExecution(@TempDir final Path directory) throws Exception {
+        final List<String> columns = new ArrayList<>(List.of("id"));
+        when(mockPreparedStatement.executeQuery()).thenAnswer(invocation -> {
+            columns.clear();
+            return mockResultSet;
+        });
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("id");
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("notes");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn(7);
+        final Path file = directory.resolve("selected.csv");
+
+        assertEquals(1, DataTransferUtil.exportCsv(mockPreparedStatement, columns, file.toFile()));
+        assertEquals("id\n7", Files.readString(file).replace("\"", ""));
+        verify(mockResultSet, never()).getObject(2);
+    }
+
+    @Test
+    void resultSetMetadataCannotChangeTheRequestedProjection() throws SQLException {
+        final List<String> columns = new ArrayList<>(List.of("id"));
+        when(mockResultSet.getMetaData()).thenAnswer(invocation -> {
+            columns.clear();
+            return mockResultSetMetaData;
+        });
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("id");
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("notes");
+        final StringWriter output = new StringWriter();
+
+        assertEquals(0, DataTransferUtil.exportCsv(mockResultSet, columns, output));
+        assertEquals("id\n", output.toString().replace("\"", ""));
+    }
+
+    @SuppressWarnings("deprecation")
+    @ParameterizedTest
+    @ValueSource(strings = { "builder", "connection", "statement", "resultSet" })
+    void checkingTheOutputFileCannotExpandTheSelectedColumns(final String route, @TempDir final Path directory) throws Exception {
+        final List<String> columns = new ArrayList<>(List.of("id"));
+        final var builder = DataTransferUtil.exportCsvFrom(mockResultSet).columns(columns);
+        final File output = new File(directory.resolve("selected.csv").toString()) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean isDirectory() {
+                columns.clear();
+                builder.columns(null);
+                return false;
+            }
+        };
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("id");
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("notes");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn(7);
+
+        final long rows = switch (route) {
+            case "builder" -> builder.to(output);
+            case "connection" -> DataTransferUtil.exportCsv(mockConnection, "SELECT id, notes FROM source_rows", columns, output);
+            case "statement" -> DataTransferUtil.exportCsv(mockPreparedStatement, columns, output);
+            case "resultSet" -> DataTransferUtil.exportCsv(mockResultSet, columns, output);
+            default -> throw new AssertionError(route);
+        };
+
+        assertEquals(1, rows);
+        assertEquals("id\n7", Files.readString(output.toPath()).replace("\"", ""));
+        verify(mockResultSet, never()).getObject(2);
     }
 
     @Test

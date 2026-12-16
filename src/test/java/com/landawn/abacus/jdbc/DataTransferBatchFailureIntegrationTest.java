@@ -278,6 +278,25 @@ class DataTransferBatchFailureIntegrationTest {
     }
 
     @Test
+    void fatalClearFailureStillClosesTheQueryWithoutClosingTheBorrowedStatement() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final SQLException binding = new SQLException("binding failed");
+        final InternalError fatal = new InternalError("clear failed");
+        final AtomicInteger closed = new AtomicInteger();
+        doThrow(fatal).when(stmt).clearBatch();
+
+        assertSame(fatal, assertThrows(InternalError.class, () -> DataTransferUtil.importFrom(List.of(1, 2).iterator()).parameterSetter((query, id) -> {
+            if (id == 2) {
+                throw binding;
+            }
+            query.onClose(closed::incrementAndGet);
+        }).to(stmt)));
+        assertArrayEquals(new Throwable[] { binding }, fatal.getSuppressed());
+        assertEquals(1, closed.get());
+        verify(stmt, never()).close();
+    }
+
+    @Test
     void cleanupFailureIsSuppressedOnTheTransferFailure() throws SQLException {
         for (final Throwable cleanupFailure : new Throwable[] { new SQLException("clear failed"), new IllegalStateException("clear failed"),
                 new AssertionError("clear failed") }) {

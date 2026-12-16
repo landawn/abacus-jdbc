@@ -12,6 +12,9 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Supplier;
+
+import javax.sql.DataSource;
 
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterAll;
@@ -20,6 +23,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Id;
@@ -41,6 +47,7 @@ import com.landawn.abacus.jdbc.dao.UncheckedCrudJoinEntityHelper;
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 public class DaoImplJoinEntityArgumentCheckTest extends TestBase {
+    private static final ThreadLocal<Supplier<DataSource>> ROUTE = new ThreadLocal<>();
 
     private final JdbcDataSource dataSource = new JdbcDataSource();
     private Connection keeper;
@@ -118,6 +125,152 @@ public class DaoImplJoinEntityArgumentCheckTest extends TestBase {
             return e;
         } finally {
             tran.rollbackIfNotCommitted();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void loadJoinEntitiesRoutingCannotReplaceARequestedOwner(final boolean cacheScope, final boolean batch) throws SQLException {
+        final Owner requested = seedOwner("requested", 1);
+        final Owner other = seedOwner("other", 1);
+        final List<Owner> owners = new ArrayList<>(List.of(requested));
+        if (batch) {
+            owners.add(seedOwner("second", 1));
+        }
+
+        final RoutedOwnerDao dao = JdbcUtil.createDao(RoutedOwnerDao.class, dataSource);
+        ROUTE.set(() -> {
+            owners.set(0, other);
+            return dataSource;
+        });
+        try (var ignored = cacheScope ? JdbcUtil.openDaoCacheScope() : null) {
+            dao.loadJoinEntities(owners, "items", null);
+            assertEquals(other, owners.getFirst());
+            assertNull(other.getItems());
+            assertEquals("requested-0", requested.getItems().getFirst().getLabel());
+            if (batch) {
+                assertEquals("second-0", owners.getLast().getItems().getFirst().getLabel());
+            }
+        } finally {
+            ROUTE.remove();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void loadJoinEntitiesRoutingCannotWidenAProjection(final boolean cacheScope, final boolean batch) throws SQLException {
+        final Owner requested = seedOwner("requested", 1);
+        final List<String> columns = new ArrayList<>(List.of("id"));
+        final RoutedOwnerDao dao = JdbcUtil.createDao(RoutedOwnerDao.class, dataSource);
+        ROUTE.set(() -> {
+            columns.clear();
+            return dataSource;
+        });
+        try (var ignored = cacheScope ? JdbcUtil.openDaoCacheScope() : null) {
+            if (batch) {
+                dao.loadJoinEntities(List.of(requested, seedOwner("second", 1)), "items", columns);
+            } else {
+                dao.loadJoinEntities(requested, "items", columns);
+            }
+            assertTrue(columns.isEmpty());
+            final Item item = requested.getItems().getFirst();
+            assertNotNull(item.getId());
+            assertEquals(requested.getId(), item.getOwnerId());
+            assertNull(item.getLabel(), "Clearing the original list must not select an additional column");
+        } finally {
+            ROUTE.remove();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void batchGetRoutingCannotReplaceIdsOrChangeTheProjectionAndJoins(final boolean cacheScope) throws SQLException {
+        final Owner requested = seedOwner("requested", 1);
+        final Owner other = seedOwner("other", 1);
+        final List<Long> ids = new ArrayList<>(List.of(requested.getId()));
+        final List<String> columns = new ArrayList<>(List.of("id"));
+        final List<Class<?>> joins = new ArrayList<>(List.of(Item.class));
+        final RoutedOwnerDao dao = JdbcUtil.createDao(RoutedOwnerDao.class, dataSource);
+        ROUTE.set(() -> {
+            ids.set(0, other.getId());
+            columns.clear();
+            joins.clear();
+            return dataSource;
+        });
+        try (var ignored = cacheScope ? JdbcUtil.openDaoCacheScope() : null) {
+            final Owner loaded = dao.batchGet(ids, columns, joins).getFirst();
+            assertEquals(other.getId(), ids.getFirst());
+            assertEquals(requested.getId(), loaded.getId());
+            assertNull(loaded.getName());
+            assertEquals("requested-0", loaded.getItems().getFirst().getLabel());
+        } finally {
+            ROUTE.remove();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void cacheScopeRoutingCannotDropJoinLoadProperties(final boolean ifAbsent) throws SQLException {
+        final Owner owner = seedOwner("requested", 1);
+        final List<String> names = new ArrayList<>(List.of("items"));
+        final RoutedOwnerDao dao = JdbcUtil.createDao(RoutedOwnerDao.class, dataSource);
+        ROUTE.set(() -> {
+            names.clear();
+            return dataSource;
+        });
+        try (var ignored = JdbcUtil.openDaoCacheScope()) {
+            if (ifAbsent) {
+                dao.loadJoinEntitiesIfAbsent(owner, names);
+            } else {
+                dao.loadJoinEntities(owner, names);
+            }
+            assertTrue(names.isEmpty());
+            assertEquals("requested-0", owner.getItems().getFirst().getLabel());
+        } finally {
+            ROUTE.remove();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void deleteJoinEntitiesRoutingCannotReplaceARequestedOwner(final boolean cacheScope, final boolean batch) throws SQLException {
+        final Owner requested = seedOwner("requested", 1);
+        final Owner other = seedOwner("other", 1);
+        final List<Owner> owners = new ArrayList<>(List.of(requested));
+        if (batch) {
+            owners.add(seedOwner("second", 1));
+        }
+
+        final RoutedOwnerDao dao = JdbcUtil.createDao(RoutedOwnerDao.class, dataSource);
+        ROUTE.set(() -> {
+            owners.set(0, other);
+            return dataSource;
+        });
+        try (var ignored = cacheScope ? JdbcUtil.openDaoCacheScope() : null) {
+            assertEquals(batch ? 2 : 1, dao.deleteJoinEntities(owners, "items"));
+            assertEquals(other, owners.getFirst());
+            assertEquals(other.getId(), JdbcUtil.prepareQuery(keeper, "SELECT owner_id FROM jac_item").queryForLong().orElseThrow());
+        } finally {
+            ROUTE.remove();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void cacheScopeRoutingCannotDropJoinDeleteProperties(final boolean collection) throws SQLException {
+        final Owner owner = seedOwner("requested", 1);
+        final List<String> names = new ArrayList<>(List.of("items"));
+        final RoutedOwnerDao dao = JdbcUtil.createDao(RoutedOwnerDao.class, dataSource);
+        ROUTE.set(() -> {
+            names.clear();
+            return dataSource;
+        });
+        try (var ignored = JdbcUtil.openDaoCacheScope()) {
+            assertEquals(1, collection ? dao.deleteJoinEntities(List.of(owner), names) : dao.deleteJoinEntities(owner, names));
+            assertTrue(names.isEmpty());
+            assertEquals(0, itemCount());
+        } finally {
+            ROUTE.remove();
         }
     }
 
@@ -215,6 +368,13 @@ public class DaoImplJoinEntityArgumentCheckTest extends TestBase {
     }
 
     public interface CheckedOwnerDao extends CrudDao<Owner, Long, CheckedOwnerDao>, CrudJoinEntityHelper<Owner, Long, CheckedOwnerDao> {
+    }
+
+    public interface RoutedOwnerDao extends CrudDao<Owner, Long, RoutedOwnerDao>, CrudJoinEntityHelper<Owner, Long, RoutedOwnerDao> {
+        @Override
+        default DataSource dataSource() {
+            return ROUTE.get().get();
+        }
     }
 
     @DaoConfig(allowNullOrDefaultJoinKeys = true)

@@ -74,8 +74,11 @@ final class JoinLoader {
     }
 
     private static <T> void loadBatch(final JoinEntityReadOps<T, ?> dao, final Collection<T> parents, final Collection<Class<?>> classes) throws SQLException {
+        // Each class delegates to its own loader. Share one owner snapshot across them and keep
+        // its lifetime bounded by the current batch, even for a large materialized result.
+        final Collection<T> owners = classes.size() > 1 ? DaoUtil.snapshotJoinOwners(parents) : parents;
         for (final Class<?> type : classes) {
-            dao.loadJoinEntities(parents, type);
+            dao.loadJoinEntities(owners, type);
         }
     }
 

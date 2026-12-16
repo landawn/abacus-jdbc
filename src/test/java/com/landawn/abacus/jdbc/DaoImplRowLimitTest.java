@@ -12,6 +12,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.sql.SQLException;
+import java.util.AbstractCollection;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
@@ -554,6 +556,30 @@ class DaoImplRowLimitTest extends DaoImplAnnotatedQueryTestSupport {
             final String sql = preparedSql();
             assertTrue(sql.contains("O''BRIEN ? :INSIDE"), sql);
             assertTrue(sql.endsWith("WHERE ID = ?"), sql);
+            verify(statement).setLong(1, 2L);
+        }
+    }
+
+    @Test
+    void normalizedProjectionKeepsItsOriginalOrderWhenIterationOrderVaries() throws SQLException {
+        final LimitDao dao = dialect("PostgreSQL");
+        final var projection = new AbstractCollection<String>() {
+            private final List<String> columns = List.of("$tag$text$tag$ AS label", "id");
+            private int iterations;
+
+            @Override
+            public Iterator<String> iterator() {
+                return (iterations++ % 2 == 0 ? columns : columns.reversed()).iterator();
+            }
+
+            @Override
+            public int size() {
+                return columns.size();
+            }
+        };
+        try (var query = dao.prepareNamedQuery(projection, Filters.eq("id", 2L))) {
+            final String sql = preparedSql();
+            assertTrue(sql.contains("'TEXT' AS LABEL, ID AS \"ID\" FROM"), sql);
             verify(statement).setLong(1, 2L);
         }
     }

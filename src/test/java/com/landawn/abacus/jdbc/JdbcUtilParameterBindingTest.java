@@ -185,15 +185,44 @@ class JdbcUtilParameterBindingTest extends JdbcUtilTestSupport {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = { true, false })
-    void insufficientPositionalValuesAreRejectedBeforeBorrowingAConnection(final boolean nested) throws SQLException {
+    @ValueSource(strings = { "flat", "array", "list" })
+    void insufficientPositionalValuesAreRejectedBeforeBorrowingAConnection(final String shape) throws SQLException {
         final Object[] row = { 4, "short" };
-        final Object[] arguments = nested ? new Object[] { row } : row;
+        final Object[] arguments = switch (shape) {
+            case "array" -> new Object[] { row };
+            case "list" -> new Object[] { List.of(row) };
+            default -> row;
+        };
         final String sql = "UPDATE data SET a = ?, b = ? WHERE id = ?";
 
         final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> JdbcUtil.executeUpdate(mockDataSource, sql, arguments));
-        assertTrue(error.getMessage().contains("requires 3"), error::getMessage);
+        assertEquals("SQL requires 3 parameter(s), but only 2 specified", error.getMessage());
+        final IllegalArgumentException direct = assertThrows(IllegalArgumentException.class,
+                () -> JdbcUtil.setParameters(ParsedSql.parse(sql), mockPreparedStatement, arguments));
+        assertEquals(error.getMessage(), direct.getMessage());
         verify(mockDataSource, never()).getConnection();
+    }
+
+    @Test
+    void onePlaceholderAcceptsAnEmptyContainerAsItsValue() throws SQLException {
+        final ParsedSql sql = ParsedSql.parse("SELECT ?");
+        JdbcUtil.setParameters(sql, mockPreparedStatement, new Object[] { new Object[0] });
+        JdbcUtil.setParameters(sql, mockPreparedStatement, new Object[] { List.of() });
+        verify(mockPreparedStatement, times(2)).setString(1, "[]");
+    }
+
+    @Test
+    void emptyNestedRowsReportZeroValuesForMultiplePlaceholders() throws SQLException {
+        final String sql = "UPDATE data SET a = ?, b = ?";
+        for (final Object container : new Object[] { new Object[0], List.of() }) {
+            final Object[] arguments = { container };
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> JdbcUtil.executeUpdate(mockDataSource, sql, arguments));
+            assertEquals("SQL requires 2 parameter(s), but only 0 specified", failure.getMessage());
+            assertEquals(failure.getMessage(),
+                    assertThrows(IllegalArgumentException.class, () -> JdbcUtil.setParameters(ParsedSql.parse(sql), mockPreparedStatement, arguments))
+                            .getMessage());
+        }
+        org.mockito.Mockito.verifyNoInteractions(mockDataSource, mockPreparedStatement);
     }
 
     @Test
@@ -915,11 +944,13 @@ class JdbcUtilParameterBindingTest extends JdbcUtilTestSupport {
         assertTrue(params.contains("age"));
     }
 
-    // Test DEFAULT_STMT_SETTER handles array of parameters
     @Test
-    public void testDefaultStmtSetter() throws SQLException {
-        Object[] params = { "value1", 42, true };
-        assertDoesNotThrow(() -> JdbcUtil.DEFAULT_STMT_SETTER.accept(JdbcUtil.prepareQuery(mockConnection, "SELECT 1"), params));
+    void defaultStatementBindingUsesEachValueTypeInParameterOrder() throws SQLException {
+        try (var stmt = JdbcUtil.prepareStmt(mockConnection, "SELECT ?, ?, ?", "value1", 42, true)) {
+            verify(stmt).setString(1, "value1");
+            verify(stmt).setInt(2, 42);
+            verify(stmt).setBoolean(3, true);
+        }
     }
 
     private record NamedRecordParameter(String firstName, String lastName) {

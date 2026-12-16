@@ -153,11 +153,12 @@ class JdbcUtilSqlLogToggleLoggerFailureTest extends TestBase {
     @Test
     void virtualMachineErrorWhileRestoringPropagatesWithTheActionsFailureSuppressed() {
         JdbcUtil.enableSqlLog(2048);
+        final SqlLogConfig original = JdbcUtil.sqlLogConfig();
         final StackOverflowError restoreError = new StackOverflowError("restore overflow");
         final InterruptedException actionFailure = new InterruptedException("action interrupted");
 
         try (org.mockito.MockedStatic<JdbcUtil> jdbcUtil = org.mockito.Mockito.mockStatic(JdbcUtil.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
-            jdbcUtil.when(() -> JdbcUtil.setSqlLogEnabled(true, 2048)).thenThrow(restoreError);
+            jdbcUtil.when(() -> JdbcUtil.setSqlLogConfig(original, false)).thenThrow(restoreError);
 
             assertSame(restoreError, assertThrows(StackOverflowError.class, () -> JdbcUtil.runWithSqlLogDisabled(() -> {
                 throw actionFailure;

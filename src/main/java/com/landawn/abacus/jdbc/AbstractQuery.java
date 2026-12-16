@@ -52,6 +52,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -67,6 +68,7 @@ import com.landawn.abacus.jdbc.Jdbc.BiRowConsumer;
 import com.landawn.abacus.jdbc.Jdbc.BiRowFilter;
 import com.landawn.abacus.jdbc.Jdbc.BiRowMapper;
 import com.landawn.abacus.jdbc.Jdbc.ResultExtractor;
+import com.landawn.abacus.jdbc.Jdbc.ResultShape;
 import com.landawn.abacus.jdbc.Jdbc.RowConsumer;
 import com.landawn.abacus.jdbc.Jdbc.RowFilter;
 import com.landawn.abacus.jdbc.Jdbc.RowMapper;
@@ -105,6 +107,13 @@ import com.landawn.abacus.util.stream.Stream;
  * to process rows without building a list. {@link #setFetchSize(int)} is a driver hint and does
  * not limit the total number of rows returned.</p>
  *
+ * <p>Free any {@link java.sql.Array} or {@link java.sql.SQLXML} handles returned directly or
+ * in a dataset, array, list or map row after use, as well as any {@link java.sql.Blob} or {@link java.sql.Clob}
+ * a single-value read (such as {@code queryForSingleValue(Blob.class)}) returns directly. Built-in readers release handles they cannot
+ * deliver after a read or close failure. Cleanup stops at each column, even when a driver returns
+ * a container as one column. Custom types, getters, row mappers and extractors manage any
+ * resources they supply.</p>
+ *
  * <p>By default, the underlying {@code PreparedStatement} or {@code CallableStatement} is closed
  * after a materializing execution completes or fails (such as {@code query},
  * {@code queryForInt}, {@code queryForLong}, {@code findFirst}, {@code findOnlyOne},
@@ -115,8 +124,10 @@ import com.landawn.abacus.util.stream.Stream;
  * and individual JDBC setters do not generally close the query when they fail.</p>
  *
  * <p>Single-result reads and generated-key reads close their cursor even if the query is reusable.
- * If both reading and closing fail, the read failure propagates with any distinct close failure
- * suppressed. A close failure after a successful read propagates on its own.</p>
+ * A close failure after a successful read propagates on its own. When both an operation and cleanup
+ * fail, the first failure propagates with later distinct failures suppressed. One rule overrides this
+ * and every other description of suppressed cleanup failures: the first {@link VirtualMachineError} takes
+ * precedence, with any earlier failure suppressed on it.</p>
  *
  * <p>Direct {@code setTimestamp} and {@code setDate(..., LocalDate)} calls reject conversions outside
  * the range of {@link Timestamp} and {@link java.sql.Date}, respectively, with {@link IllegalArgumentException}
@@ -136,7 +147,7 @@ import com.landawn.abacus.util.stream.Stream;
  * the task starts also closes a still-open query. The returned future needs no cleanup.</p>
  *
  * <p>If the query's own stream traversal fails while executing, reading, filtering, mapping, or extracting results,
- * its stream is closed before the failure propagates. A close-handler or result-drain failure is suppressed on
+ * its stream is closed before the failure propagates. An ordinary close-handler or result-drain failure is suppressed on
  * the traversal failure. The statement remains open when {@code closeAfterExecution(false)} is configured.</p>
  *
  * <p>In general, do not cache or reuse instances of this class unless
@@ -288,6 +299,15 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      */
     final Stmt stmt;
 
+    // Set only while a generated DAO binds inputs whose ownership can matter during cleanup.
+    Consumer<Object> bindingObserver;
+
+    final void observeBinding(final Object value) {
+        if (bindingObserver != null) {
+            bindingObserver.accept(value);
+        }
+    }
+
     /** A transfer's binding query borrows a statement whose lifetime is managed by the transfer or its caller. */
     private final boolean ownsStatement;
 
@@ -412,8 +432,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Multiple handlers can be registered and will be executed in reverse order of registration.
      *
      * <p>Every registered handler runs even if another handler throws. The first failure in execution order
-     * propagates from {@link #close()}; failures of the handlers that run after it are kept in its
-     * suppressed exceptions. Handlers are invoked iteratively, so registering many handlers does not
+     * propagates from {@link #close()}, except that the first {@link VirtualMachineError} takes precedence.
+     * Other failures are suppressed. Handlers are invoked iteratively, so registering many handlers does not
      * consume a corresponding number of stack frames during cleanup.</p>
      *
      * <p>This is useful for cleaning up resources that were created for this query.</p>
@@ -509,11 +529,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                     // Throwable, not just RuntimeException | Error: a handler written in a language without checked exceptions
                     // (or using a sneaky throw) can throw a checked one, which must not skip the older handlers, such as the
                     // one that releases a data-source query's connection (as java.util.stream's composed close handlers do).
-                    if (primaryFailure == null) {
-                        primaryFailure = failure;
-                    } else {
-                        suppressCleanupFailure(primaryFailure, failure);
-                    }
+                    primaryFailure = JdbcFailures.mergePreservingVmError(primaryFailure, failure);
                 }
             }
 
@@ -1022,21 +1038,20 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         if (value == null) {
             stmt.setNull(parameterIndex, java.sql.Types.BIGINT);
         } else {
-            final long longValue;
-
-            try {
-                longValue = value.longValueExact();
-            } catch (final Throwable e) { // NOSONAR - also close on an undeclared checked exception (Kotlin, sneaky throw) from a BigInteger subclass
-                closeSuppressingFailure(e);
-                throw e;
-            }
-
-            // WHY: Keep stmt.setLong outside the try/catch so only conversion failures close the query, whereas
-            // driver SQLExceptions leave the query open (matching the value == null branch and all other setXxx setters).
-            stmt.setLong(parameterIndex, longValue);
+            stmt.setLong(parameterIndex, checkedLong(value));
         }
 
         return self();
+    }
+
+    // Keep the driver call outside this conversion. Conversion failures close the query, driver setter failures leave it open.
+    final long checkedLong(final BigInteger value) {
+        try {
+            return value.longValueExact();
+        } catch (final Throwable e) { // NOSONAR - a BigInteger subclass can throw an undeclared checked exception
+            closeSuppressingFailure(e);
+            throw e;
+        }
     }
 
     /**
@@ -2416,7 +2431,17 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         if (value == null) {
             stmt.setObject(parameterIndex, value);
         } else {
-            Jdbc.setTypedParameter(stmt, parameterIndex, JdbcUtil.runtimeParameterType(value), value);
+            final Type<Object> type = JdbcUtil.runtimeParameterType(value);
+            if (bindingObserver != null && Jdbc.needsHolderUnwrap(value, type)) {
+                // A mutable holder can yield another handle on a second read. Record and
+                // bind the same resolved value, with its original JDBC binding type.
+                final Jdbc.UnwrappedParameter unwrapped = Jdbc.unwrapBuiltInHolder(value, type);
+                bindingObserver.accept(unwrapped.value());
+                Jdbc.setUnwrappedTypedParameter(stmt, parameterIndex, unwrapped.type(), unwrapped.value());
+            } else {
+                observeBinding(value);
+                Jdbc.setTypedParameter(stmt, parameterIndex, type, value);
+            }
         }
 
         return self();
@@ -3975,6 +4000,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         private final Throwables.Function<Object, Supplier<?>, SQLException> buffer;
         private final List<Binding<K>> bindings = new ArrayList<>(4);
         private int streamCount;
+        private Object sharedInput;
 
         PendingBindings(final Throwables.TriConsumer<K, Object, Type<Object>, SQLException> setter,
                 final Throwables.Function<Object, Supplier<?>, SQLException> buffer) {
@@ -3985,13 +4011,19 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         void add(final K key, final Object value, final Type<Object> type, final boolean stream) {
             bindings.add(new Binding<>(key, value, type, stream));
             if (stream) {
-                streamCount++;
+                if (streamCount++ == 0) {
+                    sharedInput = value;
+                } else if (sharedInput != value) {
+                    sharedInput = null;
+                }
             }
         }
 
         void bind() throws SQLException {
             // Buffer only after every lookup succeeds. A single use passes the original input to the driver.
-            final IdentityHashMap<Object, Supplier<?>> replays = streamCount > 1 ? new IdentityHashMap<>(2) : null;
+            // A repeated named parameter commonly refers to just one input. Avoid a map and another pass in that case.
+            final Supplier<?> sharedReplay = streamCount > 1 && sharedInput != null ? buffer.apply(sharedInput) : null;
+            final IdentityHashMap<Object, Supplier<?>> replays = streamCount > 1 && sharedInput == null ? new IdentityHashMap<>(2) : null;
             if (replays != null) {
                 for (final Binding<K> binding : bindings) {
                     if (binding.stream()) {
@@ -4007,7 +4039,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
 
             for (final Binding<K> binding : bindings) {
-                final Supplier<?> copy = replays != null && binding.stream() ? replays.get(binding.value()) : null;
+                final Supplier<?> copy = binding.stream() ? (replays == null ? sharedReplay : replays.get(binding.value())) : null;
                 setter.accept(binding.key(), copy == null || copy == UNBUFFERED ? binding.value() : copy.get(), binding.type());
             }
         }
@@ -5668,6 +5700,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>Only the first column of the first row is read; any remaining rows or columns are ignored.</p>
      *
+     * <p>Release returned JDBC handles after use. The query frees a JDBC array, SQLXML or LOB
+     * if a read or close failure prevents delivery.</p>
+     *
      * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when the
      * query produces no rows. Otherwise the returned {@code Nullable} holds the value produced by
      * {@link Type#of(Class)} for the requested class, including a possible Java {@code null}.
@@ -5699,13 +5734,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         assertNotClosed();
         checkArgNotNull(targetValueType, cs.targetValueType);
 
-        return queryForSingleValue(typeOrClose(targetValueType));
+        return readColumn(typeOrClose(targetValueType), false, Nullable.empty(), Nullable::of, true);
     }
 
     /**
      * Executes the query and returns the first value from the result set using a custom Type handler.
      *
      * <p>Only the first column of the first row is read; any remaining rows or columns are ignored.</p>
+     * Handles supplied by an explicit type handler remain its responsibility until delivery.
      *
      * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when the
      * query produces no rows. Otherwise the returned {@code Nullable} holds the value produced by
@@ -5734,7 +5770,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         assertNotClosed();
         checkArgNotNull(targetValueType, cs.targetValueType);
 
-        return readResultSet(rs -> rs.next() ? Nullable.of(targetValueType.get(rs, 1)) : Nullable.empty());
+        return readColumn(targetValueType, false, Nullable.empty(), Nullable::of, false);
     }
 
     /**
@@ -5742,6 +5778,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * in an {@link Optional} that is guaranteed to be non-null when present.
      *
      * <p>Only the first column of the first row is read; any remaining rows or columns are ignored.</p>
+     *
+     * <p>Release returned JDBC handles after use. The query frees a JDBC array, SQLXML or LOB
+     * if a read or close failure prevents delivery.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code Optional.empty()} is returned <i>only</i> when the
      * query produces no rows. Otherwise the returned {@code Optional} holds the value produced by
@@ -5777,7 +5816,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         assertNotClosed();
         checkArgNotNull(targetValueType, cs.targetValueType);
 
-        return queryForSingleNonNull(typeOrClose(targetValueType));
+        return readColumn(typeOrClose(targetValueType), false, Optional.empty(), Optional::of, true);
     }
 
     /**
@@ -5785,6 +5824,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * wrapped in an {@link Optional} that is guaranteed to be non-null when present.
      *
      * <p>Only the first column of the first row is read; any remaining rows or columns are ignored.</p>
+     * Handles supplied by an explicit type handler remain its responsibility until delivery.
      *
      * <p><b>Empty vs. present semantics:</b> {@code Optional.empty()} is returned <i>only</i> when the
      * query produces no rows. Otherwise the returned {@code Optional} holds the value produced by
@@ -5816,7 +5856,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         assertNotClosed();
         checkArgNotNull(targetValueType, cs.targetValueType);
 
-        return readResultSet(rs -> rs.next() ? Optional.of(targetValueType.get(rs, 1)) : Optional.empty());
+        return readColumn(targetValueType, false, Optional.empty(), Optional::of, false);
     }
 
     /**
@@ -5824,6 +5864,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Throws {@link DuplicateResultException} if more than one row is found.
      *
      * <p>Only the first column of the result row is read; any remaining columns are ignored.</p>
+     *
+     * <p>Release returned JDBC handles after use. The query frees a JDBC array, SQLXML or LOB
+     * if a duplicate, read error or close failure prevents delivery.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when the
      * query produces no rows. If exactly one row is found, the returned {@code Nullable} is
@@ -5859,7 +5902,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         assertNotClosed();
         checkArgNotNull(targetValueType, cs.targetValueType);
 
-        return queryForUniqueValue(typeOrClose(targetValueType));
+        return readColumn(typeOrClose(targetValueType), true, Nullable.empty(), Nullable::of, true);
     }
 
     /**
@@ -5867,6 +5910,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * handler. Throws {@link DuplicateResultException} if more than one row is found.
      *
      * <p>Only the first column of the result row is read; any remaining columns are ignored.</p>
+     * Handles supplied by an explicit type handler remain its responsibility until delivery.
      *
      * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when the
      * query produces no rows. If exactly one row is found, the returned {@code Nullable} is
@@ -5899,19 +5943,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         assertNotClosed();
         checkArgNotNull(targetValueType, cs.targetValueType);
 
-        return readResultSet(rs -> {
-            if (rs.next()) {
-                final V result = targetValueType.get(rs, 1);
-
-                if (rs.next()) {
-                    throw new DuplicateResultException("Expected at most one row, but the query returned multiple rows");
-                }
-
-                return Nullable.of(result);
-            }
-
-            return Nullable.empty();
-        });
+        return readColumn(targetValueType, true, Nullable.empty(), Nullable::of, false);
     }
 
     /**
@@ -5920,6 +5952,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Throws {@link DuplicateResultException} if more than one row is found.
      *
      * <p>Only the first column of the result row is read; any remaining columns are ignored.</p>
+     *
+     * <p>Release returned JDBC handles after use. The query frees a JDBC array, SQLXML or LOB
+     * if a duplicate, read error or close failure prevents delivery.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code Optional.empty()} is returned <i>only</i> when the
      * query produces no rows. If exactly one row is found and the column value is non-null, the
@@ -5957,7 +5992,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         assertNotClosed();
         checkArgNotNull(targetValueType, cs.targetValueType);
 
-        return queryForUniqueNonNull(typeOrClose(targetValueType));
+        return readColumn(typeOrClose(targetValueType), true, Optional.empty(), Optional::of, true);
     }
 
     /**
@@ -5966,6 +6001,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Throws {@link DuplicateResultException} if more than one row is found.
      *
      * <p>Only the first column of the result row is read; any remaining columns are ignored.</p>
+     * Handles supplied by an explicit type handler remain its responsibility until delivery.
      *
      * <p><b>Empty vs. present semantics:</b> {@code Optional.empty()} is returned <i>only</i> when the
      * query produces no rows. If exactly one row is found and the column value is non-null, the
@@ -6000,19 +6036,70 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         assertNotClosed();
         checkArgNotNull(targetValueType, cs.targetValueType);
 
-        return readResultSet(rs -> {
-            if (rs.next()) {
-                final V result = targetValueType.get(rs, 1);
+        return readColumn(targetValueType, true, Optional.empty(), Optional::of, false);
+    }
 
-                if (rs.next()) {
-                    throw new DuplicateResultException("Expected at most one row, but the query returned multiple rows");
-                }
-
-                return Optional.of(result);
+    private <V, R> R readColumn(final Type<? extends V> type, final boolean unique, final R empty, final Function<? super V, R> present,
+            final boolean classMapped) throws SQLException {
+        ResultSet rs = null;
+        V value = null;
+        Throwable failure = null;
+        try {
+            rs = executeQuery();
+            if (!rs.next()) {
+                return empty;
             }
 
-            return Optional.empty();
-        });
+            value = type.get(rs, 1);
+            // Check for duplicates before Optional rejects a null first value.
+            if (unique && rs.next()) {
+                throw new DuplicateResultException("Expected at most one row, but the query returned multiple rows");
+            }
+            return present.apply(value);
+        } catch (final Throwable e) { // NOSONAR - includes undeclared getter and driver failures
+            failure = e;
+            throw e;
+        } finally {
+            // An explicitly supplied Type can return a borrowed handle.
+            closeAfterSingleRead(rs, failure, classMapped ? value : null, true);
+        }
+    }
+
+    // The value belongs to the caller only after both closes succeed. Keep it in a local variable so
+    // reading a single value needs neither a stateful extractor nor a separate holder on the hot path.
+    private void closeAfterSingleRead(final ResultSet rs, final Throwable primary, final Object ownedValue, final boolean singleColumn) {
+        Throwable failure = primary;
+        if (primary != null && ownedValue != null) {
+            // A read failure (such as the duplicate-row check) is known before the close. Releasing the value after the
+            // close freed it through a connection that a DataSource query had already returned to the pool.
+            try {
+                releaseSingleRead(ownedValue, primary, singleColumn);
+            } catch (final Throwable releaseFailure) { // NOSONAR - only a VM error that took precedence; both closes still run
+                failure = releaseFailure;
+            }
+        }
+
+        failure = JdbcFailures.closeAndMerge(rs, failure);
+        try {
+            closeAfterExecutionIfAllowed(failure);
+        } catch (final Throwable closeFailure) { // NOSONAR - the query already merged any earlier failure
+            failure = closeFailure;
+        }
+
+        if (primary == null && failure != null && ownedValue != null) {
+            releaseSingleRead(ownedValue, failure, singleColumn);
+        }
+        if (failure != primary) {
+            throw JdbcFailures.rethrow(failure);
+        }
+    }
+
+    private static void releaseSingleRead(final Object ownedValue, final Throwable failure, final boolean singleColumn) {
+        if (singleColumn) {
+            JdbcUtil.releaseUndeliveredHandle(ownedValue, failure);
+        } else {
+            JdbcUtil.releaseUndeliveredRow(ownedValue, null, failure, null);
+        }
     }
 
     /**
@@ -6021,6 +6108,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * <p>This method executes the query and returns all results in a Dataset, which provides
      * a flexible, in-memory representation of the result set data. The Dataset can be used
      * for further data manipulation and transformation.</p>
+     *
+     * <p>Free any {@link java.sql.Array} or {@link java.sql.SQLXML} handles in the returned dataset after use.
+     * If extraction or cleanup prevents delivery, the query frees the handles it has read. This also applies
+     * to eager multi-result queries using {@link ResultExtractor#TO_DATASET} or {@link BiResultExtractor#TO_DATASET}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6039,6 +6130,21 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      */
     public Dataset query() throws IllegalStateException, SQLException {
         return query(Jdbc.ResultExtractor.TO_DATASET);
+    }
+
+    private <R> R readExtractedResult(final ResultExtractor<? extends R> extractor) throws SQLException {
+        R result = null;
+        Throwable primaryFailure = null;
+
+        try {
+            result = JdbcUtil.readAndCloseFirstResult(executeQuery(), extractor);
+            return result;
+        } catch (final Throwable failure) { // NOSONAR - also undeclared driver failures
+            primaryFailure = failure;
+            throw failure;
+        } finally {
+            closeAfterExtraction(null, null, primaryFailure, result, ResultShape.forExtractor(extractor, false));
+        }
     }
 
     /**
@@ -6099,6 +6205,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * <p>This is a flexible method that allows custom result extraction logic. The ResultExtractor
      * receives the entire ResultSet and can process it in any way needed, returning a custom result.</p>
      *
+     * <p>For {@link ResultExtractor#TO_DATASET} and {@link ResultExtractor#toList(Class)},
+     * the handle ownership rules of {@link #query()} and {@link #list(Class)} apply.
+     * Custom extractors manage their own resources.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Extract to a custom summary object
@@ -6130,7 +6240,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(resultExtractor, cs.resultExtractor);
 
-        return readResultSet(rs -> JdbcUtil.checkNotResultSet(resultExtractor.apply(rs)));
+        return readExtractedResult(resultExtractor);
     }
 
     /**
@@ -6138,6 +6248,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>Similar to {@link #query(ResultExtractor)}, but the BiResultExtractor also receives
      * the column labels list, which can be useful for dynamic column processing.</p>
+     *
+     * <p>For {@link BiResultExtractor#TO_DATASET} and {@link BiResultExtractor#toList(Class)},
+     * the handle ownership rules of {@link #query()} and {@link #list(Class)} apply.
+     * Custom extractors manage their own resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6172,7 +6286,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(resultExtractor, cs.resultExtractor);
 
-        return readResultSet(rs -> JdbcUtil.checkNotResultSet(resultExtractor.apply(rs, JdbcUtil.getColumnLabels(rs))));
+        return readExtractedResult(asResultExtractor(resultExtractor));
     }
 
     /**
@@ -6181,12 +6295,16 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * <p>This method is typically used with stored procedures that return multiple result sets.
      * It extracts the first two result sets using the provided extractors.</p>
      *
+     * <p>For {@link BiResultExtractor#TO_DATASET} and {@link BiResultExtractor#toList(Class)},
+     * the handle ownership rules of {@link #query()} and {@link #list(Class)} apply.
+     * Custom extractors manage their own resources.</p>
+     *
      * <p><b>Note:</b> When {@code closeAfterExecution(false)} has been set, any trailing results beyond
      * the two consumed here are drained before this method returns so the statement can be safely
      * reused. With MySQL Connector/J's forward-only, read-only streaming ({@code fetchSize = Integer.MIN_VALUE}),
      * unread rows and trailing results are also read when the statement will be closed after execution.
-     * A failure while draining is added as a suppressed exception to an existing query failure,
-     * or thrown when the query otherwise succeeded.</p>
+     * A drain failure propagates after success or if it is the first {@link VirtualMachineError}.
+     * Otherwise it is suppressed on the query failure.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6219,6 +6337,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(resultExtractor2, cs.resultExtractor2);
 
         ObjIteratorEx<ResultSet> iter = null;
+        final List<Object> owned = JdbcUtil.ownsQueryResult(resultExtractor1) || JdbcUtil.ownsQueryResult(resultExtractor2) ? new ArrayList<>(2) : null;
         Throwable primaryFailure = null;
 
         try {
@@ -6228,10 +6347,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             R2 result2 = null;
 
             if (JdbcUtil.hasNextResultSet(iter)) {
-                result1 = JdbcUtil.extractAndCloseResultSet(JdbcUtil.nextResultSet(iter), resultExtractor1);
+                result1 = extractTupleResult(JdbcUtil.nextResultSet(iter), resultExtractor1, owned);
 
                 if (JdbcUtil.hasNextResultSet(iter)) {
-                    result2 = JdbcUtil.extractAndCloseResultSet(JdbcUtil.nextResultSet(iter), resultExtractor2);
+                    result2 = extractTupleResult(JdbcUtil.nextResultSet(iter), resultExtractor2, owned);
                 }
             }
 
@@ -6240,7 +6359,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             primaryFailure = e;
             throw e;
         } finally {
-            closeAllResultsAndQueryIfAllowed(iter, primaryFailure);
+            closeAfterExtraction(iter, null, primaryFailure, owned, ResultShape.RESULT_SETS);
         }
     }
 
@@ -6250,22 +6369,23 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * <p>This method is typically used with stored procedures that return multiple result sets.
      * It extracts the first three result sets using the provided extractors.</p>
      *
+     * <p>For {@link BiResultExtractor#TO_DATASET} and {@link BiResultExtractor#toList(Class)},
+     * the handle ownership rules of {@link #query()} and {@link #list(Class)} apply.
+     * Custom extractors manage their own resources.</p>
+     *
      * <p><b>Note:</b> When {@code closeAfterExecution(false)} has been set, any trailing results beyond
      * the three consumed here are drained before this method returns so the statement can be safely
      * reused. With MySQL Connector/J's forward-only, read-only streaming ({@code fetchSize = Integer.MIN_VALUE}),
      * unread rows and trailing results are also read when the statement will be closed after execution.
-     * A failure while draining is added as a suppressed exception to an existing query failure,
-     * or thrown when the query otherwise succeeded.</p>
+     * A drain failure propagates after success or if it is the first {@link VirtualMachineError}.
+     * Otherwise it is suppressed on the query failure.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Tuple3<List<User>, List<Order>, Summary> results = callableQuery.query3ResultSets(
      *     Jdbc.BiResultExtractor.toList(User.class),
      *     Jdbc.BiResultExtractor.toList(Order.class),
-     *     (rs, columnLabels) -> {
-     *         rs.next();
-     *         return new Summary(rs.getInt(1), rs.getDouble(2));
-     *     }
+     *     (rs, columnLabels) -> rs.next() ? new Summary(rs.getInt(1), rs.getDouble(2)) : null
      * );
      * }</pre>
      *
@@ -6293,6 +6413,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(resultExtractor3, cs.resultExtractor3);
 
         ObjIteratorEx<ResultSet> iter = null;
+        final List<Object> owned = JdbcUtil.ownsQueryResult(resultExtractor1) || JdbcUtil.ownsQueryResult(resultExtractor2)
+                || JdbcUtil.ownsQueryResult(resultExtractor3) ? new ArrayList<>(3) : null;
         Throwable primaryFailure = null;
 
         try {
@@ -6303,13 +6425,13 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             R3 result3 = null;
 
             if (JdbcUtil.hasNextResultSet(iter)) {
-                result1 = JdbcUtil.extractAndCloseResultSet(JdbcUtil.nextResultSet(iter), resultExtractor1);
+                result1 = extractTupleResult(JdbcUtil.nextResultSet(iter), resultExtractor1, owned);
 
                 if (JdbcUtil.hasNextResultSet(iter)) {
-                    result2 = JdbcUtil.extractAndCloseResultSet(JdbcUtil.nextResultSet(iter), resultExtractor2);
+                    result2 = extractTupleResult(JdbcUtil.nextResultSet(iter), resultExtractor2, owned);
 
                     if (JdbcUtil.hasNextResultSet(iter)) {
-                        result3 = JdbcUtil.extractAndCloseResultSet(JdbcUtil.nextResultSet(iter), resultExtractor3);
+                        result3 = extractTupleResult(JdbcUtil.nextResultSet(iter), resultExtractor3, owned);
                     }
                 }
             }
@@ -6319,7 +6441,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             primaryFailure = e;
             throw e;
         } finally {
-            closeAllResultsAndQueryIfAllowed(iter, primaryFailure);
+            closeAfterExtraction(iter, null, primaryFailure, owned, ResultShape.RESULT_SETS);
         }
     }
 
@@ -6327,7 +6449,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Retrieves all {@code ResultSets} and converts them to a list of {@code Dataset}.
      *
      * <p>This method is useful for stored procedures that return multiple result sets.
-     * Each result set is converted to a separate Dataset in the returned list.</p>
+     * Each result set is converted to a separate Dataset in the returned list.
+     * As with {@link #query()}, free any JDBC array or SQLXML handles after use. If a later result
+     * or query cleanup fails, the query frees the handles in all undelivered datasets.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6353,6 +6477,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>This method allows custom processing of each result set returned by a stored procedure
      * or multi-result query.</p>
+     *
+     * <p>For {@link ResultExtractor#TO_DATASET} and {@link ResultExtractor#toList(Class)},
+     * the handle ownership rules of {@link #query()} and {@link #list(Class)} apply.
+     * Custom extractors manage their own resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6380,7 +6508,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(resultExtractor, cs.resultExtractor);
 
-        return extractAllResultSets(rs -> JdbcUtil.extractAndCloseResultSet(rs, resultExtractor));
+        return extractAllResultSets(resultExtractor);
     }
 
     /**
@@ -6388,6 +6516,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>Similar to {@link #queryAllResultSets(ResultExtractor)}, but the extractor also receives
      * the column labels for each result set.</p>
+     *
+     * <p>For {@link BiResultExtractor#TO_DATASET} and {@link BiResultExtractor#toList(Class)},
+     * the handle ownership rules of {@link #query()} and {@link #list(Class)} apply.
+     * Custom extractors manage their own resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6417,20 +6549,20 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(resultExtractor, cs.resultExtractor);
 
-        return extractAllResultSets(rs -> JdbcUtil.extractAndCloseResultSet(rs, resultExtractor));
+        return extractAllResultSets(asResultExtractor(resultExtractor));
     }
 
-    private <R> List<R> extractAllResultSets(final Throwables.Function<ResultSet, R, SQLException> extractor) throws SQLException {
+    private <R> List<R> extractAllResultSets(final ResultExtractor<? extends R> extractor) throws SQLException {
         ObjIteratorEx<ResultSet> iter = null;
+        List<R> result = null;
         Throwable primaryFailure = null;
 
         try {
             iter = executeForResultSets();
-
-            final List<R> result = new ArrayList<>();
+            result = new ArrayList<>();
 
             while (JdbcUtil.hasNextResultSet(iter)) {
-                result.add(extractor.apply(JdbcUtil.nextResultSet(iter)));
+                result.add(JdbcUtil.extractAndCloseResultSet(JdbcUtil.nextResultSet(iter), extractor));
             }
 
             return result;
@@ -6438,8 +6570,75 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             primaryFailure = e;
             throw e;
         } finally {
-            closeAllResultsAndQueryIfAllowed(iter, primaryFailure);
+            closeAfterExtraction(iter, null, primaryFailure, result, ResultShape.forExtractor(extractor, true));
         }
+    }
+
+    final void closeAfterExtraction(final ObjIteratorEx<ResultSet> iter, final Map<?, ?> outputs, final Throwable primaryFailure, final Object result,
+            final ResultShape shape) throws SQLException {
+        final boolean holdsOutputs = outputs != null || result != null && shape != ResultShape.OTHER;
+
+        if (primaryFailure != null) {
+            // A read failure is known before the close. Releasing the undelivered handles after the close freed them
+            // through a statement and connection that were already closed or, for a DataSource query, back in the pool
+            // (where another thread may have borrowed it). Release them first; the close runs in finally, so a failed
+            // release, even a VirtualMachineError from free(), cannot leave the statement or connection open.
+            Throwable failure = primaryFailure;
+            try {
+                if (holdsOutputs) {
+                    // One call, so that a handle shared by an OUT value and a result row is freed only once.
+                    JdbcUtil.releaseUndeliveredOutputs(outputs == null ? List.of() : outputs.values(), primaryFailure, result, shape);
+                }
+            } catch (final Throwable releaseFailure) { // NOSONAR - only a VM error that took precedence over primaryFailure
+                failure = releaseFailure;
+                throw releaseFailure;
+            } finally {
+                // A VM error raised by the release stays primary: the close suppresses its own failures on it.
+                closeAllResultsAndQueryIfAllowed(iter, failure);
+            }
+            return;
+        }
+
+        // Without a read failure, ownership transfers only after the result and query finish closing. A failing close
+        // handler can prevent the caller from receiving handles that the driver already returned.
+        Throwable failure = null;
+        try {
+            closeAllResultsAndQueryIfAllowed(iter, null);
+        } catch (final Throwable closeFailure) { // NOSONAR - includes a promoted VM error
+            failure = closeFailure;
+            throw closeFailure;
+        } finally {
+            if (failure != null && holdsOutputs) {
+                JdbcUtil.releaseUndeliveredOutputs(outputs == null ? List.of() : outputs.values(), failure, result, shape);
+            }
+        }
+    }
+
+    // Preserve ownership when adapting built-in extractors. TO_DATASET reads its own metadata,
+    // so building a second list of labels would duplicate the driver's work.
+    @SuppressWarnings("unchecked")
+    static <R> ResultExtractor<R> asResultExtractor(final BiResultExtractor<? extends R> extractor) {
+        if (extractor == BiResultExtractor.TO_DATASET) {
+            return (ResultExtractor<R>) ResultExtractor.TO_DATASET;
+        }
+        if (extractor instanceof Jdbc.SingleColumn) {
+            return (Jdbc.OwnedResultExtractor<R> & Jdbc.SingleColumn) rs -> extractor.apply(rs, JdbcUtil.getColumnLabels(rs));
+        }
+        if (extractor instanceof Jdbc.OwnedBiResultExtractor<?>) {
+            return (Jdbc.OwnedResultExtractor<R>) rs -> extractor.apply(rs, JdbcUtil.getColumnLabels(rs));
+        }
+        return rs -> extractor.apply(rs, JdbcUtil.getColumnLabels(rs));
+    }
+
+    @SuppressWarnings("unchecked")
+    static <R> R extractTupleResult(final ResultSet rs, final BiResultExtractor<? extends R> extractor, final List<Object> owned) throws SQLException {
+        final R result = extractor == BiResultExtractor.TO_DATASET ? (R) JdbcUtil.extractData(rs, true) : JdbcUtil.extractAndCloseResultSet(rs, extractor);
+        if (JdbcUtil.ownsQueryResult(extractor)) {
+            // Each tuple component can have a different extractor. Keep just one reference
+            // per component and leave the result returned to the caller unchanged.
+            owned.add(extractor instanceof Jdbc.SingleColumn && result instanceof final List<?> cells ? new JdbcUtil.ScalarCells(cells) : result);
+        }
+        return result;
     }
 
     /**
@@ -6599,6 +6798,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * <p>If the query returns no rows, the result is an empty {@code Optional}. If the query returns
      * more than one row, {@link DuplicateResultException} is thrown.</p>
      *
+     * <p>Free JDBC arrays or SQLXML handles in a returned row after use. The query releases handles
+     * if a duplicate, cursor error or close failure prevents the row from being returned.</p>
+     *
      * <p><b>Terminology:</b> across this class the words <i>first</i>, <i>single</i>, <i>onlyOne</i> and
      * <i>unique</i> pick the row/value returned. {@code findFirst}/{@code queryForSingle*} return the
      * <i>first</i> matching row/value and silently ignore any extra rows; {@code findOnlyOne}/{@code queryForUnique*}
@@ -6633,6 +6835,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>This method maps the single result row to an instance of the specified class using
      * reflection-based mapping.</p>
+     * <p>For scalar, array, list and map rows, handle ownership follows {@link #findOnlyOne()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6698,6 +6901,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Executes a query and returns an {@code Optional} containing a single result extracted by the specified {@code BiRowMapper} if exactly one record is found.
      *
      * <p>Similar to {@link #findOnlyOne(Jdbc.RowMapper)}, but the mapper also receives the column labels.</p>
+     * <p>Built-in scalar, array, list and map mappers follow the handle ownership rules of
+     * {@link #findOnlyOne()}. Custom mappers manage their own resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6867,19 +7072,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return readResultSet(rs -> {
-            if (rs.next()) {
-                final T result = rowMapper.apply(rs, JdbcUtil.getColumnLabels(rs));
-
-                if (rs.next()) {
-                    throw new DuplicateResultException("Expected at most one row, but the query returned multiple rows");
-                }
-
-                return Objects.requireNonNull(result);
-            } else {
-                return null;
-            }
-        });
+        return readMappedRow(Jdbc.BiRowFilter.ALWAYS_TRUE, rowMapper, true);
     }
 
     /**
@@ -6887,6 +7080,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>Unlike {@link #findOnlyOne()}, this method doesn't throw an exception if multiple rows are found;
      * it simply returns the first row.</p>
+     *
+     * <p>Free JDBC arrays or SQLXML handles in a returned row after use. The query releases handles
+     * if a cursor error or close failure prevents the row from being returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6913,6 +7109,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Executes a query and returns the first result as an {@code Optional} containing an object of the specified type.
      *
      * <p>This method maps the first result row to an instance of the specified class.</p>
+     * <p>For scalar, array, list and map rows, handle ownership follows {@link #findFirst()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7003,6 +7200,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Executes a query and returns the first result as an {@code Optional} containing an object extracted by the specified {@code BiRowMapper}.
      *
      * <p>Similar to {@link #findFirst(Jdbc.RowMapper)}, but the mapper also receives the column labels.</p>
+     * <p>Built-in scalar, array, list and map mappers follow the handle ownership rules of
+     * {@link #findFirst()}. Custom mappers manage their own resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7035,6 +7234,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Executes a query with the specified {@code BiRowFilter} and {@code BiRowMapper}, and returns the first matching result as an {@code Optional}.
      *
      * <p>This method filters rows using column labels and maps the first matching row.</p>
+     * Handle ownership follows {@link #findFirst(Jdbc.BiRowMapper)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7229,19 +7429,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return readResultSet(rs -> {
-            if (rs.next()) {
-                return Objects.requireNonNull(rowMapper.apply(rs, JdbcUtil.getColumnLabels(rs)));
-            } else {
-                return null;
-            }
-        });
+        return readMappedRow(Jdbc.BiRowFilter.ALWAYS_TRUE, rowMapper, false);
     }
 
     /**
      * Executes a query with filtering and returns the first matching result extracted by the specified {@code BiRowMapper}.
      *
      * <p>This method applies the filter with column labels awareness and returns the first matching row.</p>
+     * Handle ownership follows {@link #findFirst(Jdbc.BiRowMapper)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7271,27 +7466,44 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(rowFilter, cs.rowFilter);
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return readResultSet(rs -> {
-            List<String> columnLabels = null;
+        return readMappedRow(rowFilter, rowMapper, false);
+    }
 
-            while (rs.next()) {
-                if (columnLabels == null) {
-                    columnLabels = JdbcUtil.getColumnLabels(rs);
-                }
-
-                if (rowFilter.test(rs, columnLabels)) {
-                    return Objects.requireNonNull(rowMapper.apply(rs, columnLabels));
-                }
+    private <T> T readMappedRow(final Jdbc.BiRowFilter filter, final Jdbc.BiRowMapper<? extends T> mapper, final boolean unique) throws SQLException {
+        ResultSet rs = null;
+        T row = null;
+        Throwable failure = null;
+        try {
+            rs = executeQuery();
+            if (!rs.next()) {
+                return null;
             }
 
+            final List<String> labels = JdbcUtil.getColumnLabels(rs);
+            do {
+                if (filter.test(rs, labels)) {
+                    row = mapper.apply(rs, labels);
+                    // The uniqueness check can fail after the first row acquired JDBC handles.
+                    if (unique && rs.next()) {
+                        throw new DuplicateResultException("Expected at most one row, but the query returned multiple rows");
+                    }
+                    return Objects.requireNonNull(row);
+                }
+            } while (rs.next());
             return null;
-        });
+        } catch (final Throwable e) { // NOSONAR - preserve any mapping failure through both closes
+            failure = e;
+            throw e;
+        } finally {
+            closeAfterSingleRead(rs, failure, mapper instanceof Jdbc.OwnedRowMapper<?> ? row : null, mapper instanceof Jdbc.SingleColumn);
+        }
     }
 
     /**
      * Lists all rows in the first {@code ResultSet} as maps of column names to values.
      *
-     * <p>This is one of the most commonly used methods for retrieving multiple rows from a query.</p>
+     * <p>The last value wins for repeated labels. Free any returned JDBC arrays or SQLXML handles
+     * after use. The query releases handles in rows lost to a read or close failure.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7312,7 +7524,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @throws SQLException if executing the query or reading the rows fails; also if closing a consumed result set fails
      */
     public List<Map<String, Object>> list() throws IllegalStateException, SQLException {
-        return list(Jdbc.BiRowMapper.TO_MAP);
+        return query(Jdbc.MAP_ROWS);
     }
 
     /**
@@ -7328,6 +7540,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *   <li>For records, match column labels to the record component names</li>
      *   <li>Type conversion is automatic for common types</li>
      * </ul>
+     *
+     * <p>Free any {@link java.sql.Array} or {@link java.sql.SQLXML} handles returned as scalar rows or
+     * as cells in array, list or map rows. If reading or cleanup prevents delivery, the query frees these
+     * handles. Custom row mappers manage their own resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7363,6 +7579,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
     /**
      * Lists the rows in the first ResultSet and maps them to the specified target type with a maximum result limit.
+     * The handle ownership rules of {@link #list(Class)} also apply.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7701,7 +7918,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(rowMapper, cs.rowMapper);
         checkMaxResult(maxResult);
 
-        return readResultSet(rs -> Jdbc.collectRows(rs, rowFilter, rowMapper, maxResult));
+        return readExtractedResult(Jdbc.rowCollector(rowFilter, rowMapper, maxResult));
     }
 
     private void checkMaxResult(final int maxResult) {
@@ -7717,6 +7934,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>This method is primarily used when executing stored procedures that return multiple ResultSets.
      * Each ResultSet is processed independently and mapped to a list of the target type.</p>
+     *
+     * <p>Free any {@link java.sql.Array} or {@link java.sql.SQLXML} handles returned as scalar rows or
+     * as cells in array, list or map rows. If reading or cleanup prevents delivery, the query frees these
+     * handles. Custom row mappers manage their own resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7750,9 +7971,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(targetType, cs.targetType);
         // WHY: Validate bean metadata eagerly before the statement runs (matching list(Class)), and reuse the
         // resulting BiRowMapper across every ResultSet (BiRowMapper.to(Class) refreshes column layouts per ResultSet).
-        final Jdbc.BiRowMapper<T> rowMapper = rowMapperOrClose(targetType);
-
-        return queryAllResultSets(rs -> Jdbc.collectRows(rs, Jdbc.BiRowFilter.ALWAYS_TRUE, rowMapper, Integer.MAX_VALUE));
+        return listAllResultSets(rowMapperOrClose(targetType));
     }
 
     /**
@@ -7873,7 +8092,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return queryAllResultSets(rs -> Jdbc.collectRows(rs, Jdbc.BiRowFilter.ALWAYS_TRUE, rowMapper, Integer.MAX_VALUE));
+        return queryAllResultSets(Jdbc.rowCollector(Jdbc.BiRowFilter.ALWAYS_TRUE, rowMapper, Integer.MAX_VALUE));
     }
 
     /**
@@ -7919,7 +8138,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(rowFilter, cs.rowFilter);
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return queryAllResultSets(rs -> Jdbc.collectRows(rs, rowFilter, rowMapper, Integer.MAX_VALUE));
+        return queryAllResultSets(Jdbc.rowCollector(rowFilter, rowMapper, Integer.MAX_VALUE));
     }
 
     /**
@@ -8080,12 +8299,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *     });
      *
      * // Cache results
-     * query.listThenAccept(Product.class, products -> {
+     * productQuery.listThenAccept(Product.class, products -> {
      *     products.forEach(p -> cache.put(p.getId(), p));
      * });
      *
      * // Send batch notifications
-     * query.listThenAccept(User.class, users -> {
+     * userQuery.listThenAccept(User.class, users -> {
      *     List<String> emails = users.stream()
      *         .map(User::getEmail)
      *         .collect(Collectors.toList());
@@ -8200,18 +8419,22 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
     /**
      * Returns the rows of the first {@code ResultSet} as a lazily-evaluated stream of maps.
-     * Each {@code Map} uses column names as keys and column values as values.
+     * Each {@code Map} uses column labels as keys, including SQL aliases.
+     * Repeated labels and JDBC array or SQLXML handles follow the rules of {@link #list()}.
+     * You are responsible for handles in each row once the stream has delivered it.
      *
-     * <p><b>Important:</b> Execution is deferred until stream traversal begins.
-     * The {@code Connection} and {@code Statement} stay open while the stream is in use.
-     * Use try-with-resources or close the stream manually when finished.</p>
+     * <p>All single-result {@code stream} overloads defer execution until traversal begins.
+     * Checking for another row past the end closes the cursor and can report a trailing
+     * statement error. Always close the stream to release the query's remaining resources,
+     * even after exhausting its iterator. With {@code closeAfterExecution(false)}, the
+     * caller keeps the query open for reuse.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Process rows without loading everything into memory
+     * // Process each qualifying email address as its row arrives
      * try (Stream<Map<String, Object>> rows = preparedQuery.stream()) {
      *     rows.filter(row -> (Integer) row.get("age") > 21)
-     *         .map(row -> row.get("email"))
+     *         .map(row -> (String) row.get("email"))
      *         .forEach(this::sendNewsletter);
      * }
      *
@@ -8239,18 +8462,21 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
     /**
      * Streams the rows in the first ResultSet, mapping each row to the specified target type.
-     * This method provides lazy evaluation for memory-efficient processing of large result sets.
+     * Rows are mapped on demand. The driver may still buffer rows, and downstream operations
+     * such as sorting or collecting the entire stream can retain all mapped objects.
      *
-     * <p><b>Important:</b> The stream is lazy-evaluated. The query executes when stream traversal
-     * begins, including traversal through an iterator. Resources are held open until the stream is closed.</p>
+     * <p>The query executes when traversal begins, including traversal through an iterator.
+     * Close the stream even after the cursor is exhausted, as described in {@link #stream()}.</p>
+     *
+     * <p>Free JDBC arrays and SQLXML handles in scalar, array, list or map rows after use. The query
+     * releases the current row's handles if a deferred close fails before the row can be delivered.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Process users in batches without loading all into memory
+     * // Process active users as their rows arrive
      * try (Stream<User> userStream = preparedQuery.stream(User.class)) {
      *     userStream.filter(user -> user.isActive())
      *               .map(User::getEmail)
-     *               .distinct()
      *               .forEach(email -> emailService.send(email));
      * }
      *
@@ -8335,7 +8561,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Stream with custom mapping
+     * // The SQL query already orders customers by total_purchases DESC
      * try (Stream<CustomerDTO> stream = preparedQuery.stream(rs -> {
      *     CustomerDTO dto = new CustomerDTO();
      *     dto.setId(rs.getLong("customer_id"));
@@ -8343,9 +8569,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *     dto.setTotalPurchases(rs.getBigDecimal("total_purchases"));
      *     return dto;
      * })) {
-     *     stream.sorted(Comparator.comparing(CustomerDTO::getTotalPurchases).reversed())
-     *           .limit(10)
-     *           .forEach(System.out::println);
+     *     stream.limit(10).forEach(System.out::println);
      * }
      *
      * // Stop a separate query early while still releasing its cursor
@@ -8375,12 +8599,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return streamRows(rs -> JdbcUtil.iterate(rs, rowMapper, null));
+        return streamRows(rs -> JdbcUtil.iterate(rs, rowMapper, null), ResultShape.OTHER);
     }
 
     /**
      * Streams the rows in the first ResultSet using the provided BiRowMapper.
      * The BiRowMapper receives both ResultSet and column labels for flexible mapping.
+     * With a built-in scalar, array, list or map mapper, handle ownership follows {@link #stream(Class)}.
+     * Custom mappers manage their own resources.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8416,7 +8642,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return streamRows(rs -> JdbcUtil.iterate(rs, rowMapper, null));
+        return streamRows(rs -> JdbcUtil.iterate(rs, rowMapper, null), ResultShape.forMapper(rowMapper));
     }
 
     /**
@@ -8458,7 +8684,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(rowFilter, cs.rowFilter);
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return streamRows(rs -> JdbcUtil.iterate(rs, rowFilter, rowMapper, null));
+        return streamRows(rs -> JdbcUtil.iterate(rs, rowFilter, rowMapper, null), ResultShape.OTHER);
     }
 
     /**
@@ -8506,23 +8732,93 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(rowFilter, cs.rowFilter);
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return streamRows(rs -> JdbcUtil.iterate(rs, rowFilter, rowMapper));
+        return streamRows(rs -> JdbcUtil.iterate(rs, rowFilter, rowMapper), ResultShape.forMapper(rowMapper));
     }
 
     @SuppressWarnings("resource")
-    private <T> Stream<T> streamRows(final Function<ResultSet, ObjIteratorEx<T>> iterate) {
-        final QueryIterator<T> traversal = new QueryIterator<>();
-        return traversal.wrap(Stream.just(defer(AbstractQuery::executeQuery)).flatMap(supplier -> {
-            final ResultSet rs = N.checkArgNotNull(supplier.get(), cs.rs);
-            final ObjIteratorEx<T> rows = iterate.apply(rs);
+    private <T> Stream<T> streamRows(final Function<ResultSet, ObjIteratorEx<T>> iterate, final ResultShape shape) {
+        final QueryIterator<T> traversal = new QueryIterator<>(shape, this);
+        final QueryRows<T> rows = new QueryRows<>(this, traversal, iterate);
+        return traversal.wrap(Stream.of(rows).onClose(rows::closeResource));
+    }
+
+    // A single-result query only opens one cursor. Keep it separate from the row
+    // iterator, which forgets the ResultSet at EOF and when a callback cancels.
+    private static final class QueryRows<T> extends ObjIteratorEx<T> {
+        private final AbstractQuery<?, ?> query;
+        private final QueryIterator<T> traversal;
+        private Function<ResultSet, ObjIteratorEx<T>> iterate;
+        private Stream<T> cursor;
+        private ObjIteratorEx<T> rows;
+
+        QueryRows(final AbstractQuery<?, ?> query, final QueryIterator<T> traversal, final Function<ResultSet, ObjIteratorEx<T>> iterate) {
+            this.query = query;
+            this.traversal = traversal;
+            this.iterate = iterate;
+        }
+
+        private boolean open() {
+            final Function<ResultSet, ObjIteratorEx<T>> factory = iterate;
+            if (factory == null) {
+                return false; // A driver callback re-entered the iterator during execution.
+            }
+            iterate = null;
+            final ResultSet rs = N.checkArgNotNull(query.executeDeferred(AbstractQuery::executeQuery), cs.rs);
+            try {
+                rows = factory.apply(rs);
+                // Exhaustion and early close must both run the stream's close policy, including
+                // checked exception conversion and restoring the interrupt flag.
+                cursor = Stream.of(rows).onClose(() -> {
+                    rows.closeResource();
+                    try {
+                        closeStreamedResultSet(rs);
+                    } catch (final Throwable failure) { // NOSONAR - the cursor can throw an undeclared checked exception
+                        // Give a VM error while closing the query precedence over an ordinary cursor failure.
+                        query.closeAfterExecutionIfAllowed(failure);
+                        throw failure;
+                    }
+                });
+            } catch (final Throwable failure) { // NOSONAR - the cursor has no owner if iterator setup fails
+                throw JdbcFailures.rethrow(JdbcFailures.closeAndMerge(rs, failure));
+            }
             traversal.attachRows(rows);
-            // This query owns both the iterator and its cursor. Use one close handler so
-            // flatMap releases them together on exhaustion, early close or traversal failure.
-            return Stream.of(rows).onClose(() -> {
-                rows.closeResource();
-                closeStreamedResultSet(rs);
-            });
-        }).onClose(this::closeAfterExecutionIfAllowed));
+            return true;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (rows == null && !open()) {
+                return false;
+            }
+            if (rows.hasNext()) {
+                return true;
+            }
+            closeCursor();
+            return false;
+        }
+
+        @Override
+        public T next() {
+            // A direct next() at EOF must report a trailing statement failure first.
+            if (!hasNext()) {
+                throw new NoSuchElementException("No further query result");
+            }
+            return rows.next();
+        }
+
+        private void closeCursor() {
+            final Stream<T> source = cursor;
+            if (source != null) {
+                cursor = null; // Draining a streaming driver can re-enter a close callback.
+                source.close();
+            }
+        }
+
+        @Override
+        public void closeResource() {
+            closeCursor();
+            query.closeAfterExecutionIfAllowed();
+        }
     }
 
     /**
@@ -8532,7 +8828,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * <p><b>Important:</b> This is intended for statements or stored procedures that return
      * multiple result sets. Each result set is fully consumed before moving to the next and
      * resources are released when the stream is closed. Closing the stream during a cursor lookup
-     * releases the pending cursor without processing it.</p>
+     * releases the pending cursor without processing it. Free any JDBC array and SQLXML handles in
+     * each dataset you receive. If a cursor or deferred close fails before the current dataset is delivered,
+     * the stream frees its handles.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8571,6 +8869,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * The query is still closed unless {@code closeAfterExecution(false)} has been set. If a driver
      * callback closes the stream during cursor lookup, that result is released without extraction.</p>
      *
+     * <p>With built-in dataset and class-based list extractors, free any returned JDBC arrays or
+     * SQLXML handles after use. The stream releases handles in a result lost to a read or close failure.
+     * Custom extractors manage their own resources.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Extract summary information from each result set
@@ -8604,7 +8906,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(resultExtractor, cs.resultExtractor);
 
-        return extractResults(resultSetStream(), resultExtractor);
+        return extractResults(resultSetStream(), resultExtractor, this);
     }
 
     /**
@@ -8621,6 +8923,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * The query is still closed unless {@code closeAfterExecution(false)} has been set. If a driver
      * callback closes the stream during cursor or column-label lookup, the cursor is released
      * without invoking the extractor.</p>
+     *
+     * <p>With built-in dataset and class-based list extractors, free any returned JDBC arrays or
+     * SQLXML handles after use. The stream releases handles in a result lost to a read or close failure.
+     * Custom extractors manage their own resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8662,13 +8968,13 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(resultExtractor, cs.resultExtractor);
 
-        return extractResults(resultSetStream(), resultExtractor);
+        return extractResults(resultSetStream(), resultExtractor, this);
     }
 
     @SuppressWarnings("resource")
     private Stream<ResultSet> resultSetStream() {
-        return Stream.just(defer(AbstractQuery::executeForResultSets)).flatMap(supplier -> {
-            final ObjIteratorEx<ResultSet> iter = supplier.get();
+        return Stream.just(this).flatMap(query -> {
+            final ObjIteratorEx<ResultSet> iter = query.executeDeferred(AbstractQuery::executeForResultSets);
             // A callback can close the outer stream during execute(). flatMap closes a child
             // it can no longer accept, so the child must already own the result iterator.
             return Stream.of(iter).onClose(() -> {
@@ -8682,21 +8988,24 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     }
 
     static <R> Stream<R> extractResults(final Stream<ResultSet> results, final Jdbc.ResultExtractor<? extends R> extractor) {
-        return new QueryIterator<R>().wrap(results.mapE(rs -> JdbcUtil.extractAndCloseResultSet(rs, extractor)));
+        return extractResults(results, extractor, null);
+    }
+
+    private static <R> Stream<R> extractResults(final Stream<ResultSet> results, final Jdbc.ResultExtractor<? extends R> extractor,
+            final AbstractQuery<?, ?> query) {
+        final QueryIterator<R> traversal = new QueryIterator<>(ResultShape.forExtractor(extractor, false), query);
+        return traversal.wrap(results.mapE(rs -> JdbcUtil.extractAndCloseResultSet(rs, extractor)));
     }
 
     static <R> Stream<R> extractResults(final Stream<ResultSet> results, final Jdbc.BiResultExtractor<? extends R> extractor) {
-        final QueryIterator<R> traversal = new QueryIterator<>();
-        final Jdbc.ResultExtractor<R> guarded = rs -> {
-            // Reading the labels can itself trigger a close. The extraction helper still owns
-            // the cursor until this callback returns, so it can safely release it on cancellation.
-            final List<String> labels = JdbcUtil.readColumnLabels(rs, () -> traversal.iterator == null);
-            if (labels == null) {
-                throw new NoSuchElementException("Query stream is closed");
-            }
-            return extractor.apply(rs, labels);
-        };
-        return traversal.wrap(results.mapE(rs -> JdbcUtil.extractAndCloseResultSet(rs, guarded)));
+        return extractResults(results, extractor, null);
+    }
+
+    private static <R> Stream<R> extractResults(final Stream<ResultSet> results, final Jdbc.BiResultExtractor<? extends R> extractor,
+            final AbstractQuery<?, ?> query) {
+        final QueryIterator<R> traversal = new QueryIterator<>(ResultShape.forExtractor(extractor, false), query);
+        final BooleanSupplier cancelled = () -> traversal.iterator == null;
+        return traversal.wrap(results.mapE(rs -> JdbcUtil.extractAndCloseResultSet(rs, extractor, cancelled)));
     }
 
     /**
@@ -8721,9 +9030,16 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         // The close handshake runs across threads: a close from another thread used to read a stale "traversing" flag and
         // leave the close to a traversal that had already finished and read a stale iterator, so nobody closed the source.
         private final AtomicReference<Stream<T>> source = new AtomicReference<>();
+        private final ResultShape shape;
+        private volatile DaoImpl.BoundInputs inputs;
         private volatile Iterator<T> iterator;
         private volatile ObjIteratorEx<T> activeRows;
         private volatile boolean traversing;
+
+        QueryIterator(final ResultShape shape, final AbstractQuery<?, ?> query) {
+            this.shape = shape;
+            inputs = shape == ResultShape.OTHER ? null : DaoImpl.BoundInputs.forStream(query);
+        }
 
         Stream<T> wrap(final Stream<T> source) {
             this.source.set(source);
@@ -8741,38 +9057,53 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         @Override
         public boolean hasNext() {
+            // A filter can read and materialize a locator here, even if no row reaches next().
+            final DaoImpl.BoundInputs borrowed = inputs;
+            final Object previous = DaoImpl.BoundInputs.enter(borrowed);
             try {
-                // Announce the traversal before reading the iterator: a concurrent close then either sees it and defers the
-                // physical close, or has already cleared the iterator, so no driver call starts after the source closed.
-                // A call from a callback of the traversal keeps the outer traversal's flag.
-                final boolean outer = traversing;
-                traversing = true;
-                final boolean present;
-                try {
-                    final Iterator<T> current = iterator;
-                    present = current != null && current.hasNext();
-                } finally {
-                    traversing = outer;
-                }
-                if (iterator == null) {
-                    // Also when the stream was closed before this call: a close that saw a traversal in progress has left
-                    // the source open for it. Returning false without closing it used to leak the source.
-                    closeResource();
-                    return false;
-                }
-                return present;
+                return checkNext();
             } catch (final Throwable primaryFailure) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                 closeAfterFailure(primaryFailure);
                 throw primaryFailure;
+            } finally {
+                if (previous != borrowed) {
+                    DaoImpl.BoundInputs.restore(previous);
+                }
             }
+        }
+
+        private boolean checkNext() {
+            // Announce the traversal before reading the iterator. A concurrent close then either sees it and defers the
+            // physical close, or has already cleared the iterator, so no driver call starts after the source closed.
+            // A call from a callback of the traversal keeps the outer traversal's flag.
+            final boolean outer = traversing;
+            traversing = true;
+            final boolean present;
+            try {
+                final Iterator<T> current = iterator;
+                present = current != null && current.hasNext();
+            } finally {
+                traversing = outer;
+            }
+            if (iterator == null) {
+                // A close during traversal leaves the source open for the reader to close.
+                // This also covers a close that ran before the current call.
+                closeResource();
+                return false;
+            }
+            return present;
         }
 
         @Override
         public T next() {
+            // The mapper can run after the DAO returns or on another thread. A null
+            // scope also matters here. It masks an unrelated DAO reading a nested stream.
+            final DaoImpl.BoundInputs borrowed = inputs;
+            final Object previous = DaoImpl.BoundInputs.enter(borrowed);
             try {
                 // Finish a cursor lookup before extraction even for a direct next(). Once a
                 // row iterator is attached, its own next() already checks for closure.
-                if (activeRows == null && !hasNext()) {
+                if (activeRows == null && !checkNext()) {
                     throw new NoSuchElementException(iterator == null ? "Query stream is closed" : "No further query result");
                 }
                 final boolean outer = traversing;
@@ -8786,7 +9117,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                     traversing = outer;
                 }
                 if (iterator == null) {
-                    closeResource();
+                    try {
+                        closeResource();
+                    } catch (final Throwable failure) { // NOSONAR - deferred close prevented delivery of the value just read
+                        if (shape != ResultShape.OTHER && value != null) {
+                            JdbcUtil.releaseUndeliveredOutputs(List.of(), failure, value, shape);
+                        }
+                        throw failure;
+                    }
                     if (current == null) {
                         throw new NoSuchElementException("Query stream is closed");
                     }
@@ -8795,6 +9133,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             } catch (final Throwable primaryFailure) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                 closeAfterFailure(primaryFailure);
                 throw primaryFailure;
+            } finally {
+                if (previous != borrowed) {
+                    DaoImpl.BoundInputs.restore(previous);
+                }
             }
         }
 
@@ -8813,6 +9155,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                 final Stream<T> owned = source.getAndSet(null);
                 if (owned != null) {
                     activeRows = null;
+                    inputs = null;
                     owned.close();
                 }
             }
@@ -8822,7 +9165,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             try {
                 closeResource();
             } catch (final Throwable closeFailure) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-                suppressCleanupFailure(primaryFailure, closeFailure);
+                JdbcFailures.propagateCleanupFailure(primaryFailure, closeFailure);
             }
         }
     }
@@ -8836,9 +9179,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * statement's remaining results on close (the first result of a reusable {@code CallableQuery}, see
      * {@link ResultSetProxy#reportsStatementErrorOnClose()}). Other result sets are closed quietly.
      *
-     * <p>The stream's close runs every close handler even if this one throws, so the query is still closed (releasing a
-     * data-source query's connection); a failure of the traversal stays primary, with this one suppressed
-     * (see {@link QueryIterator}).</p>
+     * <p>If closing the cursor fails, its handler still applies the query's automatic-close policy,
+     * releasing a data-source query's connection. An ordinary close failure is suppressed on a traversal failure.
+     * The first {@link VirtualMachineError} takes precedence (see {@link QueryIterator}).</p>
      *
      * @param rs the result set to close
      * @throws UncheckedSQLException if closing a result set that reports its statement's errors on close fails: a MySQL
@@ -8863,23 +9206,22 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * @param <T> a cursor or an iterator over the statement's results
      * @param execute the JDBC operation to run
-     * @return the deferred operation, wrapping SQL failures in {@link UncheckedSQLException}
+     * @return the cursor or iterator produced by the deferred execution
+     * @throws UncheckedSQLException if the driver reports an SQL failure
      */
-    private <T> Supplier<T> defer(final Throwables.Function<AbstractQuery<?, ?>, T, SQLException> execute) {
-        return () -> {
-            assertNotClosedForDeferredExecution();
+    private <T> T executeDeferred(final Throwables.Function<AbstractQuery<?, ?>, T, SQLException> execute) {
+        assertNotClosedForDeferredExecution();
 
-            try {
-                return execute.apply(this);
-            } catch (final SQLException e) {
-                final UncheckedSQLException primaryFailure = new UncheckedSQLException(e);
-                closeAfterExecutionIfAllowed(primaryFailure);
-                throw primaryFailure;
-            } catch (final Throwable primaryFailure) { //NOSONAR - drivers can also throw undeclared checked exceptions
-                closeAfterExecutionIfAllowed(primaryFailure);
-                throw primaryFailure;
-            }
-        };
+        try {
+            return execute.apply(this);
+        } catch (final SQLException e) {
+            final UncheckedSQLException primaryFailure = new UncheckedSQLException(e);
+            closeAfterExecutionIfAllowed(primaryFailure);
+            throw primaryFailure;
+        } catch (final Throwable primaryFailure) { //NOSONAR - drivers can also throw undeclared checked exceptions
+            closeAfterExecutionIfAllowed(primaryFailure);
+            throw primaryFailure;
+        }
     }
 
     /**
@@ -8890,14 +9232,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * closing it read the remaining results to their end as MySQL Connector/J streamed results. Closing the iterator before
      * that end decides (once) whether its results are streamed; if that detection fails, they count as not streamed.
      *
-     * <p>A supplied {@code primaryFailure} is preserved as the primary exception: cleanup failures are added to it as
-     * suppressed rather than replacing it. Without a primary failure, the first cleanup failure propagates; the query is
-     * still closed if automatic closing is enabled. A failure of the streaming detection itself (a runtime exception, an
+     * <p>The first failure is primary, except that the first {@link VirtualMachineError} takes precedence. Other failures
+     * are suppressed on the primary failure. The query is still closed if automatic closing is enabled.
+     * A failure of the streaming detection itself (a runtime exception, an
      * {@code Error} other than a {@code VirtualMachineError}, or an undeclared checked exception of the driver or pool
      * proxy) is no cleanup failure: it is only logged, and the results count as not streamed.</p>
      *
      * @param iter the iterator over the query's result sets, or {@code null} if iteration never started
-     * @param primaryFailure the failure that must remain primary, or {@code null} if there is none
+     * @param primaryFailure the pending execution failure, or {@code null} if there is none
      * @throws SQLException if reading the remaining MySQL Connector/J streaming results while closing {@code iter}, or draining the
      *         statement's remaining results, fails and there is no primary failure to attach it to
      */
@@ -8910,21 +9252,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
         } catch (final UncheckedSQLException cleanupFailure) {
             // Reading the remaining MySQL streaming results failed; unwrapped like JdbcUtil.hasNextResultSet.
-            final SQLException readFailure = cleanupFailure.getCause();
-
-            if (cleanupPrimary == null) {
-                cleanupPrimary = readFailure;
-                throw readFailure;
-            }
-
-            suppressCleanupFailure(cleanupPrimary, readFailure);
+            cleanupPrimary = JdbcFailures.mergePreservingVmError(cleanupPrimary, JdbcFailures.sqlCause(cleanupFailure));
         } catch (final Throwable cleanupFailure) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-            if (cleanupPrimary == null) {
-                cleanupPrimary = cleanupFailure;
-                throw cleanupFailure;
-            }
-
-            suppressCleanupFailure(cleanupPrimary, cleanupFailure);
+            cleanupPrimary = JdbcFailures.mergePreservingVmError(cleanupPrimary, cleanupFailure);
         } finally {
             try {
                 // Only drain when execution succeeded and produced a result iterator.
@@ -8941,14 +9271,15 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                     JdbcUtil.discardBufferedResults(stmt, iter);
                 }
             } catch (final Throwable cleanupFailure) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-                if (cleanupPrimary == null) {
-                    cleanupPrimary = cleanupFailure;
-                    throw cleanupFailure;
-                }
-                suppressCleanupFailure(cleanupPrimary, cleanupFailure);
+                cleanupPrimary = JdbcFailures.mergePreservingVmError(cleanupPrimary, cleanupFailure);
             } finally {
+                // Pass on a promoted VM error so that a later close failure cannot displace it.
                 closeAfterExecutionIfAllowed(cleanupPrimary);
             }
+        }
+
+        if (cleanupPrimary != primaryFailure) {
+            throw JdbcFailures.rethrow(cleanupPrimary);
         }
     }
 
@@ -8958,11 +9289,11 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * when the statement will be closed anyway, when this query has already been closed (closing the
      * statement already released its results), or when the statement reports itself closed (see
      * {@link #isStatementKnownClosed()}; a failure of that check counts as "not closed", so the drain is attempted).
-     * A drain failure is rethrown if there is no primary failure,
-     * otherwise it is added to {@code primaryFailure} as suppressed (restoring the thread's interrupt status for an
-     * undeclared {@link InterruptedException}).
+     * A drain failure propagates if there is no primary failure or if it is the first {@link VirtualMachineError}.
+     * Otherwise it is suppressed on {@code primaryFailure}. Suppressing an undeclared {@link InterruptedException}
+     * restores the thread's interrupt status.
      *
-     * @param primaryFailure the failure that must remain primary, or {@code null} if there is none
+     * @param primaryFailure the pending failure, or {@code null} if there is none
      * @throws SQLException if draining the remaining results fails and {@code primaryFailure} is {@code null}
      */
     final void discardRemainingResultsIfStatementWillBeReused(final Throwable primaryFailure) throws SQLException {
@@ -8974,11 +9305,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                     JdbcUtil.discardRemainingResults(stmt, false, null);
                 }
             } catch (final Throwable cleanupFailure) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-                if (primaryFailure == null) {
-                    throw cleanupFailure;
-                }
-
-                suppressCleanupFailure(primaryFailure, cleanupFailure);
+                JdbcFailures.propagateCleanupFailure(primaryFailure, cleanupFailure);
             }
         }
     }
@@ -8999,26 +9326,19 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     }
 
     /**
-     * Checks if there is at least one record found by executing the query.
+     * Checks whether the query returns at least one row.
      *
-     * <p>This method is optimized for existence checking. Unlike count operations,
-     * it returns as soon as the first record is found, making it more efficient
-     * for large result sets.</p>
+     * <p>This method executes the supplied SQL and checks only whether the cursor advances.
+     * For example, {@code SELECT COUNT(*) FROM users} returns one row even when the table
+     * is empty, so {@code exists()} returns {@code true} for that query.</p>
      *
-     * <p><b>Note:</b> This method uses the actual query (e.g., {@code SELECT * FROM ...})
-     * not a rewritten query like {@code SELECT 1 FROM ...} or {@code SELECT COUNT(*) FROM ...}.
-     * It stops inspecting rows after finding the first one; driver buffering and result-set cleanup may still
-     * fetch additional rows. Limit the SQL result itself when reducing database work is important.</p>
+     * <p>Driver buffering and result-set cleanup may still fetch additional rows.
+     * Limit the SQL result itself when reducing database work is important.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Check if user exists
-     * boolean userExists = JdbcUtil.prepareQuery(conn, "SELECT * FROM users WHERE email = ?")
-     *     .setString(1, "john@example.com")
-     *     .exists();
-     *
-     * if (userExists) {
-     *     // Process existing user
+     * try (PreparedQuery query = JdbcUtil.prepareQuery(conn, "SELECT 1 FROM users WHERE email = ?")) {
+     *     boolean userExists = query.setString(1, "john@example.com").exists();
      * }
      * }</pre>
      *
@@ -9035,25 +9355,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     }
 
     /**
-     * Checks if there are no records found by executing the query.
-     *
-     * <p>This is a convenience method that returns the opposite of {@link #exists()}.
-     * It's provided because "not exists" is a common pattern in database queries
-     * and {@code notExists()} is more readable than {@code !exists()}.</p>
-     *
-     * <p><b>Why add notExists()?</b> While {@code !exists()} works, {@code notExists()}
-     * better expresses the intent when checking for absence of records, similar to
-     * SQL's {@code NOT EXISTS} clause.</p>
+     * Checks whether the query returns no rows. This is the inverse of {@link #exists()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Check if email is available for registration
-     * boolean emailAvailable = JdbcUtil.prepareQuery(conn, "SELECT * FROM users WHERE email = ?")
-     *     .setString(1, "newuser@example.com")
-     *     .notExists();
-     *
-     * if (emailAvailable) {
-     *     // Proceed with registration
+     * try (PreparedQuery query = JdbcUtil.prepareQuery(conn, "SELECT 1 FROM users WHERE email = ?")) {
+     *     boolean emailAvailable = query.setString(1, "newuser@example.com").notExists();
      * }
      * }</pre>
      *
@@ -10720,7 +11027,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param autoGeneratedKeyExtractor the extractor to retrieve the auto-generated keys.
      *                                  Must not be {@code null}.
      * @return A tuple containing an array of update counts and a list of generated keys; extracted keys are
-     *         returned as-is ({@code null} or default keys are not filtered out, unlike {@link #batchInsert()})
+     *         returned as-is, even when every key is {@code null} or a default value
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code autoGeneratedKeyExtractor} is {@code null}
      * @throws SQLException if executing the batch or reading the generated keys fails, or the generated-key extractor throws {@code
@@ -11524,7 +11831,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                     // rethrows a checked exception that a close handler threw undeclared (see CloseHandlers.run), which
                     // escaped cancel() too.
                     JdbcFailures.restoreInterruptIfInterrupted(e);
-                    JdbcUtil.logSafely(() -> logger.error(e, "Failed to close Query after asynchronous task cancellation"));
+                    // A failing appender must respect the same cancellation contract as a failing close handler.
+                    final Throwable diagnostic = JdbcUtil.logCleanupFailure(e,
+                            () -> logger.error(e, "Failed to close Query after asynchronous task cancellation"));
+                    if (diagnostic instanceof final VirtualMachineError vmError) {
+                        throw vmError;
+                    }
                 }
             }
         }
@@ -11560,11 +11872,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     }
 
     /**
-     * Closes this query after submitting an asynchronous task has failed, keeping {@code submissionFailure}
-     * as the primary exception (a close failure is suppressed onto it). Does nothing if automatic closing
-     * is disabled.
+     * Closes this query after a failed asynchronous submission, using the same failure precedence as
+     * {@link #closeSuppressingFailure(Throwable)}. Does nothing if automatic closing is disabled.
      *
-     * @param submissionFailure the failure raised while submitting the task; must remain primary
+     * @param submissionFailure the failure raised while submitting the task
      */
     private void closeAfterFailedAsyncSubmission(final Throwable submissionFailure) {
         if (isCloseAfterExecution) {
@@ -11573,28 +11884,24 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     }
 
     /**
-     * Closes this query after an operation has already failed without allowing cleanup to replace
-     * the primary failure. A failure raised by a user-supplied close handler is attached as a
-     * suppressed exception instead (restoring the thread's interrupt status for an undeclared
-     * {@link InterruptedException}). If cleanup rethrows the primary failure instance itself, no
-     * self-suppression is attempted and the interrupt status is left alone.
+     * Closes this query after an operation has failed. Failures of cleanup and its diagnostic
+     * are suppressed on the original failure, except that the first {@link VirtualMachineError}
+     * takes precedence. Suppressing an {@link InterruptedException} restores the interrupt flag.
+     * Rethrowing the same failure instance neither suppresses it nor sets the flag.
      *
-     * @param primaryFailure the failure that must remain primary
+     * @param primaryFailure the failure already propagating
      */
     final void closeSuppressingFailure(final Throwable primaryFailure) {
         try {
             close();
         } catch (final Throwable closeFailure) { // NOSONAR
-            // Throwable: close() rethrows a checked exception that a close handler threw undeclared (see CloseHandlers.run),
-            // which must not replace the primary failure either.
-            suppressCleanupFailure(primaryFailure, closeFailure);
-            // Record the cleanup failure first. A broken appender must not replace either exception.
-            JdbcUtil.logSafely(() -> logger.error(closeFailure, "Failed to close Query"));
+            // Resolve the close failure first. A second VM error from the logger must not displace the first.
+            final Throwable failure = JdbcFailures.mergePreservingVmError(primaryFailure, closeFailure);
+            JdbcFailures.logBeforeThrowing(() -> logger.error(closeFailure, "Failed to close Query"), failure);
+            if (failure != primaryFailure) {
+                throw JdbcFailures.rethrow(failure);
+            }
         }
-    }
-
-    static void suppressCleanupFailure(final Throwable primaryFailure, final Throwable cleanupFailure) {
-        JdbcFailures.addSuppressed(primaryFailure, cleanupFailure);
     }
 
     /**
@@ -11621,8 +11928,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>Exceptions raised by the driver while restoring properties or closing the statement, including
      * checked exceptions it throws without declaring them, are logged rather than thrown. The close handler
-     * runs even if statement cleanup still fails (for example with an {@link Error}); that failure is then
-     * propagated, with a failure of the close handler suppressed.</p>
+     * runs even if statement cleanup fails with an {@link Error}. The first failure propagates with later
+     * failures suppressed, except that the first {@link VirtualMachineError} takes precedence.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11680,9 +11987,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                 try {
                     localCloseHandler.run();
                 } catch (final Throwable handlerFailure) { // NOSONAR
-                    // Throwable: a handler can throw an undeclared checked exception (see CloseHandlers.run), which must
-                    // not replace the statement cleanup failure either.
-                    suppressCleanupFailure(primaryFailure, handlerFailure);
+                    JdbcFailures.propagateCleanupFailure(primaryFailure, handlerFailure);
                 }
 
                 throw primaryFailure;
@@ -11725,7 +12030,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @see #close()
      */
     protected void closeStatement() {
-        Error primaryError = null;
+        Throwable primaryError = null;
         try {
             // Reset batch action to default to prevent memory leaks
             addBatchAction = defaultAddBatchAction;
@@ -11776,30 +12081,18 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             if (!restoreLimitFirst) {
                 restoreRowLimit();
             }
-        } catch (final Error e) {
+        } catch (final Throwable e) { // NOSONAR - a reset or appender Error, or an appender's raw Throwable (logSafely catches only Exception and LinkageError)
             primaryError = e;
             throw e;
         } finally {
             if (ownsStatement) {
                 try {
                     JdbcUtil.closeQuietly(stmt);
-                } catch (final Error closeError) {
-                    handleSecondaryError(primaryError, closeError);
+                } catch (final Throwable closeError) { // NOSONAR - preserve a reset failure over a failed close diagnostic
+                    JdbcFailures.propagateCleanupFailure(primaryError, closeError);
                 }
             }
         }
-    }
-
-    static void handleSecondaryError(final Error primaryError, final Error secondaryError) {
-        if (primaryError == null) {
-            throw secondaryError;
-        }
-        // WHY: Preserve an earlier Error unless cleanup raises a fatal VirtualMachineError over a non-VM Error.
-        if (secondaryError instanceof VirtualMachineError && !(primaryError instanceof VirtualMachineError)) {
-            suppressCleanupFailure(secondaryError, primaryError);
-            throw secondaryError;
-        }
-        suppressCleanupFailure(primaryError, secondaryError);
     }
 
     private void restoreRowLimit() {
@@ -11827,7 +12120,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         }
 
         JdbcFailures.restoreInterruptIfInterrupted(failure);
-        JdbcUtil.logSafely(() -> logger.warn(failure, message));
+        final Throwable diagnostic = JdbcUtil.logCleanupFailure(failure, () -> logger.warn(failure, message));
+        if (diagnostic != null) {
+            throw JdbcFailures.rethrow(diagnostic);
+        }
     }
 
     /**
@@ -11844,11 +12140,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     }
 
     /**
-     * Closes this query after a failed execution if automatic closing is enabled, keeping
-     * {@code primaryFailure} as the primary exception: a failure raised while closing is added to it as
-     * suppressed rather than replacing it.
+     * Closes this query if automatic closing is enabled. After a failed execution,
+     * {@link #closeSuppressingFailure(Throwable)} preserves the failure unless a VM failure takes precedence.
      *
-     * @param primaryFailure the failure that must remain primary, or {@code null} to close normally
+     * @param primaryFailure the failure already propagating, or {@code null} to close normally
      */
     final void closeAfterExecutionIfAllowed(final Throwable primaryFailure) {
         if (isCloseAfterExecution) {

@@ -704,6 +704,42 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
         assertEquals(List.of(), uniqueColumnNames());
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = { 2, 6, 7, 32 })
+    void columnNamingReservesLaterNamesAtDifferentProjectionSizes(final int count) {
+        final String[] labels = new String[count];
+        Arrays.setAll(labels, i -> "name" + i);
+        assertEquals(Arrays.asList(labels.clone()), uniqueColumnNames(labels));
+        labels[0] = null;
+        labels[count - 1] = "column1";
+        assertEquals("column1_2", uniqueColumnNames(labels).getFirst());
+
+        labels[0] = "column1";
+        assertEquals("column1_2", uniqueColumnNames(labels).getLast());
+    }
+
+    @Test
+    void duplicateLabelsAndGeneratedNamesKeepIndependentSuffixes() {
+        // Later columns reserve id_2, id_2_2 and column10 before the earlier duplicates are named.
+        assertEquals(List.of("id", "id_5", "id_2", "id_2_3", "id_3", "id_2_2", "id_6", "id_2_4", "id_4", "column10_3", "column10", "column10_2", "column10_4"),
+                uniqueColumnNames("id", "id", "id_2", "id_2", "id_3", "id_2_2", "id", "id_2", "id_4", null, "column10", "column10_2", "column10"));
+    }
+
+    @Test
+    void longDuplicateRunsSkipReservedSuffixesAndContinueInOrder() {
+        final String[] labels = new String[131];
+        Arrays.fill(labels, "key");
+        labels[1] = "key_128";
+        labels[2] = "key_129";
+
+        final List<String> names = uniqueColumnNames(labels);
+        assertEquals(List.of("key", "key_128", "key_129"), names.subList(0, 3));
+        for (int i = 3; i < 129; i++) {
+            assertEquals("key_" + (i - 1), names.get(i));
+        }
+        assertEquals(List.of("key_130", "key_131"), names.subList(129, names.size()));
+    }
+
     private static List<String> uniqueColumnNames(final String... labels) {
         final List<String> names = new java.util.ArrayList<>(Arrays.asList(labels));
         JdbcUtil.makeColumnNamesUnique(names);
@@ -799,6 +835,123 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
         assertEquals(List.of("id"), data.columnNames());
         assertEquals(List.of(7), data.getColumn(0));
         verify(mockResultSet, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void defaultReaderReleasesPartialRowsIndependentlyOfCursorOwnership(final boolean close) throws SQLException {
+        final java.sql.Array first = mock(java.sql.Array.class);
+        final java.sql.SQLXML second = mock(java.sql.SQLXML.class);
+        final SQLException read = new SQLException("advance");
+        final InternalError fatal = new InternalError("array");
+        final SQLException cleanup = new SQLException("xml");
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("a");
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("b");
+        when(mockResultSet.next()).thenReturn(true).thenThrow(read);
+        when(mockResultSet.getObject(1)).thenReturn(first);
+        when(mockResultSet.getObject(2)).thenReturn(second);
+        doThrow(fatal).when(first).free();
+        doThrow(cleanup).when(second).free();
+
+        assertSame(fatal, assertThrows(InternalError.class, () -> JdbcUtil.extractData(mockResultSet, close)));
+        assertArrayEquals(new Throwable[] { read, cleanup }, fatal.getSuppressed());
+        verify(first).free();
+        verify(second).free();
+        verify(mockResultSet, times(close ? 1 : 0)).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void typedDatasetFailureReleasesCompletedAndPartialRowsTogether(final boolean explicitLabels) throws SQLException {
+        final java.sql.Array first = mock(java.sql.Array.class);
+        final java.sql.SQLXML last = mock(java.sql.SQLXML.class);
+        final SQLException read = new SQLException("second row");
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("a");
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("b");
+        when(mockResultSet.next()).thenReturn(true, true, false);
+        when(mockResultSet.getObject(1)).thenReturn(first, last);
+        when(mockResultSet.getObject(2)).thenReturn(first).thenThrow(read);
+        final Jdbc.RowExtractor extractor = explicitLabels ? Jdbc.RowExtractor.forType(PrefixContainer.class, List.of("a", "b"))
+                : Jdbc.RowExtractor.forType(PrefixContainer.class);
+
+        assertSame(read, assertThrows(SQLException.class, () -> JdbcUtil.extractData(mockResultSet, extractor)));
+        verify(first).free();
+        verify(last).free();
+        verify(mockResultSet, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "class", "typed", "filter", "both", "direct", "callback", "filteredCallback" })
+    void aFailedDatasetCloseReleasesOnlyBuiltInValues(final String kind) throws SQLException {
+        final java.sql.Array value = mock(java.sql.Array.class);
+        final AssertionError close = new AssertionError("close");
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockPreparedStatement.executeQuery()).thenReturn(mockResultSet);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("a");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn(value);
+        doThrow(close).when(mockResultSet).close();
+        final Jdbc.RowExtractor typed = Jdbc.RowExtractor.forType(PrefixContainer.class);
+        final Jdbc.RowExtractor supplied = (rs, row) -> row[0] = value;
+        if ("direct".equals(kind)) {
+            assertSame(close, assertThrows(AssertionError.class, () -> JdbcUtil.extractData(mockResultSet, 0, 1, typed, true)));
+        } else {
+            final Jdbc.ResultExtractor<Dataset> extractor = switch (kind) {
+                case "class" -> Jdbc.ResultExtractor.toDataset(PrefixContainer.class);
+                case "typed" -> Jdbc.ResultExtractor.toDataset(typed);
+                case "filter" -> Jdbc.ResultExtractor.toDataset((Jdbc.RowFilter) rs -> true);
+                case "both" -> Jdbc.ResultExtractor.toDataset(rs -> true, typed);
+                case "callback" -> Jdbc.ResultExtractor.toDataset(supplied);
+                case "filteredCallback" -> Jdbc.ResultExtractor.toDataset(rs -> true, supplied);
+                default -> throw new AssertionError(kind);
+            };
+            assertSame(close, assertThrows(AssertionError.class, () -> new PreparedQuery(mockPreparedStatement).query(extractor)));
+        }
+        verify(mockResultSet).close();
+        if ("callback".equals(kind) || "filteredCallback".equals(kind)) {
+            verify(value, never()).free();
+            value.free();
+        } else {
+            verify(value).free();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void customReaderRetainsItsHandlesOnRowAndCloseFailures(final boolean failOnClose) throws SQLException {
+        final java.sql.Array handle = mock(java.sql.Array.class);
+        final AssertionError failure = new AssertionError("failed extraction");
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("item");
+        if (failOnClose) {
+            when(mockResultSet.next()).thenReturn(true, false);
+            doThrow(failure).when(mockResultSet).close();
+        } else {
+            when(mockResultSet.next()).thenReturn(true).thenThrow(failure);
+        }
+
+        final Jdbc.RowExtractor extractor = (rs, row) -> row[0] = handle;
+        assertSame(failure, assertThrows(AssertionError.class, () -> JdbcUtil.extractData(mockResultSet, 0, 2, extractor, true)));
+        verify(handle, never()).free();
+        verify(mockResultSet).close();
+    }
+
+    @Test
+    void defaultReaderRetainsDeliveredHandlesWhenABufferedCursorClosesQuietly() throws SQLException {
+        final java.sql.SQLXML handle = mock(java.sql.SQLXML.class);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("item");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn(handle);
+        doThrow(new SQLException("buffered cursor")).when(mockResultSet).close();
+
+        assertSame(handle, JdbcUtil.extractData(mockResultSet, true).get(0, 0));
+        verify(handle, never()).free();
+        verify(mockResultSet).close();
+        handle.free();
     }
 
     @Test
@@ -942,6 +1095,26 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
     public void testIsDefaultIdPropValue_EntityId() {
         assertTrue(JdbcUtil.isDefaultIdPropValue(com.landawn.abacus.util.EntityId.of("id", 0)));
         assertFalse(JdbcUtil.isDefaultIdPropValue(com.landawn.abacus.util.EntityId.of("id", 7)));
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    void defaultIdCheckDistinguishesCyclesFromSharedComponents() {
+        final var root = com.landawn.abacus.util.Seid.of("id", 0);
+        final var nested = new NestedId(root);
+        assertTrue(JdbcUtil.isDefaultIdPropValue(EntityId.of("left", nested, "right", nested)));
+
+        root.set("id", root);
+        assertFalse(JdbcUtil.isDefaultIdPropValue(root));
+        root.set("id", nested);
+        assertFalse(JdbcUtil.isDefaultIdPropValue(root));
+
+        root.set("id", 0);
+        assertTrue(JdbcUtil.isDefaultIdPropValue(root));
+        assertTrue(JdbcUtil.isDefaultIdPropValue(nested));
+    }
+
+    public record NestedId(@com.landawn.abacus.annotation.Id Object id) {
     }
 
     // isDefaultIdPropValue: bean with an @Id whose value is default vs set.

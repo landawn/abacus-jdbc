@@ -40,8 +40,10 @@ import org.springframework.jdbc.datasource.DataSourceUtils;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.orm.jpa.EntityManagerFactoryInfo;
 import org.springframework.orm.jpa.EntityManagerHolder;
+import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 
 import jakarta.persistence.EntityManager;
@@ -51,6 +53,48 @@ import jakarta.persistence.EntityTransaction;
 class JdbcUtilSpringResourceTest {
     private final DataSource source = mock(DataSource.class);
     private final Connection connection = mock(Connection.class);
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void getConnection_balancesSpringRequestsWhenSynchronizationOrderingFails(final boolean interrupted) throws SQLException {
+        final ConnectionHolder holder = new ConnectionHolder(connection, true);
+        holder.setSynchronizedWithTransaction(true);
+        final AssertionError failure = new AssertionError("application synchronization");
+        TransactionSynchronizationManager.bindResource(source, holder);
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            // Spring consults the user-defined order only when it has to sort multiple synchronizations.
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public int getOrder() {
+                    if (interrupted) {
+                        throw new UncheckedInterruptedException(new InterruptedException());
+                    }
+                    throw failure;
+                }
+            });
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            });
+
+            if (interrupted) {
+                final Connection borrowed = JdbcUtil.getConnection(source);
+                try {
+                    assertSame(connection, borrowed);
+                    assertTrue(Thread.interrupted());
+                } finally {
+                    JdbcUtil.releaseConnection(borrowed, source);
+                }
+            } else {
+                assertSame(failure, assertThrows(AssertionError.class, () -> JdbcUtil.getConnection(source)));
+            }
+            assertFalse(holder.isOpen());
+            verify(connection, never()).close();
+        } finally {
+            Thread.interrupted();
+            TransactionSynchronizationManager.clearSynchronization();
+            TransactionSynchronizationManager.unbindResource(source);
+        }
+    }
 
     @Test
     void suspendSpringTransactional_nestedResourcesAreSuspendedAndRestoredByIdentity() {

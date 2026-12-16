@@ -10,6 +10,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -21,7 +22,9 @@ import static org.mockito.Mockito.when;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -31,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import com.landawn.abacus.annotation.AccessFieldByMethod;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.jdbc.annotation.DaoConfig;
@@ -73,6 +77,114 @@ class DaoImplBatchKeyAssignmentTest extends DaoImplAnnotatedQueryTestSupport {
         verify(statement).setLong(1, 29L);
         verify(statement).setString(2, "lamp");
         verify(statement).executeUpdate();
+        verify(statement, never()).getGeneratedKeys();
+    }
+
+    @Test
+    void annotatedBatchInsert_genericArrayRowsDoNotRequestEntityKeys() throws SQLException {
+        final PartDao dao = create(PartDao.class);
+
+        dao.addColumnRows(List.<Object[]> of(new Object[] { 29L, "lamp" }));
+
+        verify(connection).prepareStatement(anyString());
+        verify(statement).setLong(1, 29L);
+        verify(statement).setString(2, "lamp");
+        verify(statement).executeBatch();
+        verify(statement, never()).getGeneratedKeys();
+    }
+
+    @Test
+    void annotatedBatchInsert_usesInheritedRowTypeForGeneratedKeysAndNullChecks() throws SQLException {
+        final PartDao dao = create(PartDao.class);
+        final PartRows<Long> rows = new PartRows<>();
+        rows.add(null);
+        assertThrows(IllegalArgumentException.class, () -> dao.addParts(rows));
+        verifyNoInteractions(statement);
+
+        final Part part = new Part(null, "desk");
+        rows.set(0, part);
+        returnKeys(keys(31L));
+        dao.addParts(rows);
+        assertEquals(31L, part.getId());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "missing", "default", "extra" })
+    void annotatedVoidBatchInsert_doesNotReadIdsWhenKeysCannotBeAssigned(final String mode) throws SQLException {
+        final PartDao dao = create(PartDao.class);
+        final PartRows<Long> parts = new PartRows<>();
+        final Part part = new Part(37L, "desk");
+        part.rejectGeneratedRead = true;
+        parts.add(part);
+        returnKeys(switch (mode) {
+            case "missing" -> keys();
+            case "default" -> keys(0L);
+            default -> keys(11L, 12L);
+        });
+
+        dao.addParts(parts);
+
+        verify(statement).executeBatch();
+        verify(statement).getGeneratedKeys();
+        assertEquals(37L, part.storedId);
+        assertTrue(part.rejectGeneratedRead);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void annotatedVoidInsert_assignsPartialGeneratedKeyWithoutReadingTheCompositeId(final boolean batch) throws SQLException {
+        final TenantPartDao dao = create(TenantPartDao.class);
+        final TenantPart part = new TenantPart();
+        part.setTenantId(5L);
+        returnKeys(keys(37L));
+
+        if (batch) {
+            dao.addParts(List.of(part));
+        } else {
+            dao.addPart(part);
+        }
+
+        assertEquals(5L, part.getTenantId());
+        assertEquals(37L, part.id);
+        verify(statement).getGeneratedKeys();
+    }
+
+    @Test
+    void annotatedBatchInsert_inheritedArrayRowsAreNotEntities() throws SQLException {
+        final PartDao dao = create(PartDao.class);
+        final Columns<Part> rows = new Columns<>();
+        rows.add(new Part[] { null });
+
+        dao.addValues(rows);
+
+        verify(statement).executeBatch();
+        verify(statement, never()).getGeneratedKeys();
+    }
+
+    @Test
+    void annotatedBatchInsert_methodBoundRejectsNullEntityRowsBeforeExecution() throws SQLException {
+        final PartDao dao = create(PartDao.class);
+        final List<Part> rows = new ArrayList<>();
+        rows.add(null);
+        assertThrows(IllegalArgumentException.class, () -> dao.addBoundParts(rows));
+        verifyNoInteractions(statement);
+
+        final Part part = new Part(null, "desk");
+        rows.set(0, part);
+        returnKeys(keys(32L));
+        dao.addBoundParts(rows);
+        assertEquals(32L, part.getId());
+    }
+
+    @Test
+    void annotatedBatchInsert_methodBoundArrayRowsDoNotRequestEntityKeys() throws SQLException {
+        final PartDao dao = create(PartDao.class);
+        dao.addBoundValues(List.<Object[]> of(new Object[] { 30L, "chair" }));
+
+        verify(connection).prepareStatement(anyString());
+        verify(statement).setLong(1, 30L);
+        verify(statement).setString(2, "chair");
+        verify(statement).executeBatch();
         verify(statement, never()).getGeneratedKeys();
     }
 
@@ -264,6 +376,26 @@ class DaoImplBatchKeyAssignmentTest extends DaoImplAnnotatedQueryTestSupport {
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
+    void batchInsert_pairsGeneratedKeysWithBoundRowsEvenIfCommitReordersTheList(final boolean annotated) throws SQLException {
+        final PartDao dao = create(PartDao.class);
+        final Part first = new Part(null, "a");
+        final Part second = new Part(null, "b");
+        final List<Part> parts = new ArrayList<>(List.of(first, second));
+        returnKeys(keys(31L), keys(32L));
+        doAnswer(invocation -> {
+            Collections.swap(parts, 0, 1);
+            return null;
+        }).when(connection).commit();
+
+        insert(dao, parts, annotated);
+
+        assertSame(second, parts.getFirst());
+        assertEquals(31L, first.getId());
+        assertEquals(32L, second.getId());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     void batchInsert_committedKeysSurviveConnectionCleanupFailure(final boolean annotated) throws SQLException {
         final PartDao dao = create(PartDao.class);
         final List<Part> parts = List.of(new Part(null, "a"), new Part(null, "b"));
@@ -443,9 +575,32 @@ class DaoImplBatchKeyAssignmentTest extends DaoImplAnnotatedQueryTestSupport {
         return keys;
     }
 
+    public static class PartRows<K> extends ArrayList<Part> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class Columns<T> extends ArrayList<T[]> {
+        private static final long serialVersionUID = 1L;
+    }
+
     public interface PartDao extends CrudDao<Part, Long, PartDao> {
         @Query("INSERT INTO part (id, name) VALUES (?, ?)")
         <T> void addColumns(T[] columns) throws SQLException;
+
+        @Query(value = "INSERT INTO part (id, name) VALUES (?, ?)", batch = true)
+        <T> void addColumnRows(List<T[]> rows) throws SQLException;
+
+        @Query(value = "INSERT INTO part (name) VALUES (:name)", batch = true)
+        void addParts(PartRows<Long> rows) throws SQLException;
+
+        @Query(value = "INSERT INTO part (name) VALUES (?)", batch = true)
+        void addValues(Columns<Part> rows) throws SQLException;
+
+        @Query(value = "INSERT INTO part (name) VALUES (:name)", batch = true)
+        <R extends List<Part>> void addBoundParts(R rows) throws SQLException;
+
+        @Query(value = "INSERT INTO part (id, name) VALUES (?, ?)", batch = true)
+        <T, R extends List<T[]>> void addBoundValues(R rows) throws SQLException;
 
         @Query("INSERT INTO part (name) VALUES (:name)")
         u.Optional<Long> addPart(Part part) throws SQLException;
@@ -492,6 +647,29 @@ class DaoImplBatchKeyAssignmentTest extends DaoImplAnnotatedQueryTestSupport {
     }
 
     public interface PlainDao extends Dao<Part, PlainDao> {
+    }
+
+    public interface TenantPartDao extends Dao<TenantPart, TenantPartDao> {
+        @Query("INSERT INTO tenant_part (tenant_id) VALUES (:tenantId)")
+        void addPart(TenantPart part) throws SQLException;
+
+        @Query(value = "INSERT INTO tenant_part (tenant_id) VALUES (:tenantId)", batch = true)
+        void addParts(List<TenantPart> parts) throws SQLException;
+    }
+
+    @Table(name = "tenant_part")
+    @AccessFieldByMethod
+    @lombok.Setter
+    public static class TenantPart {
+        @Id
+        @lombok.Getter
+        private Long tenantId;
+        @Id
+        private Long id;
+
+        public Long getId() {
+            throw new IllegalStateException("A void insert should not reconstruct the composite key");
+        }
     }
 
     @Id("id")

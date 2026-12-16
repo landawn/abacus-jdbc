@@ -1,33 +1,58 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.Array;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLXML;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
+import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.annotation.Bind;
+import com.landawn.abacus.jdbc.annotation.CacheResult;
+import com.landawn.abacus.jdbc.annotation.CacheSerialization;
+import com.landawn.abacus.jdbc.annotation.Handler;
 import com.landawn.abacus.jdbc.annotation.OutParameter;
 import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.jdbc.annotation.SqlFragment;
 import com.landawn.abacus.jdbc.annotation.SqlScript;
+import com.landawn.abacus.jdbc.annotation.Transactional;
 import com.landawn.abacus.jdbc.dao.Dao;
+import com.landawn.abacus.jdbc.dao.ReadOnlyDao;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.Tuple.Tuple2;
+import com.landawn.abacus.util.Tuple.Tuple3;
+import com.landawn.abacus.util.Tuple.Tuple4;
+import com.landawn.abacus.util.u;
 
 class DaoImplProcedureTest extends JdbcUtilTestSupport {
 
@@ -43,6 +68,1688 @@ class DaoImplProcedureTest extends JdbcUtilTestSupport {
         when(mockCallableStatement.getString("message")).thenReturn("done");
         dao = JdbcUtil.createDao(ProcedureDao.class, mockDataSource);
         clearInvocations(mockConnection, mockCallableStatement);
+    }
+
+    @Test
+    void scalarProcedureOutputsRemainCacheable() throws SQLException {
+        try (var scope = JdbcUtil.openDaoCacheScope()) {
+            assertEquals(11, (Integer) dao.getScalarOutput().getOutParamValue(1));
+            assertEquals(11, (Integer) dao.getScalarOutput().getOutParamValue(1));
+        }
+        verify(mockCallableStatement).execute();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void cachedOutputsPreserveTypesAndIsolateMutableValues(final boolean json, final boolean tuple) throws SQLException {
+        final Timestamp time = Timestamp.valueOf("2026-01-23 01:02:03.456789123");
+        final byte[] bytes = { 1, 2 };
+        when(mockCallableStatement.getObject(1)).thenReturn(bytes);
+        when(mockCallableStatement.getTimestamp(2)).thenReturn(time);
+        if (tuple) {
+            stubSingleStringResultSet();
+        }
+        final OutputCacheDao cached = JdbcUtil.createDao(OutputCacheDao.class, mockDataSource);
+        final Jdbc.OutParamResult first = cachedOutputs(cached, json, tuple);
+        first.<byte[]> getOutParamValue(1)[0] = 42;
+        first.<Timestamp> getOutParamValue(2).setNanos(0);
+        for (int i = 0; i < 2; i++) {
+            final Jdbc.OutParamResult next = cachedOutputs(cached, json, tuple);
+            assertEquals(first.getOutParams(), next.getOutParams());
+            assertArrayEquals(new byte[] { 1, 2 }, next.<byte[]> getOutParamValue(1));
+            assertEquals(456789123, next.<Timestamp> getOutParamValue(2).getNanos());
+            next.<byte[]> getOutParamValue(1)[0] = 43;
+            next.<Timestamp> getOutParamValue(2).setNanos(1);
+        }
+        verify(mockCallableStatement).execute();
+    }
+
+    private static Jdbc.OutParamResult cachedOutputs(final OutputCacheDao cached, final boolean json, final boolean tuple) throws SQLException {
+        final Object result = json ? cached.getJson(tuple) : cached.getKryo(tuple);
+        if (tuple) {
+            final Tuple2<?, ?> pair = assertInstanceOf(Tuple2.class, result);
+            assertEquals(1, assertInstanceOf(Dataset.class, pair._1).size());
+            return assertInstanceOf(Jdbc.OutParamResult.class, pair._2);
+        }
+        return assertInstanceOf(Jdbc.OutParamResult.class, result);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "list", "lists", "datasets", "none" })
+    void jsonCachePreservesRowsPairedWithProcedureOutputs(final String shape) throws SQLException {
+        if (!"none".equals(shape)) {
+            stubSingleStringResultSet();
+        }
+        final OutputCacheDao cached = JdbcUtil.createDao(OutputCacheDao.class, mockDataSource);
+        for (int i = 0; i < 2; i++) {
+            final Tuple2<?, Jdbc.OutParamResult> result = cached.getJsonRows(shape);
+            assertEquals(11, (Integer) result._2.getOutParamValue(1));
+            switch (shape) {
+                case "list" -> assertEquals(List.of("one"), result._1);
+                case "lists" -> assertEquals(List.of(List.of("one")), result._1);
+                case "datasets" -> {
+                    final List<?> datasets = assertInstanceOf(List.class, result._1);
+                    final Dataset dataset = assertInstanceOf(Dataset.class, datasets.getFirst());
+                    assertEquals(List.of("one"), dataset.getColumn(0));
+                }
+                case "none" -> assertNull(result._1);
+                default -> throw new AssertionError(shape);
+            }
+        }
+        verify(mockCallableStatement).execute();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void jsonCacheKeepsTheDeclaredTypeOfRowsPairedWithOutputs(final boolean multiple) throws SQLException {
+        stubSingleStringResultSet();
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.BIGINT);
+        when(mockResultSet.getObject(1)).thenReturn(42L);
+        when(mockResultSet.getLong(1)).thenReturn(42L);
+        final OutputCacheDao cached = JdbcUtil.createDao(OutputCacheDao.class, mockDataSource);
+
+        // Small BIGINT values fit in an Integer, but a cache hit must still return a Long.
+        for (int i = 0; i < 3; i++) {
+            final List<Long> rows = multiple ? cached.getResultSets()._1.getFirst() : cached.getRows()._1;
+            assertEquals(List.of(42L), rows);
+            rows.clear();
+        }
+        verify(mockCallableStatement).execute();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void cacheCopiesOptionalProcedureOutputs(final boolean json) throws SQLException {
+        when(mockCallableStatement.getObject(1)).thenReturn(new byte[] { 1, 2 });
+        final OutputCacheDao cached = JdbcUtil.createDao(OutputCacheDao.class, mockDataSource);
+        for (int i = 0; i < 3; i++) {
+            final Jdbc.OutParamResult result = (json ? cached.getOptionalOutputs() : cached.getKryoOptionalOutputs()).orElseThrow();
+            assertArrayEquals(new byte[] { 1, 2 }, result.<byte[]> getOutParamValue(1));
+            result.<byte[]> getOutParamValue(1)[0] = 0;
+        }
+        verify(mockCallableStatement).execute();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void procedureHandlesAreTransferredToTheCallerAndNeverCached(final boolean tuple) throws SQLException {
+        final Array array = mock(Array.class);
+        final SQLXML xml = mock(SQLXML.class);
+        final SQLXML next = mock(SQLXML.class);
+        // Return just one handle per call to check that either type alone prevents caching.
+        when(mockCallableStatement.getArray(2)).thenReturn(array).thenReturn(null);
+        when(mockCallableStatement.getSQLXML(3)).thenReturn(null, xml, next);
+
+        try (var scope = JdbcUtil.openDaoCacheScope()) {
+            assertSame(array, handles(tuple, false).getOutParamValue(2));
+            verify(array, never()).free();
+            array.free();
+            assertSame(xml, handles(tuple, false).getOutParamValue(3));
+            verify(xml, never()).free();
+            xml.free();
+            assertSame(next, handles(tuple, false).getOutParamValue(3));
+        }
+        verify(mockCallableStatement, times(3)).execute();
+        verify(array).free();
+        verify(xml).free();
+        verify(next, never()).free();
+        next.free();
+    }
+
+    @Test
+    void procedureReferenceOutputsAreNeverCached() throws SQLException {
+        final java.sql.Ref first = mock(java.sql.Ref.class);
+        final java.sql.Ref second = mock(java.sql.Ref.class);
+        when(mockCallableStatement.getRef(1)).thenReturn(first, second);
+        try (var scope = JdbcUtil.openDaoCacheScope()) {
+            assertSame(first, dao.getReference().getOutParamValue(1));
+            assertSame(second, dao.getReference().getOutParamValue(1));
+        }
+        verify(mockCallableStatement, times(2)).execute();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 2, 3 })
+    void handlesInTheLastTupleComponentAreNeitherCachedNorLost(final int count) throws SQLException {
+        final OutputCacheDao cached = JdbcUtil.createDao(OutputCacheDao.class, mockDataSource);
+        final Array first = mock(Array.class);
+        final Array second = mock(Array.class);
+        final Array rejected = mock(Array.class);
+        when(mockCallableStatement.getArray(1)).thenReturn(first, second, rejected);
+
+        for (final Array expected : List.of(first, second)) {
+            final Object result = cached.getSeveralHandles(false, count);
+            final Object outputs = count == 2 ? assertInstanceOf(Tuple3.class, result)._3 : assertInstanceOf(Tuple4.class, result)._4;
+            assertSame(expected, assertInstanceOf(Jdbc.OutParamResult.class, outputs).getOutParamValue(1));
+            verify(expected, never()).free();
+            expected.free();
+        }
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> cached.getSeveralHandles(true, count));
+        assertEquals("rejected", failure.getMessage());
+        verify(rejected).free();
+        verify(mockCallableStatement, times(3)).execute();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "2,1", "2,2", "3,1", "3,2", "3,3" })
+    void handlesInAnyResultListBypassEvenANoCopyCache(final int resultCount, final int withHandle) throws SQLException {
+        final OutputCacheDao cached = JdbcUtil.createDao(OutputCacheDao.class, mockDataSource);
+        when(mockCallableStatement.execute()).thenReturn(true);
+        when(mockCallableStatement.getResultSet()).thenReturn(mockResultSet);
+        when(mockResultSet.next()).thenReturn(true);
+
+        for (int i = 0; i < 2; i++) {
+            final SQLXML xml = mock(SQLXML.class);
+            when(mockCallableStatement.getMoreResults()).thenReturn(true, resultCount == 3, false);
+            when(mockResultSet.getSQLXML(1)).thenReturn(xml);
+            final Object result = cached.getLiveRows(resultCount, withHandle);
+            final Object rows = assertInstanceOf(com.landawn.abacus.util.Tuple.class, result).toArray()[withHandle - 1];
+            assertEquals(List.of(List.of(xml)), rows);
+            verify(xml, never()).free();
+            xml.free();
+        }
+        verify(mockCallableStatement, times(2)).execute();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 2, 3 })
+    void cachedProcedureTuplesKeepEachResultTypeAndCopyTheirOutputs(final int count) throws SQLException {
+        final OutputCacheDao cached = JdbcUtil.createDao(OutputCacheDao.class, mockDataSource);
+        final ResultSet next = mock(ResultSet.class);
+        final ResultSet last = mock(ResultSet.class);
+        when(next.getMetaData()).thenReturn(mockResultSetMetaData);
+        when(last.getMetaData()).thenReturn(mockResultSetMetaData);
+        when(mockCallableStatement.execute()).thenReturn(true);
+        when(mockCallableStatement.getResultSet()).thenReturn(mockResultSet, next, last);
+        // Each extractor closes its cursor before advancing, so the driver needs no KEEP_CURRENT_RESULT.
+        when(mockCallableStatement.getMoreResults()).thenReturn(true, count == 3, false);
+        when(mockCallableStatement.getObject(1)).thenReturn(new byte[] { 7 });
+
+        for (int i = 0; i < 3; i++) {
+            final Jdbc.OutParamResult outputs;
+            if (count == 2) {
+                final var result = cached.getTwoResults();
+                assertEquals(List.of(1L), result._1);
+                assertEquals(List.of(2.5), result._2);
+                outputs = result._3;
+            } else {
+                final var result = cached.getThreeResults();
+                assertEquals(List.of(1L), result._1);
+                assertEquals(List.of(2.5), result._2);
+                assertEquals(List.of(List.of(3L)), result._3);
+                outputs = result._4;
+            }
+            assertArrayEquals(new byte[] { 7 }, outputs.<byte[]> getOutParamValue(1));
+            outputs.<byte[]> getOutParamValue(1)[0] = 0;
+        }
+        verify(mockCallableStatement).execute();
+    }
+
+    @Test
+    void jsonCacheKeepsMutableVendorOutputTypes() throws SQLException {
+        final java.util.Calendar calendar = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Tokyo"));
+        calendar.setTimeInMillis(1_711_111_111_123L);
+        when(mockCallableStatement.getObject(1)).thenReturn(calendar);
+        when(mockCallableStatement.getObject(2)).thenReturn(new int[] { 2, 3 });
+        final OutputCacheDao cached = JdbcUtil.createDao(OutputCacheDao.class, mockDataSource);
+        for (int i = 0; i < 3; i++) {
+            final Jdbc.OutParamResult outputs = cached.getOtherOutputs();
+            final java.util.Calendar time = outputs.getOutParamValue(1);
+            final int[] numbers = outputs.getOutParamValue(2);
+            assertEquals(1_711_111_111_123L, time.getTimeInMillis());
+            assertEquals("Asia/Tokyo", time.getTimeZone().getID());
+            assertArrayEquals(new int[] { 2, 3 }, numbers);
+            time.setTimeInMillis(0);
+            numbers[0] = 0;
+        }
+        verify(mockCallableStatement).execute();
+    }
+
+    @Test
+    void jsonCacheKeepsSqlDateAndTimeOutputsIndependent() throws SQLException {
+        final long millis = 1_746_221_234_567L;
+        when(mockCallableStatement.getDate(1)).thenReturn(new java.sql.Date(millis));
+        when(mockCallableStatement.getTime(2)).thenReturn(new java.sql.Time(millis));
+        final OutputCacheDao cached = JdbcUtil.createDao(OutputCacheDao.class, mockDataSource);
+        for (int i = 0; i < 3; i++) {
+            final Jdbc.OutParamResult outputs = cached.getDateAndTime();
+            final java.sql.Date date = outputs.getOutParamValue(1);
+            final java.sql.Time time = outputs.getOutParamValue(2);
+            assertEquals(millis, date.getTime());
+            assertEquals(millis, time.getTime());
+            date.setTime(0);
+            time.setTime(0);
+        }
+        verify(mockCallableStatement).execute();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failedAfterInvokeReleasesAllUndeliveredProcedureHandles(final boolean tuple) throws SQLException {
+        final Array array = mock(Array.class);
+        final SQLXML xml = mock(SQLXML.class);
+        final SQLException freeFailure = new SQLException("free array");
+        when(mockCallableStatement.getArray(2)).thenReturn(array);
+        when(mockCallableStatement.getSQLXML(3)).thenReturn(xml);
+        doThrow(freeFailure).when(array).free();
+
+        final IllegalStateException rejected = assertThrows(IllegalStateException.class, () -> handles(tuple, true));
+
+        assertEquals("rejected", rejected.getMessage());
+        assertEquals(List.of(freeFailure), List.of(rejected.getSuppressed()));
+        verify(mockCallableStatement).close();
+        verify(array).free();
+        verify(xml).free();
+    }
+
+    private Jdbc.OutParamResult handles(final boolean tuple, final boolean reject) throws SQLException {
+        return tuple ? dao.getDatasetAndHandles(reject)._2 : dao.getHandles(reject);
+    }
+
+    @Test
+    void rejectionOfWrappedOutputsFreesOnlyUndeliveredHandles() throws SQLException {
+        final SQLXML xml = mock(SQLXML.class);
+        when(mockCallableStatement.getSQLXML(3)).thenReturn(xml);
+        final Optional<Jdbc.OutParamResult> callerOwned = Optional.of(dao.getHandles(false));
+        assertThrows(IllegalStateException.class, () -> dao.wrapOutputs(true, callerOwned));
+        verify(xml, never()).free();
+        xml.free();
+
+        final SQLXML undelivered = mock(SQLXML.class);
+        when(mockCallableStatement.getSQLXML(3)).thenReturn(undelivered);
+        assertThrows(IllegalStateException.class, () -> dao.wrapOutputs(true, Optional.empty()));
+        verify(undelivered).free();
+    }
+
+    @Test
+    void rejectionOfACallerSuppliedOutputDoesNotFreeItsHandles() throws SQLException {
+        final Array array = mock(Array.class);
+        when(mockCallableStatement.getArray(2)).thenReturn(array);
+        final Jdbc.OutParamResult original = dao.getHandles(false);
+
+        assertThrows(IllegalStateException.class, () -> dao.returnOutputs(true, original));
+        verify(array, never()).free();
+        array.free();
+    }
+
+    @Test
+    void aRejectedDefaultMethodPreservesAnInputReturnedAsOneOfSeveralOutputs() throws SQLException {
+        final Array input = mock(Array.class);
+        final SQLXML created = mock(SQLXML.class);
+        when(mockCallableStatement.getArray(2)).thenReturn(input);
+        when(mockCallableStatement.getSQLXML(3)).thenReturn(created);
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> dao.getBorrowedOutput(input));
+        assertEquals("rejected", failure.getMessage());
+        verify(input, never()).free();
+        verify(created).free();
+        input.free();
+    }
+
+    @Test
+    void anAfterHandlerCannotTransferOutputOwnershipByReplacingAnArgument() throws SQLException {
+        final Array caller = mock(Array.class);
+        final Array created = mock(Array.class);
+        when(mockCallableStatement.getArray(2)).thenReturn(caller, created);
+        final Jdbc.OutParamResult original = dao.getHandles(false);
+
+        assertThrows(IllegalStateException.class, () -> dao.getOrReturnHandles(original));
+        verify(caller, never()).free();
+        caller.free();
+        assertThrows(IllegalStateException.class, () -> dao.getOrReturnHandles(null));
+        verify(created).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void detachedCursorCellsStayTypedAndIndependentAcrossCacheHits(final boolean json) throws SQLException {
+        final OutputCacheDao cached = JdbcUtil.createDao(OutputCacheDao.class, mockDataSource);
+        when(mockCallableStatement.getObject(2)).thenReturn(mockResultSet);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("amount");
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.BIGINT);
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn(7L);
+
+        try (var scope = JdbcUtil.openDaoCacheScope()) {
+            for (int i = 0; i < 3; i++) {
+                final Dataset cursor = (json ? cached.getOtherOutputs() : dao.getCursorOutputs(false)).getOutParamValue(2);
+                assertEquals(List.of(7L), cursor.getColumn(0));
+                cursor.set(0, 0, 99L);
+            }
+        }
+        verify(mockCallableStatement).execute();
+        verify(mockResultSet).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void handlesInProcedureResultSetsAlsoBypassTheCache(final boolean multiple) throws SQLException {
+        final OutputCacheDao cached = JdbcUtil.createDao(OutputCacheDao.class, mockDataSource);
+        final Array first = mock(Array.class);
+        final Array second = mock(Array.class);
+        stubSingleStringResultSet();
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.next()).thenReturn(true, false, true, false);
+        when(mockResultSet.getObject(1)).thenReturn(first, second);
+
+        for (final Array expected : List.of(first, second)) {
+            final Object rows = cached.getJsonRows(multiple ? "datasets" : "none")._1;
+            final Dataset result = assertInstanceOf(Dataset.class, multiple ? ((List<?>) rows).getFirst() : rows);
+            assertSame(expected, result.getColumn(0).getFirst());
+            verify(expected, never()).free();
+            expected.free();
+        }
+        verify(mockCallableStatement, times(2)).execute();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "true,false", "false,true", "true,true" })
+    void procedureDatasetsBelongToTheCallerOnlyAfterSuccessfulDelivery(final boolean multiple, final boolean outputs) throws SQLException {
+        final Array first = mock(Array.class);
+        final Array second = mock(Array.class);
+        final Array rejected = mock(Array.class);
+        stubSingleStringResultSet();
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.next()).thenReturn(true, false, true, false, true, false);
+        when(mockResultSet.getObject(1)).thenReturn(first, second, rejected);
+
+        try (var scope = JdbcUtil.openDaoCacheScope()) {
+            for (final Array expected : List.of(first, second)) {
+                final Dataset result = procedureDataset(multiple, outputs, false);
+                assertSame(expected, result.getColumn(0).getFirst());
+                verify(expected, never()).free();
+                expected.free();
+            }
+        }
+
+        final SQLXML out = mock(SQLXML.class);
+        when(mockCallableStatement.getSQLXML(3)).thenReturn(out);
+        final SQLException cleanup = new SQLException("free cell");
+        doThrow(cleanup).when(rejected).free();
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> procedureDataset(multiple, outputs, true));
+        assertEquals("rejected", failure.getMessage());
+        assertEquals(List.of(cleanup), List.of(failure.getSuppressed()));
+        verify(rejected).free();
+        verify(out, times(outputs ? 1 : 0)).free();
+        verify(mockCallableStatement, times(3)).execute();
+    }
+
+    private Dataset procedureDataset(final boolean multiple, final boolean outputs, final boolean reject) throws SQLException {
+        if (outputs) {
+            return multiple ? dao.getAllDatasetsAndHandles(reject)._1.getFirst() : dao.getDatasetAndHandles(reject)._1;
+        }
+        return multiple ? dao.getDatasets(reject).getFirst() : dao.getDataset(reject);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "true,false", "false,true", "true,true" })
+    void generatedProcedureListRowsStayOwnedUntilDelivery(final boolean multiple, final boolean outputs) throws SQLException {
+        final Array first = mock(Array.class);
+        final Array second = mock(Array.class);
+        final Array rejected = mock(Array.class);
+        stubSingleStringResultSet();
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.next()).thenReturn(true, false, true, false, true, false);
+        when(mockResultSet.getObject(1)).thenReturn(first, second, rejected);
+
+        try (var scope = JdbcUtil.openDaoCacheScope()) {
+            for (final Array expected : List.of(first, second)) {
+                assertSame(expected, procedureListRows(multiple, outputs, false).getFirst());
+                verify(expected, never()).free();
+                expected.free();
+            }
+        }
+
+        final SQLXML out = mock(SQLXML.class);
+        when(mockCallableStatement.getSQLXML(3)).thenReturn(out);
+        final SQLException cleanup = new SQLException("free row");
+        doThrow(cleanup).when(rejected).free();
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> procedureListRows(multiple, outputs, true));
+        assertEquals("rejected", failure.getMessage());
+        verify(rejected).free();
+        verify(out, times(outputs ? 1 : 0)).free();
+        assertEquals(List.of(cleanup), List.of(failure.getSuppressed()));
+        verify(mockCallableStatement, times(3)).execute();
+    }
+
+    private List<Object> procedureListRows(final boolean multiple, final boolean outputs, final boolean reject) throws SQLException {
+        if (outputs) {
+            return multiple ? dao.getAllRowsAndHandles(reject)._1.getFirst() : dao.getRowsAndHandles(reject)._1;
+        }
+        return multiple ? dao.getAllRows(reject).getFirst() : dao.getRows(reject);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "array", "list", "map" })
+    void procedureRowsWithoutDriverHandlesAreCachedAndCopied(final String shape) throws SQLException {
+        stubSingleStringResultSet();
+        try (var scope = JdbcUtil.openDaoCacheScope()) {
+            // Change a cell in the delivered row. A cache hit must use its own copy of that row.
+            switch (shape) {
+                case "array" -> dao.getArrayRows(false).getFirst()[0] = "changed";
+                case "list" -> dao.getListRows(false).getFirst().getFirst().set(0, "changed");
+                case "map" -> dao.getMapRows(false)._1.getFirst().put("value", "changed");
+                default -> throw new AssertionError(shape);
+            }
+            assertEquals("one", procedureRowCell(shape, false));
+        }
+        verify(mockCallableStatement).execute();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "array", "list", "map" })
+    void generatedRowContainersWithHandlesBypassCachingAndAreReleasedOnRejection(final String shape) throws SQLException {
+        final Array first = mock(Array.class);
+        final Array second = mock(Array.class);
+        final Array rejected = mock(Array.class);
+        stubSingleStringResultSet();
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.next()).thenReturn(true, false, true, false, true, false);
+        when(mockResultSet.getObject(1)).thenReturn(first, second, rejected);
+
+        try (var scope = JdbcUtil.openDaoCacheScope()) {
+            for (final Array expected : List.of(first, second)) {
+                assertSame(expected, procedureRowCell(shape, false));
+                verify(expected, never()).free();
+                expected.free();
+            }
+        }
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> procedureRowCell(shape, true));
+        assertEquals("rejected", failure.getMessage());
+        verify(rejected).free();
+        verify(mockCallableStatement, times(3)).execute();
+    }
+
+    private Object procedureRowCell(final String shape, final boolean reject) throws SQLException {
+        return switch (shape) {
+            case "array" -> dao.getArrayRows(reject).getFirst()[0];
+            case "list" -> dao.getListRows(reject).getFirst().getFirst().getFirst();
+            case "map" -> dao.getMapRows(reject)._1.getFirst().get("value");
+            default -> throw new AssertionError(shape);
+        };
+    }
+
+    @Test
+    void rejectedDefaultMethodKeepsCallerDatasetCellsButReleasesItsNewOutputs() throws SQLException {
+        final Array borrowed = mock(Array.class);
+        final SQLXML created = mock(SQLXML.class);
+        final Dataset caller = new com.landawn.abacus.util.RowDataset(List.of("items"), List.of(List.of(borrowed)));
+        when(mockCallableStatement.getSQLXML(3)).thenReturn(created);
+
+        assertThrows(IllegalStateException.class, () -> dao.combine(true, caller));
+        verify(created).free();
+        verify(borrowed, never()).free();
+        borrowed.free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "scalar", "nullable", "map", "array", "select", "selectMap", "selectList", "selectSet", "selectDataset", "optionalMap" })
+    void aRejectedQueryResultReleasesHandlesBeforeTheyReachTheCaller(final String shape) throws SQLException {
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        final Array items = mock(Array.class);
+        when(mockResultSet.getObject(1)).thenReturn(items);
+
+        final SQLException cleanup = new SQLException("release row");
+        doThrow(cleanup).when(items).free();
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> queryCell(shape, true));
+        assertEquals("rejected", failure.getMessage());
+        verify(items).free();
+        assertEquals(List.of(cleanup), List.of(failure.getSuppressed()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "scalar", "nullable", "map", "array", "select", "selectMap", "selectList", "selectSet", "selectDataset", "optionalMap" })
+    void liveQueryCellsBelongToTheCallerAndCannotBeReusedFromTheCache(final String shape) throws SQLException {
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        final Array first = mock(Array.class);
+        final Array second = mock(Array.class);
+        when(mockResultSet.getObject(1)).thenReturn(first, second);
+
+        try (var scope = JdbcUtil.openDaoCacheScope()) {
+            for (final Array expected : List.of(first, second)) {
+                // A findFirst read can leave the end-of-cursor marker unconsumed.
+                when(mockResultSet.next()).thenReturn(true, false);
+                assertSame(expected, queryCell(shape, false));
+                verify(expected, never()).free();
+                expected.free();
+            }
+        }
+    }
+
+    private Object queryCell(final String shape, final boolean reject) throws SQLException {
+        return switch (shape) {
+            case "scalar" -> dao.getCell(reject);
+            case "nullable" -> dao.getNullableCell(reject).orElseNull();
+            case "map" -> dao.getMapRow(reject).get("value");
+            case "array" -> dao.getArrayRow(reject)[0];
+            case "select" -> dao.getSelectedCell(reject);
+            case "selectMap" -> dao.getSelectedMap(reject).get("value");
+            case "selectList" -> dao.getSelectedList(reject).getFirst();
+            case "selectSet" -> dao.getSelectedSet(reject).iterator().next();
+            case "selectDataset" -> dao.getSelectedDataset(reject).getColumn(0).getFirst();
+            case "optionalMap" -> dao.getOptionalMap(reject).get().get("value");
+            default -> throw new AssertionError(shape);
+        };
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "select", "selectMap", "selectList", "selectDataset", "procedure", "multiple", "outputs", "multipleOutputs" })
+    void aColumnContainerCanHideALiveHandleFromTheCache(final String shape) throws SQLException {
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        try (var scope = JdbcUtil.openDaoCacheScope()) {
+            for (int i = 0; i < 2; i++) {
+                final SQLXML xml = mock(SQLXML.class);
+                when(mockResultSet.next()).thenReturn(true, false);
+                when(mockResultSet.getObject(1)).thenReturn(List.of(xml));
+                final Object column = switch (shape) {
+                    case "procedure" -> dao.getRows(false).getFirst();
+                    case "multiple" -> dao.getAllRows(false).getFirst().getFirst();
+                    case "outputs" -> dao.getRowsAndHandles(false)._1.getFirst();
+                    case "multipleOutputs" -> dao.getAllRowsAndHandles(false)._1.getFirst().getFirst();
+                    default -> queryCell(shape, false);
+                };
+                assertSame(xml, ((List<?>) column).getFirst());
+                verify(xml, never()).free();
+                xml.free();
+            }
+        }
+        verify(mockResultSet, times(2)).getObject(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void aHandlerCannotTransferOwnershipByEditingReturnedCells(final boolean cursor) throws SQLException {
+        final Array original = mock(Array.class);
+        final Array replacement = mock(Array.class);
+        stubSingleStringResultSet();
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.getObject(1)).thenReturn(original);
+        when(mockCallableStatement.getObject(2)).thenReturn(mockResultSet);
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> {
+            if (cursor) {
+                dao.getEditableCursor(replacement);
+            } else {
+                dao.getEditableRows(replacement);
+            }
+        });
+        assertEquals("replaced", failure.getMessage());
+        verify(original).free();
+        verify(replacement, never()).free();
+        replacement.free();
+    }
+
+    @Test
+    void aReturnedCellCanAliasAHandleBoundByTheCaller() throws SQLException {
+        final Array input = mock(Array.class);
+        stubSingleStringResultSet();
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.getObject(1)).thenReturn(input);
+
+        assertEquals("replaced", assertThrows(IllegalStateException.class, () -> dao.getEditableRows(input)).getMessage());
+        verify(input, never()).free();
+        input.free();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,direct", "true,direct", "false,wrapped", "true,wrapped", "false,distinct", "true,distinct" })
+    void rejectedNamedQueriesKeepCallerOwnedHandles(final boolean list, final String kind) throws SQLException {
+        final Array input = mock(Array.class);
+        final Array returned = "distinct".equals(kind) ? mock(Array.class) : input;
+        final Map<String, Object> bindings = Map.of("item", "wrapped".equals(kind) ? Holder.of(Optional.of(input)) : input);
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.getObject(1)).thenReturn(returned);
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> {
+            if (list) {
+                dao.getNamedCells(bindings);
+            } else {
+                dao.getNamedCell(bindings);
+            }
+        });
+        assertEquals("rejected", failure.getMessage());
+        verify(input, never()).free();
+        if (returned != input) {
+            verify(returned).free();
+        }
+        input.free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "list", "array", "record", "bean", "map", "holder", "named", "positional" })
+    void cleanupKeepsTheHandlesActuallyBoundBeforeTheDriverChangedTheInput(final String kind) throws SQLException {
+        final Array input = mock(Array.class);
+        final Array other = mock(Array.class);
+        final List<Object> values = new java.util.ArrayList<>(List.of(input));
+        final Object[] array = { input };
+        final Map<String, Object> map = new java.util.HashMap<>(Map.of("item", input));
+        final Holder<Object> holder = Holder.of(input);
+        final ItemBean bean = new ItemBean();
+        bean.setItem(input);
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.getObject(1)).thenAnswer(invocation -> {
+            // A JDBC callback can replace an input after binding but before afterInvoke.
+            values.set(0, other);
+            array[0] = other;
+            map.put("item", other);
+            bean.setItem(other);
+            holder.setValue(other);
+            return input;
+        });
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> {
+            switch (kind) {
+                case "list" -> dao.getListInput(values);
+                case "array" -> dao.getArrayInput(array);
+                case "record" -> dao.getRecordInput(new ItemInput(input));
+                case "bean" -> dao.getBeanInput(bean);
+                case "map" -> dao.getNamedCell(map);
+                case "holder" -> dao.getNamedCells(Map.of("item", holder));
+                case "named" -> dao.getBoundCell(holder);
+                case "positional" -> dao.getPositionalCell(holder);
+                default -> throw new AssertionError(kind);
+            }
+        });
+        assertEquals("rejected", failure.getMessage());
+        assertEquals("bean".equals(kind) ? 1 : 0, bean.reads);
+        verify(other, never()).free();
+        verify(input, never()).free();
+        input.free();
+        other.free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "positional", "named", "list", "map", "procedure" })
+    @SuppressWarnings("unchecked")
+    void inputTrackingAndBindingUseOneReadOfAMutableHolder(final String kind) throws SQLException {
+        final Holder<Object> holder = mock(Holder.class);
+        final Array first = mock(Array.class);
+        final Array second = mock(Array.class);
+        when(holder.value()).thenReturn(first, second);
+        stubSingleStringResultSet();
+        when(mockCallableStatement.execute()).thenReturn(false);
+        when(mockCallableStatement.getArray("response")).thenReturn(first);
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.getObject(1)).thenReturn(first);
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> {
+            switch (kind) {
+                case "positional" -> dao.getPositionalCell(holder);
+                case "named" -> dao.getBoundCell(holder);
+                case "list" -> dao.getListInput(List.of(holder));
+                case "map" -> dao.getNamedCell(Map.of("item", holder));
+                case "procedure" -> dao.getEchoedOutput(holder);
+                default -> throw new AssertionError(kind);
+            }
+        });
+        assertEquals("rejected", failure.getMessage());
+        verify(holder).value();
+        if ("procedure".equals(kind)) {
+            verify(mockCallableStatement).setObject("item", first);
+        } else {
+            verify(mockPreparedStatement).setObject(1, first);
+        }
+        verify(first, never()).free();
+        verify(second, never()).free();
+        first.free();
+        second.free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void commitFailureReleasesOnlyUnreturnedHandlesCreatedByTheQuery(final boolean echoed) throws SQLException {
+        final Array input = mock(Array.class);
+        final Array result = echoed ? input : mock(Array.class);
+        stubSingleStringResultSet();
+        when(mockConnection.getAutoCommit()).thenReturn(true);
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.getObject(1)).thenReturn(result);
+        final SQLException commit = new SQLException("commit failed");
+        final SQLException cleanup = new SQLException("failed to free result");
+        doThrow(commit).when(mockConnection).commit();
+        if (!echoed) {
+            doThrow(cleanup).when(result).free();
+        }
+
+        final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class, () -> dao.getTransactionalCells(Map.of("item", input)));
+        assertSame(commit, failure.getCause());
+        assertEquals(echoed ? List.of() : List.of(cleanup), List.of(failure.getSuppressed()));
+        verify(mockConnection).rollback();
+        verify(input, never()).free();
+        if (!echoed) {
+            verify(result).free();
+        }
+        input.free();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "true,false", "false,true", "true,true" })
+    void aFailedRowInspectionCannotTransferOwnershipToCleanup(final boolean echoed, final boolean transactional) throws SQLException {
+        final Array input = mock(Array.class);
+        final Array output = echoed ? input : mock(Array.class);
+        final SQLXML replacement = mock(SQLXML.class);
+        final Map<String, Object> params = Map.of("item", input, "replacement", replacement);
+        stubSingleStringResultSet();
+        when(mockConnection.getAutoCommit()).thenReturn(true);
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.getObject(1)).thenReturn(output);
+
+        if (transactional) {
+            final SQLException commit = new SQLException("commit failed");
+            doThrow(commit).when(mockConnection).commit();
+            final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class, () -> dao.getTransactionalRow(params));
+            assertSame(commit, failure.getCause());
+            assertEquals(1, failure.getSuppressed().length);
+            assertEquals("row scan", failure.getSuppressed()[0].getMessage());
+        } else {
+            assertEquals("row scan", assertThrows(IllegalStateException.class, () -> dao.getEditableRow(params)).getMessage());
+        }
+
+        verify(input, never()).free();
+        verify(replacement, never()).free();
+        if (!echoed) {
+            verify(output).free();
+        }
+        input.free();
+        replacement.free();
+    }
+
+    @Test
+    void aCacheInspectionFailureDoesNotStrandTheReturnedRow() throws SQLException {
+        final OutputCacheDao cached = JdbcUtil.createDao(OutputCacheDao.class, mockDataSource);
+        final Array result = mock(Array.class);
+        final SQLException cleanup = new SQLException("free failed");
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.getObject(1)).thenReturn(result);
+        doThrow(cleanup).when(result).free();
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, cached::getFailingRow);
+        assertEquals("row scan", failure.getMessage());
+        verify(result).free();
+        assertEquals(List.of(cleanup), List.of(failure.getSuppressed()));
+    }
+
+    @Test
+    void aLocalCacheFailurePreservesTheHandleActuallyBoundToTheQuery() throws SQLException {
+        try (var scope = JdbcUtil.openDaoCacheScope()) {
+            checkCacheInputOwnership(dao::getFailingRow);
+        }
+    }
+
+    @Test
+    void aSharedCacheFailurePreservesTheHandleActuallyBoundToTheQuery() throws SQLException {
+        checkCacheInputOwnership(JdbcUtil.createDao(OutputCacheDao.class, mockDataSource)::getFailingRow);
+    }
+
+    private void checkCacheInputOwnership(final com.landawn.abacus.util.Throwables.Function<Map<String, Object>, FailingRow, SQLException> query)
+            throws SQLException {
+        final Array input = mock(Array.class);
+        final Map<String, Object> bindings = new java.util.HashMap<>(Map.of("item", "key"));
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        // The handle is present only while JDBC binds the parameter, after computing the key.
+        when(mockDataSource.getConnection()).thenAnswer(invocation -> {
+            bindings.put("item", input);
+            return mockConnection;
+        });
+        when(mockResultSet.getObject(1)).thenAnswer(invocation -> bindings.put("item", "changed"));
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> query.apply(bindings));
+        assertEquals("row scan", failure.getMessage());
+        verify(mockPreparedStatement).setArray(1, input);
+        verify(input, never()).free();
+        input.free();
+    }
+
+    @Test
+    void inspectionFailuresAreIsolatedPerRowAndRepeatedHandlesAreReleasedOnce() throws SQLException {
+        final Array input = mock(Array.class);
+        final Array first = mock(Array.class);
+        final Array last = mock(Array.class);
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.next()).thenReturn(true, true, true, true, false);
+        when(mockResultSet.getObject(1)).thenReturn(first, input, first, last);
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> dao.getFailingRows(Map.of("item", input)));
+        assertEquals("row scan", failure.getMessage());
+        verify(input, never()).free();
+        verify(first).free();
+        verify(last).free();
+        assertEquals(3, failure.getSuppressed().length);
+        for (final Throwable suppressed : failure.getSuppressed()) {
+            assertEquals("row scan", suppressed.getMessage());
+        }
+        input.free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void aBrokenIteratorKeepsEarlierCellsAndSkipsRetryOnVmFailure(final boolean fatal) throws SQLException {
+        final Array first = mock(Array.class);
+        final Throwable problem = fatal ? new InternalError("fatal") : new IllegalStateException("first scan");
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("problem");
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSetMetaData.getColumnType(2)).thenReturn(Types.OTHER);
+        when(mockResultSet.getObject(1)).thenReturn(first);
+        when(mockResultSet.getObject(2)).thenReturn(problem);
+
+        final Throwable failure = assertThrows(problem.getClass(), () -> dao.getBrokenLists(Map.of("item", "one")));
+        assertSame(problem, failure);
+        assertEquals(fatal ? 0 : 1, failure.getSuppressed().length);
+        if (!fatal) {
+            assertEquals("retry", failure.getSuppressed()[0].getMessage());
+        }
+        verify(first).free();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void aFailingListIteratorCannotStrandLaterCells(final boolean readFails, final boolean echoLast) throws SQLException {
+        final Array first = mock(Array.class);
+        final SQLXML last = mock(SQLXML.class);
+        final IllegalStateException scan = new IllegalStateException("row scan");
+        final SQLException read = new SQLException("fourth column");
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(4);
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("problem");
+        when(mockResultSetMetaData.getColumnLabel(3)).thenReturn("last");
+        when(mockResultSetMetaData.getColumnLabel(4)).thenReturn("extra");
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSetMetaData.getColumnType(2)).thenReturn(Types.OTHER);
+        when(mockResultSetMetaData.getColumnType(3)).thenReturn(Types.SQLXML);
+        when(mockResultSet.getObject(1)).thenReturn(first);
+        when(mockResultSet.getObject(2)).thenReturn(scan);
+        when(mockResultSet.getObject(3)).thenReturn(last);
+        if (readFails) {
+            when(mockResultSet.getObject(4)).thenThrow(read);
+        }
+
+        final Throwable expected = readFails ? read : scan;
+        assertSame(expected, assertThrows(expected.getClass(), () -> dao.getBrokenLists(Map.of("item", echoLast ? last : "one"))));
+        assertEquals(readFails ? 2 : 1, expected.getSuppressed().length);
+        if (readFails) {
+            assertSame(scan, read.getSuppressed()[0]);
+        }
+        assertEquals("retry", expected.getSuppressed()[readFails ? 1 : 0].getMessage());
+        verify(first).free();
+        if (echoLast) {
+            verify(last, never()).free();
+            last.free();
+        } else {
+            verify(last).free();
+        }
+    }
+
+    @Test
+    void aFailedReadBeforeAnyHandlerPreservesTheBoundInput() throws SQLException {
+        final Array input = mock(Array.class);
+        final Array owned = mock(Array.class);
+        final SQLException read = new SQLException("advance");
+        final Map<String, Object> params = new java.util.HashMap<>(Map.of("item", input));
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.next()).thenReturn(true, true, true).thenThrow(read);
+        // The argument map no longer identifies the bound handle by the time cleanup runs.
+        when(mockResultSet.getObject(1)).thenAnswer(invocation -> params.put("item", owned)).thenReturn(owned, owned);
+
+        assertSame(read, assertThrows(SQLException.class, () -> dao.getPlainCells(params)));
+        verify(mockPreparedStatement).setArray(1, input);
+        verify(owned).free();
+        verify(input, never()).free();
+        input.free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void trackingEndsAfterTheInvocationEvenWithSeveralHandles(final boolean fail) throws SQLException {
+        final Array first = mock(Array.class);
+        final SQLXML second = mock(SQLXML.class);
+        final SQLException read = new SQLException("advance");
+        final List<Object> params = List.of(first, second);
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.OTHER);
+        when(mockResultSet.getObject(1)).thenReturn(first, second);
+        if (fail) {
+            when(mockResultSet.next()).thenReturn(true, true).thenThrow(read);
+            assertSame(read, assertThrows(SQLException.class, () -> dao.getTwoInputs(params)));
+        } else {
+            when(mockResultSet.next()).thenReturn(true, true, false);
+            assertEquals(params, dao.getTwoInputs(params));
+        }
+        verify(first, never()).free();
+        verify(second, never()).free();
+
+        // A subsequent independent read on the same thread has no borrowed inputs.
+        final ResultSet other = mock(ResultSet.class);
+        final SQLException later = new SQLException("third column");
+        when(other.getObject(1)).thenReturn(first);
+        when(other.getObject(2)).thenReturn(second);
+        when(other.getObject(3)).thenThrow(later);
+        final Jdbc.BiRowMapper<?> mapper = Jdbc.BiRowMapper.to(List.class);
+        assertSame(later, assertThrows(SQLException.class, () -> mapper.apply(other, List.of("a", "b", "c"))));
+        verify(first).free();
+        verify(second).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void aFailedOutputReadReleasesOnlyNewHandles(final boolean echoed) throws SQLException {
+        final Array input = mock(Array.class);
+        final Array output = echoed ? input : mock(Array.class);
+        final SQLException read = new SQLException("wasNull");
+        when(mockCallableStatement.execute()).thenReturn(false);
+        when(mockCallableStatement.getArray("response")).thenReturn(output);
+        when(mockCallableStatement.wasNull()).thenThrow(read);
+
+        assertSame(read, assertThrows(SQLException.class, () -> dao.getEchoedOutput(input)));
+        verify(input, never()).free();
+        if (!echoed) {
+            verify(output).free();
+        }
+        input.free();
+    }
+
+    public static final class BrokenList extends java.util.ArrayList<Object> {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public Object get(final int index) {
+            final Object cell = super.get(index);
+            if (cell instanceof Throwable) {
+                throw new IllegalArgumentException("retry");
+            }
+            return cell;
+        }
+
+        @Override
+        public java.util.Iterator<Object> iterator() {
+            return stream().map(cell -> {
+                if (cell instanceof final Error error) {
+                    throw error;
+                }
+                if (cell instanceof final RuntimeException failure) {
+                    throw failure;
+                }
+                return cell;
+            }).iterator();
+        }
+    }
+
+    public static final class FailingRow extends java.util.LinkedHashMap<String, Object> {
+        private static final long serialVersionUID = 1L;
+        private boolean inspected;
+
+        @Override
+        public java.util.Collection<Object> values() {
+            if (!inspected) {
+                inspected = true;
+                throw new IllegalStateException("row scan");
+            }
+            return super.values();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void aRejectedNestedProcedureRestoresTheOuterQuerysBoundInputs(final boolean echoed) throws SQLException {
+        final Array outer = mock(Array.class);
+        final Array inner = mock(Array.class);
+        final Array returned = echoed ? inner : mock(Array.class);
+        stubSingleStringResultSet();
+        when(mockCallableStatement.execute()).thenReturn(false);
+        when(mockCallableStatement.getArray("response")).thenReturn(returned);
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.getObject(1)).thenAnswer(invocation -> {
+            assertEquals("rejected", assertThrows(IllegalStateException.class, () -> dao.getEchoedOutput(inner)).getMessage());
+            return outer;
+        });
+
+        assertEquals("rejected", assertThrows(IllegalStateException.class, () -> dao.getNamedCell(Map.of("item", outer))).getMessage());
+        verify(mockCallableStatement).getArray("response");
+        verify(outer, never()).free();
+        verify(inner, never()).free();
+        if (!echoed) {
+            verify(returned).free();
+        }
+        outer.free();
+        inner.free();
+    }
+
+    public record ItemInput(Object item) {
+    }
+
+    public static final class ItemBean {
+        private Object storedValue;
+        int reads;
+
+        public Object getItem() {
+            reads++;
+            return storedValue;
+        }
+
+        public void setItem(final Object item) {
+            storedValue = item;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "direct", "optional", "nullable", "alias", "list", "set", "multiple", "tuple", "tuples" })
+    void scalarResultsDoNotTransferOwnershipOfInputsOrNestedDriverValues(final String shape) throws SQLException {
+        final SQLXML borrowed = mock(SQLXML.class);
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSet.getObject(1)).thenReturn("alias".equals(shape) ? borrowed : List.of(borrowed));
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> {
+            switch (shape) {
+                case "direct" -> dao.getSelectedCell(true);
+                case "optional" -> dao.getOptionalCell(true);
+                case "nullable" -> dao.getNullableCell(true);
+                case "alias" -> dao.getInputCell(true, borrowed);
+                case "list" -> dao.getSelectedList(true);
+                case "set" -> dao.getSelectedSet(true);
+                case "multiple" -> dao.getAllRows(true);
+                case "tuple" -> dao.getRowsAndHandles(true);
+                case "tuples" -> dao.getAllRowsAndHandles(true);
+                default -> throw new AssertionError(shape);
+            }
+        });
+        assertEquals("rejected", failure.getMessage());
+        verify(borrowed, never()).free();
+        borrowed.free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void daoCachesCheckQueryCellsBeforeCopyingOrSharing(final boolean json) throws SQLException {
+        final OutputCacheDao cached = JdbcUtil.createDao(OutputCacheDao.class, mockDataSource);
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        final SQLXML xml = mock(SQLXML.class);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.SQLXML);
+        when(mockResultSet.getObject(1)).thenReturn(xml, "plain");
+        when(mockResultSet.next()).thenReturn(true, false, true, false);
+
+        // Once there are no live handles, the same query must populate and hit the cache.
+        assertSame(xml, (json ? cached.getJsonCells() : cached.getSharedCells()).getFirst());
+        verify(xml, never()).free();
+        xml.free();
+        for (int i = 0; i < 2; i++) {
+            assertEquals(List.of("plain"), json ? cached.getJsonCells() : cached.getSharedCells());
+        }
+        verify(mockPreparedStatement, times(2)).executeQuery();
+    }
+
+    @Test
+    void rejectedResultReleasesASharedRowAndOutputHandleOnlyOnce() throws SQLException {
+        stubSingleStringResultSet();
+        final Array shared = mock(Array.class);
+        final SQLXML xml = mock(SQLXML.class);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.getObject(1)).thenReturn(shared);
+        when(mockCallableStatement.getArray(2)).thenReturn(shared);
+        when(mockCallableStatement.getSQLXML(3)).thenReturn(xml);
+        final SQLException first = new SQLException("first");
+        final SQLException second = new SQLException("second");
+        doThrow(first).when(shared).free();
+        doThrow(second).when(xml).free();
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> dao.getDatasetAndHandles(true));
+        assertEquals(List.of(first, second), List.of(failure.getSuppressed()));
+        verify(shared).free();
+        verify(xml).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "dataset", "datasets", "rows", "rowSets" })
+    void aFailedOutputGetterDoesNotFreeAnEarlierRowHandleTwice(final String shape) throws SQLException {
+        stubSingleStringResultSet();
+        final Array shared = mock(Array.class);
+        final SQLException read = new SQLException("third output");
+        final SQLException cleanup = new SQLException("shared");
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.getObject(1)).thenReturn(shared);
+        when(mockCallableStatement.getArray(2)).thenReturn(shared);
+        when(mockCallableStatement.getSQLXML(3)).thenThrow(read);
+        doThrow(cleanup).when(shared).free();
+
+        assertSame(read, assertThrows(SQLException.class, () -> {
+            switch (shape) {
+                case "dataset" -> dao.getDatasetAndHandles(false);
+                case "datasets" -> dao.getAllDatasetsAndHandles(false);
+                case "rows" -> dao.getRowsAndHandles(false);
+                case "rowSets" -> dao.getAllRowsAndHandles(false);
+                default -> throw new AssertionError(shape);
+            }
+        }));
+        verify(shared).free();
+        assertEquals(List.of(cleanup), List.of(read.getSuppressed()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "selectSet", "selectList", "selectDataset" })
+    void aFailedCursorAdvanceReleasesRowsAlreadyCollectedByTheDao(final String shape) throws SQLException {
+        stubSingleStringResultSet();
+        final Array first = mock(Array.class);
+        final SQLException read = new SQLException("advance");
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.next()).thenReturn(true, true).thenThrow(read);
+        when(mockResultSet.getObject(1)).thenReturn(first);
+
+        assertSame(read, assertThrows(SQLException.class, () -> queryCell(shape, false)));
+        verify(first).free();
+        verify(mockResultSet).close();
+        verify(mockPreparedStatement).close();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void aFailedOuterIteratorReleasesLaterRowsWithoutDescendingIntoColumnValues(final boolean list, final boolean readFails) throws SQLException {
+        final Array first = mock(Array.class);
+        final Array input = mock(Array.class);
+        final SQLXML nested = mock(SQLXML.class);
+        final SQLXML last = mock(SQLXML.class);
+        final IllegalStateException scan = new IllegalStateException("outer iterator");
+        final SQLException read = new SQLException("advance");
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.OTHER);
+        when(mockResultSet.getObject(1)).thenReturn(first, scan, input, List.of(nested), last);
+        if (readFails) {
+            when(mockResultSet.next()).thenReturn(true, true, true, true, true).thenThrow(read);
+        } else {
+            // The handler inspects the completed result before it can be returned.
+            when(mockResultSet.next()).thenReturn(true, true, true, true, true, false);
+        }
+
+        final Throwable expected = readFails ? read : scan;
+        assertSame(expected, assertThrows(expected.getClass(), () -> {
+            if (list) {
+                dao.getOuterRows(input);
+            } else {
+                dao.getOuterValues(input);
+            }
+        }));
+        assertEquals((readFails ? 1 : 0) + (list ? 1 : 0), expected.getSuppressed().length);
+        if (readFails) {
+            assertSame(scan, read.getSuppressed()[0]);
+        }
+        if (list) {
+            // Indexed recovery must continue past an unreadable row.
+            assertEquals("indexed retry", expected.getSuppressed()[readFails ? 1 : 0].getMessage());
+        }
+        verify(first).free(); // Seen by both the original iterator and the fallback.
+        verify(last).free();
+        verify(input, never()).free();
+        verify(nested, never()).free();
+        input.free();
+        nested.free();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void aFailedOuterSetScanPreservesEarlierCellsAndSkipsRetryOnVmErrors(final boolean fatal, final boolean readFails) throws SQLException {
+        final Array first = mock(Array.class);
+        final Throwable scan = fatal ? new InternalError("outer iterator") : new IllegalArgumentException("outer iterator");
+        final SQLException read = new SQLException("advance");
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.OTHER);
+        when(mockResultSet.getObject(1)).thenReturn(first, scan);
+        if (readFails) {
+            when(mockResultSet.next()).thenReturn(true, true).thenThrow(read);
+        } else {
+            when(mockResultSet.next()).thenReturn(true, true, false);
+        }
+
+        final Throwable expected = fatal || !readFails ? scan : read;
+        assertSame(expected, assertThrows(expected.getClass(), () -> dao.getOuterValues(1)));
+        assertEquals((readFails ? 1 : 0) + (fatal ? 0 : 1), expected.getSuppressed().length);
+        if (readFails) {
+            assertSame(fatal ? read : scan, expected.getSuppressed()[0]);
+        }
+        if (!fatal) {
+            assertEquals("array retry", expected.getSuppressed()[readFails ? 1 : 0].getMessage());
+        }
+        verify(first).free();
+    }
+
+    // Simulate a custom result collection whose iterator fails partway through otherwise readable rows.
+    private static <T> java.util.Iterator<T> failingIterator(final java.util.Iterator<T> source) {
+        return new java.util.Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                return source.hasNext();
+            }
+
+            @Override
+            public T next() {
+                final T element = source.next();
+                final Object value = element instanceof final Object[] row ? row[0] : element;
+                if (value instanceof final Error error) {
+                    throw error;
+                }
+                if (value instanceof final RuntimeException failure) {
+                    throw failure;
+                }
+                return element;
+            }
+        };
+    }
+
+    public static final class BrokenRows<T> extends java.util.ArrayList<T> {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public java.util.Iterator<T> iterator() {
+            return failingIterator(super.iterator());
+        }
+
+        @Override
+        public T get(final int index) {
+            if (index == 1) {
+                throw new IllegalArgumentException("indexed retry");
+            }
+            return super.get(index);
+        }
+    }
+
+    public static final class BrokenValues<T> extends java.util.LinkedHashSet<T> {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public java.util.Iterator<T> iterator() {
+            return failingIterator(super.iterator());
+        }
+
+        @Override
+        public Object[] toArray() {
+            final Object[] values = super.toArray();
+            // The IllegalStateException marker permits recovery. Other markers fail both scans.
+            if (values.length > 1 && !(values[1] instanceof IllegalStateException)) {
+                throw new IllegalStateException("array retry");
+            }
+            return values;
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void aSetWithEqualSortKeysRetainsOnlyTheReturnedHandles(final boolean sameHandle, final boolean fail) throws SQLException {
+        final OrderedArray first = mock(OrderedArray.class);
+        final OrderedArray later = sameHandle ? first : mock(OrderedArray.class);
+        when(later.compareTo(first)).thenReturn(0);
+        final SQLException read = new SQLException("advance");
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.getObject(1)).thenReturn(first, later);
+        if (fail) {
+            when(mockResultSet.next()).thenReturn(true, true).thenThrow(read);
+            assertSame(read, assertThrows(SQLException.class, () -> dao.getSortedValues(1)));
+            verify(first).free();
+        } else {
+            when(mockResultSet.next()).thenReturn(true, true, false);
+            final java.util.SortedSet<Object> rows = dao.getSortedValues(1);
+            assertEquals(1, rows.size());
+            assertSame(first, rows.getFirst());
+            verify(first, never()).free();
+            first.free();
+        }
+        if (!sameHandle) {
+            verify(later).free();
+        }
+    }
+
+    interface OrderedArray extends Array, Comparable<OrderedArray> {
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "retained", "discarded", "freeFails" })
+    void sortedRowsDecideOwnershipAfterLaterRowsHaveArrived(final String mode) throws SQLException {
+        final SQLXML first = mock(SQLXML.class);
+        final SQLXML dropped = mock(SQLXML.class);
+        final SQLXML last = "retained".equals(mode) ? dropped : mock(SQLXML.class);
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("xml");
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.INTEGER);
+        when(mockResultSetMetaData.getColumnType(2)).thenReturn(Types.SQLXML);
+        when(mockResultSet.next()).thenReturn(true, true, true, false);
+        when(mockResultSet.getObject(1)).thenReturn(1, 1, 2);
+        when(mockResultSet.getObject(2)).thenReturn(first, dropped, last);
+
+        if ("freeFails".equals(mode)) {
+            final SQLException cleanup = new SQLException("discarded row");
+            final SQLException secondary = new SQLException("retained row");
+            doThrow(cleanup).when(dropped).free();
+            doThrow(secondary).when(first).free();
+            assertSame(cleanup, assertThrows(SQLException.class, dao::getSortedCells));
+            assertEquals(List.of(secondary), List.of(cleanup.getSuppressed()));
+            verify(first).free();
+            verify(last).free();
+        } else {
+            final java.util.SortedSet<OrderedRow> rows = dao.getSortedCells();
+            assertEquals(2, rows.size());
+            assertSame(first, rows.getFirst().get(1));
+            assertSame(last, rows.getLast().get(1));
+            verify(first, never()).free();
+            verify(last, never()).free();
+            first.free();
+            last.free();
+        }
+        if (last != dropped) {
+            verify(dropped).free();
+        }
+    }
+
+    public static final class OrderedRow extends java.util.ArrayList<Object> implements Comparable<OrderedRow> {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public int compareTo(final OrderedRow other) {
+            return Integer.compare((int) getFirst(), (int) other.getFirst());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void aFailedCollectionInsertionReleasesOnlyQueryOwnedValues(final boolean row, final boolean echo) throws SQLException {
+        final Array input = mock(Array.class);
+        final Array value = echo ? input : mock(Array.class);
+        final SQLException free = new SQLException("rejected element");
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.getObject(1)).thenReturn(value);
+        if (!echo) {
+            doThrow(free).when(value).free();
+        }
+
+        // Neither a driver Array nor an Object[] row has a natural ordering.
+        final ClassCastException failure = assertThrows(ClassCastException.class, () -> {
+            if (row) {
+                dao.getSortedRows(input);
+            } else {
+                dao.getSortedValues(input);
+            }
+        });
+        assertEquals(echo ? List.of() : List.of(free), List.of(failure.getSuppressed()));
+        verify(input, never()).free();
+        if (!echo) {
+            verify(value).free();
+        }
+        input.free();
+        verify(mockPreparedStatement).close();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void aDeferredRowRetainsOnlyTheOwnershipOfBoundHandles(final boolean echo, final boolean otherThread) throws Exception {
+        final Array input = mock(Array.class);
+        final Array first = echo ? input : mock(Array.class);
+        final SQLException read = new SQLException("second column");
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("later");
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
+        when(mockResultSet.getObject(1)).thenReturn(first);
+        when(mockResultSet.getObject(2)).thenThrow(read);
+        final Map<String, Object> bindings = new java.util.HashMap<>(Map.of("item", input));
+
+        try (var stream = dao.streamCells(bindings)) {
+            bindings.clear();
+            verify(mockResultSet, never()).next();
+            if (otherThread) {
+                try (var pool = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+                    assertSame(read, pool.submit(() -> assertThrows(UncheckedSQLException.class, stream::toList).getCause()).get());
+                }
+            } else {
+                assertSame(read, assertThrows(UncheckedSQLException.class, stream::toList).getCause());
+            }
+        }
+        verify(input, never()).free();
+        if (!echo) {
+            verify(first).free();
+        }
+        input.free();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "true,false", "false,true", "true,true" })
+    void materializingALocatorPreservesEchoedProcedureInputs(final boolean binary, final boolean fail) throws SQLException {
+        final java.sql.Blob blob = mock(java.sql.Blob.class);
+        final java.sql.Clob clob = mock(java.sql.Clob.class);
+        final Object input = binary ? blob : clob;
+        final SQLException read = new SQLException("length");
+        stubSingleStringResultSet();
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(binary ? Types.BLOB : Types.CLOB);
+        when(mockResultSet.getObject(1)).thenReturn(input);
+        if (fail) {
+            when(blob.length()).thenThrow(read);
+            when(clob.length()).thenThrow(read);
+            assertSame(read, assertThrows(SQLException.class, () -> dao.getEditableRows(input)));
+        } else {
+            assertEquals("replaced", assertThrows(IllegalStateException.class, () -> dao.getEditableRows(input)).getMessage());
+        }
+        verify(blob, never()).free();
+        verify(clob, never()).free();
+        if (binary) {
+            verify(blob).length();
+            blob.free();
+        } else {
+            verify(clob).length();
+            clob.free();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void aStreamCreatedByAnIndependentStatementDoesNotRetainTheEnclosingDaoInputs(final boolean nestedDao, final boolean immediate) throws SQLException {
+        final Array value = mock(Array.class);
+        final java.sql.PreparedStatement statement = nestedDao ? mockPreparedStatement : mock(java.sql.PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        final java.sql.ResultSetMetaData labels = mock(java.sql.ResultSetMetaData.class);
+        final SQLException read = new SQLException("second column");
+        when(statement.getConnection()).thenReturn(mockConnection);
+        when(statement.executeQuery()).thenReturn(rows);
+        when(rows.getMetaData()).thenReturn(labels);
+        when(labels.getColumnCount()).thenReturn(2);
+        when(labels.getColumnLabel(1)).thenReturn("first");
+        when(labels.getColumnLabel(2)).thenReturn("second");
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getObject(1)).thenReturn(value);
+        when(rows.getObject(2)).thenThrow(read);
+
+        final List<com.landawn.abacus.util.stream.Stream<Object[]>> nested = new java.util.ArrayList<>();
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSet.getObject(1)).thenAnswer(invocation -> {
+            nested.add(nestedDao ? dao.streamUnboundCells() : new PreparedQuery(statement).stream(Jdbc.BiRowMapper.TO_ARRAY));
+            if (immediate) {
+                try (var stream = nested.getFirst()) {
+                    assertSame(read, assertThrows(UncheckedSQLException.class, stream::toList).getCause());
+                }
+                verify(value).free();
+            }
+            return "one";
+        });
+        if (nestedDao) {
+            // Neither this detached read nor a zero-argument nested query has an argument array.
+            try (var outer = dao.streamBoundDatasets(value)) {
+                assertEquals(List.of("one"), outer.toList().getFirst().getColumn(0));
+            }
+            verify(mockCallableStatement).setArray(1, value);
+        } else {
+            assertEquals(List.of("one"), dao.getPlainCells(Map.of("item", value)));
+            verify(mockPreparedStatement).setArray(1, value);
+        }
+        // The second query has no input parameters. The same identity is now its own result.
+        if (!immediate) {
+            verify(value, never()).free();
+            try (var stream = nested.getFirst()) {
+                assertSame(read, assertThrows(UncheckedSQLException.class, stream::toList).getCause());
+            }
+        }
+        verify(value).free();
+        verify(statement).close();
+    }
+
+    @Test
+    void aDeferredProcedureDatasetBorrowsTheInputLocatorUntilDelivery() throws SQLException {
+        final java.sql.Blob input = mock(java.sql.Blob.class);
+        stubSingleStringResultSet();
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.BLOB);
+        when(mockResultSet.getObject(1)).thenReturn(input);
+        when(input.length()).thenReturn(2L);
+        when(input.getBytes(1, 2)).thenReturn(new byte[] { 65, 66 });
+        try (var stream = dao.streamBoundDatasets(input)) {
+            verify(mockCallableStatement, never()).execute();
+            final Dataset result = stream.toList().getFirst();
+            assertArrayEquals(new byte[] { 65, 66 }, result.<byte[]> getColumn(0).getFirst());
+        }
+        verify(input, never()).free();
+        assertEquals("AB", JdbcUtil.blobToString(input));
+        verify(input).free();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void aNestedStreamFilterUsesItsOwnInputsDuringHasNext(final boolean withLabels, final boolean fail) throws SQLException {
+        final java.sql.Blob value = mock(java.sql.Blob.class);
+        final java.sql.PreparedStatement statement = mock(java.sql.PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        final SQLException read = new SQLException("locator");
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(statement.getConnection()).thenReturn(mockConnection);
+        when(statement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getMetaData()).thenReturn(mockResultSetMetaData);
+        when(rows.getObject(1)).thenReturn(value);
+        if (fail) {
+            when(value.length()).thenThrow(read);
+        }
+        when(mockResultSet.getObject(1)).thenAnswer(invocation -> {
+            final PreparedQuery query = new PreparedQuery(statement);
+            final Jdbc.RowFilter filter = rs -> {
+                assertArrayEquals(new byte[0], (byte[]) JdbcUtil.getColumnValue(rs, 1));
+                return false;
+            };
+            try (var stream = withLabels ? query.stream((rs, labels) -> filter.test(rs), Jdbc.BiRowMapper.TO_ARRAY)
+                    : query.stream(filter, rs -> new Object[0])) {
+                // No row is mapped. The filter alone reads the nested statement's locator.
+                final var iterator = com.landawn.abacus.util.stream.Stream.iteratorWithoutCloseWarning(stream);
+                if (fail) {
+                    assertSame(read, assertThrows(UncheckedSQLException.class, iterator::hasNext).getCause());
+                } else {
+                    assertFalse(iterator.hasNext());
+                }
+            }
+            verify(value).free();
+            return "one";
+        });
+
+        assertEquals(List.of("one"), dao.getPlainCells(Map.of("item", value)));
+        verify(statement).close();
+        verify(rows).close();
+        verify(value).free();
+    }
+
+    @Test
+    void aSetWithDuplicateKeysKeepsTheFirstOrdinaryRow() throws SQLException {
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("text");
+        when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.INTEGER);
+        when(mockResultSetMetaData.getColumnType(2)).thenReturn(Types.VARCHAR);
+        when(mockResultSet.next()).thenReturn(true, true, false);
+        when(mockResultSet.getObject(1)).thenReturn(1);
+        when(mockResultSet.getObject(2)).thenReturn("first", "later");
+        final java.util.SortedSet<OrderedRow> rows = dao.getSortedCells();
+        assertEquals(1, rows.size());
+        assertEquals(List.of(1, "first"), rows.getFirst());
+    }
+
+    @Test
+    void skippingAnExternalOnlyHandlerAlsoSkipsItsRowInspection() throws SQLException {
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+
+        assertEquals(0, dao.getNestedRow(false).inspections);
+        when(mockResultSet.next()).thenReturn(true, false);
+        assertEquals(1, dao.getExternalRow(false).inspections);
+        verify(mockPreparedStatement, times(2)).executeQuery();
+    }
+
+    @Test
+    void rowsAboveTheCacheLimitAreReturnedWithoutInspectingTheirCells() throws SQLException {
+        final OutputCacheDao cached = JdbcUtil.createDao(OutputCacheDao.class, mockDataSource);
+        stubSingleStringResultSet();
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSet.next()).thenReturn(true, true, false, true, false);
+
+        final List<CountingRow> large = cached.getLimitedCells();
+        assertEquals(2, large.size());
+        assertEquals(0, large.getFirst().inspections);
+        assertEquals(0, large.getLast().inspections);
+        // The same method must scan cells when its size bound permits a cache entry.
+        assertEquals(1, cached.getLimitedCells().getFirst().inspections);
+        verify(mockPreparedStatement, times(2)).executeQuery();
+    }
+
+    @Test
+    void outputsWithLiveCursorCellsSkipCachingAndAreReleasedIfRejected() throws SQLException {
+        final Array first = mock(Array.class);
+        final Array second = mock(Array.class);
+        final Array rejected = mock(Array.class);
+        when(mockCallableStatement.getObject(2)).thenReturn(mockResultSet);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("items");
+        when(mockResultSet.next()).thenReturn(true, false, true, false, true, false);
+        when(mockResultSet.getObject(1)).thenReturn(first, second, rejected);
+
+        try (var scope = JdbcUtil.openDaoCacheScope()) {
+            for (final Array expected : List.of(first, second)) {
+                final Dataset cursor = dao.getCursorOutputs(false).getOutParamValue(2);
+                assertSame(expected, cursor.getColumn(0).getFirst());
+                verify(expected, never()).free();
+                expected.free();
+            }
+        }
+        assertThrows(IllegalStateException.class, () -> dao.getCursorOutputs(true));
+        verify(rejected).free();
+        verify(mockCallableStatement, times(3)).execute();
     }
 
     @Test
@@ -300,7 +2007,438 @@ class DaoImplProcedureTest extends JdbcUtilTestSupport {
         NAMED, POSITIONAL, COLLECTION, ARRAY
     }
 
+    public static final class CountingRow extends java.util.LinkedHashMap<String, Object> {
+        private static final long serialVersionUID = 1L;
+        int inspections;
+
+        @Override
+        public java.util.Collection<Object> values() {
+            inspections++;
+            return super.values();
+        }
+    }
+
+    interface OutputCacheDao extends ReadOnlyDao<DaoImplQueryContractIntegrationTest.ReviewRow, OutputCacheDao> {
+        @CacheResult(enabled = true, serialization = CacheSerialization.NONE)
+        @Query(value = "SELECT value FROM sample", op = QueryOperation.findFirst)
+        FailingRow getFailingRow() throws SQLException;
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.NONE)
+        @Query(value = "SELECT :item AS value", op = QueryOperation.findFirst)
+        FailingRow getFailingRow(Map<String, Object> bindings) throws SQLException;
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.NONE)
+        @Query(value = "SELECT value FROM sample", op = QueryOperation.list)
+        List<Object> getSharedCells() throws SQLException;
+
+        @CacheResult(enabled = true, maxSize = 1, serialization = CacheSerialization.NONE)
+        @Query(value = "SELECT value FROM sample", op = QueryOperation.list)
+        List<CountingRow> getLimitedCells() throws SQLException;
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        @Query(value = "SELECT value FROM sample", op = QueryOperation.list)
+        List<Object> getJsonCells() throws SQLException;
+
+        Jdbc.Handler<OutputCacheDao> CHECK_HANDLES = Jdbc.HandlerFactory.createForAfterInvoke((result, proxy, args, signature) -> {
+            if (result != null && Boolean.TRUE.equals(args[0])) {
+                throw new IllegalStateException("rejected");
+            }
+        });
+
+        @Handler(qualifier = "CHECK_HANDLES")
+        @CacheResult(enabled = true, serialization = CacheSerialization.NONE)
+        default Object getSeveralHandles(final boolean reject, final int count) throws SQLException {
+            try (CallableQuery query = JdbcUtil.prepareCallableQuery(dataSource(), "{call sample(?)}").registerOutParameter(1, Types.ARRAY)) {
+                final Jdbc.BiResultExtractor<String> extractor = (rs, labels) -> "value";
+                return count == 2 ? query.query2ResultSetsAndGetOutParameters(extractor, extractor)
+                        : query.query3ResultSetsAndGetOutParameters(extractor, extractor, extractor);
+            }
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.NONE)
+        default Object getLiveRows(final int count, final int withHandle) throws SQLException {
+            try (CallableQuery query = JdbcUtil.prepareCallableQuery(dataSource(), "{call sample(?)}").registerOutParameter(1, Types.INTEGER)) {
+                final Jdbc.BiResultExtractor<Object> live = (rs, labels) -> rs.next() ? List.of(List.of(rs.getSQLXML(1))) : List.of();
+                final Jdbc.BiResultExtractor<Object> detached = (rs, labels) -> List.of("plain");
+                final var first = withHandle == 1 ? live : detached;
+                final var second = withHandle == 2 ? live : detached;
+                return count == 2 ? query.query2ResultSetsAndGetOutParameters(first, second)
+                        : query.query3ResultSetsAndGetOutParameters(first, second, withHandle == 3 ? live : detached);
+            }
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default Tuple3<List<Long>, List<Double>, Jdbc.OutParamResult> getTwoResults() throws SQLException {
+            try (CallableQuery query = JdbcUtil.prepareCallableQuery(dataSource(), "{call sample(?)}").registerOutParameter(1, Types.VARBINARY)) {
+                return query.query2ResultSetsAndGetOutParameters((rs, labels) -> List.of(1L), (rs, labels) -> List.of(2.5));
+            }
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default Tuple4<List<Long>, List<Double>, List<List<Long>>, Jdbc.OutParamResult> getThreeResults() throws SQLException {
+            try (CallableQuery query = JdbcUtil.prepareCallableQuery(dataSource(), "{call sample(?)}").registerOutParameter(1, Types.VARBINARY)) {
+                return query.query3ResultSetsAndGetOutParameters((rs, labels) -> List.of(1L), (rs, labels) -> List.of(2.5),
+                        (rs, labels) -> List.of(List.of(3L)));
+            }
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default Object getJson(final boolean tuple) throws SQLException {
+            return outputs(tuple);
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.KRYO)
+        default Object getKryo(final boolean tuple) throws SQLException {
+            return outputs(tuple);
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default Tuple2<?, Jdbc.OutParamResult> getJsonRows(final String shape) throws SQLException {
+            try (CallableQuery query = JdbcUtil.prepareCallableQuery(dataSource(), "{call sample(?)}").registerOutParameter(1, Types.INTEGER)) {
+                return switch (shape) {
+                    case "list" -> query.listAndGetOutParameters(String.class);
+                    case "lists" -> query.listAllResultSetsAndGetOutParameters(String.class);
+                    case "datasets" -> query.queryAllResultSetsAndGetOutParameters();
+                    case "none" -> query.queryAndGetOutParameters();
+                    default -> throw new AssertionError(shape);
+                };
+            }
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default Tuple2<List<Long>, Jdbc.OutParamResult> getRows() throws SQLException {
+            try (CallableQuery query = JdbcUtil.prepareCallableQuery(dataSource(), "{call sample(?)}").registerOutParameter(1, Types.INTEGER)) {
+                return query.listAndGetOutParameters(Long.class);
+            }
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default Tuple2<List<List<Long>>, Jdbc.OutParamResult> getResultSets() throws SQLException {
+            try (CallableQuery query = JdbcUtil.prepareCallableQuery(dataSource(), "{call sample(?)}").registerOutParameter(1, Types.INTEGER)) {
+                return query.listAllResultSetsAndGetOutParameters(Long.class);
+            }
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default Jdbc.OutParamResult getOtherOutputs() throws SQLException {
+            try (CallableQuery query = JdbcUtil.prepareCallableQuery(dataSource(), "{call sample(?, ?)}")
+                    .registerOutParameter(1, Types.OTHER)
+                    .registerOutParameter(2, Types.OTHER)) {
+                return query.executeAndGetOutParameters();
+            }
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default Jdbc.OutParamResult getDateAndTime() throws SQLException {
+            try (CallableQuery query = JdbcUtil.prepareCallableQuery(dataSource(), "{call sample(?, ?)}")
+                    .registerOutParameter(1, Types.DATE)
+                    .registerOutParameter(2, Types.TIME)) {
+                return query.executeAndGetOutParameters();
+            }
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default Optional<Jdbc.OutParamResult> getOptionalOutputs() throws SQLException {
+            return Optional.of((Jdbc.OutParamResult) outputs(false));
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.KRYO)
+        default Optional<Jdbc.OutParamResult> getKryoOptionalOutputs() throws SQLException {
+            return Optional.of((Jdbc.OutParamResult) outputs(false));
+        }
+
+        private Object outputs(final boolean tuple) throws SQLException {
+            try (CallableQuery query = JdbcUtil.prepareCallableQuery(dataSource(), "{call sample(?, ?)}")
+                    .registerOutParameter(1, Types.VARBINARY)
+                    .registerOutParameter(2, Types.TIMESTAMP)) {
+                return tuple ? query.queryAndGetOutParameters() : query.executeAndGetOutParameters();
+            }
+        }
+    }
+
     interface ProcedureDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, ProcedureDao> {
+        Jdbc.Handler<ProcedureDao> REPLACE_ARGUMENT = Jdbc.HandlerFactory.createForAfterInvoke((result, proxy, args, signature) -> {
+            if (result != null) {
+                args[0] = args[0] == null ? result : null;
+                throw new IllegalStateException("rejected");
+            }
+        });
+
+        @Handler(qualifier = "REPLACE_ARGUMENT")
+        default Jdbc.OutParamResult getOrReturnHandles(final Jdbc.OutParamResult input) throws SQLException {
+            return input == null ? getHandles(false) : input;
+        }
+
+        @Handler(qualifier = "REPLACE_ARGUMENT")
+        default Jdbc.OutParamResult getBorrowedOutput(final Array input) throws SQLException {
+            return getHandles(false);
+        }
+
+        @Query(value = "SELECT :item AS value", op = QueryOperation.findFirst)
+        FailingRow getFailingRow(Map<String, Object> bindings) throws SQLException;
+
+        @Handler(qualifier = "REPLACE_ARGUMENT")
+        @Query(value = "SELECT :item AS value", op = QueryOperation.queryForSingle)
+        Object getNamedCell(Map<String, Object> bindings) throws SQLException;
+
+        @Handler(qualifier = "REPLACE_ARGUMENT")
+        @Query(value = "SELECT :item AS value", op = QueryOperation.list)
+        List<Object> getNamedCells(Map<String, Object> bindings) throws SQLException;
+
+        @Transactional
+        @Query(value = "SELECT :item AS value", op = QueryOperation.list)
+        List<Object> getTransactionalCells(Map<String, Object> bindings) throws SQLException;
+
+        Jdbc.Handler<ProcedureDao> EDIT_ROW = Jdbc.HandlerFactory.createForAfterInvoke((result, proxy, args, signature) -> {
+            if (result instanceof final FailingRow row) {
+                row.put("value", ((Map<?, ?>) args[0]).get("replacement"));
+            }
+        });
+
+        @Handler(qualifier = "EDIT_ROW")
+        @Query(value = "SELECT :item AS value", op = QueryOperation.findFirst)
+        FailingRow getEditableRow(Map<String, Object> bindings) throws SQLException;
+
+        @Transactional
+        @Query(value = "SELECT :item AS value", op = QueryOperation.findFirst)
+        FailingRow getTransactionalRow(Map<String, Object> bindings) throws SQLException;
+
+        @Handler(qualifier = "EDIT_ROW")
+        @Query(value = "SELECT :item AS value", op = QueryOperation.list)
+        List<FailingRow> getFailingRows(Map<String, Object> bindings) throws SQLException;
+
+        @Handler(qualifier = "EDIT_ROW")
+        @Query(value = "SELECT :item AS value, sample.* FROM sample", op = QueryOperation.list)
+        List<BrokenList> getBrokenLists(Map<String, Object> bindings) throws SQLException;
+
+        @Handler(qualifier = "EDIT_ROW")
+        @Query(value = "SELECT ? AS value FROM sample", op = QueryOperation.list)
+        BrokenRows<Object[]> getOuterRows(Object input) throws SQLException;
+
+        @Handler(qualifier = "EDIT_ROW")
+        @Query(value = "SELECT ? AS value FROM sample", op = QueryOperation.list)
+        BrokenValues<Object> getOuterValues(Object input) throws SQLException;
+
+        @Query(value = "SELECT :item AS value FROM sample", op = QueryOperation.list)
+        List<Object> getPlainCells(Map<String, Object> bindings) throws SQLException;
+
+        @Query(value = "SELECT ? AS value UNION ALL SELECT ? AS value", op = QueryOperation.list)
+        List<Object> getTwoInputs(List<Object> bindings) throws SQLException;
+
+        @Query("SELECT :item AS value, 1 AS later")
+        com.landawn.abacus.util.stream.Stream<Object[]> streamCells(Map<String, Object> bindings);
+
+        @Query("SELECT first_value, second_value FROM sample")
+        com.landawn.abacus.util.stream.Stream<Object[]> streamUnboundCells();
+
+        @Query(value = "SELECT ? AS value", op = QueryOperation.list)
+        java.util.SortedSet<Object> getSortedValues(Object input) throws SQLException;
+
+        @Query(value = "SELECT ? AS value", op = QueryOperation.list)
+        java.util.SortedSet<Object[]> getSortedRows(Object input) throws SQLException;
+
+        @Query(value = "SELECT sort_key, xml FROM sample", op = QueryOperation.list)
+        java.util.SortedSet<OrderedRow> getSortedCells() throws SQLException;
+
+        @Handler(qualifier = "REPLACE_ARGUMENT")
+        @Query(value = "SELECT ? AS value", op = QueryOperation.queryForSingle)
+        Object getListInput(List<Object> bindings) throws SQLException;
+
+        @Handler(qualifier = "REPLACE_ARGUMENT")
+        @Query(value = "SELECT ? AS value", op = QueryOperation.queryForSingle)
+        Object getArrayInput(Object[] bindings) throws SQLException;
+
+        @Handler(qualifier = "REPLACE_ARGUMENT")
+        @Query(value = "SELECT :item AS value", op = QueryOperation.queryForSingle)
+        Object getRecordInput(ItemInput bindings) throws SQLException;
+
+        @Handler(qualifier = "REPLACE_ARGUMENT")
+        @Query(value = "SELECT :item AS value", op = QueryOperation.queryForSingle)
+        Object getBeanInput(ItemBean bindings) throws SQLException;
+
+        @Handler(qualifier = "REPLACE_ARGUMENT")
+        @Query(value = "SELECT :item AS value", op = QueryOperation.queryForSingle)
+        Object getBoundCell(@Bind("item") Object input) throws SQLException;
+
+        @Handler(qualifier = "REPLACE_ARGUMENT")
+        @Query(value = "SELECT ? AS value", op = QueryOperation.queryForSingle)
+        Object getPositionalCell(Object input) throws SQLException;
+
+        @Handler(qualifier = "REPLACE_ARGUMENT")
+        @Query(value = "{call sample(?, ?)}", procedure = true)
+        @OutParameter(name = "response", sqlType = Types.ARRAY)
+        Jdbc.OutParamResult getEchoedOutput(@Bind("item") Object input) throws SQLException;
+
+        Jdbc.Handler<ProcedureDao> CHECK_OUTPUTS = Jdbc.HandlerFactory.createForAfterInvoke((result, proxy, args, signature) -> {
+            if (result != null && Boolean.TRUE.equals(args[0])) {
+                throw new IllegalStateException("rejected");
+            }
+        });
+
+        @Query(value = "{call sample(?)}", procedure = true)
+        @OutParameter(position = 1, sqlType = Types.INTEGER)
+        Jdbc.OutParamResult getScalarOutput() throws SQLException;
+
+        @Query(value = "{call sample(?)}", procedure = true)
+        @OutParameter(position = 1, sqlType = Types.REF)
+        Jdbc.OutParamResult getReference() throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        default CountingRow getNestedRow(final boolean reject) throws SQLException {
+            return getExternalRow(reject);
+        }
+
+        @Handler(qualifier = "CHECK_OUTPUTS", externalCallsOnly = true)
+        @Query(value = "SELECT ? AS value", op = QueryOperation.findFirst)
+        CountingRow getExternalRow(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?, ?)}", procedure = true)
+        @OutParameter(position = 2, sqlType = Types.REF_CURSOR)
+        Jdbc.OutParamResult getCursorOutputs(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?, ?, ?)}", procedure = true)
+        @OutParameter(position = 2, sqlType = Types.ARRAY)
+        @OutParameter(position = 3, sqlType = Types.SQLXML)
+        Jdbc.OutParamResult getHandles(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?, ?, ?)}", procedure = true)
+        @OutParameter(position = 2, sqlType = Types.ARRAY)
+        @OutParameter(position = 3, sqlType = Types.SQLXML)
+        Tuple2<Dataset, Jdbc.OutParamResult> getDatasetAndHandles(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?, ?, ?)}", procedure = true, op = QueryOperation.queryAll)
+        @OutParameter(position = 2, sqlType = Types.ARRAY)
+        @OutParameter(position = 3, sqlType = Types.SQLXML)
+        Tuple2<List<Dataset>, Jdbc.OutParamResult> getAllDatasetsAndHandles(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?)}", procedure = true)
+        Dataset getDataset(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?)}", procedure = true, op = QueryOperation.queryForSingle)
+        Object getCell(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?)}", procedure = true, op = QueryOperation.queryForUnique)
+        u.Nullable<Object> getNullableCell(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?)}", procedure = true, op = QueryOperation.findFirst)
+        Map<String, Object> getMapRow(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?)}", procedure = true, op = QueryOperation.findOnlyOne)
+        Object[] getArrayRow(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "SELECT ? AS value", op = QueryOperation.queryForSingle)
+        Object getSelectedCell(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "SELECT ? AS value", op = QueryOperation.findFirst)
+        Map<String, Object> getSelectedMap(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "SELECT ? AS value", op = QueryOperation.list)
+        List<Object> getSelectedList(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "SELECT ? AS value", op = QueryOperation.list)
+        Set<Object> getSelectedSet(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query("SELECT ? AS value")
+        Dataset getSelectedDataset(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "SELECT ? AS value", op = QueryOperation.findOnlyOne)
+        u.Optional<Map<String, Object>> getOptionalMap(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "SELECT ? AS value", op = QueryOperation.findFirst)
+        u.Optional<Object> getOptionalCell(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "SELECT ? AS value WHERE ? IS NOT NULL", op = QueryOperation.queryForSingle)
+        Object getInputCell(boolean reject, Object input) throws SQLException;
+
+        Jdbc.Handler<ProcedureDao> REPLACE_CELL = Jdbc.HandlerFactory.createForAfterInvoke((result, proxy, args, signature) -> {
+            if (result instanceof final Jdbc.OutParamResult outputs) {
+                outputs.<Dataset> getOutParamValue(2).set(0, 0, args[0]);
+            } else if (result instanceof final List<?> rows) {
+                ((Object[]) rows.getFirst())[0] = args[0];
+            } else {
+                return;
+            }
+            throw new IllegalStateException("replaced");
+        });
+
+        @Handler(qualifier = "REPLACE_CELL")
+        @Query(value = "{call sample(?, ?)}", procedure = true)
+        @OutParameter(position = 2, sqlType = Types.REF_CURSOR)
+        Jdbc.OutParamResult getEditableCursor(Object replacement) throws SQLException;
+
+        @Handler(qualifier = "REPLACE_CELL")
+        @Query(value = "{call sample(?)}", procedure = true, op = QueryOperation.list)
+        List<Object[]> getEditableRows(Object replacement) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?)}", procedure = true, op = QueryOperation.queryAll)
+        List<Dataset> getDatasets(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?, ?, ?)}", procedure = true, op = QueryOperation.list)
+        @OutParameter(position = 2, sqlType = Types.ARRAY)
+        @OutParameter(position = 3, sqlType = Types.SQLXML)
+        Tuple2<List<Object>, Jdbc.OutParamResult> getRowsAndHandles(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?, ?, ?)}", procedure = true, op = QueryOperation.listAll)
+        @OutParameter(position = 2, sqlType = Types.ARRAY)
+        @OutParameter(position = 3, sqlType = Types.SQLXML)
+        Tuple2<List<List<Object>>, Jdbc.OutParamResult> getAllRowsAndHandles(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?)}", procedure = true, op = QueryOperation.list)
+        List<Object> getRows(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?)}", procedure = true, op = QueryOperation.listAll)
+        List<List<Object>> getAllRows(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?)}", procedure = true, op = QueryOperation.list)
+        List<Object[]> getArrayRows(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?)}", procedure = true, op = QueryOperation.listAll)
+        List<List<List<Object>>> getListRows(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        @Query(value = "{call sample(?, ?)}", procedure = true, op = QueryOperation.list)
+        @OutParameter(position = 2, sqlType = Types.INTEGER)
+        Tuple2<List<Map<String, Object>>, Jdbc.OutParamResult> getMapRows(boolean reject) throws SQLException;
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        default Tuple2<Dataset, Jdbc.OutParamResult> combine(final boolean reject, final Dataset caller) throws SQLException {
+            return com.landawn.abacus.util.Tuple.of(caller, getHandles(false));
+        }
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        default Jdbc.OutParamResult returnOutputs(final boolean reject, final Jdbc.OutParamResult outputs) {
+            return outputs;
+        }
+
+        @Handler(qualifier = "CHECK_OUTPUTS")
+        default u.Nullable<Optional<Jdbc.OutParamResult>> wrapOutputs(final boolean reject, final Optional<Jdbc.OutParamResult> outputs) throws SQLException {
+            return u.Nullable.of(outputs.isPresent() ? outputs : Optional.of(getHandles(false)));
+        }
+
         @Query(value = "{call sample(?, ?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, fetchSize = 17, queryTimeoutSeconds = 9)
         @OutParameter(position = 1, sqlType = Types.INTEGER)
         @OutParameter(position = 2, sqlType = Types.VARCHAR)
@@ -328,6 +2466,9 @@ class DaoImplProcedureTest extends JdbcUtilTestSupport {
 
         @Query(value = "{call sample()}", procedure = true, op = QueryOperation.streamAll)
         com.landawn.abacus.util.stream.Stream<Dataset> streamDatasets();
+
+        @Query(value = "{call sample(?)}", procedure = true, op = QueryOperation.streamAll)
+        com.landawn.abacus.util.stream.Stream<Dataset> streamBoundDatasets(Object input);
 
         @Query(value = "{call sample()}", procedure = true, op = QueryOperation.query)
         @OutParameter(position = 1, sqlType = Types.INTEGER)

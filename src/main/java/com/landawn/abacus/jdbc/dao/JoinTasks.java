@@ -371,7 +371,7 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
     static <T> Stream<T> streamPinned(final ReadOps<T, ?> dao, final Collection<String> names, final Condition cond,
             final Throwables.Consumer<List<T>, SQLException> batchLoader) {
         // The caller may mutate the projection before traversal. Keep the original selection, including null for defaults.
-        final List<String> selection = names == null ? null : List.copyOf(names);
+        final List<String> selection = DaoUtil.snapshotArguments(names);
         // A MANDATORY method verifies the transaction on this source, then releases the pin before traversal.
         final DataSource creationSource = DaoUtil.pinnedDataSource(dao);
         return Stream.defer(() -> {

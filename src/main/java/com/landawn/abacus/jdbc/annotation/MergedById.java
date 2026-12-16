@@ -40,7 +40,7 @@ import com.landawn.abacus.annotation.JoinedBy;
  * method, or a built-in DAO method re-declaration is rejected at DAO initialization with
  * {@code IllegalArgumentException}. The method must return the entity type
  * produced by a one-to-many join (or a supertype, declared as a concrete type argument rather than a
- * wildcard) wrapped in a {@code List} or other {@code Collection},
+ * wildcard) wrapped in a {@code List}, another {@code Collection}, or {@code Iterable},
  * with {@code QueryOperation} {@code DEFAULT} or {@code list}, or in a
  * {@link com.landawn.abacus.util.u.Optional} ({@code java.util.Optional} is rejected on DAO methods
  * with {@code UnsupportedOperationException}), with {@code DEFAULT}, {@code findFirst} or
