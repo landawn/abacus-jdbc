@@ -653,8 +653,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadJoinEntities(java.lang.Object,java.util.Collection,boolean)">Example for JoinEntityHelper.loadJoinEntities</a>
      */
@@ -686,8 +687,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadJoinEntities(java.lang.Object,java.util.Collection,java.util.concurrent.Executor)">Example for JoinEntityHelper.loadJoinEntities</a>
      */
@@ -744,8 +746,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadJoinEntities(java.util.Collection,java.util.Collection,boolean)">Example for JoinEntityHelper.loadJoinEntities</a>
      */
@@ -779,8 +782,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadJoinEntities(java.util.Collection,java.util.Collection,java.util.concurrent.Executor)">Example for JoinEntityHelper.loadJoinEntities</a>
      */
@@ -829,8 +833,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadAllJoinEntities(java.lang.Object,boolean)">Example for JoinEntityHelper.loadAllJoinEntities</a>
      */
@@ -860,8 +865,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadAllJoinEntities(java.lang.Object,java.util.concurrent.Executor)">Example for JoinEntityHelper.loadAllJoinEntities</a>
      */
@@ -913,8 +919,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadAllJoinEntities(java.util.Collection,boolean)">Example for JoinEntityHelper.loadAllJoinEntities</a>
      */
@@ -946,8 +953,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadAllJoinEntities(java.util.Collection,java.util.concurrent.Executor)">Example for JoinEntityHelper.loadAllJoinEntities</a>
      */
@@ -1227,8 +1235,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadJoinEntitiesIfAbsent(java.lang.Object,java.util.Collection,boolean)">Example for JoinEntityHelper.loadJoinEntitiesIfAbsent</a>
      */
@@ -1266,8 +1275,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadJoinEntitiesIfAbsent(java.lang.Object,java.util.Collection,java.util.concurrent.Executor)">Example for JoinEntityHelper.loadJoinEntitiesIfAbsent</a>
      */
@@ -1332,8 +1342,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadJoinEntitiesIfAbsent(java.util.Collection,java.util.Collection,boolean)">Example for JoinEntityHelper.loadJoinEntitiesIfAbsent</a>
      */
@@ -1370,8 +1381,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadJoinEntitiesIfAbsent(java.util.Collection,java.util.Collection,java.util.concurrent.Executor)">Example for JoinEntityHelper.loadJoinEntitiesIfAbsent</a>
      */
@@ -1420,8 +1432,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadAllJoinEntitiesIfAbsent(java.lang.Object,boolean)">Example for JoinEntityHelper.loadAllJoinEntitiesIfAbsent</a>
      */
@@ -1451,8 +1464,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadAllJoinEntitiesIfAbsent(java.lang.Object,java.util.concurrent.Executor)">Example for JoinEntityHelper.loadAllJoinEntitiesIfAbsent</a>
      */
@@ -1504,8 +1518,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadAllJoinEntitiesIfAbsent(java.util.Collection,boolean)">Example for JoinEntityHelper.loadAllJoinEntitiesIfAbsent</a>
      */
@@ -1537,8 +1552,9 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      * @see <a href="JoinEntityHelper.html#loadAllJoinEntitiesIfAbsent(java.util.Collection,java.util.concurrent.Executor)">Example for JoinEntityHelper.loadAllJoinEntitiesIfAbsent</a>
      */

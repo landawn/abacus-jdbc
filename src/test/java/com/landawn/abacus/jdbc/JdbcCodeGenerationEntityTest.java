@@ -2085,31 +2085,7 @@ public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupp
         assertThrows(UncheckedSQLException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("TestEntity", rs, null));
     }
 
-    // srcDir set, but the destination .java path is occupied by a directory. IOUtil (since abacus-common
-    // 8.0.1) classifies a failed open whose target is a directory as a wrong-kind argument and reports
-    // IllegalArgumentException instead of letting the platform's FileNotFoundException through, so this
-    // case no longer reaches the IOException → UncheckedIOException wrap — that wrap is covered by
-    // testGenerateEntityClass_SrcDirWriteFails_ThrowsUncheckedIOException.
-    @Test
-    public void testGenerateEntityClass_SrcDirTargetIsDirectory_ThrowsIllegalArgumentException() throws Exception {
-        final Path tempDir = Files.createTempDirectory("jdbcCodeGenTest");
-        try {
-            final Path targetDir = tempDir.resolve("OrderHistory.java");
-            Files.createDirectories(targetDir);
-
-            setupFullGenerateEntityClassMock();
-            final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
-                    .srcDir(tempDir.toString())
-                    .className("OrderHistory")
-                    .build();
-
-            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
-                    () -> JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", "SELECT * FROM order_history WHERE 1 > 2", config));
-            assertTrue(ex.getMessage().contains("is a directory"), ex.getMessage());
-        } finally {
-            deleteRecursively(tempDir.toFile());
-        }
-    }
+    // A destination .java path occupied by a directory: see JdbcCodeGenerationSrcDirWriteTest.
 
     // srcDir set but the on-disk write fails (destination .java pre-created read-only) -> the
     // IOException is wrapped as UncheckedIOException (L1019-1021).

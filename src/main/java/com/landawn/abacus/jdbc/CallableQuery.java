@@ -100,13 +100,15 @@ import com.landawn.abacus.util.stream.ObjIteratorEx;
  * ({@code TO_ARRAY}, {@code TO_LIST}, {@code TO_MAP}, {@code TO_LINKED_HASH_MAP}, {@code to(Class)} and its overloads,
  * also through a builder with default getters, and {@code toMap(Function)}), and in the values, including
  * {@code Blob} and {@code Clob} handles, read by the {@code RowMapper}s {@link Jdbc.Columns.ColumnOne#GET_OBJECT},
- * {@link Jdbc.Columns.ColumnOne#GET_BLOB} and {@link Jdbc.Columns.ColumnOne#GET_CLOB}.
+ * {@link Jdbc.Columns.ColumnOne#GET_BLOB} and {@link Jdbc.Columns.ColumnOne#GET_CLOB}, and by class-based
+ * {@link Jdbc.Columns.ColumnOne#get(Class)} readers. Close any returned {@link ResultSet} handles after use.
  * If reading or closing fails before delivery, the query releases these handles. A handle
  * shared by a completed result and a partially read OUT map is released once. Each result set
  * follows its own mapping, so cleanup stops at a single column even when it contains a list.
- * Custom extractors and all other row mappers, including user-written ones and mappers composed from
- * the built-ins, manage their own resources. {@code BiRowMapper.toMap(Function, IntFunction)} releases
- * the handles of an empty supplied map only while its own result set is read.</p>
+ * Explicit {@link Jdbc.Columns.ColumnOne#get(Type)} handlers, custom extractors and user-written or
+ * composed mappers manage their own resources. Getter-based array, collection and map readers and
+ * {@code BiRowMapper.toMap(Function, IntFunction)} release undelivered handles during extraction of
+ * their own result set. Pre-populated containers remain the supplier's responsibility.</p>
  *
  * <p>The single-result methods inherited from {@link AbstractQuery} ({@code list}, {@code query}, {@code queryForXxx},
  * {@code findFirst}, {@code exists}, {@code forEach}, {@code count}, {@code stream}, ...) read the first result set of the
@@ -3099,7 +3101,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @return the vendor type number of {@code sqlType}
      * @throws IllegalArgumentException if {@code sqlType} is {@code null} or its vendor type number is {@code null}
      */
-    int getVendorTypeNumber(final SQLType sqlType) throws IllegalArgumentException {
+    private int getVendorTypeNumber(final SQLType sqlType) throws IllegalArgumentException {
         checkArgNotNull(sqlType, cs.sqlType);
 
         final Integer vendorTypeNumber;
@@ -3125,16 +3127,24 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * <p>The statement will be closed after the function is applied unless
      * {@link #closeAfterExecution(boolean)} has been called with {@code false}.</p>
      *
+     * <p>Unlike {@link #execute()} and {@link #executeAndGetOutParameters()}, automatic closing does not first read the
+     * results that {@code func} left unread. With MySQL Connector/J streaming results, read each result to its end
+     * and let {@code getMoreResults()} close it as it advances. Do not close intermediate result sets yourself.
+     * Consume all results and update counts before returning so the connection can execute another statement.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * String result = query.registerOutParameter(1, Types.VARCHAR).executeThenApply(stmt -> {
-     *     // Drain any procedure results before reading the registered OUT parameter without advancing past an already-ended statement.
-     *     ResultSet rs = stmt.getResultSet();
-     *     while (rs != null || stmt.getUpdateCount() != -1) {
-     *         if (rs != null) {
-     *             rs.close();
+     *     // Consume all results and update counts before reading OUT parameters.
+     *     boolean hasRows = stmt.getResultSet() != null;
+     *     while (hasRows || stmt.getUpdateCount() != -1) {
+     *         if (hasRows) {
+     *             ResultSet rs = stmt.getResultSet();
+     *             while (rs.next()) {
+     *                 // Discard this row.
+     *             }
      *         }
-     *         rs = stmt.getMoreResults(Statement.CLOSE_CURRENT_RESULT) ? stmt.getResultSet() : null;
+     *         hasRows = stmt.getMoreResults();
      *     }
      *     return stmt.getString(1);
      * });
@@ -3161,7 +3171,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * and a boolean indicating whether the first result is a ResultSet.
      *
      * <p>This method provides more detailed control over result processing by indicating the type
-     * of the first result returned by the stored procedure.</p>
+     * of the first result returned by the stored procedure. The statement and its results must be consumed inside
+     * {@code func}, as described for {@link #executeThenApply(Throwables.Function)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3201,7 +3212,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * with full access to the CallableStatement, OUT parameters, and result type information.
      *
      * <p>This method provides the most comprehensive access to stored procedure results, including
-     * the executed statement, registered OUT parameters, and information about the first result type.</p>
+     * the executed statement, registered OUT parameters, and information about the first result type. The statement and
+     * its results must be consumed inside {@code func}, as described for {@link #executeThenApply(Throwables.Function)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3271,7 +3283,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
     /**
      * Executes the stored procedure and applies the provided consumer to the executed CallableStatement.
      * This method is useful when you need to perform side effects with the statement but don't need
-     * to return a value.
+     * to return a value. The statement and its results must be consumed inside {@code consumer}, as described for
+     * {@link #executeThenApply(Throwables.Function)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3318,19 +3331,23 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * and a boolean indicating the result type.
      *
      * <p>This method is similar to {@link #executeThenApply(Throwables.BiFunction)} but is used
-     * for side effects rather than returning a value.</p>
+     * for side effects rather than returning a value. The statement and its results must be consumed inside
+     * {@code consumer}, as described for {@link #executeThenApply(Throwables.Function)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * query.executeThenAccept((stmt, isResultSet) -> {
-     *     if (isResultSet) {
-     *         try (ResultSet rs = stmt.getResultSet()) {
+     *     boolean hasRows = isResultSet;
+     *     while (hasRows || stmt.getUpdateCount() != -1) {
+     *         if (hasRows) {
+     *             ResultSet rs = stmt.getResultSet();
      *             while (rs.next()) {
      *                 System.out.println(rs.getString(1));
      *             }
+     *         } else {
+     *             System.out.println("Updated rows: " + stmt.getUpdateCount());
      *         }
-     *     } else {
-     *         System.out.println("Updated rows: " + stmt.getUpdateCount());
+     *         hasRows = stmt.getMoreResults();
      *     }
      * });
      * }</pre>
@@ -3354,7 +3371,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * full access to all execution results.
      *
      * <p>This method provides comprehensive access to the execution results for side-effect
-     * operations without returning a value.</p>
+     * operations without returning a value. The statement and its results must be consumed inside
+     * {@code consumer}, as described for {@link #executeThenApply(Throwables.Function)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3537,7 +3555,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *         The first element may be {@code null} if the procedure does not return a result set.
      * @throws IllegalStateException if this CallableQuery is closed
      * @throws SQLException if executing the stored procedure, extracting its first result set, draining the
-     *         remaining results, or reading an OUT parameter fails
+     *         remaining results, or reading an OUT parameter fails; also if closing the consumed result set fails
      * @see #queryAndGetOutParameters(Jdbc.ResultExtractor)
      * @see Dataset
      */
@@ -3585,7 +3603,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @throws IllegalStateException if this CallableQuery is closed
      * @throws IllegalArgumentException if {@code resultExtractor} is {@code null}; this query is closed before the exception is thrown
      * @throws SQLException if executing the stored procedure, draining its remaining results, or reading an
-     *         OUT parameter fails, or the result extractor throws {@code SQLException}
+     *         OUT parameter fails, or the result extractor throws {@code SQLException}; also if closing the consumed
+     *         result set fails
      * @throws UnsupportedOperationException if an invoked result extractor returns a {@link ResultSet}
      * @see Jdbc.ResultExtractor
      */
@@ -3639,7 +3658,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @throws IllegalStateException if this CallableQuery is closed
      * @throws IllegalArgumentException if {@code resultExtractor} is {@code null}; this query is closed before the exception is thrown
      * @throws SQLException if executing the stored procedure, draining its remaining results, or reading an
-     *         OUT parameter fails, or the result extractor throws {@code SQLException}
+     *         OUT parameter fails, or the result extractor throws {@code SQLException}; also if closing the consumed
+     *         result set fails
      * @throws UnsupportedOperationException if an invoked result extractor returns a {@link ResultSet}
      * @see Jdbc.BiResultExtractor
      */
@@ -3664,7 +3684,9 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             if (JdbcUtil.hasNextResultSet(iter)) {
                 // The iterator owns streaming cleanup even when extraction fails. An ordinary wrapper would close
                 // Connector/J's result before discovering its successor, losing later results or procedure errors.
-                result = JdbcUtil.extractAndCloseResultSet(JdbcUtil.nextResultSet(iter), extractor);
+                // As in listAndGetOutParameters and query(ResultExtractor), a single-result read reports a failed close
+                // of its buffered cursor instead of logging it and returning the extracted value.
+                result = JdbcUtil.readAndCloseFirstResult(JdbcUtil.nextResultSet(iter), extractor);
                 // WHY clear iter before draining: hand off ownership so a drain failure does not cause finally's
                 // closeAllResultsAndQueryIfAllowed() to drain the same statement a second time on reusable queries.
                 final ObjIteratorEx<ResultSet> toDrain = iter;
@@ -4128,6 +4150,11 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * should extract the data to create an instance of type T. This method is useful when
      * you need custom mapping logic that cannot be achieved with automatic mapping.</p>
      *
+     * <p>Handle ownership follows {@link Jdbc.ResultExtractor#toList(Jdbc.RowMapper)} for each result set.
+     * A failure before delivery, including an OUT read failure, releases handles read by {@link Jdbc.Columns.ColumnOne#GET_BLOB},
+     * {@link Jdbc.Columns.ColumnOne#GET_CLOB}, {@link Jdbc.Columns.ColumnOne#GET_OBJECT} and {@link Jdbc.Columns.ColumnOne#get(Class)}.
+     * Free returned arrays, LOBs and SQLXML after use and close returned result sets.</p>
+     *
      * <p>Update counts that precede the first result set are skipped, and any result sets and update counts
      * that follow it are discarded before the OUT parameters are read, because some drivers (notably SQL Server
      * and Oracle) only finalize OUT parameter values once all results have been consumed.</p>
@@ -4188,7 +4215,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *
      * <p>The {@code RowFilter} is applied before the {@code RowMapper}, so rows that don't
      * match the filter criteria are not mapped, avoiding unnecessary object creation. Filtering runs in Java
-     * after the row is fetched; it does not reduce the rows returned by the stored procedure.</p>
+     * after the row is fetched; it does not reduce the rows returned by the stored procedure. Handle ownership follows
+     * {@link #listAndGetOutParameters(RowMapper)}.</p>
      *
      * <p>Update counts that precede the first result set are skipped, and any result sets and update counts
      * that follow it are discarded before the OUT parameters are read, because some drivers (notably SQL Server
@@ -4485,6 +4513,11 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * <p>The same {@code RowMapper} is applied to all result sets, so this method is best used
      * when all result sets have the same structure or when the mapper can handle variations.</p>
      *
+     * <p>Handle ownership follows {@link Jdbc.ResultExtractor#toList(Jdbc.RowMapper)} for each result set.
+     * A failure before delivery, including an OUT read failure, releases handles read by {@link Jdbc.Columns.ColumnOne#GET_BLOB},
+     * {@link Jdbc.Columns.ColumnOne#GET_CLOB}, {@link Jdbc.Columns.ColumnOne#GET_OBJECT} and {@link Jdbc.Columns.ColumnOne#get(Class)}.
+     * Free returned arrays, LOBs and SQLXML after use and close returned result sets.</p>
+     *
      * <p>With MySQL Connector/J streaming, unread rows and remaining results are read and released even when
      * mapping fails; any cleanup failure is suppressed on the mapping failure.</p>
      *
@@ -4543,7 +4576,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *
      * <p>The same filter and mapper are applied to all result sets. Rows that don't pass the filter
      * are not mapped, reducing object creation. Every source row is still fetched and tested in Java; use
-     * filtering inside the stored procedure when the database should return fewer rows.</p>
+     * filtering inside the stored procedure when the database should return fewer rows. Handle ownership follows
+     * {@link #listAllResultSetsAndGetOutParameters(RowMapper)}.</p>
      *
      * <p>With MySQL Connector/J streaming, unread rows and remaining results are read and released even when
      * filtering or mapping fails; any cleanup failure is suppressed on the primary failure.</p>

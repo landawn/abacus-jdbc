@@ -57,6 +57,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Properties;
 import java.util.RandomAccess;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -353,9 +354,9 @@ public final class JdbcUtil {
      * {@code oracle.jdbc.internal.OraclePreparedStatement#getOriginalSql()}. For all other statements it
      * falls back to {@link Object#toString() Statement.toString()}, which most JDBC drivers implement to return the SQL.</p>
      *
-     * <p>If a {@link SQLException} is thrown while calling {@code getOriginalSql()} on an Oracle statement,
-     * the function silently falls back to {@code toString()}. A {@link SQLException} thrown while unwrapping a
-     * pooled statement is propagated to the caller.</p>
+     * <p>If a {@link SQLException} is thrown while calling {@code getOriginalSql()} on an Oracle statement, or the Oracle
+     * driver's classes cannot be linked from this library's class loader, the function silently falls back to {@code toString()}.
+     * A {@link SQLException} thrown while unwrapping a pooled statement is propagated to the caller.</p>
      */
     public static final Throwables.Function<Statement, String, SQLException> DEFAULT_SQL_EXTRACTOR = stmt -> {
         Statement stmtToUse = stmt;
@@ -371,11 +372,15 @@ public final class JdbcUtil {
             }
         }
 
-        if (clsName.startsWith("oracle.jdbc") && (stmtToUse instanceof oracle.jdbc.internal.OraclePreparedStatement)) { //NOSONAR
+        if (clsName.startsWith("oracle.jdbc")) {
             try {
-                return ((oracle.jdbc.internal.OraclePreparedStatement) stmtToUse).getOriginalSql();
-            } catch (final SQLException e) {
-                // ignore.
+                if (stmtToUse instanceof final oracle.jdbc.internal.OraclePreparedStatement oracleStmt) { //NOSONAR
+                    return oracleStmt.getOriginalSql();
+                }
+            } catch (final SQLException | LinkageError e) {
+                // WHY LinkageError: with the Oracle driver in a child loader (a web application's) of this library's loader,
+                // resolving OraclePreparedStatement throws NoClassDefFoundError, which escaped SQL logging as an Error after
+                // the statement had already succeeded. Fall back to toString() as for a SQLException.
             }
         }
 
@@ -1029,6 +1034,9 @@ public final class JdbcUtil {
     /**
      * Creates a new database {@link Connection} using the specified URL, username, and password.
      * This method automatically determines the appropriate JDBC driver based on the provided URL.
+     * The driver class is loaded through this library's class loader first, then through the thread context class loader;
+     * a driver class only the context class loader can see is used directly, as described in
+     * {@link #createConnection(Class, String, String, String)}.
      * Note: This method creates a new, non-pooled connection. For applications requiring connection pooling,
      * it is recommended to use a {@code DataSource} (e.g., created by {@link #createHikariDataSource}).
      *
@@ -1067,6 +1075,9 @@ public final class JdbcUtil {
      * Creates a new database {@link Connection} using an explicitly specified driver class.
      * This method is useful when the JDBC driver cannot be automatically determined from the URL
      * or when the driver class must be loaded explicitly before asking {@link DriverManager} for a connection.
+     * The driver class is loaded through the thread context class loader first, then through this library's class loader;
+     * a driver class this library's class loader cannot see is used directly, as described in
+     * {@link #createConnection(Class, String, String, String)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1150,10 +1161,26 @@ public final class JdbcUtil {
     };
 
     /**
+     * One instance per driver class this library's class loader cannot see, used to connect without {@link DriverManager}.
+     * A {@code ClassValue} keeps the instance with its own class, so it never pins a foreign (e.g. web application) class loader.
+     */
+    private static final ClassValue<Driver> foreignDriverInstances = new ClassValue<>() {
+        @Override
+        protected Driver computeValue(final Class<?> type) {
+            return (Driver) N.newInstance(type);
+        }
+    };
+
+    /**
      * Creates a new database {@link Connection} using a type-safe {@link Driver} class.
      * This method provides compile-time safety for specifying the JDBC driver and avoids potential
      * runtime errors from misspelled driver class names. An existing registration of this class is
      * reused. If the driver has been deregistered, it is registered again before opening the connection.
+     *
+     * <p>{@link DriverManager} hands this library only drivers whose class this library's class loader can see. If it
+     * cannot see {@code driverClass} (for example, a driver in a web application's own jar while this library is loaded by
+     * a parent class loader), the driver is not registered; the connection is opened directly through an instance of
+     * {@code driverClass} ({@link Driver#connect(String, Properties)}) instead.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1179,7 +1206,8 @@ public final class JdbcUtil {
      *         or has no supported constructor.
      * @throws RuntimeException if reflective construction of the JDBC driver fails.
      * @throws ClassCastException if {@code driverClass} does not implement {@link Driver}.
-     * @throws UncheckedSQLException if registering the JDBC driver or opening the connection fails.
+     * @throws UncheckedSQLException if registering the JDBC driver or opening the connection fails, including when no suitable driver
+     *         accepts {@code url}.
      * @see #createConnection(String, String, String, String)
      * @see DriverManager#registerDriver(Driver)
      */
@@ -1197,10 +1225,17 @@ public final class JdbcUtil {
             // Only DriverManager knows whether a driver has been deregistered or loaded by a service
             // provider. Lock on a per-class object, not on the driver itself or on other vendors' drivers.
             if (!isDriverRegistered(driverClass)) {
+                // WHY connect through the driver itself: DriverManager hands this library only drivers whose class its loader
+                // sees, so a driver class resolved through the context loader alone (a web application's own driver jar, this
+                // library in a parent loader) could be neither registered nor used, and the connection failed with
+                // "No suitable driver". Registering it would also leak a new instance on each call.
+                if (!isDriverVisible(driverClass)) {
+                    return connectThroughDriver(driverClass, url, user, password);
+                }
+
                 synchronized (driverRegistrationLocks.get(driverClass)) {
-                    // Initializing the class can itself register the driver. DriverManager filters by the caller's
-                    // class loader, so registering a class it cannot see would leak a new instance on each call.
-                    if (isDriverVisible(driverClass) && !isDriverRegistered(driverClass)) {
+                    // Initializing the class (by isDriverVisible) can itself register the driver.
+                    if (!isDriverRegistered(driverClass)) {
                         DriverManager.registerDriver(N.newInstance(driverClass));
                         logSafely(() -> logger.debug("Registered JDBC driver(class={})", ClassUtil.getCanonicalClassName(driverClass)));
                     }
@@ -1227,6 +1262,30 @@ public final class JdbcUtil {
         }
     }
 
+    private static Connection connectThroughDriver(final Class<? extends Driver> driverClass, final String url, final String user, final String password)
+            throws SQLException {
+        // Same properties DriverManager.getConnection(url, user, password) passes to a driver.
+        final Properties info = new Properties();
+
+        if (user != null) {
+            info.put("user", user);
+        }
+
+        if (password != null) {
+            info.put("password", password);
+        }
+
+        final Connection conn = foreignDriverInstances.get(driverClass).connect(url, info);
+
+        if (conn == null) {
+            // A driver returns null for a URL it does not accept: fail as DriverManager does (SQLState 08001), without the
+            // URL in the message because it can carry credentials.
+            throw new SQLException("No suitable driver: " + driverClass.getName() + " does not accept the JDBC URL", "08001");
+        }
+
+        return conn;
+    }
+
     /**
      * Returns the JDBC driver class corresponding to the provided database URL.
      * This method analyzes the URL pattern to determine which JDBC driver should be used.
@@ -1236,41 +1295,49 @@ public final class JdbcUtil {
      * @throws IllegalArgumentException if {@code url} is {@code null} or empty, does not match any supported driver,
      *         or the matched driver class cannot be loaded.
      */
+    @SuppressWarnings("unchecked")
     private static Class<? extends Driver> getDriverClassByUrl(final String url) throws IllegalArgumentException {
         N.checkArgNotEmpty(url, cs.url);
 
         // Only the leading JDBC subprotocol identifies the driver. Connection properties can
         // contain arbitrary text, including another vendor's complete `:<vendor>:` token.
-        Class<? extends Driver> driverClass = null;
+        final String driverClassName;
         // jdbc:mysql://localhost:3306/abacustest
         if (Strings.startsWithIgnoreCase(url, "jdbc:mysql:")) {
-            driverClass = ClassUtil.forName("com.mysql.cj.jdbc.Driver");
+            driverClassName = "com.mysql.cj.jdbc.Driver";
             // jdbc:mariadb://localhost:3306/abacustest
         } else if (Strings.startsWithIgnoreCase(url, "jdbc:mariadb:")) {
-            driverClass = ClassUtil.forName("org.mariadb.jdbc.Driver");
+            driverClassName = "org.mariadb.jdbc.Driver";
             // jdbc:postgresql://localhost:5432/abacustest
         } else if (Strings.startsWithIgnoreCase(url, "jdbc:postgresql:")) {
-            driverClass = ClassUtil.forName("org.postgresql.Driver");
+            driverClassName = "org.postgresql.Driver";
             // jdbc:hsqldb:hsql://localhost/abacustest
         } else if (Strings.startsWithIgnoreCase(url, "jdbc:hsqldb:")) {
-            driverClass = ClassUtil.forName("org.hsqldb.jdbc.JDBCDriver");
+            driverClassName = "org.hsqldb.jdbc.JDBCDriver";
             // jdbc:h2:tcp://<host>:<port>/<database>
         } else if (Strings.startsWithIgnoreCase(url, "jdbc:h2:")) {
-            driverClass = ClassUtil.forName("org.h2.Driver");
+            driverClassName = "org.h2.Driver";
             // url=jdbc:oracle:thin:@localhost:1521:abacustest
         } else if (Strings.startsWithIgnoreCase(url, "jdbc:oracle:")) {
-            driverClass = ClassUtil.forName("oracle.jdbc.driver.OracleDriver");
+            driverClassName = "oracle.jdbc.driver.OracleDriver";
             // url=jdbc:sqlserver://localhost:1433;Database=abacustest
         } else if (Strings.startsWithIgnoreCase(url, "jdbc:sqlserver:")) {
-            driverClass = ClassUtil.forName("com.microsoft.sqlserver.jdbc.SQLServerDriver");
+            driverClassName = "com.microsoft.sqlserver.jdbc.SQLServerDriver";
             // jdbc:db2://localhost:50000/abacustest
         } else if (Strings.startsWithIgnoreCase(url, "jdbc:db2:")) {
-            driverClass = ClassUtil.forName("com.ibm.db2.jcc.DB2Driver");
+            driverClassName = "com.ibm.db2.jcc.DB2Driver";
         } else {
             throw new IllegalArgumentException(
                     "Unsupported JDBC URL subprotocol. Supported vendors: MySQL, MariaDB, PostgreSQL, H2, HSQLDB, Oracle, SQL Server, and DB2");
         }
-        return driverClass;
+
+        // WHY not ClassUtil.forName: it resolves through abacus-common's class loader. With this library and the driver in a
+        // web application's loader and abacus-common in a parent, it could not see the driver, so a URL-only createConnection
+        // failed while createConnection(driverClassName, ...) succeeded.
+        // Prefer the copy DriverManager can register and return to this library. This also avoids initializing a
+        // second driver copy in a web application. An explicit driver name instead honors the context loader first.
+        // If the selected copy is invisible here, createConnection(Class, ...) connects through it directly.
+        return (Class<? extends Driver>) loadDriverClassWithoutInit(driverClassName, jdbcUtilClassLoader, Thread.currentThread().getContextClassLoader());
     }
 
     /**
@@ -3325,6 +3392,7 @@ public final class JdbcUtil {
         ORACLE_TIMESTAMP(
                 Tuple.of((rs, index, value) -> ((oracle.sql.Datum) value).timestampValue(), (rs, label, value) -> ((oracle.sql.Datum) value).timestampValue())),
         // Zoned Oracle timestamps need the connection's session time zone. Datum.timestampValue() alone cannot resolve it.
+        // Also used for an oracle.sql.TIMESTAMP of a driver copy that this library cannot cast to Datum.
         ORACLE_ZONED_TIMESTAMP(Tuple.of((rs, index, value) -> rs.getTimestamp(index), (rs, label, value) -> rs.getTimestamp(label)));
 
         final Tuple2<ColumnConverterByIndex, ColumnConverterByLabel> converters;
@@ -3343,7 +3411,10 @@ public final class JdbcUtil {
             protected Integer computeValue(final Class<?> cls) {
                 final String name = cls.getName();
                 if ("oracle.sql.TIMESTAMP".equals(name)) {
-                    return ORACLE_TIMESTAMP.ordinal();
+                    // WHY the check: a copy of the Oracle driver this library cannot cast to (a web application's own ojdbc
+                    // beside a shared one, or none visible here) failed every read with ClassCastException/NoClassDefFoundError.
+                    // Such a value is read again through the driver, as a zoned one is.
+                    return isOracleDatumVisibleHere(cls) ? ORACLE_TIMESTAMP.ordinal() : ORACLE_ZONED_TIMESTAMP.ordinal();
                 } else if ("oracle.sql.TIMESTAMPTZ".equals(name) || "oracle.sql.TIMESTAMPLTZ".equals(name)) {
                     return ORACLE_ZONED_TIMESTAMP.ordinal();
                 } else if (name.startsWith("oracle.sql.DATE")) {
@@ -3352,6 +3423,14 @@ public final class JdbcUtil {
                 return java.sql.Date.class.isAssignableFrom(cls) ? SQL_DATE.ordinal() : IDENTITY.ordinal();
             }
         };
+
+        private static boolean isOracleDatumVisibleHere(final Class<?> cls) {
+            try {
+                return oracle.sql.Datum.class.isAssignableFrom(cls);
+            } catch (final LinkageError e) {
+                return false; // the Oracle driver is not visible to this library's class loader
+            }
+        }
     }
 
     /** Selects the shared index and label converters for the runtime class of a column value. */
@@ -3815,8 +3894,8 @@ public final class JdbcUtil {
      *
      * @param entityClass The entity class to analyze for column-to-field mappings; must not be {@code null}.
      * @return An {@link ImmutableMap} where keys are the declared database column names (plus their lower- and upper-case
-     *         variants) and values are the corresponding entity field names.
-     * @throws IllegalArgumentException if {@code entityClass} is {@code null} or is not a valid entity bean class.
+     *         variants) and values are the corresponding entity field names; an empty map if {@code entityClass} is a {@link Map} type.
+     * @throws IllegalArgumentException if {@code entityClass} is {@code null}, or is neither a {@link Map} type nor a valid entity bean class.
      * @see com.landawn.abacus.annotation.Column
      * @see com.landawn.abacus.util.NamingPolicy
      */
@@ -3845,7 +3924,7 @@ public final class JdbcUtil {
      * <p>The query borrows the connection of the current thread's transaction for {@code ds}, if any.
      * Otherwise it obtains one through {@link #getConnection(javax.sql.DataSource)} and releases it when
      * the query closes. A transaction manager retains ownership of its own connection.</p>
-    
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Basic query execution with single result
@@ -4431,6 +4510,8 @@ public final class JdbcUtil {
     public static NamedQuery prepareNamedQuery(final javax.sql.DataSource ds, final String namedSql, final int[] generatedKeyColumnIndexes)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
         N.checkArgNotNull(ds, cs.ds);
+        // The SQL is checked before the key columns, as by the Connection and ParsedSql overloads.
+        N.checkArgNotEmpty(namedSql, cs.namedSql);
         N.checkArgNotEmpty(generatedKeyColumnIndexes, cs.generatedKeyColumnIndexes);
         return prepareNamedQuery(ds, namedSql, statementWithGeneratedKeys(generatedKeyColumnIndexes));
     }
@@ -4468,6 +4549,7 @@ public final class JdbcUtil {
     public static NamedQuery prepareNamedQuery(final javax.sql.DataSource ds, final String namedSql, final String[] generatedKeyColumnNames)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
         N.checkArgNotNull(ds, cs.ds);
+        N.checkArgNotEmpty(namedSql, cs.namedSql);
         N.checkArgNotEmpty(generatedKeyColumnNames, cs.generatedKeyColumnNames);
         return prepareNamedQuery(ds, namedSql, statementWithGeneratedKeys(generatedKeyColumnNames));
     }
@@ -4504,6 +4586,7 @@ public final class JdbcUtil {
             final Throwables.BiFunction<Connection, String, PreparedStatement, SQLException> stmtCreator)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
         N.checkArgNotNull(ds, cs.ds);
+        N.checkArgNotEmpty(namedSql, cs.namedSql);
         N.checkArgNotNull(stmtCreator, cs.stmtCreator);
         final ParsedSql parsedSql = parseNamedSql(namedSql);
 
@@ -7847,7 +7930,7 @@ public final class JdbcUtil {
             throw new IllegalArgumentException(tooFewParametersMessage(parameterCount, parameterValues.length));
         }
 
-        bindRow(bindings, parameterCount, parameterValues, parameterTypes, true);
+        bindRow(bindings, parameterCount, parameterValues, parameterTypes);
     }
 
     private static String tooFewParametersMessage(final int required, final int supplied) {
@@ -7864,32 +7947,15 @@ public final class JdbcUtil {
         }
     }
 
-    /**
-     * Sets the given parameter values on the specified {@link PreparedStatement}, using the provided
-     * {@link Type}s for the binding when available. Only the requested prefix is bound or considered for stream replay.
-     *
-     * @param stmt The {@link PreparedStatement} to set parameters on.
-     * @param parameterCount The number of parameters to set.
-     * @param parameters The parameter values to set.
-     * @param parameterTypes The {@link Type}s used to bind the parameters; may be {@code null} or empty, in which case the type is inferred from each value.
-     * @throws SQLException if a JDBC parameter binding fails, including an invalid index, incompatible value, or closed statement.
-     */
-    static void setParameters(final PreparedStatement stmt, final int parameterCount, final Object[] parameters, final Type<?>[] parameterTypes)
+    // The caller has checked that parameters (and parameterTypes, if any) cover parameterCount. Named values were typed and
+    // unwrapped as they were read; positional values are typed (and a built-in holder unwrapped) as they are bound.
+    private static void bindRow(final PositionalBindings bindings, final int parameterCount, final Object[] parameters, final Type<?>[] parameterTypes)
             throws SQLException {
-        bindRow(new PositionalBindings(stmt), parameterCount, parameters, parameterTypes, false);
-    }
-
-    private static void bindRow(final PositionalBindings bindings, final int parameterCount, final Object[] parameters, final Type<?>[] parameterTypes,
-            final boolean unwrapped) throws SQLException {
-        if (N.notEmpty(parameterTypes) && parameterTypes.length >= parameterCount) {
+        if (parameterTypes != null) {
             for (int i = 0; i < parameterCount; i++) {
-                if (unwrapped) {
-                    bindings.addUnwrapped(parameters[i], parameterTypes[i]);
-                } else {
-                    bindings.add(parameters[i], parameterTypes[i]);
-                }
+                bindings.addUnwrapped(parameters[i], parameterTypes[i]);
             }
-        } else if (N.notEmpty(parameters) && parameters.length >= parameterCount) {
+        } else {
             for (int i = 0; i < parameterCount; i++) {
                 bindings.add(parameters[i]);
             }
@@ -8679,13 +8745,45 @@ public final class JdbcUtil {
      */
     static Dataset extractResultSetToDataset(final ResultSet rs, final int offset, int count, final RowFilter filter, final RowExtractor rowExtractor,
             final boolean checkDateType) throws SQLException {
+        return extractResultSetToDataset(rs, offset, count, filter, rowExtractor, checkDateType, NOT_CANCELLED);
+    }
+
+    private static final BooleanSupplier NOT_CANCELLED = () -> false;
+
+    /**
+     * {@link Jdbc.BiResultExtractor#TO_DATASET} of a query stream: reads the metadata once (not once for the column labels
+     * and again for the dataset), and stops, as the column-label read of the other extractors does, when the stream is
+     * closed from a metadata call.
+     *
+     * @throws NoSuchElementException if {@code cancelled} reports a close during a metadata call
+     */
+    static Dataset extractDataUnlessCancelled(final ResultSet rs, final BooleanSupplier cancelled) throws SQLException {
+        if (rs == null) {
+            return N.newEmptyDataset();
+        }
+
+        final boolean checkDateType = !(rs instanceof ResultSetProxy) && checkDateType(rs);
+        return extractResultSetToDataset(rs, 0, Integer.MAX_VALUE, INTERNAL_DUMMY_ROW_FILTER, INTERNAL_DUMMY_ROW_EXTRACTOR, checkDateType, cancelled);
+    }
+
+    private static void throwIfCancelled(final BooleanSupplier cancelled) {
+        if (cancelled.getAsBoolean()) {
+            throw new NoSuchElementException("Query stream is closed");
+        }
+    }
+
+    private static Dataset extractResultSetToDataset(final ResultSet rs, final int offset, int count, final RowFilter filter, final RowExtractor rowExtractor,
+            final boolean checkDateType, final BooleanSupplier cancelled) throws SQLException {
         final ResultSetMetaData rsmd = requireColumnMetadata(rs);
+        throwIfCancelled(cancelled);
         final int columnCount = rsmd.getColumnCount();
+        throwIfCancelled(cancelled);
         final List<String> columnNameList = new ArrayList<>(columnCount);
         final List<List<Object>> columnList = new ArrayList<>(columnCount);
 
         for (int i = 0; i < columnCount;) {
-            columnNameList.add(JdbcUtil.getColumnLabel(rsmd, ++i));
+            columnNameList.add(readColumnLabel(rsmd, ++i, cancelled));
+            throwIfCancelled(cancelled);
             columnList.add(new ArrayList<>());
         }
 
@@ -9091,6 +9189,9 @@ public final class JdbcUtil {
      */
     public static <T> Stream<T> stream(final ResultSet rs, final RowFilter rowFilter, final RowMapper<? extends T> rowMapper) throws IllegalArgumentException {
         N.checkArgNotNull(rs, cs.rs);
+        N.checkArgNotNull(rowFilter, cs.rowFilter);
+        N.checkArgNotNull(rowMapper, cs.rowMapper);
+
         return streamRows(iterate(rs, rowFilter, rowMapper, null));
     }
 
@@ -9107,13 +9208,9 @@ public final class JdbcUtil {
      * @param rowMapper The {@link RowMapper} used to map each filtered row.
      * @param onClose An optional action to run when the iterator is closed. Can be {@code null}.
      * @return an iterator over the filtered, mapped rows that remembers exhaustion without advancing the JDBC cursor again
-     * @throws IllegalArgumentException if {@code rowFilter} or {@code rowMapper} is {@code null}.
      */
-    static <T> ObjIteratorEx<T> iterate(final ResultSet resultSet, final RowFilter rowFilter, final RowMapper<? extends T> rowMapper, final Runnable onClose)
-            throws IllegalArgumentException {
-        N.checkArgNotNull(rowFilter, cs.rowFilter);
-        N.checkArgNotNull(rowMapper, cs.rowMapper);
-
+    static <T> ObjIteratorEx<T> iterate(final ResultSet resultSet, final RowFilter rowFilter, final RowMapper<? extends T> rowMapper, final Runnable onClose) {
+        // As for the other iterate overloads, the public callers have validated the arguments.
         return new ResultSetRowIterator<>(resultSet, rowFilter, rowMapper, onClose);
     }
 
@@ -9978,8 +10075,9 @@ public final class JdbcUtil {
                         }
                     } else if (prefetched != null) {
                         JdbcUtil.closeQuietly(prefetched);
-                    } else if (isNextResultSet && !noMoreResult) {
-                        // The current result has not been fetched/delivered, including a never-consumed iterator.
+                    } else if (isNextResultSet && !noMoreResult && !isStatementKnownClosed(stmt)) {
+                        // The current result has not been fetched/delivered, including a never-consumed iterator. Closing the
+                        // statement already closed it; asking a closed statement for it fails and only logged a bogus warning.
                         JdbcUtil.closeQuietly(stmt.getResultSet());
                     }
                 } catch (final SQLException e) {
@@ -13410,7 +13508,7 @@ public final class JdbcUtil {
         private Throwable primary;
         private IdentityHashMap<Object, Boolean> discarded;
         private IdentityHashMap<Object, Boolean> released;
-        private IdentityHashMap<Map<?, ?>, Boolean> borrowedRows;
+        private IdentityHashMap<Object, Boolean> borrowedRows;
         private IdentityHashMap<Object, Boolean> borrowedHandles;
         private boolean borrowedRowsScanned;
 
@@ -13436,10 +13534,11 @@ public final class JdbcUtil {
                     for (final Object cell : cells) {
                         visit.accept(cell);
                     }
+                } else if (borrowedRowsScanned && borrowedRows.containsKey(result)) {
+                    // A supplier can provide a populated map or collection. Its handles were protected together.
+                    return;
                 } else if (result instanceof final Map<?, ?> row) {
-                    if (!borrowedRowsScanned || !borrowedRows.containsKey(row)) {
-                        visitCells(row.values(), visit);
-                    }
+                    visitCells(row.values(), visit);
                 } else if (result instanceof final Collection<?> rows) {
                     if (shape == ResultShape.CELLS) {
                         visitCells(rows, visit);
@@ -13482,7 +13581,7 @@ public final class JdbcUtil {
             }
         }
 
-        void borrowRow(final Map<?, ?> row) {
+        void borrowRow(final Object row) {
             if (borrowedRows == null) {
                 borrowedRows = new IdentityHashMap<>(2);
             }
@@ -13525,9 +13624,9 @@ public final class JdbcUtil {
             }
 
             // Protect the supplier's handles before freeing even the first displaced value. A pre-populated
-            // map can share it with an earlier or later row. Ordinary successful reads need no extra traversal.
+            // map or collection can share it with an earlier or later row. Ordinary successful reads need no extra traversal.
             if (borrowedRows != null && !borrowedRowsScanned && (failure != null || discarded != null)) {
-                for (final Map<?, ?> row : borrowedRows.keySet()) {
+                for (final Object row : borrowedRows.keySet()) {
                     visitResult(row, ResultShape.CELLS, this::borrowHandle);
                 }
                 borrowedRowsScanned = true;
@@ -14726,7 +14825,7 @@ public final class JdbcUtil {
      * @throws IllegalArgumentException if {@code sqlAction} is {@code null}.
      * @throws E if the action throws an exception.
      */
-    public static <E extends Exception> void runWithSqlLogDisabled(final Throwables.Runnable<E> sqlAction) throws IllegalArgumentException, E {
+    public static <E extends Throwable> void runWithSqlLogDisabled(final Throwables.Runnable<E> sqlAction) throws IllegalArgumentException, E {
         N.checkArgNotNull(sqlAction, cs.sqlAction);
 
         callWithSqlLogDisabled(() -> {
@@ -14765,7 +14864,7 @@ public final class JdbcUtil {
      * @throws IllegalArgumentException if {@code sqlAction} is {@code null}.
      * @throws E if the callable throws an exception.
      */
-    public static <R, E extends Exception> R callWithSqlLogDisabled(final Throwables.Callable<? extends R, E> sqlAction) throws IllegalArgumentException, E {
+    public static <R, E extends Throwable> R callWithSqlLogDisabled(final Throwables.Callable<? extends R, E> sqlAction) throws IllegalArgumentException, E {
         N.checkArgNotNull(sqlAction, cs.sqlAction);
 
         final SqlLogConfig config = sqlLogConfig();
@@ -15506,8 +15605,9 @@ public final class JdbcUtil {
      *
      * @param ds the data source of the work the action undoes
      * @param action the action to run after a Spring rollback
-     * @return {@code true} if it was registered, {@code false} if Spring's transaction synchronization is not active (or
-     *         Spring is not available)
+     * @return {@code true} if it was registered, {@code false} if Spring's transaction synchronization is not active (also
+     *         when a tracked transaction that owns {@code ds} runs without it), the transaction's completion has started
+     *         already, or Spring is not available
      */
     static boolean registerSpringRollbackAction(final javax.sql.DataSource ds, final Runnable action) {
         if (!isInSpring) {
@@ -15735,7 +15835,8 @@ public final class JdbcUtil {
          *        {@code null} to register it in any case
          * @param action the action
          * @return {@code true} if it was registered (or one with an equal key was), {@code false} if Spring's transaction
-         *         synchronization is not active, or the transaction has committed already (its {@code afterCommit} callbacks run)
+         *         synchronization is not active (also when a tracked transaction that owns the connection runs without it), or
+         *         the transaction's completion has started already (its {@code afterCommit} or {@code afterCompletion} callbacks run)
          */
         static boolean registerCommitAction(final Object dataSourceKey, final Object key, final Runnable action) {
             final SpringRollbackActions synchronization = forDataSource(dataSourceKey);
@@ -15845,7 +15946,9 @@ public final class JdbcUtil {
          *
          * @param dataSourceKey the (unwrapped) data source of the work the action undoes
          * @param action the action to run after a Spring rollback
-         * @return {@code true} if it was registered, {@code false} if Spring's transaction synchronization is not active
+         * @return {@code true} if it was registered, {@code false} if Spring's transaction synchronization is not active (also
+         *         when a tracked transaction that owns the connection runs without it), or the transaction's completion has
+         *         started already
          */
         static boolean register(final Object dataSourceKey, final Runnable action) {
             final SpringRollbackActions rollbackActions = forDataSource(dataSourceKey);
@@ -15972,6 +16075,9 @@ public final class JdbcUtil {
 
             // The holder is already marked. A callback error or a failing appender must be returned
             // for the scope to propagate after cleanup. Throwing here would report a failed mark.
+            // This handler never sees a deferred run (which would write into an already returned result): RollbackActionLog
+            // defers a rerun to a cancelled savepoint reservation only for an untagged log (tag == null), and dataSourceKey is
+            // never null here (Spring rejects a null resource key; markUnboundRollbackOnly returns before).
             final Error[] firstError = { null };
             try {
                 synchronization.log.runNewestFirstSinceNewestMark(dataSourceKey, e -> {
@@ -17725,7 +17831,7 @@ public final class JdbcUtil {
      * @see #callIgnoringSpringTransaction(Throwables.Callable)
      * @see #runOutsideTransaction(javax.sql.DataSource, Throwables.Runnable)
      */
-    public static <E extends Exception> void runIgnoringSpringTransaction(final Throwables.Runnable<E> sqlAction) throws IllegalArgumentException, E {
+    public static <E extends Throwable> void runIgnoringSpringTransaction(final Throwables.Runnable<E> sqlAction) throws IllegalArgumentException, E {
         N.checkArgNotNull(sqlAction, cs.sqlAction);
 
         callIgnoringSpringTransaction(() -> {
@@ -17773,7 +17879,7 @@ public final class JdbcUtil {
      * @see #runIgnoringSpringTransaction(Throwables.Runnable)
      * @see #callOutsideTransaction(javax.sql.DataSource, Throwables.Callable)
      */
-    public static <R, E extends Exception> R callIgnoringSpringTransaction(final Throwables.Callable<? extends R, E> sqlAction)
+    public static <R, E extends Throwable> R callIgnoringSpringTransaction(final Throwables.Callable<? extends R, E> sqlAction)
             throws IllegalArgumentException, E {
         N.checkArgNotNull(sqlAction, cs.sqlAction);
 

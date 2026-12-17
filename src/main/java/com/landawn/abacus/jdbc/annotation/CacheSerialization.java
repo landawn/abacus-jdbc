@@ -204,7 +204,8 @@ public enum CacheSerialization {
      * {@code YearMonth}) fails the copy. Use {@link #KRYO} or {@link #NONE} when such bean properties must be copied
      * exactly.</p>
      *
-     * <p>Supported standard and library sorted sets and maps reached through the result's array, collection,
+     * <p>Supported standard and library sorted sets and maps, {@link java.util.PriorityQueue} and
+     * {@link java.util.concurrent.PriorityBlockingQueue} reached through the result's array, collection,
      * map or optional/nullable container tree retain their comparator instance while their contents are copied.
      * Supported library immutable container wrappers are retained when required by the declared type or the
      * root runtime type; plain {@code ImmutableSet}, {@code ImmutableMap} and {@code ImmutableBiMap} copies keep
@@ -214,9 +215,13 @@ public enum CacheSerialization {
      * generic types where available; unresolved comparison keys or elements use a common runtime type when
      * possible so that they remain compatible with the comparator.</p>
      *
-     * <p>During comparator-preserving copying, custom concrete sorted-container classes use the JSON parser's
-     * constructor rules and retain the comparator and other state initialized by their constructor. A fresh
-     * comparator instance is allowed. After population, each copy checks its size and compares corresponding
+     * <p>For a custom sorted set, sorted map or priority queue with a comparator, the copy can use a
+     * {@link java.util.TreeSet}, {@link java.util.TreeMap}, {@link java.util.PriorityQueue} or
+     * {@link java.util.concurrent.PriorityBlockingQueue} with that comparator if the declared collection
+     * or map type accepts it. This also applies to values held by an optional or nullable wrapper.
+     * When the copy must retain a custom concrete class, it uses the JSON parser's constructor rules and
+     * retains the comparator and other state initialized by its constructor. A fresh comparator instance
+     * is allowed. For custom sorted sets and maps, each copy checks its size and compares corresponding
      * source and copied keys/elements in iteration order using the source comparator (or natural ordering).
      * Detected changes in size, comparison keys or order, or an inability to verify the copied values, cause
      * {@code UnsupportedOperationException}. This validates the current contents, not comparator equivalence

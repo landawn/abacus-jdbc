@@ -288,7 +288,7 @@ public final class DBLock implements AutoCloseable {
     DBLock(final DataSource ds, final String tableName, final LongSupplier leaseTimeMillis) {
         N.checkArgNotNull(ds, cs.ds);
         N.checkArgNotBlank(tableName, cs.tableName);
-        N.checkArgNotNull(leaseTimeMillis, "leaseTimeMillis");
+        N.checkArgNotNull(leaseTimeMillis, cs.leaseTimeMillis);
         JdbcUtil.splitQualifiedSqlIdentifier(tableName, cs.tableName);
 
         this.ds = ds;

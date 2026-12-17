@@ -1165,8 +1165,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @SuppressWarnings("deprecation")
@@ -1210,8 +1211,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @Beta
@@ -1318,8 +1320,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @SuppressWarnings("deprecation")
@@ -1362,8 +1365,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @Beta
@@ -1452,8 +1456,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @SuppressWarnings("deprecation")
@@ -1495,8 +1500,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @SuppressWarnings("deprecation")
@@ -1570,8 +1576,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @SuppressWarnings("deprecation")
@@ -1611,8 +1618,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @SuppressWarnings("deprecation")
@@ -2108,8 +2116,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @SuppressWarnings("deprecation")
@@ -2160,8 +2169,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @Beta
@@ -2269,8 +2279,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @SuppressWarnings("deprecation")
@@ -2320,8 +2331,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @Beta
@@ -2399,8 +2411,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @SuppressWarnings("deprecation")
@@ -2442,8 +2455,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entity), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entity), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @SuppressWarnings("deprecation")
@@ -2516,8 +2530,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @SuppressWarnings("deprecation")
@@ -2561,8 +2576,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @throws UnsupportedOperationException if a join property being loaded is read-only
      * @throws UncheckedInterruptedException if the calling thread is interrupted while waiting for the parallel join tasks to finish.
      *         The wait is not cut short: the exception is thrown once every task has finished (the joins they loaded are set on
-     *         the entities), with the thread's interrupt status restored. A task's own {@code InterruptedException} also
-     *         restores the caller's interrupt status if it ran on that thread, including through a direct executor.
+     *         the entities), with the thread's interrupt status restored. It is also thrown if a join task itself fails with an
+     *         {@code InterruptedException}, which restores the caller's interrupt status only if that task ran on the calling
+     *         thread, including through a direct executor.
      *         An earlier failure or a task {@code Error} takes precedence and carries the interruption as a suppressed failure.
      */
     @SuppressWarnings("deprecation")

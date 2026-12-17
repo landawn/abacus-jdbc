@@ -74,7 +74,8 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      *         For example, {@code FIRST_NAME} and {@code firstname} both resolve to {@code firstName}
      *         and write its mapped column.
      * @throws IllegalArgumentException if {@code entity} is {@code null}, or if {@code propNamesToSave} is null, empty,
-     *         contains a null, blank or unknown name, or names the same property twice. Only properties
+     *         contains a null, blank or unknown name or a property that is not a mapped column
+     *         ({@code @Transient}, {@code @JoinedBy}), or names the same property twice. Only properties
      *         of the DAO's declared entity class are accepted.
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
@@ -177,6 +178,7 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      *         and write its mapped column.
      * @throws IllegalArgumentException if {@code propNamesToSave} is null or empty, names a property twice,
      *         or contains a null, blank or unknown property of the DAO's declared entity class
+     *         or one that is not a mapped column ({@code @Transient}, {@code @JoinedBy})
      *         (checked even when {@code entities} is null or empty),
      *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
@@ -209,7 +211,8 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      * @param batchSize maximum number of entities per JDBC batch. All batches share one transaction
      *         when the input contains more than one element.
      * @throws IllegalArgumentException if {@code propNamesToSave} is null or empty, names a property twice,
-     *         or contains a null, blank or unknown property of the DAO's declared entity class,
+     *         or contains a null, blank or unknown property of the DAO's declared entity class
+     *         or one that is not a mapped column ({@code @Transient}, {@code @JoinedBy}),
      *         or if {@code batchSize} is not positive (all checked even when {@code entities} is {@code null} or empty),
      *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required

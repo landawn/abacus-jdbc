@@ -187,8 +187,8 @@ public final class DaoUtil {
     public static <T, E extends Throwable> T withPinnedDataSource(final DaoBase<?, ?> dao, final DataSource source, final Throwables.Supplier<T, E> operation)
             throws E {
         N.checkArgNotNull(dao, cs.dao);
-        N.checkArgNotNull(source, "source");
-        N.checkArgNotNull(operation, "operation");
+        N.checkArgNotNull(source, cs.source);
+        N.checkArgNotNull(operation, cs.operation);
 
         final PinnedDataSource previous = PINNED_DATA_SOURCE.get();
         PINNED_DATA_SOURCE.set(new PinnedDataSource(dao, source, previous));
@@ -246,12 +246,32 @@ public final class DaoUtil {
         return multipleQueries ? callPinned(dao, read) : read.get();
     }
 
+    /**
+     * Rejects an operation documented to run in one transaction on a DAO whose {@code dataSource()} returns
+     * {@code null} (allowed by {@code callPinned}): without a data source no transaction can be opened, and
+     * running the statements one by one would silently lose the documented all-or-nothing behavior.
+     *
+     * @param operation a short description of the operation, used as the start of the message
+     * @return the exception to throw
+     */
+    static IllegalStateException noDataSourceForTransaction(final String operation) {
+        return new IllegalStateException(operation + " runs in a transaction, which requires the DAO's dataSource(); this DAO returns null");
+    }
+
     static <T> T executeUpsert(final DaoBase<?, ?> dao, final boolean multipleRows, final Throwables.Supplier<T, SQLException> operation) throws SQLException {
         return callPinned(dao, () -> {
             final DataSource source = pinnedDataSource(dao);
             // Include the lookup in the rollback scope. A single row outside a transaction must
             // still work on externally managed connections that prohibit local transactions.
-            final SqlTransaction transaction = multipleRows || JdbcUtil.isInTransaction(source) ? JdbcUtil.beginTransaction(source) : null;
+            // A DAO without a data source (see callPinned) has no transaction to open or join:
+            // a single row runs without one; several rows fail before any statement rather than
+            // lose their all-or-nothing scope (isInTransaction/beginTransaction would reject the
+            // null source with an unrelated IAE).
+            if (source == null && multipleRows) {
+                throw noDataSourceForTransaction("An upsert of more than one entity");
+            }
+
+            final SqlTransaction transaction = source != null && (multipleRows || JdbcUtil.isInTransaction(source)) ? JdbcUtil.beginTransaction(source) : null;
             Throwable failure = null;
 
             try {
@@ -408,7 +428,13 @@ public final class DaoUtil {
         // WHY: a DAO double can omit targetEntityClass() or declare a non-bean scalar type (e.g. String);
         // ParserUtil.getBeanInfo rejects non-bean classes with IllegalArgumentException.
         final PropInfo property = entityClass != null && Beans.isBeanClass(entityClass) ? selectedProperty(ParserUtil.getBeanInfo(entityClass), name) : null;
-        return property == null ? ColumnOne.getObject() : ColumnOne.get((Type<R>) property.dbType);
+        if (property == null) {
+            return ColumnOne.getObject();
+        }
+
+        // The class mapper releases undelivered JDBC handles. A distinct property handler can lend a
+        // handle or define a different conversion, even when it compares equal to the class's default.
+        return property.dbType == N.typeOf(property.clazz) ? ColumnOne.get((Class<R>) property.clazz) : ColumnOne.get((Type<R>) property.dbType);
     }
 
     @SuppressWarnings("deprecation")
@@ -742,18 +768,6 @@ public final class DaoUtil {
             case 'ゖ' -> 'け';
             default -> hiragana;
         };
-    }
-
-    /**
-     * Returns whether a key component can hold a string or character subject to SQL collation.
-     *
-     * @param type the declared component type
-     * @return {@code true} for text, including mappings declared with a compatible supertype
-     */
-    @Internal
-    public static boolean isTextKeyType(final Class<?> type) {
-        return type == char.class || type.isAssignableFrom(Character.class) || type.isAssignableFrom(String.class) || type == StringBuilder.class
-                || type == StringBuffer.class;
     }
 
     /**

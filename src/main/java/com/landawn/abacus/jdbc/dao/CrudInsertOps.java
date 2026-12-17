@@ -180,7 +180,8 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *         and write its mapped column.
      * @return the ID of the inserted entity (either database-generated or entity-provided)
      * @throws IllegalArgumentException if {@code entity} is {@code null}, or if {@code propNamesToInsert} is null, empty,
-     *         contains a null, blank or unknown name, or names the same property twice. Only properties
+     *         contains a null, blank or unknown name or a property that is not a mapped column
+     *         ({@code @Transient}, {@code @JoinedBy}), or names the same property twice. Only properties
      *         of the DAO's declared entity class are accepted.
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled,
      *         {@code propNamesToInsert} includes an ID property and the entity's ID is not set, but {@link #generateId()} has not been overridden
@@ -328,6 +329,7 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *         (a driver may return only the database-generated column)
      * @throws IllegalArgumentException if {@code propNamesToInsert} is null or empty, names a property twice,
      *         or contains a null, blank or unknown property of the DAO's declared entity class
+     *         or one that is not a mapped column ({@code @Transient}, {@code @JoinedBy})
      *         (checked even when {@code entities} is null or empty), or if an element of {@code entities} is {@code null}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled,
      *         {@code propNamesToInsert} includes an ID property and an entity's ID is not set, but {@link #generateId()} has not been overridden
@@ -368,7 +370,8 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *         in input order. For a composite ID, the entities' full IDs are returned after the generated keys are written back
      *         (a driver may return only the database-generated column)
      * @throws IllegalArgumentException if {@code propNamesToInsert} is null or empty, names a property twice,
-     *         or contains a null, blank or unknown property of the DAO's declared entity class,
+     *         or contains a null, blank or unknown property of the DAO's declared entity class
+     *         or one that is not a mapped column ({@code @Transient}, {@code @JoinedBy}),
      *         or if {@code batchSize} is not positive (all checked even when {@code entities} is {@code null} or empty),
      *         or if an element of {@code entities} is {@code null}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled,

@@ -274,9 +274,8 @@ class DaoImplReviewFixTest extends TestBase {
         private static void checkJoinPlanFailureCreatesNoCache() throws Exception {
             final Class<ReadOnlyJoinEntityHelperIntegrationTest.RoUser> entityClass = ReadOnlyJoinEntityHelperIntegrationTest.RoUser.class;
             final String tableName = "ro_join_user";
-            // Pin the metadata createDao looks up, so the bounded cache cannot replace the instrumented JoinInfo objects.
+            // The metadata createDao looks up (cached per entity class while this strong reference keeps it in use).
             final Map<String, JoinInfo> joinInfo = JoinInfo.getEntityJoinInfo(PlanFailureCacheDao.class, entityClass, tableName);
-            JoinInfo.retainDaoJoinInfo(PlanFailureCacheDao.class, entityClass, tableName, joinInfo);
             final Field builderField = JoinInfo.class.getDeclaredField("planBuilder");
             builderField.setAccessible(true);
             final Map<JoinInfo, Object> builders = new IdentityHashMap<>();

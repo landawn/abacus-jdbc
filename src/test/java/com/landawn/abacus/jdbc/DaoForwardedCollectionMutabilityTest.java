@@ -111,7 +111,8 @@ class DaoForwardedCollectionMutabilityTest {
 
     private List<Long> storedIds() throws SQLException {
         final List<Long> ids = new ArrayList<>();
-        try (Statement statement = keeper.createStatement(); var rows = statement.executeQuery("SELECT id FROM fwd_item ORDER BY id")) {
+        try (Statement statement = keeper.createStatement();
+             var rows = statement.executeQuery("SELECT id FROM fwd_item ORDER BY id")) {
             while (rows.next()) {
                 ids.add(rows.getLong(1));
             }

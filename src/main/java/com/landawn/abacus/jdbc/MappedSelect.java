@@ -450,8 +450,8 @@ final class MappedSelect {
                 }
                 previousTokenStart = i;
                 previousTokenEnd = ++i;
-            } else if (ch == '[' && (brackets == Brackets.ARRAYS || arrayDepth > 0 || (brackets == Brackets.AUTO
-                    && JdbcCodeGenerationUtil.startsArrayExpression(sql, i, previousTokenStart, previousTokenEnd, commentStyle, false)))) {
+            } else if (ch == '[' && (brackets == Brackets.ARRAYS || arrayDepth > 0 || (brackets == Brackets.AUTO && JdbcCodeGenerationUtil
+                    .startsArrayExpression(sql, i, previousTokenStart, previousTokenEnd, commentStyle, false, lastHsqlCarriageReturn)))) {
                 // Only an unspecified dialect needs the heuristic. A standalone array can start
                 // the projection and its literals must follow the same escape rules as the outer SQL.
                 arrayDepth++;

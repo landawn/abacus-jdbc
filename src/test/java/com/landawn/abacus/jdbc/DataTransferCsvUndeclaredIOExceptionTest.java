@@ -194,7 +194,7 @@ class DataTransferCsvUndeclaredIOExceptionTest extends DataTransferUtilTestSuppo
     // The File overloads open the file reader themselves, so a reader failing on close cannot be passed through the public API;
     // the close helper they share is called reflectively.
     private static void closeCsvFileReader(final Reader reader, final Throwable primaryFailure) throws Throwable {
-        final Method method = DataTransferUtil.class.getDeclaredMethod("closeCsvFileReader", Reader.class, Throwable.class);
+        final Method method = DataTransferUtil.class.getDeclaredMethod("closeCsvFile", java.io.Closeable.class, Throwable.class);
         method.setAccessible(true);
 
         try {

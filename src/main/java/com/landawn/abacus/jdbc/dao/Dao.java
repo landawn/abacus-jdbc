@@ -488,7 +488,8 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      *
      * <p>Within a transaction on this data source, a nested or participating scope covers both the lookup
      * and the write. A failure in either step marks the transaction rollback-only. Outside a transaction
-     * the statements run independently, including on externally managed connections. Two concurrent calls
+     * the statements run independently, including on externally managed connections, as they do on a DAO whose
+     * {@code dataSource()} returns {@code null} (a custom or delegating implementation). Two concurrent calls
      * can both see no match. A unique constraint on the match columns prevents duplicate rows.</p>
      *
      * <p><b>Usage Examples:</b></p>

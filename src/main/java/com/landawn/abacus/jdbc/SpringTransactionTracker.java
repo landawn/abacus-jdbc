@@ -134,7 +134,7 @@ import org.springframework.transaction.support.DefaultTransactionStatus;
  * report can be delayed until the next cache read or monitoring call. Cross-thread detection of missing completion reports
  * is best-effort and is not guaranteed while the transaction status remains reachable (Spring keeps its completion in a
  * plain field). Until detection, unresolved snapshots may omit the transaction and confirmation may be rejected; caching
- * remains blocked. A warning identifies the transaction ID and tables.
+ * remains blocked. A warning identifies the transaction ID, its tables and the failure reported, if any.
  * Recovery is per transaction, never global: after verifying that that transaction's pending work can no longer commit,
  * confirm its ID. Closing an entity manager or returning from Spring's cleanup is not that verification. Without a clean
  * report or explicit confirmation, caching remains disabled indefinitely. The registry is process-local; restarting is not

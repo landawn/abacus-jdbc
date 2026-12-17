@@ -16,19 +16,26 @@
 package com.landawn.abacus.jdbc;
 
 import java.util.Objects;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Delayed;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionHandler;
+import java.util.concurrent.RunnableScheduledFuture;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.IOUtil;
@@ -330,12 +337,254 @@ final class JdbcWorkerFactory implements ThreadFactory {
     }
 
     static ScheduledExecutorService newLockScheduler() {
-        final ScheduledThreadPoolExecutor pool = new ScheduledThreadPoolExecutor(8);
+        return Executors.unconfigurableScheduledExecutorService(newLockSchedulerPool(8));
+    }
+
+    static ScheduledThreadPoolExecutor newLockSchedulerPool(final int maxThreadNum) {
+        final ScheduledThreadPoolExecutor pool = new LockScheduler(maxThreadNum);
         pool.setKeepAliveTime(180, TimeUnit.SECONDS);
         pool.allowCoreThreadTimeOut(true);
-        pool.setRemoveOnCancelPolicy(true);
         pool.setThreadFactory(new JdbcWorkerFactory("DBLock-refresh-", "DBLock-shutdown-hook", () -> shutdown(pool, 120_000L)));
-        return Executors.unconfigurableScheduledExecutorService(pool);
+        return pool;
+    }
+
+    /**
+     * ScheduledThreadPoolExecutor starts another core worker on every scheduled run until corePoolSize workers exist,
+     * and periodic runs rotate among the workers, so none of them times out: a fixed core of 8 kept 8 threads alive for a
+     * single DBLock. The core grows instead with the live tasks (at most one run of each executes at a time), up to
+     * {@code maxThreadNum}, and shrinks again as soon as a task is released. A task is live from its submission until it
+     * is done and its current run, if any, has returned: a task cancelled during a run that ignores interruption still
+     * occupies its worker. The maximum pool size follows the core, because the rotation keeps excess workers from ever
+     * timing out: only a worker above the maximum retires at once.
+     */
+    static final class LockScheduler extends ScheduledThreadPoolExecutor {
+        private final int maxThreadNum;
+        private final Object resizeLock = new Object();
+        private int liveTasks;
+
+        LockScheduler(final int maxThreadNum) {
+            super(1);
+            this.maxThreadNum = maxThreadNum;
+            setRemoveOnCancelPolicy(true);
+            setMaximumPoolSize(1);
+        }
+
+        // Called with resizeLock held. The maximum may never be below the core.
+        private void resize(final int tasks) {
+            final int wanted = Math.max(1, Math.min(maxThreadNum, tasks));
+            final int core = getCorePoolSize();
+            if (wanted > core) {
+                setMaximumPoolSize(wanted);
+                setCorePoolSize(wanted);
+            } else if (wanted < core) {
+                setCorePoolSize(wanted);
+                setMaximumPoolSize(wanted);
+            }
+        }
+
+        @Override
+        public ScheduledFuture<?> schedule(final Runnable command, final long delay, final TimeUnit unit) {
+            return schedule(Executors.callable(command), delay, unit);
+        }
+
+        @Override
+        public <V> ScheduledFuture<V> schedule(final Callable<V> callable, final long delay, final TimeUnit unit) {
+            final LockCommand<V> command = new LockCommand<>(Objects.requireNonNull(callable), null);
+            return command.submit(() -> super.schedule((Callable<V>) command, delay, unit));
+        }
+
+        @Override
+        public ScheduledFuture<?> scheduleAtFixedRate(final Runnable runnable, final long initialDelay, final long period, final TimeUnit unit) {
+            final LockCommand<Void> command = new LockCommand<>(null, Objects.requireNonNull(runnable));
+            return command.submit(() -> super.scheduleAtFixedRate(command, initialDelay, period, unit));
+        }
+
+        @Override
+        public ScheduledFuture<?> scheduleWithFixedDelay(final Runnable runnable, final long initialDelay, final long delay, final TimeUnit unit) {
+            final LockCommand<Void> command = new LockCommand<>(null, Objects.requireNonNull(runnable));
+            return command.submit(() -> super.scheduleWithFixedDelay(command, initialDelay, delay, unit));
+        }
+
+        // Keep the native task in the delay queue. Its heap index makes removal logarithmic. Enqueuing
+        // a future wrapper instead forces the JDK to search the whole queue on each cancellation.
+        @Override
+        protected <V> RunnableScheduledFuture<V> decorateTask(final Runnable runnable, final RunnableScheduledFuture<V> task) {
+            ((LockCommand<?>) runnable).queued = task;
+            return task;
+        }
+
+        @Override
+        protected <V> RunnableScheduledFuture<V> decorateTask(final Callable<V> callable, final RunnableScheduledFuture<V> task) {
+            ((LockCommand<?>) callable).queued = task;
+            return task;
+        }
+
+        // The command owns the callback, so a completed future need not retain it. The scheduling
+        // thread holds the reservation monitor through submission, never through a JDBC call.
+        private final class LockCommand<V> implements Callable<V>, Runnable {
+            private final Callable<V> once;
+            private final Runnable periodic;
+            private final Reservation reservation = new Reservation();
+            private RunnableScheduledFuture<?> queued;
+
+            LockCommand(final Callable<V> once, final Runnable periodic) {
+                this.once = once;
+                this.periodic = periodic;
+            }
+
+            <T> ScheduledFuture<T> submit(final Supplier<ScheduledFuture<T>> schedule) {
+                synchronized (reservation) {
+                    try {
+                        synchronized (resizeLock) {
+                            resize(++liveTasks);
+                        }
+                        final ScheduledFuture<T> task = schedule.get();
+                        if (task.isCancelled()) {
+                            reservation.release();
+                        }
+                        return new LockTask<>(task, reservation);
+                    } catch (final Throwable failure) {
+                        // Worker startup can throw AFTER enqueue. Another worker may already have taken
+                        // this task, but it cannot enter the callback until we finish rolling back.
+                        try {
+                            if (queued != null) {
+                                queued.cancel(false);
+                                if (!getRemoveOnCancelPolicy()) {
+                                    remove(queued);
+                                }
+                            }
+                        } finally {
+                            reservation.release();
+                        }
+                        throw failure;
+                    }
+                }
+            }
+
+            @Override
+            public V call() throws Exception {
+                if (!reservation.start()) {
+                    return null;
+                }
+                try {
+                    return once.call();
+                } finally {
+                    reservation.finish(false);
+                }
+            }
+
+            @Override
+            public void run() {
+                if (!reservation.start()) {
+                    return;
+                }
+                boolean repeat = false;
+                try {
+                    periodic.run();
+                    repeat = true;
+                } finally {
+                    reservation.finish(repeat);
+                }
+            }
+        }
+
+        // A cancelled future is done immediately. Keep its worker reserved until a callback that
+        // ignores interruption actually exits. No global lock is needed on a normal periodic run.
+        private final class Reservation {
+            private boolean running;
+            private boolean cancelled;
+            private boolean released;
+
+            synchronized boolean start() {
+                if (released) {
+                    return false;
+                }
+                running = true;
+                return true;
+            }
+
+            synchronized void finish(final boolean repeat) {
+                running = false;
+                if (!repeat || cancelled) {
+                    release();
+                }
+            }
+
+            synchronized void cancel() {
+                cancelled = true;
+                if (!running) {
+                    release();
+                }
+            }
+
+            // Called with this reservation locked.
+            private void release() {
+                if (!released) {
+                    released = true;
+                    synchronized (resizeLock) {
+                        liveTasks--;
+                        if (!isShutdown()) {
+                            resize(liveTasks);
+                        }
+                    }
+                }
+            }
+        }
+
+        private static final class LockTask<V> implements ScheduledFuture<V> {
+            private final ScheduledFuture<V> task;
+            private final Reservation reservation;
+
+            LockTask(final ScheduledFuture<V> task, final Reservation reservation) {
+                this.task = task;
+                this.reservation = reservation;
+            }
+
+            @Override
+            public boolean cancel(final boolean mayInterruptIfRunning) {
+                final boolean cancelled = task.cancel(mayInterruptIfRunning);
+                if (cancelled) {
+                    reservation.cancel();
+                }
+                return cancelled;
+            }
+
+            @Override
+            public long getDelay(final TimeUnit unit) {
+                return task.getDelay(unit);
+            }
+
+            @Override
+            public int compareTo(final Delayed other) {
+                // Unwrapped, equal trigger times keep their submission order.
+                return task.compareTo(other instanceof LockTask<?> lockTask ? lockTask.task : other);
+            }
+
+            @Override
+            public boolean isCancelled() {
+                return task.isCancelled();
+            }
+
+            @Override
+            public boolean isDone() {
+                return task.isDone();
+            }
+
+            @Override
+            public V get() throws InterruptedException, ExecutionException {
+                return task.get();
+            }
+
+            @Override
+            public V get(final long timeout, final TimeUnit unit) throws InterruptedException, ExecutionException, TimeoutException {
+                return task.get(timeout, unit);
+            }
+
+            @Override
+            public String toString() {
+                return task.toString();
+            }
+        }
     }
 
     @SuppressWarnings("removal")

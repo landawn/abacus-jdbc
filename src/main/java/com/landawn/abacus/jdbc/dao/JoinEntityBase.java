@@ -38,7 +38,8 @@ import com.landawn.abacus.jdbc.annotation.NonDBOperation;
  * <p>Materialized reads check required keys before loading multiple associations. Streams check
  * each batch as it arrives. A database or mapping failure can leave earlier associations populated.
  * In a transaction on the DAO's data source, parallel loaders run on the calling thread so they see
- * uncommitted changes. They also stay on that thread when transaction ownership cannot be determined.
+ * uncommitted changes. They run one at a time and stop at the first failure. They also stay on that
+ * thread when transaction ownership cannot be determined.
  * If the ownership check reports an interruption of the caller, its interrupt status is restored.</p>
  *
  * <p><b>Streams and Connection Holding:</b> Join-loading {@code stream(...)} methods are lazily

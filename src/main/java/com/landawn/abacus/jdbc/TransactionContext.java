@@ -292,7 +292,7 @@ final class TransactionContext {
 
             if (isolationAttempted) {
                 try {
-                    conn.setTransactionIsolation(_originalIsolationLevel);
+                    restoreConnectionIsolation(_originalIsolationLevel);
                 } catch (final Throwable restoreException) { //NOSONAR
                     failure = mergePreservingVmError(failure, restoreException);
                 }
@@ -538,7 +538,7 @@ final class TransactionContext {
      */
     private Throwable restoreIsolationLevel(final IsolationLevel isolationLevel, final Throwable failure, final Throwable original) {
         try {
-            _conn.setTransactionIsolation(toConnectionIsolationLevel(isolationLevel));
+            restoreConnectionIsolation(toConnectionIsolationLevel(isolationLevel));
         } catch (final Throwable restoreException) { //NOSONAR - still run pending rollback actions
             // A driver may apply a change before throwing. If the compensating change also fails,
             // the connection can no longer be trusted to provide the isolation the caller requested.
@@ -604,7 +604,7 @@ final class TransactionContext {
         // Restore only when the effective level actually changes: some drivers reject even reapplying the current value.
         if (toConnectionIsolationLevel(_isolationLevel) != toConnectionIsolationLevel(preIsolationLevel)) {
             try {
-                _conn.setTransactionIsolation(toConnectionIsolationLevel(_isolationLevel));
+                restoreConnectionIsolation(toConnectionIsolationLevel(_isolationLevel));
             } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                 if (forceExit) {
                     // The cleanup path: exit anyway (a retry would keep failing, e.g. on PostgreSQL). The enclosing scope can no
@@ -1499,6 +1499,9 @@ final class TransactionContext {
     }
 
     private static void reportDeferredRollbackFailure(final Throwable failure) {
+        // WHY only a VirtualMachineError is thrown, unlike the other rollback paths: this runs when a savepoint reservation is
+        // cancelled, on the stack of another transaction's savepoint or nested begin, long after this participant's rollback
+        // returned. An ordinary Error of this participant's ID setter must not fail that unrelated work; it is logged.
         if (failure instanceof final VirtualMachineError fatal) {
             throw fatal;
         }
@@ -1683,7 +1686,7 @@ final class TransactionContext {
         }
 
         try {
-            _conn.setTransactionIsolation(_originalIsolationLevel);
+            restoreConnectionIsolation(_originalIsolationLevel);
         } catch (final SQLException e) {
             logFailure = mergeCleanupFailures(primaryFailure, logFailure, logCleanupFailure(e,
                     () -> logger.warn(e, "Failed to reset transaction isolation for transaction(id={}) to {}", _timedId, _originalIsolationLevel)));
@@ -1828,6 +1831,22 @@ final class TransactionContext {
      */
     private int toConnectionIsolationLevel(final IsolationLevel isolationLevel) {
         return isolationLevel == IsolationLevel.DEFAULT ? _originalIsolationLevel : isolationLevel.intValue();
+    }
+
+    /**
+     * Sets the connection back to {@code level}, a level captured from it (or a scope's level), unless that is
+     * {@link Connection#TRANSACTION_NONE} and the connection still reports it.
+     *
+     * @param level the JDBC isolation level to restore
+     * @throws SQLException if the connection rejects reading or setting the level
+     */
+    private void restoreConnectionIsolation(final int level) throws SQLException {
+        // WHY: JDBC forbids passing TRANSACTION_NONE to setTransactionIsolation. A driver reporting it (no transaction support
+        // claimed, or the level unknown) rejected the reset of every transaction (a WARN each), a nested scope's commit, and
+        // made a rejected nested level rollback-only. Still attempted after the level was changed, as nothing else restores it.
+        if (level != Connection.TRANSACTION_NONE || _conn.getTransactionIsolation() != Connection.TRANSACTION_NONE) {
+            _conn.setTransactionIsolation(level);
+        }
     }
 
     /**

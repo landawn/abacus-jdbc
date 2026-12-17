@@ -1116,8 +1116,7 @@ final class ResultSetProxy implements ResultSet {
                 final boolean timestampColumn = "java.sql.Timestamp".equals(declaredType) || "oracle.sql.TIMESTAMP".equals(declaredType);
 
                 if (oracleTimestamp || zonedTimestamp) {
-                    // TIMESTAMPLTZ needs the connection's session time zone. Let the driver do that conversion.
-                    value = zonedTimestamp ? delegate.getTimestamp(columnIndex) : ((oracle.sql.Datum) value).timestampValue();
+                    value = oracleTimestampValue(value, columnIndex);
                     if (timestampColumn || "oracle.sql.TIMESTAMPTZ".equals(declaredType) || "oracle.sql.TIMESTAMPLTZ".equals(declaredType)) {
                         getter = ColumnGetter.GET_TIMESTAMP;
                     }
@@ -1159,13 +1158,21 @@ final class ResultSetProxy implements ResultSet {
 
         final String className = value.getClass().getName();
 
-        if ("oracle.sql.TIMESTAMP".equals(className)) {
-            return ((oracle.sql.Datum) value).timestampValue();
-        } else if ("oracle.sql.TIMESTAMPTZ".equals(className) || "oracle.sql.TIMESTAMPLTZ".equals(className) || className.startsWith("oracle.sql.DATE")) {
+        if ("oracle.sql.TIMESTAMP".equals(className) || "oracle.sql.TIMESTAMPTZ".equals(className) || "oracle.sql.TIMESTAMPLTZ".equals(className)) {
+            return oracleTimestampValue(value, columnIndex);
+        } else if (className.startsWith("oracle.sql.DATE")) {
             return delegate.getTimestamp(columnIndex);
         }
 
         return value;
+    }
+
+    // WHY the shared JdbcUtil converter instead of casting to oracle.sql.Datum here: an oracle.sql.TIMESTAMP of another copy
+    // of the Oracle driver (a web application's own ojdbc beside one visible to this library, or none visible here) cannot
+    // be cast to this library's Datum; the converter reads such a value, and TIMESTAMPTZ/TIMESTAMPLTZ (which need the
+    // connection's session time zone), through the driver's getTimestamp. It keeps both read paths converting alike.
+    private Object oracleTimestampValue(final Object value, final int columnIndex) throws SQLException {
+        return JdbcUtil.columnConvertersOf(value.getClass())._1.apply(delegate, columnIndex, value);
     }
 
     /**

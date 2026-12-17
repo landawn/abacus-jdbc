@@ -959,9 +959,6 @@ public class JoinInfoReviewFixesTest extends TestBase {
         assertThrows(NoSuchFieldException.class, () -> JoinInfo.class.getDeclaredField("daoJoinMetadataPool"));
         assertThrows(NoSuchFieldException.class, () -> JoinInfo.class.getDeclaredField("tableName"));
 
-        // Package-private retention hooks remain callable no-ops for cross-module compatibility.
-        JoinInfo.retainDaoJoinInfo(StrictDirectOwnerDao.class, DirectWhitespaceOwner.class, "ws_owner_1", strictFirst);
-        JoinInfo.releaseDaoJoinInfo(StrictDirectOwnerDao.class, DirectWhitespaceOwner.class, "ws_owner_1", strictFirst);
         assertSame(strictFirst, JoinInfo.getEntityJoinInfo(StrictDirectOwnerDao.class, DirectWhitespaceOwner.class, "ws_owner_1"));
     }
 

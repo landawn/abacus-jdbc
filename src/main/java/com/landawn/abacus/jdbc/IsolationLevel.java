@@ -56,7 +56,9 @@ public enum IsolationLevel {
      *
      * <p>This is a descriptive value returned by JDBC for a connection that does not support
      * transactions. It is not a usable isolation level for beginning a transaction: passing it to
-     * {@code JdbcUtil.beginTransaction(...)} throws {@link IllegalArgumentException}.</p>
+     * {@code JdbcUtil.beginTransaction(...)} throws {@link IllegalArgumentException}. When a connection reports it as its
+     * original level, completing a transaction (or a nested scope) sets the connection back to it only if the connection
+     * no longer reports it, as JDBC does not accept it as an argument of {@code setTransactionIsolation}.</p>
      *
      * @deprecated This isolation level is rarely encountered in modern relational databases and
      *             cannot be used to begin a transaction.

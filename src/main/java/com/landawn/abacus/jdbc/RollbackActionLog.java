@@ -498,7 +498,7 @@ final class RollbackActionLog {
 
         /** Creates a per-log mark following a shared cross-manager {@link SavepointReservation}. */
         SavepointMark(final SavepointReservation reservation) {
-            this.reservation = N.checkArgNotNull(reservation, "reservation");
+            this.reservation = N.checkArgNotNull(reservation, cs.reservation);
             savepointRef = null;
             active = false;
         }
@@ -891,7 +891,9 @@ final class RollbackActionLog {
                         final Object original = idValues[offset + j];
                         if (!sameIdValue(current, original)) {
                             verified = false;
-                            idPropInfos[j].setPropValue(entity, original);
+                            // A copy, not the snapshot's own value: an in-place edit of the restored mutable ID (an
+                            // AtomicLong, an array) must not change the values copyInitialValues() hands out later.
+                            idPropInfos[j].setPropValue(entity, copyIdValue(original));
                         }
                     } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                         // One batch snapshot covers many IDs; a broken accessor must not leave all later IDs assigned. WHY

@@ -716,6 +716,13 @@ public final class JoinInfo {
 
                 final String selectBaseSql = selectSql.substring(0, selectWhereIdx);
 
+                // A single-key IN list differs between chunks only in its placeholder count. Render the default
+                // SELECT and the DELETE once here and repeat the placeholder, rather than rebuilding them per chunk.
+                final String[] selectInTemplate = referencedPropInfos.length == 1 ? aroundPlaceholder(keyIn(dsl.selectFrom(referencedEntityClass), 1).query())
+                        : null;
+                final String[] deleteInTemplate = referencedPropInfos.length == 1 ? aroundPlaceholder(keyIn(dsl.deleteFrom(referencedEntityClass), 1).query())
+                        : null;
+
                 final BiFunction<Collection<String>, Integer, String> batchSelectSqlBuilder = (selectPropNames, batchSize) -> {
                     N.checkArgNotNull(batchSize, cs.batchSize);
                     N.checkArgPositive(batchSize, cs.batchSize);
@@ -730,11 +737,8 @@ public final class JoinInfo {
                         return Strings.repeat(selectSingleCond, batchSize, " OR ", prefix + " WHERE (", ")");
                     }
 
-                    final Function<SqlBuilder, SP> whereIn = sb -> sb.append(Filters.expr(referencedPropInfos[0].name))
-                            .append(Strings.repeat("?", batchSize, ", ", " IN (", ")"))
-                            .build();
-                    return N.isEmpty(selectPropNames) ? whereIn.apply(dsl.selectFrom(referencedEntityClass)).query()
-                            : partialSelect(dsl, selectPropNames, null, whereIn);
+                    return N.isEmpty(selectPropNames) ? Strings.repeat("?", batchSize, ", ", selectInTemplate[0], selectInTemplate[1])
+                            : partialSelect(dsl, selectPropNames, null, sb -> keyIn(sb, batchSize));
                 };
 
                 final String deleteBaseSql = deleteSql.substring(0, deleteWhereIdx);
@@ -744,11 +748,7 @@ public final class JoinInfo {
                     if (batchSize == 1) {
                         return deleteSql;
                     } else if (referencedPropInfos.length == 1) {
-                        return dsl.deleteFrom(referencedEntityClass)
-                                .append(Filters.expr(referencedPropInfos[0].name))
-                                .append(Strings.repeat("?", batchSize, ", ", " IN (", ")"))
-                                .build()
-                                .query();
+                        return Strings.repeat("?", batchSize, ", ", deleteInTemplate[0], deleteInTemplate[1]);
                     } else {
                         return Strings.repeat(deleteSingleCond, batchSize, " OR ", deleteBaseSql + " WHERE (", ")");
                     }
@@ -1776,36 +1776,6 @@ public final class JoinInfo {
     }
 
     /**
-     * Retained for package-internal compatibility with DAO proxy lifecycle hooks.
-     * Join metadata is attached directly to {@code entityClass} via {@link ClassValue}, so no
-     * explicit retention or eviction tracking is required.
-     *
-     * @param daoClass the DAO interface of the registered proxy
-     * @param entityClass the target entity class of the proxy
-     * @param tableName the target table name of the proxy
-     * @param entityJoinInfo the unmodifiable map obtained from {@link #getEntityJoinInfo(Class, Class, String)}
-     */
-    @SuppressWarnings("unused")
-    static void retainDaoJoinInfo(final Class<?> daoClass, final Class<?> entityClass, final String tableName, final Map<String, JoinInfo> entityJoinInfo) {
-        // No-op: metadata lifetime is bound to entityClass via ClassValue.
-    }
-
-    /**
-     * Retained for package-internal compatibility with DAO proxy lifecycle hooks.
-     * Join metadata is attached directly to {@code entityClass} via {@link ClassValue}, so no
-     * explicit release is required when a DAO proxy is evicted or discarded.
-     *
-     * @param daoClass the DAO interface of the proxy
-     * @param entityClass the target entity class of the proxy
-     * @param tableName the target table name of the proxy
-     * @param entityJoinInfo the map previously obtained for the proxy
-     */
-    @SuppressWarnings("unused")
-    static void releaseDaoJoinInfo(final Class<?> daoClass, final Class<?> entityClass, final String tableName, final Map<String, JoinInfo> entityJoinInfo) {
-        // No-op: metadata lifetime is bound to entityClass via ClassValue.
-    }
-
-    /**
      * Retrieves all join information for the specified entity class.
      * This method returns a map of property names to their corresponding JoinInfo objects
      * for all properties annotated with {@code @JoinedBy} in the entity class.
@@ -2008,6 +1978,19 @@ public final class JoinInfo {
     private static int clauseOffset(final String sql, final String keyword) {
         final int index = templateTokenIndex(sql, keyword);
         return index > 0 ? index - 1 : -1;
+    }
+
+    /** Appends the single referenced key's {@code IN} list with {@code batchSize} placeholders and builds the statement. */
+    private SP keyIn(final SqlBuilder sb, final int batchSize) {
+        return sb.append(Filters.expr(referencedPropInfos[0].name)).append(Strings.repeat("?", batchSize, ", ", " IN (", ")")).build();
+    }
+
+    // Splits a template rendered with a one-element IN list around its placeholder. The first placeholder
+    // token is the generated one: a quoted identifier containing '?' is a single token of its own.
+    private static String[] aroundPlaceholder(final String sql) {
+        final int index = templateTokenIndex(sql, "?");
+        N.checkState(index >= 0, "SQL does not contain the expected IN placeholder: %s", sql);
+        return new String[] { sql.substring(0, index), sql.substring(index + 1) };
     }
 
     private static String withJunctionQuery(final String sql, final String placeholders, final String subquery) {

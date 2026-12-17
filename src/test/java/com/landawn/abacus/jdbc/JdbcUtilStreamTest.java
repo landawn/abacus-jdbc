@@ -49,6 +49,17 @@ import com.landawn.abacus.util.stream.Stream;
 class JdbcUtilStreamTest extends JdbcUtilTestSupport {
 
     @Test
+    void filteredStreamValidatesArgumentsBeforeReadingTheCursor() {
+        final Jdbc.RowFilter filter = rs -> true;
+        final RowMapper<Object> mapper = rs -> rs.getObject(1);
+        final ResultSet rs = mock(ResultSet.class);
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.stream((ResultSet) null, filter, mapper));
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.stream(rs, null, mapper));
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.stream(rs, filter, null));
+        verifyNoInteractions(rs);
+    }
+
+    @Test
     void arrayPagesStopBeforeTheFirstEmptyArray() throws SQLException {
         doThrow(new java.sql.SQLFeatureNotSupportedException()).when(mockPreparedStatement).setFetchDirection(ResultSet.FETCH_FORWARD);
         when(mockResultSet.next()).thenReturn(true, false);

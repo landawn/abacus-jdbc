@@ -58,7 +58,10 @@ final class SqlLogConfig {
      */
     static final int MIN_MAX_SQL_LOG_LENGTH = 4;
 
-    /** Distinguishes a disabled SQL log from a performance threshold of {@link Long#MAX_VALUE}. */
+    /**
+     * {@code true} for a performance-log setting. It selects the per-thread slot the setting replaces and distinguishes
+     * a disabled SQL log from a performance threshold of {@link Long#MAX_VALUE}.
+     */
     final boolean performance;
 
     /** {@code true} if general SQL logging (logging every executed statement) is enabled. */

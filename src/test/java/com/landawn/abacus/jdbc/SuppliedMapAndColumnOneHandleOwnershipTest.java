@@ -282,8 +282,7 @@ class SuppliedMapAndColumnOneHandleOwnershipTest extends CallableQueryTestSuppor
         when(rs.getString(2)).thenReturn("keep", "skip", "keep");
         when(rs.getObject(1)).thenReturn("a", "c");
 
-        assertEquals(List.of("a", "c"),
-                Jdbc.ResultExtractor.toList(cursor -> "keep".equals(cursor.getString(2)), Jdbc.Columns.ColumnOne.GET_OBJECT).apply(rs));
+        assertEquals(List.of("a", "c"), Jdbc.ResultExtractor.toList(cursor -> "keep".equals(cursor.getString(2)), Jdbc.Columns.ColumnOne.GET_OBJECT).apply(rs));
         assertTrue(Jdbc.ResultExtractor.toList(Jdbc.Columns.ColumnOne.GET_OBJECT).apply(mock(ResultSet.class)).isEmpty());
     }
 

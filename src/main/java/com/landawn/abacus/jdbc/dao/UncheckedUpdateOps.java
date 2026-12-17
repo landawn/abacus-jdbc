@@ -44,7 +44,8 @@ sealed interface UncheckedUpdateOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      * @param propValue the new value for the property or a {@code Condition} supplying a SQL expression
      * @param cond the condition to match records
      * @return the number of records updated
-     * @throws IllegalArgumentException if {@code propName} is null, blank or contains a SQL comment, if {@code cond} is null,
+     * @throws IllegalArgumentException if {@code propName} is null, blank, contains a SQL comment or names a property that is not a
+     *         mapped column ({@code @Transient}, {@code @JoinedBy}), if {@code cond} is null,
      *         or if the DAO cannot resolve a literal or comment boundary in {@code cond} or in a value expression. Examples
      *         are an unfinished block comment, an executable {@code /*!} or {@code /*M!} comment on MySQL or MariaDB, and
      *         another comment opener inside a {@code /*+} optimizer hint on Oracle, MySQL or MariaDB
@@ -63,7 +64,8 @@ sealed interface UncheckedUpdateOps<T, TD extends UncheckedDaoBase<T, TD>> exten
     /**
      * Updates multiple properties for all records matching the condition.
      * Keys that resolve to an entity property, including spelling variants such as {@code FIRST_NAME} for
-     * {@code firstName}, write the property's mapped column. Other keys are passed to the SQL builder as column names.
+     * {@code firstName}, write the property's mapped column; a key naming a property that is not a mapped column is rejected.
+     * Other keys are passed to the SQL builder as column names.
      * Use a {@code Condition} value such as {@code Filters.expr("score + 1")} for a SQL expression.
      * Column names cannot contain SQL comments. The DAO reads comments in a value expression and in the
      * condition with the database's syntax, and rejects those it cannot pass safely to the SQL builder,
@@ -75,7 +77,8 @@ sealed interface UncheckedUpdateOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      * @param cond the condition to match records
      * @return the number of records updated
      * @throws IllegalArgumentException if {@code cond} is null, if {@code updateProps} is null or empty, contains a
-     *         null or blank key or assigns the same property twice, if a key contains a SQL comment, or if the DAO cannot
+     *         null or blank key, assigns the same property twice or names a property that is not a mapped column
+     *         ({@code @Transient}, {@code @JoinedBy}), if a key contains a SQL comment, or if the DAO cannot
      *         resolve a literal or comment boundary in {@code cond} or in a value expression. Examples are an unfinished
      *         block comment, an executable {@code /*!} or {@code /*M!} comment on MySQL or MariaDB, and another comment
      *         opener inside a {@code /*+} optimizer hint on Oracle, MySQL or MariaDB
@@ -128,7 +131,8 @@ sealed interface UncheckedUpdateOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      * @param cond the condition to match records
      * @return the number of records updated
      * @throws IllegalArgumentException if {@code entity} is {@code null}, if {@code propNamesToUpdate} is {@code null} or empty,
-     *         if a target is repeated, null, blank or neither an entity property nor a raw SET expression,
+     *         if a target is repeated, null, blank, a property that is not a mapped column ({@code @Transient},
+     *         {@code @JoinedBy}) or neither an entity property nor a raw SET expression,
      *         if a raw SET expression contains a SQL comment, or if {@code cond} is {@code null} or contains
      *         an ambiguous literal or comment boundary
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, preparing, binding, or executing the statement

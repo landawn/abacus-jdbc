@@ -90,10 +90,9 @@ class JoinInfoMemoryTest {
     }
 
     @Test
-    void retainAndReleaseHooksAreSafeNoOpsAndPreserveCachedMetadata() throws Exception {
+    void cachedMetadataOfADaoTableSurvivesTableChurn() throws Exception {
         final String table = "dao_owned";
         final Map<String, JoinInfo> metadata = JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table);
-        JoinInfo.retainDaoJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table, metadata);
 
         for (int i = 0; i < 2_048; i++) {
             JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, "dao_churn_" + i);
@@ -102,11 +101,6 @@ class JoinInfoMemoryTest {
         assertSame(metadata, JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table));
         assertEquals(List.of("orders"),
                 JoinInfo.getJoinEntityPropNamesByType(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table, JoinInfoTest.OrderEntity.class));
-
-        JoinInfo.releaseDaoJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table, metadata);
-        JoinInfo.releaseDaoJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table, metadata);
-
-        assertSame(metadata, JoinInfo.getEntityJoinInfo(JoinInfoTest.UserDao.class, JoinInfoTest.UserEntity.class, table));
     }
 
     static final String REENTRANT_TABLE = "reentrant_user";

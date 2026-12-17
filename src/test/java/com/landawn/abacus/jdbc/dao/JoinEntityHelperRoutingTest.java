@@ -66,6 +66,31 @@ class JoinEntityHelperRoutingTest {
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
+    void multiJoinDeletesRequireADataSourceBeforeDispatch(final boolean unchecked) throws SQLException {
+        final JoinEntityDeleteOps<Parent, ?> target = unchecked ? mock(UncheckedParentDao.class, CALLS_REAL_METHODS) : dao;
+        doReturn(Parent.class).when(target).targetEntityClass();
+        doReturn(unchecked ? UncheckedParentDao.class : ParentDao.class).when(target).targetDaoInterface();
+        doReturn("parent").when(target).targetTableName();
+        doReturn(null).when((DaoBase<Parent, ?>) target).dataSource();
+        doReturn(executor).when(target).executor();
+
+        assertThrows(IllegalStateException.class, () -> target.deleteJoinEntities(parent, Task.class));
+        assertThrows(IllegalStateException.class, () -> target.deleteJoinEntities(parents, Task.class));
+        assertThrows(IllegalStateException.class, () -> target.deleteJoinEntities(parent, names, true));
+        assertThrows(IllegalStateException.class, () -> target.deleteJoinEntities(parents, names, true));
+        assertThrows(IllegalStateException.class, () -> target.deleteAllJoinEntities(parent));
+        assertThrows(IllegalStateException.class, () -> target.deleteAllJoinEntities(parents));
+        assertThrows(IllegalStateException.class, () -> target.deleteAllJoinEntities(parent, true));
+        assertThrows(IllegalStateException.class, () -> target.deleteAllJoinEntities(parents, true));
+        assertThrows(IllegalStateException.class, () -> target.deleteAllJoinEntities(parent, executor));
+        assertThrows(IllegalStateException.class, () -> target.deleteAllJoinEntities(parents, executor));
+        verifyNoInteractions(executor);
+        verify(target, never()).deleteJoinEntities(eq(parent), nullable(String.class));
+        verify(target, never()).deleteJoinEntities(eq(parents), nullable(String.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     void loadByType_pinsOneRouteForBothRelationshipsAndAlwaysReleasesIt(final boolean fail) throws SQLException {
         final List<String> selection = List.of("id");
         final SQLException failure = new SQLException("second load failed");

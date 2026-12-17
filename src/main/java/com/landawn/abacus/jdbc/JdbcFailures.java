@@ -29,7 +29,7 @@ final class JdbcFailures {
     private JdbcFailures() {
     }
 
-    /** Defers a logging failure until cleanup completes, preserving an earlier failure when present. */
+    /** Same as {@link #logCapturingError(Runnable, Throwable)} with no earlier failure: returns the appender failure, or {@code null}. */
     static Throwable logCapturingError(final Runnable diagnostic) {
         return logCapturingError(diagnostic, null);
     }

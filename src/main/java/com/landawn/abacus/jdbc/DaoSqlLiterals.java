@@ -102,6 +102,11 @@ final class DaoSqlLiterals {
                     rewrite |= unicodeEscape == '\\';
                 }
             }
+        } else if (style == SqlCommentStyle.HSQLDB && startsEscapeClause(sql, next, style)
+                && sql.startsWith("'", nextToken(sql, next + UESCAPE.length(), column, style, lastCr))) {
+            // HSQLDB has no E strings, so the rewrite is a U& literal. A UESCAPE clause after any other
+            // string is a syntax error, but it would apply to that U& literal and change its value.
+            return null;
         }
 
         if (!rewrite || escapesBackslash(sql, start, closing, last, unicodeEscape, column, style, lastCr)) {

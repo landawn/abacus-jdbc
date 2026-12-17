@@ -48,10 +48,12 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.PriorityQueue;
 import java.util.SequencedCollection;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
@@ -494,9 +496,6 @@ final class DaoImpl {
         final DaoBase dao;
         final Class<?> daoInterface;
         final Class<?> entityClass;
-        final String tableName;
-        /** The join metadata retained for the proxy by {@link JoinInfo#retainDaoJoinInfo}, or {@code null}. */
-        final Map<String, JoinInfo> joinBeanInfo;
         /** The cache {@code createDao} created for the proxy (it is released with the proxy), or {@code null}. */
         final Jdbc.DaoCache createdCache;
         final Logger daoLogger;
@@ -509,15 +508,12 @@ final class DaoImpl {
         // Set by pool hits and cleared by eviction scans; a lost update only changes which entry is evicted.
         volatile boolean recentlyUsed;
 
-        PooledDao(final DaoCacheKey key, final DaoBase dao, final Class<?> daoInterface, final Class<?> entityClass, final String tableName,
-                final Map<String, JoinInfo> joinBeanInfo, final Jdbc.DaoCache createdCache, final Logger daoLogger, final boolean dataSourceOverridden,
-                final boolean targetEntityClassOverridden) {
+        PooledDao(final DaoCacheKey key, final DaoBase dao, final Class<?> daoInterface, final Class<?> entityClass, final Jdbc.DaoCache createdCache,
+                final Logger daoLogger, final boolean dataSourceOverridden, final boolean targetEntityClassOverridden) {
             this.key = key;
             this.dao = dao;
             this.daoInterface = daoInterface;
             this.entityClass = entityClass;
-            this.tableName = tableName;
-            this.joinBeanInfo = joinBeanInfo;
             this.createdCache = createdCache;
             this.daoLogger = daoLogger;
             this.dataSourceOverridden = dataSourceOverridden;
@@ -4268,8 +4264,9 @@ final class DaoImpl {
      * top-level {@code LIMIT}/{@code OFFSET}/{@code FETCH} clause in a {@code SqlExpression} literal—including one
      * wrapped in {@code Where} or {@code Criteria.where}—or detected in a pre-scanned {@code RowClauses} such as from
      * pagination checks on a non-literal {@code Criteria}) is always preserved. Clauses inside subqueries, quoted
-     * literals, PostgreSQL {@code ::} type casts, or comments (including dialect-specific MySQL {@code #}/{@code --}
-     * and H2 {@code //}) do not count.
+     * literals, PostgreSQL {@code ::} type casts, or comments do not count. This overload scans a literal with the
+     * standard syntax (block and {@code --} comments): dialect-specific comments (MySQL {@code #}, H2 {@code //}) are
+     * recognized only in a {@code RowClauses} pre-scanned with the DAO's dialect, as every DAO call with a literal passes.
      * Otherwise a limit of {@code count} is added; when {@code skipLimitWithoutOrderBy} is {@code true} the limit is
      * dropped instead if the resulting condition has no {@code ORDER BY} (for dialects that cannot render a limit
      * without one).
@@ -6118,7 +6115,7 @@ final class DaoImpl {
     record CacheUpdateKey(Jdbc.DaoCache cache, String tableName) {
         @Override
         public boolean equals(final Object obj) {
-            // The cache's identity: two DaoCacheByMap records over equal maps are equal, yet distinct caches.
+            // Compare the cache by identity: a custom DaoCache may define value equality, yet distinct caches are distinct.
             return obj instanceof final CacheUpdateKey other && other.cache == cache && Strings.equalsIgnoreCase(other.tableName, tableName);
         }
 
@@ -7491,10 +7488,6 @@ final class DaoImpl {
             throw new IllegalArgumentException("'" + argName + "' cannot contain a null or blank element");
         }
 
-        if (entityInfo == null) {
-            return name;
-        }
-
         // Long column aliases can be present only in the column map. Read and write must
         // agree on the property before applying the dialect's naming policy, and non-column properties
         // (@Transient, @JoinedBy) must be rejected up front rather than failing in the database.
@@ -7502,22 +7495,31 @@ final class DaoImpl {
         if (property == null) {
             throw new IllegalArgumentException("No property found with name: " + name + " in class: " + ClassUtil.getCanonicalClassName(entityInfo.clazz));
         }
+        return checkMappedColumn(property, name, entityInfo).name;
+    }
+
+    private static PropInfo checkMappedColumn(final PropInfo property, final String name, final BeanInfo entityInfo) {
         if (property.isTransient || !MAPPED_COLUMNS.get(entityInfo.clazz).contains(property.name)) {
             throw new IllegalArgumentException("Property '" + name + "' is not a mapped column of " + entityInfo.clazz.getName());
         }
-        return property.name;
+        return property;
     }
 
     /**
      * Maps an UPDATE key independently of the value. A raw SQL expression still writes to the mapped column.
-     * Unknown names can refer to database columns that have no corresponding bean property.
+     * Unknown names can refer to database columns that have no corresponding bean property. A key naming a property that
+     * is no mapped column ({@code @Transient}, {@code @JoinedBy}) is rejected, as by {@code update(entity, propNamesToUpdate)}.
      */
     private static Map<String, Object> typedUpdateProps(final Map<?, ?> updateProps, final BeanInfo entityInfo, final StatementExpressions expressions) {
         final Map<String, Object> result = N.newLinkedHashMap(updateProps.size());
 
         for (final Map.Entry<?, ?> entry : updateProps.entrySet()) {
             final String key = N.checkArgNotBlank((String) entry.getKey(), cs.propName);
-            final PropInfo property = entityInfo == null ? null : DaoUtil.selectedProperty(entityInfo, key);
+            final PropInfo found = DaoUtil.selectedProperty(entityInfo, key);
+            // WHY: such a key was rendered as the property's naming-policy column, so the statement failed in the database
+            // (aborting an enclosing PostgreSQL transaction) or, where a column of that name exists, wrote a column the
+            // entity declares unmapped; update(entity, propNamesToUpdate) rejects the same name up front.
+            final PropInfo property = found == null ? null : checkMappedColumn(found, key, entityInfo);
             final String target = property == null ? expressions.normalize(key, true) : property.name;
 
             // A null value is still an assignment. Check for the key before replacing anything.
@@ -8007,28 +8009,23 @@ final class DaoImpl {
         }
     }
 
-    /** Only names introduced by an actual SQL fragment can escape the static SQL check. */
+    /**
+     * Only names introduced by an actual SQL fragment can escape the static SQL check. A positional procedure call binds its
+     * names through the driver; any other non-named query rejected {@code @Bind} in {@code QueryParameters.resolve}.
+     */
     private static void validateBindNames(final QueryInfo query, final String[] names, final boolean hasFragments, final String methodName) {
-        if (query.fragmentsContainNamedParameters && hasFragments) {
+        if (!query.isNamedQuery || (query.fragmentsContainNamedParameters && hasFragments)) {
             return;
         }
 
         List<String> missing = null;
 
         for (final String name : names) {
-            if (name == null) {
-                continue;
-            }
-
-            if (query.isNamedQuery) {
-                if (!query.parsedSql.namedParameters().contains(name)) {
-                    if (missing == null) {
-                        missing = new ArrayList<>();
-                    }
-                    missing.add(name);
+            if (name != null && !query.parsedSql.namedParameters().contains(name)) {
+                if (missing == null) {
+                    missing = new ArrayList<>();
                 }
-            } else if (!query.isProcedure) {
-                throw new UnsupportedOperationException("@Bind parameters are defined for non-named query in method: " + methodName);
+                missing.add(name);
             }
         }
 
@@ -8506,8 +8503,7 @@ final class DaoImpl {
 
     private static ParsedSql parseNamedInsertSql(final String namedInsertSql) {
         final ParsedSql parsedSql = ParsedSql.parse(namedInsertSql);
-        final List<String> namedParams = parsedSql.namedParameters();
-        if (namedParams == null || namedParams.size() != parsedSql.parameterCount()) {
+        if (parsedSql.namedParameters().size() != parsedSql.parameterCount()) {
             throw new IllegalArgumentException("The SQL '" + namedInsertSql + "' contains unnamed positional parameters; use named parameters (:name)");
         }
         return parsedSql;
@@ -13261,14 +13257,8 @@ final class DaoImpl {
                     : ClassUtil.invokeConstructor(daoCacheConstructor, capacity, evictDelay));
         }
 
-        if (joinBeanInfo != null) {
-            // The registered proxy keeps joinBeanInfo; let its per-call metadata lookups reuse that map while it is pooled.
-            // Retained before publication, so that its release on eviction (which follows publication) can never precede it.
-            JoinInfo.retainDaoJoinInfo(daoInterface, entityClass, tableName, joinBeanInfo);
-        }
-
-        final PooledDao pooledDao = new PooledDao(daoCacheKey, daoInstance, daoInterface, entityClass, tableName, joinBeanInfo,
-                isDaoCacheCreatedHere ? daoCacheRef.get() : null, daoLogger, dataSourceOverridden, targetEntityClassOverridden);
+        final PooledDao pooledDao = new PooledDao(daoCacheKey, daoInstance, daoInterface, entityClass, isDaoCacheCreatedHere ? daoCacheRef.get() : null,
+                daoLogger, dataSourceOverridden, targetEntityClassOverridden);
         final PooledDao existingPooledDao;
         final int capacityToReport;
         List<PooledDao> evictedDaos = null;
@@ -13293,10 +13283,6 @@ final class DaoImpl {
         }
 
         if (existingPooledDao != null) {
-            if (joinBeanInfo != null) {
-                JoinInfo.releaseDaoJoinInfo(daoInterface, entityClass, tableName, joinBeanInfo);
-            }
-
             if (isDaoCacheCreatedHere) {
                 // This proxy is discarded, so nothing can use the cache just created for it.
                 releaseDiscardedDaoCache(daoCacheRef.get(), daoLogger);
@@ -13435,9 +13421,8 @@ final class DaoImpl {
 
     /**
      * Releases what {@code createDao} registered or allocated for a proxy evicted from {@link #daoPool}. The proxy may
-     * still be in use by whoever obtained it, and keeps working: its join DAO lookups no longer return it, and its join
-     * metadata is no longer retained (unless another pooled proxy of the same DAO interface, entity class and table
-     * retains it), since the proxy holds what it needs itself. A cache that {@code createDao} created for it is closed
+     * still be in use by whoever obtained it, and keeps working: its join DAO lookups no longer return it, while the proxy
+     * holds what it needs itself (join metadata is cached per entity class, see {@link JoinInfo#getEntityJoinInfo}). A cache that {@code createDao} created for it is closed
      * (see {@link #releaseDiscardedDaoCache(Jdbc.DaoCache, Logger)}) only once the proxy has become unreachable, because
      * a closed cache fails the proxy's cached methods.
      *
@@ -13448,10 +13433,6 @@ final class DaoImpl {
         // DAO-defined default method). The map holds at most two entries per pooled proxy. A lookup that found the proxy
         // just before its eviction removes its entry again itself (see getApplicableDaoForJoinEntity).
         joinEntityDaoPool.values().removeIf(dao -> dao == evicted.dao);
-
-        if (evicted.joinBeanInfo != null) {
-            JoinInfo.releaseDaoJoinInfo(evicted.daoInterface, evicted.entityClass, evicted.tableName, evicted.joinBeanInfo);
-        }
 
         if (evicted.createdCache instanceof AutoCloseable) {
             // The cleaning action must not reference the proxy, or the proxy could never become unreachable.
@@ -13583,7 +13564,7 @@ final class DaoImpl {
      * @param value the container or value to inspect
      * @param classified per-copy identity map of completed results and active paths
      * @return whether this container tree must be copied by {@code copyJsonContainerTree}: it contains a sorted
-     *         map or set with a comparator, a plain immutable set, map or bi-map wrapper, an {@code EnumSet} or
+     *         map, set or priority queue with a comparator, a plain immutable set, map or bi-map wrapper, an {@code EnumSet} or
      *         {@code EnumMap}, a map with a {@code null} or {@code java.util.Date} key, a {@code Dataset} element,
      *         map key, map value or held value, a {@code Timestamp}, {@code Calendar} or {@code java.time} value, or
      *         a nested optional or nullable wrapper
@@ -13604,7 +13585,9 @@ final class DaoImpl {
         // WHY EnumSet/EnumMap: the parser cannot construct an EnumSet (abstract), and reads an EnumMap in a declared Map or
         // untyped position back as a HashMap, so a nested one is copied by copyJsonContainerTree as a root one is.
         boolean requiresTreeCopy = value instanceof final java.util.SortedMap<?, ?> map && map.comparator() != null
-                || value instanceof final java.util.SortedSet<?> set && set.comparator() != null || value.getClass() == ImmutableSet.class
+                || value instanceof final java.util.SortedSet<?> set && set.comparator() != null
+                || value instanceof final PriorityQueue<?> queue && queue.comparator() != null
+                || value instanceof final PriorityBlockingQueue<?> blockingQueue && blockingQueue.comparator() != null || value.getClass() == ImmutableSet.class
                 || value.getClass() == ImmutableMap.class || value.getClass() == com.landawn.abacus.util.ImmutableBiMap.class
                 || value instanceof java.util.EnumSet || value instanceof java.util.EnumMap;
         if (value instanceof final Map<?, ?> map) {
@@ -13861,13 +13844,16 @@ final class DaoImpl {
      * A container holding a bean that is copied as its own class (see {@link #isRuntimeTypedJsonPosition}) is copied here
      * too: element by element (entry by entry) unless its beans share one class. So is a container holding, below the
      * root, elements read as the class they share instead of the bound type declared for them (see
-     * {@link #boundRuntimeTypeOr}).
+     * {@link #boundRuntimeTypeOr}). A collection or map held by a root {@code Optional}/{@code Nullable} keeps its class
+     * where a collection or map type is resolved for it, as one copied by {@link #copyHeldValue} does (see
+     * {@link #jsonHeldContainerCopyClass}); a container below it (a map in a held {@code List<Map<K, V>>}, or one held by a
+     * nested {@code Optional}) is rebuilt as the class the parser builds for its declared type.
      *
      * @param value the value to copy
      * @param declaredType the resolved type at this position, or null for the JSON default type
      * @param sortedContainers the classification for this source container tree by
      *        {@link #requiresJsonContainerTreeCopy(Object, Map)}: a container is flagged {@code true} if it is, or holds
-     *        at any depth, a sorted node, a plain immutable set/map wrapper, an {@code EnumSet} or {@code EnumMap}, a map
+     *        at any depth, a sorted node, a priority queue with a comparator, a plain immutable set/map wrapper, an {@code EnumSet} or {@code EnumMap}, a map
      *        with a {@code null} or {@code java.util.Date} key, a {@code Dataset}, a {@code Timestamp}, {@code Calendar}
      *        or {@code java.time} value, or an optional or nullable wrapper
      * @param rootClass for the root result, the class it is rebuilt as (see {@link #jsonRootCopyClass(Object, Class)}),
@@ -13877,9 +13863,28 @@ final class DaoImpl {
      * @return the JSON copy, retaining source comparators for supported standard/library containers and
      *         constructor-created comparators for custom sorted classes
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     private static Object copyJsonContainerTree(final Object value, final com.landawn.abacus.type.Type<?> declaredType,
             final Map<Object, Boolean> sortedContainers, final Class<?> rootClass, final JsonBoundTypes boundTypes) {
+        return copyJsonContainerTree(value, declaredType, sortedContainers, rootClass, null, boundTypes);
+    }
+
+    /**
+     * Copies {@code value} as {@link #copyJsonContainerTree(Object, com.landawn.abacus.type.Type, Map, Class, JsonBoundTypes)}
+     * does.
+     *
+     * @param value the value to copy
+     * @param declaredType the resolved type at this position, or null for the JSON default type
+     * @param sortedContainers the classification of the source container tree
+     * @param rootClass for the root result, the class it is rebuilt as; {@code null} for a value inside it
+     * @param heldClass for the collection or map held by a root {@code Optional}/{@code Nullable}, the class it is rebuilt
+     *        as instead of the class the parser builds for {@code declaredType} (see {@link #jsonHeldContainerCopyClass});
+     *        otherwise {@code null}
+     * @param boundTypes what the DAO binds the type variables of the method's return type to
+     * @return the JSON copy
+     */
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static Object copyJsonContainerTree(final Object value, final com.landawn.abacus.type.Type<?> declaredType,
+            final Map<Object, Boolean> sortedContainers, final Class<?> rootClass, final Class<?> heldClass, final JsonBoundTypes boundTypes) {
         final boolean inferTypes = rootClass != null;
 
         if (isValueHolder(value)) {
@@ -13894,8 +13899,18 @@ final class DaoImpl {
                     : null;
             // Serializing an OUT result as an ordinary held value would return its string representation.
             final Jdbc.OutParamResult outputs = procedureOutputs(held);
-            final Object copy = outputs != null ? copyJsonProcedureResult(held, outputs, heldType, boundTypes)
-                    : copyJsonContainerTree(held, jsonHeldValueType(held, heldType, boundTypes), sortedContainers, null, boundTypes);
+            final Object copy;
+            if (outputs != null) {
+                copy = copyJsonProcedureResult(held, outputs, heldType, boundTypes);
+            } else {
+                final com.landawn.abacus.type.Type<?> resolvedHeldType = jsonHeldValueType(held, heldType, boundTypes);
+                // WHY: a container held by a root holder kept its class only when copied by copyHeldValue; one copied here
+                // (a LinkedHashMap with a null key held by an Optional<Map<K, V>>) came back as the parser's class for
+                // its declared type (a HashMap, in another order). Below the root (inferTypes false) the parser's class
+                // is kept, as for every nested container.
+                copy = copyJsonContainerTree(held, resolvedHeldType, sortedContainers, null,
+                        inferTypes ? jsonHeldContainerCopyClass(held, resolvedHeldType) : null, boundTypes);
+            }
             return value instanceof u.Optional<?> ? u.Optional.of(copy) : value instanceof u.Nullable<?> ? u.Nullable.of(copy) : java.util.Optional.of(copy);
         }
 
@@ -13921,6 +13936,10 @@ final class DaoImpl {
         // WHY the second condition: a container not flagged by requiresJsonContainerTreeCopy is read back in one pass here,
         // which reads a bean that is to be copied as its own class (see holdsRuntimeTypedJsonBean) as a Map.
         if (value == null || !(Boolean.TRUE.equals(sortedContainers.get(value)) || holdsRuntimeTypedJsonBean(value, declaredType, inferTypes, boundTypes))) {
+            if (heldClass != null) {
+                return copyJsonHeldContainer(value, declaredType, heldClass);
+            }
+
             // A String reads back as an equal String in a String or untyped position; skip the round trip, which a map
             // copied entry by entry (e.g. a row holding a Timestamp) would otherwise pay for each such value.
             if (value instanceof String && (declaredType == null || declaredType.isObject() || declaredType.javaType() == String.class)) {
@@ -13973,10 +13992,12 @@ final class DaoImpl {
         final boolean untypedChild = !inferTypes && (declaredType == null || declaredType.isObject());
         // Untyped non-sorted collections, including plain ImmutableSet values,
         // use the JSON parser's default List representation.
-        final Class<?> declaredContainerClass = !inferTypes && declaredContainer ? declaredType.javaType()
-                : untypedChild && !(value instanceof java.util.SortedSet || value instanceof java.util.SortedMap)
-                        ? value instanceof Collection ? List.class : Map.class
-                        : runtimeClass;
+        // A container held by a root holder keeps its class (heldClass, see jsonHeldContainerCopyClass).
+        final Class<?> declaredContainerClass = heldClass != null ? heldClass
+                : !inferTypes && declaredContainer ? declaredType.javaType()
+                        : untypedChild && !(value instanceof java.util.SortedSet || value instanceof java.util.SortedMap)
+                                ? value instanceof Collection ? List.class : Map.class
+                                : runtimeClass;
         // Immutable sorted wrappers are also valid values of their immutable base declarations. Keep that
         // compatible sorted family, since a plain ImmutableMap/Set has no place to retain a comparator. A plain
         // sorted runtime container (e.g. a TreeMap under a declared ImmutableMap) is not assignable to the base,
@@ -13990,9 +14011,12 @@ final class DaoImpl {
         } else {
             containerClass = declaredContainerClass;
         }
+        // A subclass's no-arg constructor can lose the supplied comparator. Use a standard implementation
+        // with the source comparator when the declared collection or map type permits it.
+        final Class<?> permittedClass = declaredContainer ? declaredType.javaType() : containerClass;
         if (value instanceof final Collection<?> source) {
             com.landawn.abacus.type.Type<?> elementType = declaredType != null && declaredType.isCollection() ? declaredType.elementType() : null;
-            if (inferTypes || source instanceof java.util.SortedSet) {
+            if (inferTypes || source instanceof java.util.SortedSet || source instanceof PriorityQueue || source instanceof PriorityBlockingQueue) {
                 elementType = resolvedOrRuntimeType(elementType, source, boundTypes);
             } else {
                 // Below the root only a position declared through a bound type variable yields to the class its elements
@@ -14017,10 +14041,19 @@ final class DaoImpl {
                     copy = new java.util.TreeSet(comparator);
                 } else if (containerClass == java.util.concurrent.ConcurrentSkipListSet.class) {
                     copy = new java.util.concurrent.ConcurrentSkipListSet(comparator);
+                } else if (comparator != null && permittedClass.isAssignableFrom(java.util.TreeSet.class)) {
+                    copy = new java.util.TreeSet(comparator);
                 } else {
                     copy = (Collection) jsonParser.deserialize("[]", config, containerClass);
                     verifySortedCopy = true;
                 }
+            } else if (source instanceof final PriorityQueue<?> queue && (untypedChild || containerClass.isAssignableFrom(PriorityQueue.class)
+                    || queue.comparator() != null && permittedClass.isAssignableFrom(PriorityQueue.class))) {
+                // Heap iteration order does not encode priority. Populate an empty heap with the original comparator.
+                copy = new PriorityQueue(Math.max(1, source.size()), queue.comparator());
+            } else if (source instanceof final PriorityBlockingQueue<?> queue && (untypedChild || containerClass.isAssignableFrom(PriorityBlockingQueue.class)
+                    || queue.comparator() != null && permittedClass.isAssignableFrom(PriorityBlockingQueue.class))) {
+                copy = new PriorityBlockingQueue(Math.max(1, source.size()), queue.comparator());
             } else if (ImmutableList.class.isAssignableFrom(containerClass) || containerClass == com.landawn.abacus.util.ImmutableCollection.class) {
                 copy = new ArrayList<>(source.size());
             } else if (containerClass == ImmutableSet.class) {
@@ -14090,6 +14123,8 @@ final class DaoImpl {
                 copy = new java.util.TreeMap(comparator);
             } else if (containerClass.isAssignableFrom(java.util.concurrent.ConcurrentSkipListMap.class)) {
                 copy = new java.util.concurrent.ConcurrentSkipListMap(comparator);
+            } else if (comparator != null && permittedClass.isAssignableFrom(java.util.TreeMap.class)) {
+                copy = new java.util.TreeMap(comparator);
             } else {
                 copy = (Map) jsonParser.deserialize("{}", config, containerClass);
                 verifySortedCopy = true;
@@ -14319,11 +14354,17 @@ final class DaoImpl {
 
     /**
      * Copies the non-null value held by an {@code Optional}/{@code Nullable} result for the JSON-serialized DAO cache,
-     * through {@code declaredValueType} when it is resolved, otherwise through the value's runtime class. Callers
+     * through {@code declaredValueType} when it is resolved, otherwise through the value's runtime class. A collection or
+     * map held where a collection or map type is resolved keeps its class, as a root result does (a class the parser cannot
+     * construct is replaced by the default container of its kind, see {@link #jsonRootCopyClass(Object, Class)}), and is
+     * read with the declared element (key/value) types. Callers
      * short-circuit {@code null} and allowlisted immutable values (including {@code Enum} constants, see
      * {@link #isImmutableCacheValue(Object)}) earlier, and route held {@code Dataset}, {@code EnumSet},
      * {@code EnumMap}, {@code Timestamp}, {@code Calendar}, {@code java.time}, nested holder, and other special
-     * container values through {@link #copyJsonContainerTree(Object, com.landawn.abacus.type.Type, Map, Class, JsonBoundTypes)}.
+     * container values through {@link #copyJsonContainerTree(Object, com.landawn.abacus.type.Type, Map, Class, JsonBoundTypes)},
+     * which keeps the class of such a held collection or map by the same rule (see {@link #jsonHeldContainerCopyClass}).
+     * Either way only the held container itself keeps its class: a container inside it (a map in a held
+     * {@code List<Map<K, V>>}) is rebuilt as the class the parser builds for its position.
      * A single held value has no untyped fallback: a raw holder declares nothing, and an {@code Object} type would read
      * the value back as its JSON String. So a runtime container class the parser cannot construct (such as that of
      * {@code List.of(...)}) is replaced, as for a root result, by the default container of its kind (see
@@ -14348,6 +14389,11 @@ final class DaoImpl {
         }
 
         com.landawn.abacus.type.Type<?> resolvedType = jsonHeldValueType(value, declaredValueType, boundTypes);
+        final Class<?> heldContainerClass = jsonHeldContainerCopyClass(value, resolvedType);
+
+        if (heldContainerClass != null) {
+            return copyJsonHeldContainer(value, resolvedType, heldContainerClass);
+        }
 
         if (resolvedType == null || resolvedType.isObject()) {
             // WHY: a held bean of a class the parser cannot construct was copied as that class, so every call of the method
@@ -14372,6 +14418,59 @@ final class DaoImpl {
                 : valueType;
 
         return valueType.valueOf(writeType.stringOf(value));
+    }
+
+    /**
+     * Returns the class that a collection or map held by a root {@code Optional}/{@code Nullable} result is rebuilt as,
+     * where a collection or map type is resolved for it: its own class, or the default container of its kind replacing a
+     * class the parser cannot construct (see {@link #jsonRootCopyClass(Object, Class)}), as for a root result. WHY: read as
+     * its declared type, a held collection or map came back as the class the parser builds for that type (a
+     * {@code LinkedHashMap} held by an {@code Optional<Map<K, V>>} as a {@code HashMap}, in another order; a {@code TreeSet}
+     * held by a {@code Nullable<Set<E>>} as a {@code HashSet}; a {@code LinkedHashSet} held by an
+     * {@code Optional<Collection<E>>} as an {@code ArrayList}), unlike the same root result. Shared by
+     * {@link #copyHeldValue} and by the holder branch of
+     * {@link #copyJsonContainerTree(Object, com.landawn.abacus.type.Type, Map, Class, JsonBoundTypes)}, so that a held
+     * container keeps its class whichever of the two copies it.
+     *
+     * @param value the non-null held value
+     * @param resolvedType its resolved type (see {@link #jsonHeldValueType}), or {@code null}
+     * @return the class to rebuild {@code value} as, or {@code null} to leave it to {@code resolvedType}: {@code value} is
+     *         not a collection or map, no collection or map type is resolved for it, its class is that type's own class, or
+     *         the parser can construct its class only through a registered factory
+     */
+    private static Class<?> jsonHeldContainerCopyClass(final Object value, final com.landawn.abacus.type.Type<?> resolvedType) {
+        if ((value instanceof Collection || value instanceof Map) && resolvedType != null && (resolvedType.isCollection() || resolvedType.isMap())) {
+            final Class<?> copyClass = jsonRootCopyClass(value, resolvedType.javaType());
+
+            if (copyClass != resolvedType.javaType() && jsonConstructibleContainerClasses.get(copyClass)) {
+                return copyClass;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Copies a held collection or map in one parsing pass as {@code copyClass} (see {@link #jsonHeldContainerCopyClass}),
+     * with the element (key/value) types of {@code resolvedType}.
+     *
+     * @param value the held collection or map
+     * @param resolvedType its resolved collection or map type
+     * @param copyClass the class to rebuild it as
+     * @return the copy
+     */
+    private static Object copyJsonHeldContainer(final Object value, final com.landawn.abacus.type.Type<?> resolvedType, final Class<?> copyClass) {
+        final List<com.landawn.abacus.type.Type<?>> parameterTypes = resolvedType.parameterTypes();
+        final com.landawn.abacus.parser.JsonDeserConfig config = com.landawn.abacus.parser.JsonDeserConfig.create();
+
+        if (value instanceof Collection && N.size(parameterTypes) == 1) {
+            config.setElementType(parameterTypes.get(0));
+        } else if (value instanceof Map && N.size(parameterTypes) == 2) {
+            config.setMapKeyType(parameterTypes.get(0));
+            config.setMapValueType(parameterTypes.get(1));
+        }
+
+        return jsonParser.deserialize(jsonParser.serialize(value), config, copyClass);
     }
 
     /**
@@ -15449,8 +15548,9 @@ final class DaoImpl {
      * registered DAO supporting the requested operation and {@code ds} overrides {@code targetEntityClass()} (a DAO not
      * overriding {@code dataSource()} supports only the data source it was created with): its route or target may change
      * without another registration, so such DAOs must be checked again on every lookup.
-     * The warning is still logged once per entity, data source and operation until the next registration; repeated
-     * misses are logged at debug level. Misses keep only weak references to the target class and data source
+     * The warning is still logged once per entity, data source and operation until the next registration; a repeated
+     * miss that rescans the registry (while such a candidate is registered) is logged at debug level, and a remembered
+     * miss returns {@code defaultDao} without logging. Misses keep only weak references to the target class and data source
      * so they can be collected independently of the fallback DAO.</p>
      *
      * @param referencedEntityClass the entity class of the join target (the entity being referenced)

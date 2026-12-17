@@ -257,6 +257,9 @@ public final class JdbcCodeGenerationUtil {
 
     private static final String LOMBOK_TOLERATE_CLASS_NAME = "lombok.experimental.Tolerate";
 
+    /** The identifier {@code Tolerate}, as a whole token: a method mentioning it may carry Lombok's {@code @Tolerate}. */
+    private static final Pattern JAVA_TOLERATE_NAME_PATTERN = Pattern.compile("(?<!\\p{javaJavaIdentifierPart})Tolerate(?!\\p{javaJavaIdentifierPart})");
+
     // The keyword "this" as a token of a parameter list: a receiver parameter.
     private static final Pattern JAVA_RECEIVER_PARAMETER_PATTERN = Pattern.compile("(?<!\\p{javaJavaIdentifierPart})this(?!\\p{javaJavaIdentifierPart})");
 
@@ -312,9 +315,15 @@ public final class JdbcCodeGenerationUtil {
 
     // Keep failures from obtaining or closing the owned connection distinct from failures in the generator.
     // Drivers can rethrow the same exception on close, which try-with-resources would try to suppress on itself.
-    private static String withConnection(final DataSource ds, final Throwables.Function<Connection, String, SQLException> generator) {
+    // A data source that returns no connection is rejected here, before any generator dereferences it (an NPE otherwise).
+    private static String withConnection(final DataSource ds, final Throwables.Function<Connection, String, SQLException> generator)
+            throws IllegalArgumentException {
         try {
-            return JdbcFailures.useAndClose(ds.getConnection(), generator);
+            final Connection conn = ds.getConnection();
+            if (conn == null) {
+                throw new IllegalArgumentException("The data source returned a null connection");
+            }
+            return JdbcFailures.useAndClose(conn, generator);
         } catch (final SQLException e) {
             throw new UncheckedSQLException(e);
         }
@@ -334,7 +343,7 @@ public final class JdbcCodeGenerationUtil {
      * @param ds the data source to connect to the database
      * @param tableName the name of the table for which to generate the entity class
      * @return the generated entity class as a string containing the complete Java source code
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, {@code tableName} is {@code null}, blank, or malformed, or the derived class or
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, {@code tableName} is {@code null}, blank, or malformed, or the derived class or
      *         field names are invalid or collide.
      *         Identifier quoting is disabled: explicitly delimited, non-simple or common reserved table-name parts are rejected.
      *         Also thrown when the column metadata can't produce valid source: a column's label (or, when the label
@@ -365,7 +374,7 @@ public final class JdbcCodeGenerationUtil {
      * @param tableName the name of the table for which to generate the entity class
      * @param config the configuration for customizing the generated entity class. If {@code null}, default configuration is used
      * @return the generated entity class as a string containing the complete Java source code
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, or if {@code tableName} is {@code null}, blank, or malformed, or the
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, or if {@code tableName} is {@code null}, blank, or malformed, or the
      *         configuration cannot produce valid Java source (for example, names collide, an annotation is unusable, or a field is both read-only and
      *         non-updatable), {@code config.customFieldMappings} contains a {@code null} element, {@code config.fieldTypeAnnotationArguments}
      *         contains a {@code null} element, a {@code null} or blank target name or a {@code null} annotation argument, or {@code config.srcDir}
@@ -488,7 +497,7 @@ public final class JdbcCodeGenerationUtil {
      *         driver reports the type of every column before execution; otherwise the query is executed to obtain metadata, requesting at most
      *         one row when the driver supports {@code setMaxRows}. A predicate such as {@code WHERE 1 = 0} avoids fetching rows on that fallback path
      * @return the generated entity class as a string containing the complete Java source code
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, {@code entityName} is {@code null}, blank or only whitespace and control characters, {@code query} is {@code null} or
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, {@code entityName} is {@code null}, blank or only whitespace and control characters, {@code query} is {@code null} or
      *         blank, or if a generated class or field name is not a valid Java identifier or collides with another generated or imported name.
      *         Also thrown when the column metadata can't produce valid source: a column's label (or, when the label
      *         is {@code null} or empty, its name) is {@code null} or blank, or a
@@ -525,7 +534,7 @@ public final class JdbcCodeGenerationUtil {
      *         one row when the driver supports {@code setMaxRows}. A predicate such as {@code WHERE 1 = 0} avoids fetching rows on that fallback path
      * @param config the configuration for customizing the generated entity class. If {@code null}, default configuration is used
      * @return the generated entity class as a string containing the complete Java source code
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, {@code entityName} is {@code null}, blank or only whitespace and control characters, {@code query} is {@code null} or
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, {@code entityName} is {@code null}, blank or only whitespace and control characters, {@code query} is {@code null} or
      *         blank, or if the configuration cannot produce valid Java source (for example, generated names are invalid or collide, an annotation is
      *         unusable, or a field is both read-only and non-updatable), {@code config.customFieldMappings} contains a {@code null} element,
      *         {@code config.fieldTypeAnnotationArguments} contains a {@code null} element, a {@code null} or blank target name or a {@code null}
@@ -2520,8 +2529,9 @@ public final class JdbcCodeGenerationUtil {
      * {@link #carriesLombokTolerate(String, boolean)}); the fields are not counted for those methods then. A
      * {@code canEqual} method, which replaces only Lombok's {@code canEqual}, and methods of these names with other
      * parameters (such as {@code static boolean equals(Object a, Object b)} or {@code toString(int indent)}) don't
-     * count. The {@code toString} of Lombok's builder class, which prints every array field of the builder the same
-     * way, is not taken into account (a miss leaves the source uncompilable, as before).</p>
+     * count. The {@code toString} of Lombok's builder class prints every array field of the builder the same way
+     * ({@code java.util.Arrays.toString(...)}), whatever methods the entity declares. When {@code builderToStringGenerated},
+     * any array field that contributes a builder constructor argument counts, including annotated fields.</p>
      *
      * @param className the generated class name, for the message
      * @param javaFieldNames the names of the generated fields, as javac reads them
@@ -2531,11 +2541,15 @@ public final class JdbcCodeGenerationUtil {
      * @param additionalBody the top-level members of the additional class body (see
      *        {@link #splitTranslatedAdditionalClassBodyMembers(String)}), or {@code null} if there is none
      * @param tolerateImported whether the simple name {@code Tolerate} certainly denotes Lombok's annotation
+     * @param builderToStringGenerated whether Lombok may generate the {@code toString} of the builder class: the builder
+     *        is generated, and the additional body declares no builder class with a {@code toString} callable without arguments
+     *        (see {@link #builderClassDeclaresToString(JavaMembers, String)})
+     * @param normalizedRequestedImports the requested imports used to resolve {@code @Builder.Default}
      * @throws IllegalArgumentException if a field named {@code java} certainly breaks the code Lombok generates
      */
     private static void checkFieldNamedJavaObscuresNoPackage(final String className, final List<String> javaFieldNames, final List<String> fieldTypes,
-            final List<String> columnNames, final List<AdditionalBodyField> additionalFields, final JavaMembers additionalBody, final boolean tolerateImported)
-            throws IllegalArgumentException {
+            final List<String> columnNames, final List<AdditionalBodyField> additionalFields, final JavaMembers additionalBody, final boolean tolerateImported,
+            final boolean builderToStringGenerated, final Set<String> normalizedRequestedImports) throws IllegalArgumentException {
         final int generatedIndex = javaFieldNames.indexOf("java");
 
         if (generatedIndex < 0 && (additionalFields.isEmpty() || additionalFields.stream().noneMatch(field -> "java".equals(field.name())))) {
@@ -2579,11 +2593,16 @@ public final class JdbcCodeGenerationUtil {
             }
         }
 
-        if (!equalsGenerated && !toStringGenerated) {
+        // WHY the builder: its toString prints the builder's array fields with java.util.Arrays.toString(...) whatever
+        // equals/hashCode/toString the entity declares, so a body overriding all three next to a field java and an array
+        // field was accepted and did not compile ("int cannot be dereferenced").
+        if (!equalsGenerated && !toStringGenerated && !builderToStringGenerated) {
             return;
         }
 
+        final boolean dataPrintsArrays = equalsGenerated || toStringGenerated;
         String brokenBy = null;
+        boolean brokenByBuilderOnly = false;
 
         for (int i = 0, size = fieldTypes.size(); i < size && brokenBy == null; i++) {
             // WHY: Lombok leaves a field whose name begins with '$' out of equals, hashCode and toString, as the body's
@@ -2594,22 +2613,32 @@ public final class JdbcCodeGenerationUtil {
 
             final String type = normalizeJavaType(fieldTypes.get(i));
 
+            // A generated field is always a builder field (not static, final or initialized).
             if (type.endsWith("]") || (equalsGenerated && Strings.equalsAny(type, "float", "double"))) {
                 brokenBy = "generated field '" + javaFieldNames.get(i) + "' of type '" + fieldTypes.get(i) + "'";
+                brokenByBuilderOnly = type.endsWith("]") && !dataPrintsArrays;
             }
         }
 
         for (int i = 0, size = additionalFields.size(); i < size && brokenBy == null; i++) {
             final AdditionalBodyField field = additionalFields.get(i);
 
-            if (field.isStatic() || field.name().startsWith("$") || field.annotations().stream().anyMatch(JdbcCodeGenerationUtil::mayBeLombokAnnotation)) {
+            if (field.isStatic() || field.name().startsWith("$")) {
                 continue;
             }
 
             final String type = normalizeJavaType(field.type());
+            final boolean plain = field.annotations().stream().noneMatch(JdbcCodeGenerationUtil::mayBeLombokAnnotation);
 
-            if (type.endsWith("]") ? (toStringGenerated || (equalsGenerated && !field.isTransient()))
-                    : (equalsGenerated && !field.isTransient() && Strings.equalsAny(type, "float", "double"))) {
+            if (type.endsWith("]")) {
+                final boolean byData = plain && (toStringGenerated || (equalsGenerated && !field.isTransient()));
+
+                // Entity exclusions do not affect the builder. @Builder.Default also includes initialized final fields.
+                if (byData || (builderToStringGenerated && field.contributesConstructorArgument(true, normalizedRequestedImports))) {
+                    brokenBy = "additional field '" + field.name() + "' of type '" + field.type() + "'";
+                    brokenByBuilderOnly = !byData;
+                }
+            } else if (plain && equalsGenerated && !field.isTransient() && Strings.equalsAny(type, "float", "double")) {
                 brokenBy = "additional field '" + field.name() + "' of type '" + field.type() + "'";
             }
         }
@@ -2617,11 +2646,88 @@ public final class JdbcCodeGenerationUtil {
         if (brokenBy != null) {
             throw new IllegalArgumentException(
                     (generatedIndex >= 0 ? "Generated field 'java' for column '" + columnNames.get(generatedIndex) + "'" : "Additional field 'java'")
-                            + " in entity class '" + className + "' obscures top-level package 'java' in the code Lombok @Data generates for " + brokenBy
-                            + " (such as java.lang.Double.compare(...) or java.util.Arrays.equals(...))"
+                            + " in entity class '" + className + "' obscures top-level package 'java' in the code Lombok "
+                            + (brokenByBuilderOnly ? "@Builder" : "@Data") + " generates for " + brokenBy
+                            + (brokenByBuilderOnly ? " (such as java.util.Arrays.toString(...) or java.util.Arrays.deepToString(...))"
+                                    : " (such as java.lang.Double.compare(...) or java.util.Arrays.equals(...))")
                             + (generatedIndex >= 0 ? ". Override EntityCodeConfig.fieldNameConverter or customFieldMappings"
                                     : ". Rename the field in EntityCodeConfig.additionalClassBodySource"));
         }
+    }
+
+    /**
+     * Whether the builder class ({@code <className>Builder}) that the additional class body declares at its top level
+     * declares a {@code toString} callable without arguments, so that Lombok's {@code @Builder} generates no
+     * {@code toString} for it. The answer is {@code false} whenever that can't be told with confidence: the body declares
+     * no such class or declares it more than once, its body is empty, left open or can't be split to its end, or its only
+     * {@code toString} methods require arguments, or mention {@code Tolerate} (which may be Lombok's {@code @Tolerate}, for
+     * which Lombok ignores the method). A {@code toString} of a nested type of the builder class doesn't count.
+     *
+     * <p>WHY: Lombok completes a builder class the body declares, and adds its {@code toString} (which prints the array
+     * fields with {@code java.util.Arrays.toString(...)}) unless that class declares one. Skipping the check for any
+     * declared builder class accepted an empty {@code <className>Builder { }} next to a field named {@code java} and an
+     * array field, and the generated class did not compile ("int cannot be dereferenced").</p>
+     *
+     * @param body the top-level members of the additional class body, or {@code null} if there is none
+     * @param builderClassName the javac-normalized builder class name
+     * @return {@code true} if Lombok certainly generates no {@code toString} for the builder class
+     */
+    private static boolean builderClassDeclaresToString(final JavaMembers body, final String builderClassName) {
+        if (body == null) {
+            return false;
+        }
+
+        final List<String> bodyHeads = body.bodyHeads();
+        int builderIndex = -1;
+
+        for (int i = 0, size = bodyHeads.size(); i < size; i++) {
+            final Matcher matcher = JAVA_TYPE_DECLARATION_PATTERN.matcher(blankJavaStringLiterals(bodyHeads.get(i)));
+
+            while (matcher.find()) {
+                if (builderClassName.equals(matcher.group(1))) {
+                    // The class name need not end the declaration. Annotations and extends/implements clauses
+                    // have no bearing on whether Lombok will find the builder's own toString().
+                    if (builderIndex >= 0 || !matcher.group().startsWith("class")) {
+                        return false;
+                    }
+
+                    builderIndex = i;
+                }
+            }
+        }
+
+        if (builderIndex < 0 || body.isEmptyBody(builderIndex)) {
+            return false;
+        }
+
+        final int[] range = body.bodies().get(builderIndex);
+        if (range[1] < 0) {
+            return false;
+        }
+
+        final JavaMembers builderMembers = splitTopLevelJavaMembers(body.source().substring(range[0], range[1]));
+
+        if (!builderMembers.complete()) {
+            return false;
+        }
+
+        for (final List<String> sources : List.of(builderMembers.bodyHeads(), builderMembers.members())) {
+            for (final String source : sources) {
+                final String blanked = blankJavaStringLiterals(source);
+
+                if (JAVA_TYPE_DECLARATION_PATTERN.matcher(blanked).find() || JAVA_TOLERATE_NAME_PATTERN.matcher(blanked).find()) {
+                    continue; // a nested type, or a method Lombok may ignore
+                }
+
+                final String decl = stripLeadingAndInlineAnnotations(blanked);
+
+                if ("toString".equals(getJavaMethodDeclarationName(decl)) && mayBeCallableWithoutArguments(decl, decl.indexOf('('))) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -2631,8 +2737,7 @@ public final class JdbcCodeGenerationUtil {
      * ...), or change how it is used there ({@code Getter}).
      *
      * @param annotation the annotation source, beginning with {@code @}
-     * @return {@code true} if the field carrying it is not counted by
-     *         {@link #checkFieldNamedJavaObscuresNoPackage(String, List, List, List, List, JavaMembers, boolean)}
+     * @return {@code true} if the field is excluded from the {@code @Data} part of {@link #checkFieldNamedJavaObscuresNoPackage}
      */
     private static boolean mayBeLombokAnnotation(final String annotation) {
         final String name = getJavaAnnotationName(annotation);
@@ -3307,7 +3412,8 @@ public final class JdbcCodeGenerationUtil {
             }
 
             checkFieldNamedJavaObscuresNoPackage(finalClassName, javaFieldNameList, columnClassNameList, columnNameList, topLevelFields, additionalBody,
-                    tolerateImported);
+                    tolerateImported, configToUse.isGenerateBuilder() && !builderClassDeclaresToString(additionalBody, finalClassName + "Builder"),
+                    normalizedRequestedImports);
 
             // Selectors use the supplied spelling. Reuse the collision index unless javac stripped a character.
             final Set<String> exactFieldNames = hasIgnorableFieldNames ? new HashSet<>(fieldNameList) : javaFieldNameToColumnName.keySet();
@@ -3935,17 +4041,21 @@ public final class JdbcCodeGenerationUtil {
                     dir = new File(dir, Strings.replaceAll(packageName, ".", "/"));
                 }
 
-                IOUtil.mkdirsIfNotExists(dir);
-
                 final File file = new File(dir, finalClassName + ".java");
-
-                IOUtil.createFileIfNotExists(file);
 
                 // Explicit UTF-8 instead of IOUtil's platform default (Cp1252 on Windows). Non-ASCII
                 // characters in table/column names, dateFormat config, or additionalClassBodySource
                 // otherwise become mojibake when the on-disk source is compiled with javac's standard
-                // -encoding UTF-8.
-                IOUtil.write(result, Charsets.UTF_8, file);
+                // -encoding UTF-8. IOUtil.write creates the file and its missing parent directories; a failure to
+                // create them is an IOException, logged and wrapped below like any other write failure.
+                try {
+                    IOUtil.write(result, Charsets.UTF_8, file);
+                } catch (final IllegalArgumentException e) {
+                    // WHY: IOUtil reports a target path occupied by a directory as IllegalArgumentException, but the
+                    // configuration is valid; the file system prevents writing the source, which is documented as
+                    // UncheckedIOException.
+                    throw new IOException("Failed to write generated entity class to: " + file.getAbsolutePath(), e);
+                }
 
                 JdbcUtil.logSafely(() -> logger.info("Generated entity class(className={}, file={})", finalClassName, file.getAbsolutePath()));
             }
@@ -4575,8 +4685,9 @@ public final class JdbcCodeGenerationUtil {
     }
 
     /**
-     * Returns the index directly after a leading {@code private}, {@code protected}, or {@code public} modifier
-     * followed by any Java whitespace (spaces, tabs, etc.), or {@code -1} if {@code declaration} does not start with one.
+     * Returns the index directly after a leading {@code private}, {@code protected}, or {@code public} modifier (before
+     * the whitespace that must follow it), or {@code -1} if {@code declaration} does not start with such a modifier
+     * followed by Java whitespace (spaces, tabs, etc.).
      */
     private static int stripLeadingVisibilityModifier(final String declaration) {
         final int tokenEnd = javaIdentifierEnd(declaration, 0);
@@ -4903,36 +5014,39 @@ public final class JdbcCodeGenerationUtil {
     }
 
     /**
-     * Builds a metadata-only query for the specified table under the fixed identifier-quoting policy.
+     * Builds a metadata-only query for the specified table under the fixed identifier-quoting policy. The public
+     * overloads validate {@code tableName} with {@link #checkTableName(String)} before they obtain the connection.
      *
      * @param conn the connection; used to resolve the identifier delimiter only if quoting is enabled
-     * @param tableName the name of the table to query
+     * @param tableName the validated name of the table to query
      * @return a {@code SELECT} statement that matches no rows, used to read column metadata
-     * @throws IllegalArgumentException if {@code conn} is {@code null}, or the table name is {@code null}, blank, or malformed, or
-     *         a part is explicitly delimited, non-simple or a common reserved name while quoting is disabled
      * @throws UncheckedSQLException if reading database product or identifier quote metadata fails when quoting is enabled.
      */
-    private static String createQueryByTableName(final Connection conn, final String tableName) throws IllegalArgumentException, UncheckedSQLException {
-        N.checkArgNotNull(conn, cs.conn);
-        N.checkArgNotBlank(tableName, cs.tableName);
-        checkTableName(tableName);
+    private static String createQueryByTableName(final Connection conn, final String tableName) throws UncheckedSQLException {
+        return createQueryByRenderedTableName(SqlIdentifierUtil.renderTableNameWithQuote(tableName, identifierQuote(conn)));
+    }
 
-        return createQueryByTableName(tableName,
-                SqlIdentifierUtil.isIdentifierQuotingEnabled() ? SqlIdentifierUtil.quoteString(conn, JdbcUtil.getDBProductInfo(conn)) : null);
+    /**
+     * Returns the connection's identifier delimiter, or {@code null} without accessing the connection while identifier
+     * quoting is disabled.
+     *
+     * @param conn the connection
+     * @return the identifier delimiter, or {@code null} when quoting is disabled or unsupported
+     * @throws UncheckedSQLException if reading database product or identifier quote metadata fails when quoting is enabled.
+     */
+    private static String identifierQuote(final Connection conn) throws UncheckedSQLException {
+        return SqlIdentifierUtil.isIdentifierQuotingEnabled() ? SqlIdentifierUtil.quoteString(conn, JdbcUtil.getDBProductInfo(conn)) : null;
     }
 
     /**
      * Builds a {@code SELECT} query with a {@code WHERE 1 > 2} condition that matches no rows; used to obtain
      * column metadata through {@link ResultSetMetaData} without reading any data.
      *
-     * @param tableName the qualified table name; each part must be a simple undelimited name while quoting is disabled
-     * @param identifierQuote the connection's identifier delimiter, or {@code null} when quoting is disabled or unsupported
+     * @param renderedTableName the table name as rendered for SQL
      * @return a {@code SELECT} statement that matches no rows
-     * @throws IllegalArgumentException if the table name is {@code null}, blank, malformed, or cannot be rendered under
-     *         the current identifier-quoting policy.
      */
-    private static String createQueryByTableName(final String tableName, final String identifierQuote) throws IllegalArgumentException {
-        return "SELECT * FROM " + SqlIdentifierUtil.renderTableNameWithQuote(tableName, identifierQuote) + " WHERE 1 > 2";
+    private static String createQueryByRenderedTableName(final String renderedTableName) {
+        return "SELECT * FROM " + renderedTableName + " WHERE 1 > 2";
     }
 
     /**
@@ -5524,7 +5638,7 @@ public final class JdbcCodeGenerationUtil {
      * @param ds the data source to connect to the database
      * @param tableName the name of the table for which to generate the SELECT statement
      * @return a SELECT SQL statement string with all columns from the table
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, if {@code tableName} is {@code null} or blank, or if the table has no columns.
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, if {@code tableName} is {@code null} or blank, or if the table has no columns.
      *         This also applies to malformed qualified table names or blank column labels.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
@@ -5578,7 +5692,7 @@ public final class JdbcCodeGenerationUtil {
      * @param excludedColumnNames a collection of column names to exclude from the SELECT statement. Names are matched after camelCase normalization, so either the raw column name or its camelCase form can be supplied. Can be {@code null} or empty to include all columns
      * @param whereClause an optional WHERE clause to append to the SELECT statement (without the "WHERE" keyword); ignored when {@code null} or blank
      * @return a SELECT SQL statement string with specified columns excluded and an optional WHERE clause
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, or if {@code tableName} is {@code null} or blank, or if all columns are
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, or if {@code tableName} is {@code null} or blank, or if all columns are
      *         excluded leaving no columns for the SELECT statement. This also applies to malformed qualified table names or blank column labels.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
@@ -5643,10 +5757,9 @@ public final class JdbcCodeGenerationUtil {
     // their scope so that a validation failure stays primary even if the driver also fails during cleanup.
     private static String withTableColumns(final Connection conn, final String tableName,
             final QuadFunction<List<String>, String, String, Integer, String> generator) {
-        final String identifierQuote = SqlIdentifierUtil.isIdentifierQuotingEnabled() ? SqlIdentifierUtil.quoteString(conn, JdbcUtil.getDBProductInfo(conn))
-                : null;
+        final String identifierQuote = identifierQuote(conn);
         final String renderedTableName = SqlIdentifierUtil.renderTableNameWithQuote(tableName, identifierQuote);
-        final String query = "SELECT * FROM " + renderedTableName + " WHERE 1 > 2";
+        final String query = createQueryByRenderedTableName(renderedTableName);
 
         try {
             return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, query), stmt -> JdbcFailures.useAndClose(stmt.executeQuery(), rs -> {
@@ -5674,7 +5787,7 @@ public final class JdbcCodeGenerationUtil {
      * @param ds the data source to connect to the database
      * @param tableName the name of the table for which to generate the INSERT statement
      * @return an INSERT SQL statement string with positional parameters for all columns
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, if {@code tableName} is {@code null} or blank, or if the table has no columns.
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, if {@code tableName} is {@code null} or blank, or if the table has no columns.
      *         This also applies to malformed qualified table names or blank column labels.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
@@ -5727,7 +5840,7 @@ public final class JdbcCodeGenerationUtil {
      * @param tableName the name of the table for which to generate the INSERT statement
      * @param excludedColumnNames a collection of column names to exclude from the INSERT statement. Names are matched after camelCase normalization, so either the raw column name or its camelCase form can be supplied. Can be {@code null} or empty to include all columns
      * @return an INSERT SQL statement string with positional parameters for all included columns
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, or if {@code tableName} is {@code null} or blank, or if all columns are
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, or if {@code tableName} is {@code null} or blank, or if all columns are
      *         excluded leaving no columns for the INSERT statement. This also applies to malformed qualified table names or blank column labels.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
@@ -5832,7 +5945,7 @@ public final class JdbcCodeGenerationUtil {
      * @param ds the data source to connect to the database
      * @param tableName the name of the table for which to generate the named INSERT statement
      * @return an INSERT SQL statement string with named parameters based on camelCase column names
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, or if {@code tableName} is {@code null} or blank, the table has no columns, or
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, or if {@code tableName} is {@code null} or blank, the table has no columns, or
      *         two column names map to the same (or an invalid) named parameter. This also applies to malformed qualified table names or blank column
      *         labels.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
@@ -5888,7 +6001,7 @@ public final class JdbcCodeGenerationUtil {
      * @param tableName the name of the table for which to generate the named INSERT statement
      * @param excludedColumnNames a collection of column names to exclude from the INSERT statement. Names are matched after camelCase normalization, so either the raw column name or its camelCase form can be supplied. Can be {@code null} or empty to include all columns
      * @return an INSERT SQL statement string with named parameters for all included columns
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, or if {@code tableName} is {@code null} or blank, all columns are excluded, or
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, or if {@code tableName} is {@code null} or blank, all columns are excluded, or
      *         two included column names map to the same (or an invalid) named parameter. This also applies to malformed qualified table names or blank
      *         column labels.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
@@ -5949,7 +6062,7 @@ public final class JdbcCodeGenerationUtil {
      * @param ds the data source to connect to the database
      * @param tableName the name of the table for which to generate the UPDATE statement
      * @return an UPDATE SQL statement string with positional parameters for all columns (no WHERE clause)
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, or if {@code tableName} is {@code null} or blank, or the table has no columns
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, or if {@code tableName} is {@code null} or blank, or the table has no columns
      *         for the SET clause. This also applies to malformed qualified table names or blank column labels.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
@@ -6004,7 +6117,7 @@ public final class JdbcCodeGenerationUtil {
      * @param keyColumnName the database column name for the WHERE clause, either in its metadata form (for example, {@code user_id}) or its unambiguous
      *            camel-case form ({@code userId}); the generated SQL uses the metadata spelling without delimiters
      * @return an UPDATE SQL statement string with positional parameters for the SET columns (all columns except the key column) and a WHERE clause on the key column
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, or if either name is {@code null} or blank, the key column is missing or
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, or if either name is {@code null} or blank, the key column is missing or
      *         ambiguous, or no columns remain for the SET clause. This also applies to malformed qualified table names or blank column labels.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
      *         metadata labels whose exact case would be folded are rejected.
@@ -6079,7 +6192,7 @@ public final class JdbcCodeGenerationUtil {
      * @param keyColumnNames column names to use in the WHERE clause, in metadata or unambiguous camel-case form; may be {@code null} or empty
      * @param whereClause an optional additional WHERE condition (without the "WHERE" keyword), grouped in parentheses when combined with key columns; ignored when {@code null} or blank
      * @return an UPDATE SQL statement string with positional parameters for SET clause and WHERE conditions
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, or if {@code tableName} is {@code null} or blank, a key column name is {@code null}, blank,
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, or if {@code tableName} is {@code null} or blank, a key column name is {@code null}, blank,
      *         missing, or ambiguous, or no columns remain for the SET clause after exclusions. This also applies to malformed qualified table names or
      *         blank column labels.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
@@ -6259,7 +6372,7 @@ public final class JdbcCodeGenerationUtil {
      * @param ds the data source to connect to the database
      * @param tableName the name of the table for which to generate the named UPDATE statement
      * @return an UPDATE SQL statement string with named parameters based on camelCase column names (no WHERE clause)
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, or if {@code tableName} is {@code null} or blank, the table has no columns, or
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, or if {@code tableName} is {@code null} or blank, the table has no columns, or
      *         two column names map to the same (or an invalid) named parameter. This also applies to malformed qualified table names or blank column
      *         labels.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
@@ -6317,7 +6430,7 @@ public final class JdbcCodeGenerationUtil {
      * @param keyColumnName the database column name for the WHERE clause, either in its metadata form (for example, {@code user_id}) or its unambiguous
      *            camel-case form ({@code userId}); the generated SQL uses the metadata spelling without delimiters
      * @return an UPDATE SQL statement string with named parameters and a WHERE clause based on camelCase column names
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, or if either name is {@code null} or blank, the key column is missing or
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, or if either name is {@code null} or blank, the key column is missing or
      *         ambiguous, no columns remain for the SET clause, or generated named parameters are invalid or collide. This also applies to malformed
      *         qualified table names or blank column labels.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
@@ -6392,7 +6505,7 @@ public final class JdbcCodeGenerationUtil {
      * @param keyColumnNames column names to use in the WHERE clause, in metadata or unambiguous camel-case form; may be {@code null} or empty
      * @param whereClause an optional additional WHERE condition (without the "WHERE" keyword), grouped in parentheses when combined with key columns; ignored when {@code null} or blank
      * @return an UPDATE SQL statement string with named parameters for SET clause and WHERE conditions
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, or if {@code tableName} is {@code null} or blank, a key column name is {@code null}, blank,
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, or if {@code tableName} is {@code null} or blank, a key column name is {@code null}, blank,
      *         missing, or ambiguous, no columns remain for the SET clause, or generated named parameters are invalid or collide. This also applies to
      *         malformed qualified table names or blank column labels.
      *         Identifier quoting is disabled: explicit delimiters, non-simple names, common reserved names, and
@@ -6467,7 +6580,8 @@ public final class JdbcCodeGenerationUtil {
      * @param ds the data source used to resolve database-specific behavior
      * @param insertSql the INSERT SQL statement to convert
      * @return an UPDATE SQL statement derived from the INSERT statement
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, if the INSERT SQL is {@code null}, blank, invalid, or cannot be converted, or if
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection,
+     *         if the INSERT SQL is {@code null}, blank, invalid, or cannot be converted, or if
      *         the database metadata reports a {@code null} or blank product name.
      *         Identifier quoting is disabled: explicitly delimited, non-simple or common reserved table/column names are rejected.
      * @throws UncheckedSQLException if acquiring a connection from {@code ds} outside the Spring acquisition path, or reading
@@ -6555,7 +6669,9 @@ public final class JdbcCodeGenerationUtil {
      *       For other databases (for example Oracle, SQLite and HSQLDB), block comments do not nest. Outside MySQL/MariaDB,
      *       {@code --} always starts a line comment. H2 and Snowflake also accept {@code //} line comments.</li>
      *   <li>Multi-row value tuples and trailing clauses are rejected rather than silently discarded. A single trailing
-     *       semicolon is accepted.</li>
+     *       semicolon is accepted. Comments between the column list, {@code VALUES} and the value list are skipped, and
+     *       comments after the value list or its semicolon are dropped. A MySQL/MariaDB executable comment in these
+     *       positions is SQL, so it is rejected like any other clause there.</li>
      *   <li>The WHERE clause is appended only when {@code whereClause} is not {@code null} or blank.</li>
      *   <li>All parsing and SQL assembly failures are converted to {@link IllegalArgumentException}.</li>
      * </ul>
@@ -6571,7 +6687,8 @@ public final class JdbcCodeGenerationUtil {
      * @param insertSql the INSERT SQL statement to convert
      * @param whereClause the WHERE clause to append (without the {@code WHERE} keyword). Ignored when {@code null} or blank.
      * @return an UPDATE SQL statement derived from the INSERT statement with the specified WHERE clause
-     * @throws IllegalArgumentException if {@code ds} is {@code null}, if the INSERT SQL is {@code null}, blank, invalid, or cannot be converted, or if
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection,
+     *         if the INSERT SQL is {@code null}, blank, invalid, or cannot be converted, or if
      *         the database metadata reports a {@code null} or blank product name.
      *         Identifier quoting is disabled: explicitly delimited, non-simple or common reserved table/column names are rejected.
      * @throws UncheckedSQLException if acquiring a connection from {@code ds} outside the Spring acquisition path, or reading
@@ -6688,7 +6805,7 @@ public final class JdbcCodeGenerationUtil {
             final List<String> columnNames = new ArrayList<>();
             final int idx3 = readSqlList(insertSql, idx2, syntax, false, columnNames);
 
-            final int valuesIdx = skipSqlWhitespace(insertSql, idx3 + 1);
+            final int valuesIdx = skipSqlWhitespaceAndComments(insertSql, idx3 + 1, syntax);
             final int afterValuesIdx = valuesIdx + "VALUES".length();
 
             if (afterValuesIdx > insertSql.length() || !insertSql.regionMatches(true, valuesIdx, "VALUES", 0, "VALUES".length())
@@ -6696,7 +6813,7 @@ public final class JdbcCodeGenerationUtil {
                 throw new IllegalArgumentException("Missing VALUES clause in SQL: " + insertSql);
             }
 
-            final int idx4 = skipSqlWhitespace(insertSql, afterValuesIdx);
+            final int idx4 = skipSqlWhitespaceAndComments(insertSql, afterValuesIdx, syntax);
 
             if (idx4 >= insertSql.length() || insertSql.charAt(idx4) != '(') {
                 throw new IllegalArgumentException("Missing VALUES list in SQL: " + insertSql);
@@ -6704,9 +6821,14 @@ public final class JdbcCodeGenerationUtil {
 
             final List<String> values = new ArrayList<>(columnNames.size());
             final int idx5 = readSqlList(insertSql, idx4, syntax, true, values);
-            final String trailingSql = insertSql.substring(idx5 + 1).strip();
+            // A comment after the tuple or its semicolon is dropped: the WHERE clause is appended after the last value.
+            int trailingIdx = skipSqlWhitespaceAndComments(insertSql, idx5 + 1, syntax);
 
-            if (Strings.isNotEmpty(trailingSql) && !";".equals(trailingSql)) {
+            if (trailingIdx < insertSql.length() && insertSql.charAt(trailingIdx) == ';') {
+                trailingIdx = skipSqlWhitespaceAndComments(insertSql, trailingIdx + 1, syntax);
+            }
+
+            if (trailingIdx < insertSql.length()) {
                 throw new IllegalArgumentException("Only a single VALUES tuple with no trailing clause can be converted: " + insertSql);
             }
 
@@ -6756,6 +6878,37 @@ public final class JdbcCodeGenerationUtil {
         }
 
         return index;
+    }
+
+    /**
+     * Returns the index of the first character at or after {@code index} that is neither whitespace nor part of a comment
+     * of the statement's dialect. A MySQL/MariaDB executable comment (<code>/*!...*&#47;</code>, <code>/*M!...*&#47;</code>) is SQL,
+     * not a comment, so the scan stops at it.
+     *
+     * @param sql the SQL text to scan
+     * @param index the index to start from
+     * @param syntax the dialect rules of the statement
+     * @return the first index outside whitespace and comments, or {@code sql.length()} if none remains
+     * @throws IllegalArgumentException if a block comment is not closed
+     */
+    private static int skipSqlWhitespaceAndComments(final String sql, int index, final InsertSyntax syntax) throws IllegalArgumentException {
+        while (true) {
+            index = skipSqlWhitespace(sql, index);
+
+            if (index >= sql.length() || (syntax.comments == SqlCommentStyle.MYSQL && (sql.startsWith("/*!", index) || sql.startsWith("/*M!", index)))) {
+                return index;
+            }
+
+            final int commentEnd = skipSqlComment(sql, index, syntax.comments, syntax.lastHsqlCarriageReturn);
+
+            if (commentEnd < 0) {
+                throw new IllegalArgumentException("SQL contains an unclosed block comment");
+            } else if (commentEnd == index) {
+                return index;
+            }
+
+            index = commentEnd;
+        }
     }
 
     /**
@@ -8965,7 +9118,11 @@ public final class JdbcCodeGenerationUtil {
          * {@code hashCode}, and a {@code toString} that can be called without arguments from generating that method (a
          * varargs parameter takes any number of arguments; a method annotated with Lombok's {@code @Tolerate}, written as
          * described for {@code getClass} above, doesn't count, nor does {@code canEqual} or a method of these names with other
-         * parameters, such as {@code static boolean equals(Object a, Object b)}). A type this body declares at its top level
+         * parameters, such as {@code static boolean equals(Object a, Object b)}). With {@link #generateBuilder}, Lombok also
+         * prints array fields in the builder's own {@code toString()}, including annotated builder fields such as those
+         * with {@code @ToString.Exclude} or {@code @Builder.Default}. A {@code toString} callable without arguments declared
+         * by that builder suppresses this check, including on annotated builders and those extending a class or implementing
+         * interfaces. A type this body declares at its top level
          * ({@code static class java { }}) must not be named {@code java} at all: like a class named {@code java} it obscures
          * that package throughout the class body, where Lombok annotates the methods it generates with
          * {@code @java.lang.SuppressWarnings}, so it is rejected with {@code IllegalArgumentException}.</p>

@@ -27,7 +27,6 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
 
 import com.landawn.abacus.exception.UncheckedSQLException;
-import com.landawn.abacus.util.ClassUtil;
 
 class JdbcUtilConnectionTest extends JdbcUtilTestSupport {
 
@@ -99,9 +98,10 @@ class JdbcUtilConnectionTest extends JdbcUtilTestSupport {
     void createConnection_resolvesTheVendorAndPreservesTheOriginalUrl(final String vendor, final String driverName) throws SQLException {
         final String url = "jdbc:" + vendor.toUpperCase(java.util.Locale.ROOT) + ":test";
         final RegistrationDriver driver = new RegistrationDriver();
+        // The driver class is loaded without initialization: JdbcUtil's loader, then the context loader.
         try (MockedStatic<DriverManager> manager = mockStatic(DriverManager.class);
-             MockedStatic<ClassUtil> classes = mockStatic(ClassUtil.class, invocation -> {
-                 if (invocation.getMethod().getName().equals("forName") && driverName.equals(invocation.getArgument(0))) {
+             MockedStatic<JdbcUtil> loading = mockStatic(JdbcUtil.class, invocation -> {
+                 if (invocation.getMethod().getName().equals("loadDriverClassWithoutInit") && driverName.equals(invocation.getArgument(0))) {
                      return RegistrationDriver.class;
                  }
                  return invocation.callRealMethod();
@@ -109,7 +109,8 @@ class JdbcUtilConnectionTest extends JdbcUtilTestSupport {
             manager.when(DriverManager::drivers).thenAnswer(invocation -> Stream.of(driver));
             manager.when(() -> DriverManager.getConnection(url, "user", "pass")).thenReturn(mockConnection);
             assertSame(mockConnection, JdbcUtil.createConnection(url, "user", "pass"));
-            classes.verify(() -> ClassUtil.forName(driverName));
+            loading.verify(() -> JdbcUtil.loadDriverClassWithoutInit(org.mockito.ArgumentMatchers.eq(driverName), org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.any()));
             manager.verify(() -> DriverManager.getConnection(url, "user", "pass"));
         }
     }
@@ -127,15 +128,14 @@ class JdbcUtilConnectionTest extends JdbcUtilTestSupport {
     }
 
     @Test
-    void createConnection_driverVisibleOnlyToAChildLoader_isNotInstantiatedOrRegistered() {
+    void createConnection_driverVisibleOnlyToAChildLoaderWithoutNoArgConstructor_isNotRegistered() {
         final ClassLoader loader = new ClassLoader(getClass().getClassLoader()) {
         };
         final Driver driver = (Driver) Proxy.newProxyInstance(loader, new Class<?>[] { Driver.class }, (proxy, method, args) -> {
             throw new AssertionError("invisible driver must not be used");
         });
-        final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class,
-                () -> JdbcUtil.createConnection(driver.getClass(), "jdbc:unavailable-child-driver:test", null, null));
-        assertTrue(failure.getCause().getMessage().contains("No suitable driver"));
+        // An invisible driver is used directly through an instance of its class; a proxy class has no no-arg constructor.
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createConnection(driver.getClass(), "jdbc:unavailable-child-driver:test", null, null));
         assertFalse(DriverManager.drivers().anyMatch(registered -> registered.getClass() == driver.getClass()));
     }
 
@@ -280,10 +280,16 @@ class JdbcUtilConnectionTest extends JdbcUtilTestSupport {
             }
         }.define().asSubclass(Driver.class);
         for (int i = 0; i < 2; i++) {
-            assertThrows(com.landawn.abacus.exception.UncheckedSQLException.class,
+            final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class,
                     () -> JdbcUtil.createConnection(child, "jdbc:unavailable-child-driver:test", null, null));
+            assertTrue(failure.getCause().getMessage().contains("No suitable driver"));
+            assertEquals("08001", ((SQLException) failure.getCause()).getSQLState());
         }
-        assertEquals(0, child.getField("instances").getInt(null));
+        try (Connection connection = JdbcUtil.createConnection(child, RegistrationDriver.URL, null, null)) {
+            assertNotNull(connection);
+        }
+        // The invisible driver is used directly through one cached instance, never registered per call.
+        assertEquals(1, child.getField("instances").getInt(null));
     }
 
     private static List<Driver> registeredDrivers() {

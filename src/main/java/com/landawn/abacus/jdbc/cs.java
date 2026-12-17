@@ -375,6 +375,10 @@ public final class cs { // NOSONAR
      */
     public static final String keyExtractor = "keyExtractor";
     /**
+     * Parameter name for the clock that supplies epoch milliseconds for database-lock lease writes.
+     */
+    public static final String leaseTimeMillis = "leaseTimeMillis";
+    /**
      * Parameter name for the live time, in milliseconds, of a lock or cache entry.
      */
     public static final String liveTime = "liveTime";
@@ -438,6 +442,10 @@ public final class cs { // NOSONAR
      * Parameter name for offset values used in pagination and result limiting.
      */
     public static final String offset = "offset";
+    /**
+     * Parameter name for an operation executed within a scope set up by the caller (for example a pinned data source).
+     */
+    public static final String operation = "operation";
     /**
      * Parameter name for alternative actions to execute when the primary action cannot be performed.
      */
@@ -551,6 +559,10 @@ public final class cs { // NOSONAR
      */
     public static final String registrar = "registrar";
     /**
+     * Parameter name for a savepoint reservation shared by the rollback logs of several transaction managers.
+     */
+    public static final String reservation = "reservation";
+    /**
      * Parameter name for functions that extract results from ResultSet objects.
      */
     public static final String resultExtractor = "resultExtractor";
@@ -634,6 +646,10 @@ public final class cs { // NOSONAR
      * Parameter name for the property selected by a single-column query.
      */
     public static final String singleSelectPropName = "singleSelectPropName";
+    /**
+     * Parameter name for the {@code DataSource} a DAO operation is pinned to.
+     */
+    public static final String source = "source";
     /**
      * Parameter name for the source database Connection of a copy operation.
      */

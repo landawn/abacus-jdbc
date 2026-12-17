@@ -1733,7 +1733,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *
      * @param cond the condition, which must include an outer {@code ORDER BY} for consistent pagination
      * @param pageSize the number of records per page, applied unless {@code cond} already has an outer {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause.
-     *                 Also used as a fetch size hint, capped by any statement row limit. Negative streaming sizes are preserved.
+     *                 Also used as a fetch size hint, capped by any statement row limit. A negative (streaming) fetch size
+     *                 already set on the page statement is kept.
      * @param paramSetter function to set parameters for the next page based on the previous page's result
      *                   (the second argument is {@code null} when fetching the first page)
      * @return stream of Dataset pages
@@ -1766,7 +1767,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param <R> the result type
      * @param cond the condition, which must include an outer {@code ORDER BY} for consistent pagination
      * @param pageSize the number of records per page, applied unless {@code cond} already has an outer {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause.
-     *                 Also used as a fetch size hint, capped by any statement row limit. Negative streaming sizes are preserved.
+     *                 Also used as a fetch size hint, capped by any statement row limit. A negative (streaming) fetch size
+     *                 already set on the page statement is kept.
      * @param paramSetter function to set parameters for the next page based on the previous page's result
      *                   (the second argument is {@code null} when fetching the first page)
      * @param resultExtractor function to process each page's ResultSet
@@ -1801,7 +1803,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param <R> the result type
      * @param cond the condition, which must include an outer {@code ORDER BY} for consistent pagination
      * @param pageSize the number of records per page, applied unless {@code cond} already has an outer {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause.
-     *                 Also used as a fetch size hint, capped by any statement row limit. Negative streaming sizes are preserved.
+     *                 Also used as a fetch size hint, capped by any statement row limit. A negative (streaming) fetch size
+     *                 already set on the page statement is kept.
      * @param paramSetter function to set parameters for the next page based on the previous page's result
      *                   (the second argument is {@code null} when fetching the first page)
      * @param resultExtractor bi-function to process each page
@@ -1832,7 +1835,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *                        (must not contain {@code null} or blank elements)
      * @param cond the condition, which must include an outer {@code ORDER BY} for consistent pagination
      * @param pageSize the number of records per page, applied unless {@code cond} already has an outer {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause.
-     *                 Also used as a fetch size hint, capped by any statement row limit. Negative streaming sizes are preserved.
+     *                 Also used as a fetch size hint, capped by any statement row limit. A negative (streaming) fetch size
+     *                 already set on the page statement is kept.
      * @param paramSetter function to set parameters for the next page based on the previous page's result
      *                   (the second argument is {@code null} when fetching the first page)
      * @return stream of Dataset pages with selected properties
@@ -1868,7 +1872,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *                        (must not contain {@code null} or blank elements)
      * @param cond the condition, which must include an outer {@code ORDER BY} for consistent pagination
      * @param pageSize the number of records per page, applied unless {@code cond} already has an outer {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause.
-     *                 Also used as a fetch size hint, capped by any statement row limit. Negative streaming sizes are preserved.
+     *                 Also used as a fetch size hint, capped by any statement row limit. A negative (streaming) fetch size
+     *                 already set on the page statement is kept.
      * @param paramSetter function to set parameters for the next page based on the previous page's result
      *                   (the second argument is {@code null} when fetching the first page)
      * @param resultExtractor function to process each page
@@ -1906,7 +1911,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *                        (must not contain {@code null} or blank elements)
      * @param cond the condition, which must include an outer {@code ORDER BY} for consistent pagination
      * @param pageSize the number of records per page, applied unless {@code cond} already has an outer {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause.
-     *                 Also used as a fetch size hint, capped by any statement row limit. Negative streaming sizes are preserved.
+     *                 Also used as a fetch size hint, capped by any statement row limit. A negative (streaming) fetch size
+     *                 already set on the page statement is kept.
      * @param paramSetter function to set parameters for the next page based on the previous page's result
      *                   (the second argument is {@code null} when fetching the first page)
      * @param resultExtractor bi-function to process each page

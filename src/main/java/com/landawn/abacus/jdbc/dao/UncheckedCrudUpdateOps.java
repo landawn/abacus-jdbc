@@ -67,8 +67,8 @@ sealed interface UncheckedCrudUpdateOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         {@code WHERE}, even when the value is a stream.
      * @return the number of rows updated
      * @throws IllegalArgumentException if {@code entity} is {@code null}, if {@code propNamesToUpdate} is {@code null} or empty, if
-     *         a target is repeated, null, blank or neither an entity property nor a raw SET expression, or if a raw SET
-     *         expression contains a SQL comment
+     *         a target is repeated, null, blank, a property that is not a mapped column ({@code @Transient}, {@code @JoinedBy})
+     *         or neither an entity property nor a raw SET expression, or if a raw SET expression contains a SQL comment
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, preparing, binding, or executing the statement
      * @see <a href="CrudDao.html#update(java.lang.Object,java.util.Collection)">Example for CrudDao.update</a>
      */
@@ -82,7 +82,8 @@ sealed interface UncheckedCrudUpdateOps<T, ID, TD extends UncheckedDaoBase<T, TD
      * @param propValue the new value for the property or a {@code Condition} supplying a SQL expression
      * @param id the ID of the entity to update
      * @return the number of rows updated
-     * @throws IllegalArgumentException if {@code propName} is null, blank or contains a SQL comment, if {@code id} is null,
+     * @throws IllegalArgumentException if {@code propName} is null, blank, contains a SQL comment or names a property that is not a
+     *         mapped column ({@code @Transient}, {@code @JoinedBy}), if {@code id} is null,
      *         or if the DAO cannot resolve a literal or comment boundary in a value expression. Examples
      *         are an unfinished block comment, an executable {@code /*!} or {@code /*M!} comment on MySQL or MariaDB, and
      *         another comment opener inside a {@code /*+} optimizer hint on Oracle, MySQL or MariaDB
@@ -101,7 +102,8 @@ sealed interface UncheckedCrudUpdateOps<T, ID, TD extends UncheckedDaoBase<T, TD
     /**
      * Updates multiple properties of an entity identified by ID without loading the entire entity.
      * Keys that resolve to an entity property, including spelling variants such as {@code FIRST_NAME} for
-     * {@code firstName}, write the property's mapped column. Other keys are passed to the SQL builder as column names.
+     * {@code firstName}, write the property's mapped column; a key naming a property that is not a mapped column is rejected.
+     * Other keys are passed to the SQL builder as column names.
      * Use a {@code Condition} value such as {@code Filters.expr("score + 1")} for a SQL expression.
      * Column names cannot contain SQL comments. The DAO reads comments in a value expression with the
      * database's syntax, and rejects those it cannot pass safely to the SQL builder, as listed for
@@ -116,7 +118,8 @@ sealed interface UncheckedCrudUpdateOps<T, ID, TD extends UncheckedDaoBase<T, TD
      * @param id the ID of the entity to update
      * @return the number of rows updated
      * @throws IllegalArgumentException if {@code id} is null, if {@code updateProps} is null or empty, contains a
-     *         null or blank key or assigns the same property twice, if a key contains a SQL comment, or if the DAO cannot
+     *         null or blank key, assigns the same property twice or names a property that is not a mapped column
+     *         ({@code @Transient}, {@code @JoinedBy}), if a key contains a SQL comment, or if the DAO cannot
      *         resolve a literal or comment boundary in a value expression. Examples
      *         are an unfinished block comment, an executable {@code /*!} or {@code /*M!} comment on MySQL or MariaDB, and
      *         another comment opener inside a {@code /*+} optimizer hint on Oracle, MySQL or MariaDB
@@ -189,8 +192,9 @@ sealed interface UncheckedCrudUpdateOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         {@code WHERE}, even when the value is a stream.
      * @return the total number of rows updated (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null} or empty
-     * @throws IllegalArgumentException if {@code propNamesToUpdate} is {@code null} or empty, if a target is repeated, null, blank
-     *         or neither an entity property nor a raw SET expression (checked even when {@code entities} is {@code null} or empty),
+     * @throws IllegalArgumentException if {@code propNamesToUpdate} is {@code null} or empty, if a target is repeated, null, blank,
+     *         a property that is not a mapped column ({@code @Transient}, {@code @JoinedBy}) or neither an entity property nor a
+     *         raw SET expression (checked even when {@code entities} is {@code null} or empty),
      *         if an element of {@code entities} is {@code null} (checked for every element before any row is written), or,
      *         when {@code entities} has an element, if a raw SET expression contains a SQL comment
      * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
@@ -223,8 +227,9 @@ sealed interface UncheckedCrudUpdateOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         when the input contains more than one element.
      * @return the total number of rows updated (batch entries for which the driver reports {@code Statement.SUCCESS_NO_INFO}
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null} or empty
-     * @throws IllegalArgumentException if {@code propNamesToUpdate} is {@code null} or empty, if a target is repeated, null, blank
-     *         or neither an entity property nor a raw SET expression, or if {@code batchSize} is not positive
+     * @throws IllegalArgumentException if {@code propNamesToUpdate} is {@code null} or empty, if a target is repeated, null, blank,
+     *         a property that is not a mapped column ({@code @Transient}, {@code @JoinedBy}) or neither an entity property nor a
+     *         raw SET expression, or if {@code batchSize} is not positive
      *         (all checked even when {@code entities} is {@code null} or empty),
      *         if an element of {@code entities} is {@code null} (checked for every element before any row is written), or,
      *         when {@code entities} has an element, if a raw SET expression contains a SQL comment

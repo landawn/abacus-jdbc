@@ -585,10 +585,20 @@ final class SpringTransactionOwners {
 
             if (describeFailure) {
                 final String description = describe(failureReported);
+                final boolean warnedWithoutDescription;
                 synchronized (this) {
+                    warnedWithoutDescription = !completed && warned;
                     if (!completed) {
                         failure = description;
                     }
+                }
+
+                // Spring reports STATUS_UNKNOWN to the synchronizations (uncertain(), which logs the one-time warning)
+                // before it passes the commit/rollback exception to the execution listeners: without this line the
+                // warning never named the failure that left the outcome unresolved.
+                if (warnedWithoutDescription) {
+                    JdbcUtil.logSafely(() -> logger.warn("Spring transaction id={} ('{}') with no confirmed settlement failed with: {}", id, transactionName,
+                            description));
                 }
             }
             warnIfUnresolved();
@@ -868,7 +878,7 @@ final class SpringTransactionOwners {
      * @throws IllegalArgumentException if an ID is {@code null}
      * @throws IllegalStateException if one of them belongs to a transaction still active with no failure reported
      */
-    static List<Long> confirmSettled(final Collection<Long> ids) throws IllegalStateException {
+    static List<Long> confirmSettled(final Collection<Long> ids) throws IllegalArgumentException, IllegalStateException {
         // Validate the same snapshot we act on. A second traversal of a concurrent collection can include
         // unrelated transactions that were absent when the caller's IDs were checked.
         final Set<Long> uniqueIds = new LinkedHashSet<>(ids);

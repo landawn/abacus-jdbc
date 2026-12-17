@@ -307,7 +307,7 @@ public final class DataTransferUtil {
     /**
      * The characters of {@link Strings#NULL} written to CSV output in place of a {@code null} value.
      */
-    static final char[] NULL_CHAR_ARRAY = Strings.NULL.toCharArray();
+    private static final char[] NULL_CHAR_ARRAY = Strings.NULL.toCharArray();
 
     // A library-owned marker lets column-only imports omit unselected values without changing
     // the full-row contract of any user-supplied filter, including an always-true filter.
@@ -2312,23 +2312,23 @@ public final class DataTransferUtil {
             primaryFailure = e;
             throw e;
         } finally {
-            closeCsvFileReader(reader, primaryFailure);
+            closeCsvFile(reader, primaryFailure);
         }
     }
 
     /**
-     * Closes a file reader opened by {@link #importCsvFile(File, Throwables.ToLongFunction)}. An ordinary
-     * close failure is suppressed on the import failure. A {@link VirtualMachineError} takes precedence
-     * over an ordinary failure. After a successful import, only {@link IOException} is wrapped.
+     * Closes a CSV file reader or writer opened by this class. An ordinary close failure is suppressed on the
+     * import or export failure. A {@link VirtualMachineError} takes precedence over an ordinary failure.
+     * After a successful transfer, only {@link IOException} is wrapped.
      *
-     * @param reader the reader to close
-     * @param primaryFailure the failure of the import, or {@code null} if it completed normally
+     * @param file the reader or writer to close
+     * @param primaryFailure the failure of the transfer, or {@code null} if it completed normally
      * @throws UncheckedIOException if closing fails with an {@code IOException} and there is no {@code primaryFailure}
      */
-    private static void closeCsvFileReader(final Reader reader, final Throwable primaryFailure) throws UncheckedIOException {
+    private static void closeCsvFile(final java.io.Closeable file, final Throwable primaryFailure) throws UncheckedIOException {
         try {
-            reader.close();
-        } catch (final Throwable e) { //NOSONAR - readers can also throw undeclared checked exceptions
+            file.close();
+        } catch (final Throwable e) { //NOSONAR - readers and writers can also throw undeclared checked exceptions
             if (primaryFailure == null && e instanceof final IOException ioe) {
                 throw new UncheckedIOException(ioe);
             }
@@ -2733,10 +2733,24 @@ public final class DataTransferUtil {
         // Opening the writer creates a missing file atomically. A separate exists/createNewFile
         // check introduces a TOCTOU race: another process can create the file between those calls,
         // causing createNewFile() to return false even though the output is perfectly writable.
-        try (Writer writer = new FileWriter(output, StandardCharsets.UTF_8)) {
-            return exportCsvResolved(rs, columns, writer);
+        final Writer writer;
+
+        try {
+            writer = new FileWriter(output, StandardCharsets.UTF_8);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
+        }
+
+        Throwable primaryFailure = null;
+
+        try {
+            return exportCsvResolved(rs, columns, writer);
+        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception of a custom ResultSet or Type, kept as is
+            primaryFailure = e;
+            throw e;
+        } finally {
+            // Not try-with-resources: that would suppress a VirtualMachineError thrown by close() on an ordinary export failure.
+            closeCsvFile(writer, primaryFailure);
         }
     }
 
@@ -4412,7 +4426,7 @@ public final class DataTransferUtil {
     }
 
     /**
-     * Converts a batch delay to milliseconds.
+     * Converts a batch delay to milliseconds. A positive delay shorter than one millisecond becomes one millisecond.
      *
      * @param delay the delay between batch executions; must not be {@code null} or negative
      * @return the delay in milliseconds
@@ -4423,7 +4437,9 @@ public final class DataTransferUtil {
         N.checkArgument(!delay.isNegative(), "delay must not be negative: %s", delay);
 
         try {
-            return delay.toMillis();
+            final long millis = delay.toMillis();
+            // toMillis() truncates: a requested sub-millisecond pause would otherwise silently become no pause at all.
+            return millis == 0 && !delay.isZero() ? 1 : millis;
         } catch (final ArithmeticException e) {
             throw new IllegalArgumentException("delay is too large to represent in milliseconds: " + delay, e);
         }
@@ -4737,7 +4753,8 @@ public final class DataTransferUtil {
 
         /**
          * Sets the pause between consecutive batch executions. The pause is uninterruptible: if the current thread is
-         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored.
+         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored. The delay has
+         * millisecond resolution; a positive delay shorter than one millisecond pauses for one millisecond.
          *
          * @param delay the delay between completed batches; must not be {@code null}, negative, or too large to represent in milliseconds
          * @return this builder
@@ -5049,7 +5066,8 @@ public final class DataTransferUtil {
 
         /**
          * Sets the pause between consecutive batch executions. The pause is uninterruptible: if the current thread is
-         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored.
+         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored. The delay has
+         * millisecond resolution; a positive delay shorter than one millisecond pauses for one millisecond.
          *
          * @param delay the delay between completed batches; must not be {@code null}, negative, or too large to represent in milliseconds
          * @return this builder
@@ -5727,7 +5745,8 @@ public final class DataTransferUtil {
 
         /**
          * Sets the pause between consecutive batch executions. The pause is uninterruptible: if the current thread is
-         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored.
+         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored. The delay has
+         * millisecond resolution; a positive delay shorter than one millisecond pauses for one millisecond.
          *
          * @param delay the delay between completed batches; must not be {@code null}, negative, or too large to represent in milliseconds
          * @return this builder
@@ -5783,7 +5802,9 @@ public final class DataTransferUtil {
      * {@link #parameterSetter(Throwables.BiConsumer)}), then call the terminal {@link #to(Connection, String)} to run
      * the copy. Each configuration method returns {@code this}.
      *
-     * <p>Neither the source nor the target connection is closed by the copy; the caller retains ownership.</p>
+     * <p>Neither the source nor the target connection is closed by the copy; the caller retains ownership. If both are the
+     * same connection, directly or through Spring {@code ConnectionProxy} wrappers, MySQL/MariaDB streaming of the source is
+     * not enabled; see the {@link DataTransferUtil} class documentation.</p>
      *
      * @see DataTransferUtil#copyFrom(Connection, String)
      */
@@ -5853,7 +5874,8 @@ public final class DataTransferUtil {
 
         /**
          * Sets the pause between consecutive batch executions. The pause is uninterruptible: if the current thread is
-         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored.
+         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored. The delay has
+         * millisecond resolution; a positive delay shorter than one millisecond pauses for one millisecond.
          *
          * @param delay the delay between completed batches; must not be {@code null}, negative, or too large to represent in milliseconds
          * @return this builder
@@ -5956,7 +5978,8 @@ public final class DataTransferUtil {
 
         /**
          * Sets the pause between consecutive batch executions. The pause is uninterruptible: if the current thread is
-         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored.
+         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored. The delay has
+         * millisecond resolution; a positive delay shorter than one millisecond pauses for one millisecond.
          *
          * @param delay the delay between completed batches; must not be {@code null}, negative, or too large to represent in milliseconds
          * @return this builder
@@ -6097,7 +6120,8 @@ public final class DataTransferUtil {
 
         /**
          * Sets the pause between consecutive batch executions. The pause is uninterruptible: if the current thread is
-         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored.
+         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored. The delay has
+         * millisecond resolution; a positive delay shorter than one millisecond pauses for one millisecond.
          *
          * @param delay the delay between completed batches; must not be {@code null}, negative, or too large to represent in milliseconds
          * @return this builder
@@ -6139,7 +6163,9 @@ public final class DataTransferUtil {
      * {@link #fetchSize(int)}, {@link #batchSize(int)}, and {@link #batchInterval(Duration)}, then call the terminal
      * {@link #to(Connection, String)} to run the copy. Each configuration method returns {@code this}.
      *
-     * <p>Neither the source nor the target connection is closed by the copy; the caller retains ownership.</p>
+     * <p>Neither the source nor the target connection is closed by the copy; the caller retains ownership. If both are the
+     * same connection, directly or through Spring {@code ConnectionProxy} wrappers, MySQL/MariaDB streaming of the source is
+     * not enabled; see the {@link DataTransferUtil} class documentation.</p>
      *
      * @see DataTransferUtil#copyTable(Connection, String)
      */
@@ -6222,7 +6248,8 @@ public final class DataTransferUtil {
 
         /**
          * Sets the pause between consecutive batch executions. The pause is uninterruptible: if the current thread is
-         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored.
+         * interrupted while waiting, the delay still completes and the thread's interrupt status is restored. The delay has
+         * millisecond resolution; a positive delay shorter than one millisecond pauses for one millisecond.
          *
          * @param delay the delay between completed batches; must not be {@code null}, negative, or too large to represent in milliseconds
          * @return this builder

@@ -227,7 +227,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      *
      * <p>Within a transaction on this data source, a nested or participating scope covers both the lookup
      * and the write. A failure in either step marks the transaction rollback-only. Outside a transaction
-     * the statements run independently, including on externally managed connections. Two concurrent calls
+     * the statements run independently, including on externally managed connections, as they do on a DAO whose
+     * {@code dataSource()} returns {@code null} (a custom or delegating implementation). Two concurrent calls
      * can both see no match. A unique constraint on the match columns prevents duplicate rows.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -284,6 +285,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * @throws SQLException if looking up an existing row or executing the required INSERT or UPDATE statement fails
      * @throws IllegalStateException if the batch lookup finds duplicate rows for one key, or the DAO
      *         cannot participate in a Spring transaction. See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     *         Also if {@code entities} holds more than one entity while the DAO's {@code dataSource()} returns {@code null},
+     *         so the shared transaction cannot be opened (rejected before any statement runs).
      * @throws DuplicateResultException if a follow-up lookup or a match-column update affects multiple rows,
      *         or a by-ID batch reports more affected rows than updates
      * @throws UnsupportedOperationException if an entity is inserted while
@@ -321,6 +324,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * @throws SQLException if looking up an existing row or executing the required INSERT or UPDATE statement fails
      * @throws IllegalStateException if the batch lookup finds duplicate rows for one key, or the DAO
      *         cannot participate in a Spring transaction. See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     *         Also if {@code entities} holds more than one entity while the DAO's {@code dataSource()} returns {@code null},
+     *         so the shared transaction cannot be opened (rejected before any statement runs).
      * @throws DuplicateResultException if a follow-up lookup or a match-column update affects multiple rows,
      *         or a by-ID batch reports more affected rows than updates
      * @throws UnsupportedOperationException if an entity is inserted while
@@ -391,6 +396,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * @throws SQLException if looking up an existing row or executing the required INSERT or UPDATE statement fails
      * @throws IllegalStateException if the batch lookup finds duplicate rows for one key, or the DAO
      *         cannot participate in a Spring transaction. See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     *         Also if {@code entities} holds more than one entity while the DAO's {@code dataSource()} returns {@code null},
+     *         so the shared transaction cannot be opened (rejected before any statement runs).
      * @throws DuplicateResultException if a follow-up lookup or a match-column update affects multiple rows,
      *         or a by-ID batch reports more affected rows than updates
      * @throws UnsupportedOperationException if an entity is inserted while
@@ -439,7 +446,9 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      *
      * <p>For multiple inputs or within an existing transaction, one scope covers all lookups and writes.
      * A failure marks an enclosing transaction rollback-only. A single input outside a transaction follows
-     * {@link #upsert(Object, Condition)}. With auto-commit enabled, an excessive update count can
+     * {@link #upsert(Object, Condition)}. A DAO whose {@code dataSource()} returns {@code null} (a custom or delegating
+     * implementation) cannot open that scope: a single input then runs without a transaction, and more than one input is rejected
+     * with an {@link IllegalStateException} before any statement runs. With auto-commit enabled, an excessive update count can
      * be detected only after the database has committed the update. Generated IDs follow the rollback rules of {@link CrudDao},
      * including the owning Spring transaction when tracking and synchronization are enabled.</p>
      *
@@ -466,6 +475,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * @throws SQLException if looking up an existing row or executing the required INSERT or UPDATE statement fails
      * @throws IllegalStateException if the batch lookup finds duplicate rows for one key, or the DAO
      *         cannot participate in a Spring transaction. See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     *         Also if {@code entities} holds more than one entity while the DAO's {@code dataSource()} returns {@code null},
+     *         so the shared transaction cannot be opened (rejected before any statement runs).
      * @throws DuplicateResultException if a follow-up lookup or a match-column update affects multiple rows,
      *         or a by-ID batch reports more affected rows than updates
      * @throws UnsupportedOperationException if an entity is inserted while

@@ -465,7 +465,11 @@ public class DBLockTest extends TestBase {
         final ClassLoader isolatedLoader = new ClassLoader(appLoader) {
             @Override
             protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
-                final byte[] bytes = classes.get(name);
+                // Nested classes must share the runtime package of their isolated outer class to access its package-private members.
+                byte[] bytes = classes.get(name);
+                if (bytes == null && classes.keySet().stream().anyMatch(outer -> name.startsWith(outer + '$'))) {
+                    bytes = readClassBytes(appLoader, name);
+                }
                 if (bytes == null) {
                     return super.loadClass(name, resolve);
                 }
@@ -1024,6 +1028,14 @@ public class DBLockTest extends TestBase {
         final Field field = DBLock.class.getDeclaredField("isClosed");
         field.setAccessible(true);
         return field.getBoolean(dbLock);
+    }
+
+    private static byte[] readClassBytes(final ClassLoader loader, final String className) {
+        try (java.io.InputStream in = loader.getResourceAsStream(className.replace('.', '/') + ".class")) {
+            return in == null ? null : in.readAllBytes();
+        } catch (final java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
     }
 
     private static void setField(final Object target, final String name, final Object value) throws Exception {

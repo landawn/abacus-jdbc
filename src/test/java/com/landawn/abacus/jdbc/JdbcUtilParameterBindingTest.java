@@ -39,7 +39,6 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.query.ParsedSql;
-import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.EntityId;
 
 class JdbcUtilParameterBindingTest extends JdbcUtilTestSupport {
@@ -143,24 +142,6 @@ class JdbcUtilParameterBindingTest extends JdbcUtilTestSupport {
         verify(mockDataSource, never()).getConnection();
         verify(map, never()).get("v");
         verify(id, never()).get("v");
-    }
-
-    @Test
-    void setParametersWithMissingTypeMetadataBindsByValue() throws SQLException {
-        JdbcUtil.setParameters(mockPreparedStatement, 1, new Object[] { "x" }, new Type<?>[] { null });
-        JdbcUtil.setParameters(mockPreparedStatement, 1, new Object[] { null }, new Type<?>[0]);
-
-        verify(mockPreparedStatement).setObject(1, "x");
-        verify(mockPreparedStatement).setObject(1, null);
-    }
-
-    @Test
-    void incompleteTypeMetadataFallsBackToValuesForTheWholeRequiredPrefix() throws SQLException {
-        JdbcUtil.setParameters(mockPreparedStatement, 2, new Object[] { "abc", "def", "extra" }, new Type<?>[] { Type.of(Integer.class) });
-
-        verify(mockPreparedStatement).setString(1, "abc");
-        verify(mockPreparedStatement).setString(2, "def");
-        org.mockito.Mockito.verifyNoMoreInteractions(mockPreparedStatement);
     }
 
     @Test

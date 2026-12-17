@@ -76,14 +76,10 @@ class DaoUtilKeyMatchingTest {
     }
 
     @Test
-    void keyTypes_distinguishTextComparisonsFromIdentityBasedEquality() {
-        for (final Class<?> type : List.of(char.class, Character.class, String.class, StringBuilder.class, StringBuffer.class, CharSequence.class)) {
-            assertTrue(DaoUtil.isTextKeyType(type), type::getName);
-        }
+    void keyTypes_distinguishIdentityBasedEquality() {
         for (final Class<?> type : List.of(StringBuilder.class, StringBuffer.class, AtomicBoolean.class, AtomicLong.class, AtomicInteger.class)) {
             assertTrue(DaoUtil.hasIdentityKeyType(type), type::getName);
         }
-        assertFalse(DaoUtil.isTextKeyType(AtomicInteger.class));
         assertFalse(DaoUtil.hasIdentityKeyType(String.class));
     }
 
