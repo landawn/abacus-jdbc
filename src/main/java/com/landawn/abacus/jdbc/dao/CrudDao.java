@@ -221,7 +221,8 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
     /**
      * Inserts {@code entity} if no row matches the condition. Otherwise, copies its non-null, non-ID properties into the row
      * (loaded via {@link #findOnlyOne(Condition)}) and updates it. A {@code null} property of {@code entity}
-     * keeps the existing value, so an upsert cannot clear a column to {@code NULL}.
+     * keeps the existing value, so an upsert cannot clear a column to {@code NULL}. A mapped, updatable primitive
+     * property is never {@code null}, so its value, including a default such as {@code 0}, replaces the stored one.
      * ID properties are never assigned by this update. A complete ID addresses the loaded row using its declared
      * database types; if an ID component is {@code null}, the update reuses {@code cond}, since nullable IDs need not be unique.
      *
@@ -430,7 +431,7 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * when the driver converts using the JVM default time zone.</p>
      *
      * <p>Each update keeps the loaded match values and ID, copying non-null values
-     * from the other properties. A row with a null ID component is updated by the original match
+     * from the other properties (a mapped, updatable primitive value is never {@code null}, so it is copied). A row with a null ID component is updated by the original match
      * columns because a nullable ID need not be unique. If a batch lookup cannot establish that such
      * a match is unique, the DAO verifies it individually before writing. Enforce uniqueness on complete
      * IDs and on the match columns. The DAO rejects a reported update total larger than the number of

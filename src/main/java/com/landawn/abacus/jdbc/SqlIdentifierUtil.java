@@ -163,11 +163,25 @@ final class SqlIdentifierUtil {
         return identifier;
     }
 
-    /** Returns 1 for upper-case storage, -1 for lower-case storage, and 0 for preserved or unknown case. */
+    /**
+     * Reads how the database stores unquoted identifiers.
+     *
+     * @param metadata the connection's metadata
+     * @return 1 for upper-case storage, -1 for lower-case storage, and 0 for preserved (mixed) or unknown case
+     * @throws SQLException if the driver cannot report its identifier case rules
+     */
     static int unquotedIdentifierCase(final DatabaseMetaData metadata) throws SQLException {
         return metadata.storesUpperCaseIdentifiers() ? 1 : (metadata.storesLowerCaseIdentifiers() ? -1 : 0);
     }
 
+    /**
+     * Tests whether an exact stored name would resolve to a different name if rendered without delimiters, because the
+     * database folds unquoted identifiers to the other letter case.
+     *
+     * @param identifier the exact, decoded identifier; must not be {@code null}
+     * @param unquotedIdentifierCase the result of {@link #unquotedIdentifierCase(DatabaseMetaData)}
+     * @return {@code true} if the identifier is not already in the folded case (always {@code false} for 0)
+     */
     static boolean isMismatchedUnquotedCase(final String identifier, final int unquotedIdentifierCase) {
         return (unquotedIdentifierCase > 0 && !identifier.equals(identifier.toUpperCase(Locale.ROOT)))
                 || (unquotedIdentifierCase < 0 && !identifier.equals(identifier.toLowerCase(Locale.ROOT)));
@@ -248,7 +262,8 @@ final class SqlIdentifierUtil {
      * @param identifier the exact, decoded identifier
      * @param quote the driver's delimiter, or {@code null} if quoting is unsupported
      * @return the identifier rendered for SQL
-     * @throws IllegalArgumentException if the name is blank or cannot be represented without quoting
+     * @throws IllegalArgumentException if the name is {@code null} or blank, or cannot be rendered under the quoting policy
+     *         (while quoting is disabled: not a simple name, or a common keyword or bare expression)
      */
     static String renderStoredIdentifier(final String identifier, final String quote) {
         N.checkArgNotBlank(identifier, cs.identifier);
@@ -271,7 +286,8 @@ final class SqlIdentifierUtil {
      * @param quote the driver's delimiter, or {@code null} if quoting is unsupported
      * @param unquotedIdentifierCase positive for upper-case storage, negative for lower-case storage, zero for no folding
      * @return the SQL identifier
-     * @throws IllegalArgumentException if the name cannot be rendered under the current quoting policy or without delimiter support
+     * @throws IllegalArgumentException if the name is {@code null} or blank, or cannot be rendered under the current quoting
+     *         policy or without delimiter support (including a spelling that does not match the folded storage case)
      */
     static String renderStoredIdentifier(final String identifier, final String quote, final int unquotedIdentifierCase) {
         N.checkArgNotBlank(identifier, cs.identifier);
@@ -393,6 +409,9 @@ final class SqlIdentifierUtil {
      * <p>Unescaping matters because callers re-quote the result: without it, {@code "a""b"} would
      * decode to the body {@code a""b} and re-quote to {@code "a""""b"}.</p>
      *
+     * <p>Only whitespace is stripped. Unlike {@link #isDelimitedIdentifier(String)}, a leading control character such as
+     * U+0001 is kept, so such text is returned unchanged rather than decoded.</p>
+     *
      * @param identifier the raw, caller-supplied identifier text
      * @return the decoded identifier if {@code identifier}, stripped of surrounding blanks, is one well-formed delimited
      *         identifier; otherwise {@code identifier} only stripped of surrounding blanks (for example {@code "a"."b"} or
@@ -451,6 +470,14 @@ final class SqlIdentifierUtil {
      * could resolve a different, explicitly quoted table or schema.
      */
     record QualifiedName(String[] parts, boolean[] exact) {
+        /**
+         * Folds the undelimited parts to the database's storage case and marks every part exact.
+         *
+         * @param metadata the connection's metadata; not read when every part is already exact
+         * @return {@code true} if the parts were folded; {@code false} if every part was already exact or the storage case
+         *         is preserved or unknown (parts and flags are then unchanged)
+         * @throws SQLException if the identifier case rules cannot be read
+         */
         boolean foldUnquotedParts(final DatabaseMetaData metadata) throws SQLException {
             // Fully delimited names work even with a driver that cannot report unquoted case rules.
             return N.contains(exact, false) && foldUnquotedParts(unquotedIdentifierCase(metadata));
@@ -477,6 +504,12 @@ final class SqlIdentifierUtil {
      * before decoding removes it. A quoted dot or doubled closing delimiter stays inside its component.
      * As with {@link JdbcUtil#splitQualifiedSqlIdentifier(String, String)}, callers generating SQL must
      * also validate the resulting names against the rendering policy.
+     *
+     * @param qualifiedName the raw name, such as {@code table}, {@code schema.table} or {@code catalog.schema.table}
+     * @param argName the argument name used in exception messages
+     * @return the decoded parts in order, each flagged {@code exact} if it was explicitly delimited
+     * @throws IllegalArgumentException if {@code qualifiedName} is {@code null} or blank, has more than three parts, has an
+     *         empty part, has text after a part's closing delimiter, or has an unterminated delimiter
      */
     static QualifiedName parseQualifiedName(final String qualifiedName, final String argName) throws IllegalArgumentException {
         N.checkArgNotBlank(qualifiedName, argName);
@@ -554,7 +587,17 @@ final class SqlIdentifierUtil {
         return part;
     }
 
-    /** Returns delimiter flags for a validated name, truncating or padding to the requested number of parts. */
+    /**
+     * Returns which parts of a table name are explicitly delimited, truncated or padded with {@code false} to the
+     * requested number of parts (leading parts first).
+     *
+     * @param qualifiedName the raw table name; {@code null} or blank yields all {@code false}
+     * @param partCount the length of the returned array
+     * @return the delimiter flags
+     * @throws IllegalArgumentException if {@code partCount} is positive and a non-blank {@code qualifiedName} is malformed
+     *         (see {@link #parseQualifiedName(String, String)})
+     * @throws NegativeArraySizeException if {@code partCount} is negative
+     */
     static boolean[] explicitlyDelimitedIdentifierParts(final String qualifiedName, final int partCount) throws NegativeArraySizeException {
         if (partCount <= 0 || Strings.isBlank(qualifiedName)) {
             return new boolean[partCount];

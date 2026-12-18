@@ -242,13 +242,14 @@ final class ResultSetProxy implements ResultSet {
      * handler or to its statement. {@link #reportsStatementErrorOnClose()} returns {@code true} for such a wrapper, and the
      * other {@code wrap} overloads never reuse it.
      *
-     * <p>With a (non-{@code null}) close handler, {@code readToEndOnClose} has no effect: the handler decides what
-     * {@link #close()} does, in place of reading the delegate to its end, and the other {@code wrap} overloads refuse any
-     * wrapper with a handler, whatever the flag. Reading the unread rows, if needed, is up to the handler.</p>
+     * <p>With a (non-{@code null}) close handler, {@code readToEndOnClose} has no effect on {@link #close()}: the handler
+     * decides what it does, in place of reading the delegate to its end, and the other {@code wrap} overloads refuse any
+     * wrapper with a handler, whatever the flag. Reading the unread rows, if needed, is up to the handler; with the flag set,
+     * {@link #next()} records reaching the end, so {@link #drainStreamingRows()} does not advance a finished cursor again.</p>
      *
      * @param rs the ResultSet to wrap, may be {@code null}
-     * @param readToEndOnClose ignored when {@code closeHandler} is not {@code null}; otherwise as for
-     *        {@link #wrap(ResultSet, boolean)}
+     * @param readToEndOnClose ignored by {@link #close()} when {@code closeHandler} is not {@code null} (it then only enables
+     *        the end tracking described above); otherwise as for {@link #wrap(ResultSet, boolean)}
      * @param closeHandler run by the first {@link #close()} call; if {@code null}, delegates to
      *        {@link #wrap(ResultSet, boolean)} with the same {@code readToEndOnClose}
      * @return a ResultSetProxy (reusing {@code rs} when {@code closeHandler} is {@code null} and
@@ -268,7 +269,10 @@ final class ResultSetProxy implements ResultSet {
     }
 
     /**
-     * Lets the statement drain the current streaming cursor before advancing to later results.
+     * Lets the statement drain the current streaming cursor before advancing to later results. Like
+     * {@link #wrap(ResultSet, boolean, Throwables.Runnable)} with {@code readToEndOnClose = true}, except that the handler
+     * receives the new wrapper (typically to pass it to {@link #drainStreamingRows()}); a new wrapper is always created,
+     * even if {@code rs} already is a {@code ResultSetProxy}.
      *
      * @param rs the current driver cursor; must not be {@code null}
      * @param closeHandler the statement's cleanup operation, called once with the wrapper even if cleanup fails; must not be {@code null}
@@ -277,8 +281,10 @@ final class ResultSetProxy implements ResultSet {
      */
     static ResultSetProxy wrapStreaming(final ResultSet rs, final Throwables.Consumer<ResultSetProxy, SQLException> closeHandler)
             throws IllegalArgumentException {
-        final ResultSetProxy result = new ResultSetProxy(rs);
+        // Check rs here: the constructor would name it "delegate" in the exception message.
+        N.checkArgNotNull(rs, cs.rs);
         N.checkArgNotNull(closeHandler, cs.closeHandler);
+        final ResultSetProxy result = new ResultSetProxy(rs);
         result.readToEndOnClose = true;
         result.closeHandler = () -> closeHandler.accept(result);
         return result;
@@ -368,7 +374,13 @@ final class ResultSetProxy implements ResultSet {
         }
     }
 
-    /** Reads only rows that neither the caller nor a previous close has already consumed. */
+    /**
+     * Reads, without materializing column values, the rows that neither the caller nor a previous drain has consumed; does
+     * nothing if the delegate reports that it is closed. The end reached by the caller is only known for a wrapper created
+     * with {@code readToEndOnClose = true} (JDBC lets {@code next()} fail once it has returned {@code false}).
+     *
+     * @throws SQLException if checking whether the delegate is closed or advancing it fails
+     */
     void drainStreamingRows() throws SQLException {
         // Older drivers can stream results without implementing isClosed(). They still need to be drained.
         if (!reachedEnd && !JdbcUtil.isResultSetClosed(delegate)) {
@@ -1027,8 +1039,9 @@ final class ResultSetProxy implements ResultSet {
      * by the exact label string, so labels that differ only in case are resolved and cached separately.
      * The getter strategy is shared with {@link #getObject(int)}: a label adopts the strategy that method already cached
      * for its column; otherwise, as in the index form, it is cached on the first non-null read for that label, and then
-     * also for the column's index, provided {@link #getObject(int)} has been called on this result set and has not cached
-     * one for that column yet. If the driver returns null metadata for a date or timestamp, the value is returned
+     * also for the column's index, provided {@link #getObject(int)} has already read the column count (on its first call,
+     * when the driver returned metadata) and has not cached one for that column yet. If the driver returns null metadata
+     * for a date or timestamp, the value is returned
      * without caching a getter, just as for an index read: an Oracle date or timestamp is converted to a {@link Timestamp},
      * any other value is returned as read. Missing or generic column class
      * names also leave the proxy free to handle different types on later rows.</p>

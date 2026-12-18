@@ -66,7 +66,10 @@ import com.landawn.abacus.util.RegExUtil;
  * Such a non-batch INSERT method may return {@code void}, {@code Void}, the DAO ID type (or a
  * supertype capable of holding that ID), or {@link com.landawn.abacus.util.u.Optional Optional&lt;ID&gt;}; a
  * return type narrower than the DAO ID type is rejected during DAO creation because a generated ID could not be
- * returned safely. Such a batch INSERT may return {@code void}, {@code Void}, or {@code List<ID>}; raw lists and incompatible
+ * returned safely. When such an entity argument inserts into the DAO's own table and the driver returns no generated
+ * key, an {@code Optional<ID>} holds the entity's own id unless that id is unset or the statement inserted no row (for
+ * example {@code INSERT ... SELECT ... WHERE} matching no row), in which case it is empty; inserts into another
+ * destination and scalar-argument INSERTs remain empty. Such a batch INSERT may return {@code void}, {@code Void}, or {@code List<ID>}; raw lists and incompatible
  * element types are rejected. The ID type is the one declared by a {@code CrudDao}; for a DAO that declares none
  * it is the entity's id property type ({@link com.landawn.abacus.util.EntityId EntityId} for a composite id).
  * For an INSERT whose arguments cannot be DAO entities (such as scalars or batch rows declared as {@code T[]}),
@@ -144,7 +147,8 @@ import com.landawn.abacus.util.RegExUtil;
  * transaction started or joined by the proxy (participating in a Spring-managed transaction that owns
  * the data source), split into chunks of {@link #batchSize()}; this also covers a batch that fits in
  * one chunk, so that a partially executed batch is rolled back. A batch of one element runs without
- * a transaction of its own.</p>
+ * a transaction of its own. If the DAO's {@code dataSource()} returns {@code null}, a batch of more than one
+ * element throws {@link IllegalStateException} before any statement runs.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -455,7 +459,17 @@ public @interface Query {
      * without either of them it also causes DAO initialization to throw {@link UnsupportedOperationException}.
      * Otherwise (no {@code @Bind}, no {@code Map}) the IN values are bound to positions {@code 1..n} in
      * method-parameter order, regardless of the positions declared by {@link OutParameter#position()}, so
-     * OUT-only positions must follow every IN position.
+     * OUT-only positions must follow every IN position. Likewise, with {@link #injectCurrentTimeParameters()} the
+     * system-time markers ({@code :now}, {@code :sysTime}, {@code :sysDate}) of named procedure SQL must follow every
+     * position filled this way (or bind the IN values with {@code @Bind}); a system-time marker among those positions
+     * causes DAO initialization to throw {@link UnsupportedOperationException}. When the number of those positions is
+     * only known per call (a single {@code Collection} or array argument without {@link #collectionAsSingleParameter()},
+     * or the rows of a variable-width {@link #batch()} call, which are always bound by position), only other
+     * system-time markers and registered OUT parameters may follow the first system-time marker.
+     * {@code collectionAsSingleParameter} binds only one fixed position, so another input marker may follow a clock
+     * marker in that layout. An argument or batch row that reaches a system-time position
+     * causes {@link IllegalArgumentException} before statement preparation. Layouts determined by SQL fragments
+     * are also checked at invocation time.
      *
      * <p>Inline callable SQL retains its marker spelling. For a call loaded by SQL id, the mapper
      * supplies JDBC {@code ?} markers. With {@link #fragmentsContainNamedParameters()} enabled,

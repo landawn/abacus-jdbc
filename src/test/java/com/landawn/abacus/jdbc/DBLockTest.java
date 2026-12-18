@@ -177,7 +177,8 @@ public class DBLockTest extends TestBase {
         assertNotNull(code);
         final ArgumentCaptor<java.sql.Timestamp> expiryCaptor = ArgumentCaptor.forClass(java.sql.Timestamp.class);
         verify(fixture.preparedStatement, atLeastOnce()).setTimestamp(eq(5), expiryCaptor.capture());
-        assertEquals(Long.MAX_VALUE, expiryCaptor.getValue().getTime());
+        // Capped at a year-9999 instant that common date/time columns can store (DBLockExpiryClampTest).
+        assertEquals(DBLock.MAX_EXPIRY_TIME_MILLIS, expiryCaptor.getValue().getTime());
     }
 
     @Test

@@ -26,8 +26,8 @@ import com.landawn.abacus.jdbc.JdbcUtil;
 /**
  * Toggles whether SQL statements are logged for a DAO method (or all matching methods on a DAO
  * type). When enabled, SQL text is logged at DEBUG level when a statement is prepared through the
- * DAO proxy, truncated to {@link #maxSqlLogLength()} characters, provided global SQL logging and the
- * logger's DEBUG level are enabled.
+ * DAO proxy, truncated to {@link #maxSqlLogLength()} characters, provided the global SQL-logging switch
+ * (on unless {@link JdbcUtil#disableSqlLogGlobally()} was called) and the logger's DEBUG level are enabled.
  *
  * <p>The DAO proxy reads this annotation at proxy-build time ({@code DaoImpl}). A method-level
  * {@code @SqlLogEnabled} wins over any type-level one entirely: elements it omits take their defaults,
@@ -86,7 +86,8 @@ public @interface SqlLogEnabled {
      * <p>When set to {@code true}, SQL statements will be logged for the annotated scope; when set to
      * {@code false}, SQL logging is disabled for that scope. This element defaults to {@code true},
      * meaning a bare {@code @SqlLogEnabled} turns logging on for the scope it is placed on &mdash; it
-     * does <em>not</em> imply SQL logging is globally enabled by default. When no {@code @SqlLogEnabled}
+     * does <em>not</em> mean SQL statements are logged by default: without it, a thread's SQL logging is off
+     * until enabled with {@link JdbcUtil#enableSqlLog()}. When no {@code @SqlLogEnabled}
      * is present at all, logging follows the current thread's setting configured on {@link JdbcUtil}. A method-level
      * {@code @SqlLogEnabled} still takes precedence over a type-level one (see the type-level
      * documentation).</p>

@@ -148,7 +148,14 @@ final class RollbackActionLog {
         marks++;
     }
 
-    /** A completed nested status and its JDBC savepoint may both remain reachable. Neither protects earlier actions. */
+    /**
+     * Discards the newest mark recorded for {@code scope} (a savepoint, or the nested transaction status it is bound to) once
+     * the savepoint has been released: the actions added after it stay, for the enclosing transaction's outcome. The mark is
+     * discarded rather than left to the garbage collector, as a completed nested status and its JDBC savepoint may both remain
+     * reachable, and neither protects earlier actions any more. A {@code null} or unknown {@code scope} does nothing.
+     *
+     * @param scope the released savepoint or nested transaction status, compared by identity
+     */
     void releaseMark(final Object scope) {
         if (marks == 0 || scope == null) {
             return;
@@ -223,7 +230,15 @@ final class RollbackActionLog {
         }
     }
 
-    /** A tracked owner sees each savepoint. A missing mark can belong to another owner's log. */
+    /**
+     * As {@link #runNewestFirstSince(Object, Consumer)}, but only if this log holds a mark for {@code savepoint}: a tracked
+     * owner sees each of its savepoints, so a missing mark can belong to another owner's log, and nothing runs then.
+     *
+     * @param savepoint the savepoint the transaction rolls back to, compared by identity
+     * @param failureHandler receives the failure of each action that throws
+     * @return {@code true} if a mark for {@code savepoint} was found, whether its actions ran now or wait for
+     *         {@link #completeNestedRollback(Object, Consumer)}; {@code false} if none was, and nothing ran
+     */
     boolean runNewestFirstSinceKnownMark(final Object savepoint, final Consumer<? super Throwable> failureHandler) {
         if (marks == 0) {
             return false;
@@ -253,7 +268,7 @@ final class RollbackActionLog {
      * Completes a {@code PROPAGATION_NESTED} savepoint rollback after Spring confirms the database savepoint rollback
      * succeeded, detaching and running all actions registered after the savepoint mark (including any registered by
      * lower-precedence {@code savepointRollback} synchronizations before JDBC rolled back the savepoint) and discarding
-     * the mark.
+     * the mark. Without a mark for {@code scope} (or with a {@code null} one), nothing runs.
      *
      * @param scope the nested transaction execution status whose savepoint rolled back
      * @param failureHandler receives the failure of each action that throws
@@ -317,7 +332,15 @@ final class RollbackActionLog {
         runNewestFirstSinceNewestMark(tag, failureHandler, failureHandler);
     }
 
-    // A pending savepoint can outlive the participant whose rollback initiated these actions.
+    /**
+     * As {@link #runNewestFirstSinceNewestMark(Object, Consumer)}. For an untagged log whose newest live mark is still
+     * unconfirmed, the rest of the rollback is deferred until that mark's reservation is cancelled, and its failures go to
+     * {@code deferredFailureHandler}: a pending savepoint can outlive the participant whose rollback initiated these actions.
+     *
+     * @param tag the tag of the actions to run
+     * @param failureHandler receives the failure of each action that runs now
+     * @param deferredFailureHandler receives the failure of each action that runs once the reservation is cancelled
+     */
     void runNewestFirstSinceNewestMark(final Object tag, final Consumer<? super Throwable> failureHandler,
             final Consumer<? super Throwable> deferredFailureHandler) {
         if (marks == 0) {
@@ -441,6 +464,7 @@ final class RollbackActionLog {
             scopeRef = new WeakReference<>(N.checkArgNotNull(scope, cs.savepoint));
         }
 
+        /** Confirms the boundary unless it was cancelled already; the deferred cancellation callbacks are dropped. */
         void confirm() {
             if (!cancelled) {
                 confirmed = true;
@@ -448,6 +472,10 @@ final class RollbackActionLog {
             }
         }
 
+        /**
+         * Cancels the boundary, also a confirmed one, and runs the deferred cancellation callbacks once. Every callback runs;
+         * the first failure is then rethrown with the later ones suppressed (a {@link VirtualMachineError} takes precedence).
+         */
         void cancel() {
             cancelled = true;
             scopeRef.clear();
@@ -606,7 +634,7 @@ final class RollbackActionLog {
      * to any component preserves the entire key, including a change to an array's component type.
      * Entities are referenced weakly so a transaction can release otherwise unreachable rows.
      *
-     * <p>Both snapshots copy acyclic arrays recursively and copy {@link java.util.Date} (including
+     * <p>Both the captured and the recorded written values copy acyclic arrays recursively and copy {@link java.util.Date} (including
      * JDBC dates, times and timestamps), {@link Calendar}, {@link StringBuilder}, {@link StringBuffer}
      * and exact instances of {@link AtomicInteger}, {@link AtomicLong} and {@link AtomicBoolean}.
      * Other ID values, including array elements, must be immutable.</p>
@@ -615,7 +643,8 @@ final class RollbackActionLog {
      * @param idPropNameList the ID property names of the entity class
      * @param entityInfo the bean information for the entity class
      * @return the action that restores the captured ID values
-     * @throws IllegalArgumentException if an element of {@code entities} is {@code null}
+     * @throws IllegalArgumentException if an element of {@code entities} is {@code null}; a failing ID getter's exception
+     *         propagates as it is
      */
     static IdSnapshot captureIdValues(final Collection<?> entities, final List<String> idPropNameList, final BeanInfo entityInfo) {
         return new IdSnapshot(entities, idPropNameList, entityInfo);
@@ -692,6 +721,12 @@ final class RollbackActionLog {
             return new IdSnapshot(idPropInfos, entityRefs.clone(), copiedValues);
         }
 
+        /**
+         * Returns whether {@link #run()} has been called: the snapshot has then left its log, so a write after that needs a
+         * fresh snapshot (see {@link #copyInitialValues()}) registered to be undone.
+         *
+         * @return {@code true} once {@link #run()} has been called
+         */
         boolean wasConsumed() {
             return consumed;
         }

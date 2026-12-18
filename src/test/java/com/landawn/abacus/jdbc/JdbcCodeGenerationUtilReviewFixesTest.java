@@ -236,8 +236,11 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
     void supplementaryIdentifierIgnorableCodePoints_areStrippedLikeBmpIgnorables() throws SQLException {
         setupFullGenerateEntityClassMock();
 
-        // Class name "Da<U+E0001>ta" resolves to "Data" and collides with import lombok.Data.
-        final EntityCodeConfig dataCollision = EntityCodeConfig.builder().className("Da" + SUPP_IGNORABLE + "ta").build();
+        // Class name "Da<U+E0001>ta" resolves to "Data" and collides with the requested import lombok.Data.
+        final EntityCodeConfig dataCollision = EntityCodeConfig.builder()
+                .className("Da" + SUPP_IGNORABLE + "ta")
+                .classNamesToImport(List.of("lombok.Data"))
+                .build();
         assertTrue(assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, dataCollision))
                 .getMessage()
                 .contains("Generated class name 'Data' collides with the imported type 'lombok.Data'"));

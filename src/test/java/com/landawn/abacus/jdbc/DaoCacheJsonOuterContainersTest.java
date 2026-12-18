@@ -610,9 +610,14 @@ class DaoCacheJsonOuterContainersTest {
         heldStatusSetCopy.clear();
         assertEquals(java.util.EnumSet.of(Status.INACTIVE), dao.getHeldStatusSet("heldStatusSet").get(), "the cached copy is isolated");
 
-        // A return type that does not accept the default container of the result's kind still fails: the parser names the class.
+        // A return type that does not accept the first default container of the result's kind rebuilds a default
+        // container that fits. A LIFO queue keeps its wrapper so its poll order is not changed.
         results.put("lifoQueue", java.util.Collections.asLifoQueue(new java.util.ArrayDeque<>(List.of("a"))));
-        assertThrows(IllegalArgumentException.class, () -> dao.getQueue("lifoQueue"));
+        dao.getQueue("lifoQueue");
+        results.put("lifoQueue", null);
+        final java.util.Queue<String> lifoQueueCopy = dao.getQueue("lifoQueue");
+        assertEquals("java.util.Collections$AsLIFOQueue", lifoQueueCopy.getClass().getName());
+        assertEquals(List.of("a"), new ArrayList<>(lifoQueueCopy));
     }
 
     @Test

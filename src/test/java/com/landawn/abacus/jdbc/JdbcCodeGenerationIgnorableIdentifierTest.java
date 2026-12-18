@@ -311,7 +311,8 @@ class JdbcCodeGenerationIgnorableIdentifierTest extends JdbcCodeGenerationUtilTe
             // The checks of the class name see the name javac reads.
             assertClassNameRejected("ja" + ignorable + "va", null, "Generated class name 'java' obscures top-level package 'java'");
             assertClassNameRejected("lom" + ignorable + "bok", null, "Generated class name 'lombok' obscures top-level package 'lombok'");
-            assertClassNameRejected("Da" + ignorable + "ta", null, "Generated class name 'Data' collides with the imported type 'lombok.Data'");
+            assertClassNameRejected("Da" + ignorable + "ta", List.of("lombok.Data"),
+                    "Generated class name 'Data' collides with the imported type 'lombok.Data'");
             assertClassNameRejected("Str" + ignorable + "ing", null, "Generated class name 'String' shadows java.lang.String");
             assertClassNameRejected("v" + ignorable + "ar", null, "Generated class name 'var' is not a valid Java type name");
             assertClassNameRejected(ignorable, null, "is not a valid Java type name");

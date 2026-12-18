@@ -3126,7 +3126,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *
      * @param parameters a map containing parameter names (without the ':' prefix) as keys and their values
      * @return this NamedQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code parameters} is {@code null}; this query is closed before the exception is thrown
+     * @throws IllegalArgumentException if {@code parameters} is {@code null}, or if a built-in conversion of a mapped value to
+     *         {@link Timestamp} would overflow; this query is closed before the exception is thrown
      * @throws IllegalStateException if this query is closed and a repeated non-null stream or reader needs buffering
      * @throws SQLException if buffering a repeated stream or reader, or binding one of the mapped values to the underlying
      *         {@code PreparedStatement}, fails; this query is closed before the exception is rethrown
@@ -3153,8 +3154,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * {@code entityId} is left untouched.</p>
      *
      * @param entityId the EntityId containing parameter values; may be {@code null} only when this query has no parameters
-     * @throws IllegalArgumentException if {@code entityId} is {@code null} and this query contains at least one parameter;
-     *         this query is closed before the exception is thrown
+     * @throws IllegalArgumentException if {@code entityId} is {@code null} and this query contains at least one parameter, or if a
+     *         built-in conversion of one of its values to {@link Timestamp} would overflow; this query is closed before the exception is thrown
      * @throws IllegalStateException if this query is closed and a repeated non-null stream or reader needs buffering
      * @throws SQLException if buffering a repeated stream or reader, or binding one of the {@code entityId} values to the underlying
      *         {@code PreparedStatement}, fails; this query is closed before the exception is rethrown
@@ -3273,8 +3274,9 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      *         if it is a bean that lacks a property (or nested property path)
      *         matching one of the named parameters in the SQL (except the reserved system date/time parameter names {@code now}, {@code sysTime} and {@code
      *         sysDate}, which are skipped when no matching property exists, so they keep any value already bound to them or otherwise stay
-     *         unbound — bind them separately); or if it is none of a bean,
-     *         {@code Map}, {@code Collection}, reference array or {@code EntityId} and the SQL does not have exactly one parameter placeholder
+     *         unbound — bind them separately); if it is none of a bean,
+     *         {@code Map}, {@code Collection}, reference array or {@code EntityId} and the SQL does not have exactly one parameter placeholder;
+     *         or if a built-in conversion of a bound value to {@link Timestamp} would overflow
      * @throws IllegalStateException if this query is closed and a repeated non-null stream or reader needs buffering
      * @throws SQLException if buffering a repeated stream or reader, or binding one of the parameter values to the underlying
      *         {@code PreparedStatement}, fails, for example because a collection or array supplies more values than the SQL has parameter placeholders
@@ -3379,7 +3381,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
      * @throws IllegalArgumentException if {@code entity} is {@code null}, is not a bean/record class or its class has invalid property metadata,
      *         if {@code parameterNamesToSet} is {@code
      *         null} or contains a {@code null} element, if a listed property (or nested property path) does not exist on the {@code entity}, or if a listed name is not a
-     *         parameter in the SQL query; all listed names are checked before any property value is read or bound
+     *         parameter in the SQL query (all listed names are checked before any property value is read or bound), or if a built-in
+     *         conversion of a property value to {@link Timestamp} would overflow
      * @throws IllegalStateException if this query is closed and a repeated non-null stream or reader needs buffering
      * @throws SQLException if buffering a repeated stream or reader, or binding one of the property values to the underlying
      *         {@code PreparedStatement}, fails

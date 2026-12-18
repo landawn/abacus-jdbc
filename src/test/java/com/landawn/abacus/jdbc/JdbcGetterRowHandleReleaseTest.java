@@ -72,6 +72,44 @@ class JdbcGetterRowHandleReleaseTest extends TestBase {
         verify(xml).free();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "array", "list", "map", "collection", "typedMap", "finisher" })
+    void failedRowsReleaseOnlyOwnedHandles(final String kind) throws SQLException {
+        final ResultSet rs = resultSet("owned", "lent", "bad");
+        final java.sql.Array owned = mock(java.sql.Array.class);
+        final SQLXML lent = mock(SQLXML.class);
+        final SQLException failure = new SQLException("third column");
+        when(rs.getObject(1)).thenReturn(owned);
+        when(rs.getObject(3)).thenThrow(failure);
+
+        final Jdbc.RowMapper.RowMapperBuilder builder = Jdbc.RowMapper.builder().get(2, (r, i) -> lent);
+        final Jdbc.RowMapper<?> mapper = switch (kind) {
+            case "array" -> builder.toArray();
+            case "list" -> builder.toList();
+            case "collection" -> builder.toCollection(ArrayList::new);
+            case "map" -> builder.toMap();
+            case "typedMap" -> Jdbc.BiRowMapper.builder().get("lent", (r, i) -> lent).to(Map.class).toRowMapper();
+            default -> builder.to(row -> row.copy());
+        };
+
+        assertSame(failure, assertThrows(SQLException.class, () -> mapper.apply(rs)));
+        verify(owned).free();
+        verify(lent, never()).free();
+    }
+
+    @Test
+    void aBorrowedGetterDoesNotExposeTheSuppliersExistingHandlesOnFailure() throws SQLException {
+        final ResultSet rs = resultSet("borrowed", "bad");
+        final java.sql.Array supplied = mock(java.sql.Array.class);
+        final SQLXML lent = mock(SQLXML.class);
+        final List<Object> row = new ArrayList<>(List.of(supplied));
+        when(rs.getObject(2)).thenThrow(new SQLException("second column"));
+
+        assertThrows(SQLException.class, () -> Jdbc.RowMapper.builder().get(1, (r, i) -> lent).toCollection(n -> row).apply(rs));
+        verify(supplied, never()).free();
+        verify(lent, never()).free();
+    }
+
     @Test
     void aFinisherFailureLeavesTheValuesItSawToTheFinisher() throws SQLException {
         final ResultSet rs = resultSet("arr");
@@ -181,7 +219,7 @@ class JdbcGetterRowHandleReleaseTest extends TestBase {
         when(rs.getString(1)).thenReturn("x");
         when(rs.getArray(2)).thenReturn(array);
 
-        final Jdbc.BiRowMapper<String[]> mapper = Jdbc.BiRowMapper.builder().get("b", (r, i) -> r.getArray(i)).to(String[].class);
+        final Jdbc.BiRowMapper<String[]> mapper = Jdbc.BiRowMapper.builder().get("b", Jdbc.ColumnGetter.owned(ResultSet::getArray)).to(String[].class);
 
         assertThrows(ArrayStoreException.class, () -> mapper.apply(rs, List.of("a", "b")));
         verify(array).free();
@@ -199,7 +237,8 @@ class JdbcGetterRowHandleReleaseTest extends TestBase {
         when(rs.getObject(2)).thenReturn(earlier, "other", later);
 
         final List<? extends Map> rows = biMapper
-                ? Jdbc.BiResultExtractor.toList(Jdbc.BiRowMapper.builder((r, i) -> r.getObject(i)).to(Map.class)).apply(rs, List.of("a", "a"))
+                ? Jdbc.BiResultExtractor.toList(Jdbc.BiRowMapper.builder(Jdbc.ColumnGetter.owned(ResultSet::getObject)).to(Map.class))
+                        .apply(rs, List.of("a", "a"))
                 : Jdbc.ResultExtractor.toList(Jdbc.RowMapper.builder().toMap()).apply(rs);
 
         assertSame(earlier, rows.get(0).get("a"));
@@ -219,7 +258,7 @@ class JdbcGetterRowHandleReleaseTest extends TestBase {
         when(rs.next()).thenReturn(true, true);
         when(rs.getObject(1)).thenReturn(shared);
         when(rs.getObject(2)).thenReturn(first).thenThrow(failure);
-        final Jdbc.ColumnGetter<Object> getter = (r, i) -> r.getObject(i);
+        final Jdbc.ColumnGetter<Object> getter = Jdbc.ColumnGetter.owned(ResultSet::getObject);
         final var single = Jdbc.RowMapper.builder(getter);
         final var bi = Jdbc.BiRowMapper.builder(getter);
         final Jdbc.ResultExtractor<?> extractor = switch (kind) {

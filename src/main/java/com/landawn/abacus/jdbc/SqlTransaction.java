@@ -893,7 +893,8 @@ public final class SqlTransaction implements AutoCloseable {
 
     /**
      * Returns the current status of the transaction this scope belongs to: {@link Status#ACTIVE} until the transaction is
-     * marked rollback-only ({@link Status#MARKED_ROLLBACK}) or the outermost scope completes.
+     * marked rollback-only ({@link Status#MARKED_ROLLBACK}) or the outermost scope completes. Unlike the completion
+     * methods, it does not check the thread: any thread may read the status.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -915,6 +916,7 @@ public final class SqlTransaction implements AutoCloseable {
      * Checks whether the shared transaction has status {@link Status#ACTIVE}. A completed nested
      * scope can still report {@code true} while its enclosing transaction remains active.
      * A transaction marked rollback-only reports {@code false} even before its outermost scope exits.
+     * As {@link #status()}, it may be called from any thread.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1361,8 +1363,9 @@ public final class SqlTransaction implements AutoCloseable {
     }
 
     /**
-     * Enumeration representing the creator of a transaction.
-     * This is used internally to track and manage transactions by their origin.
+     * The creator of a transaction, which also keeps the registry of the transactions it opened: per thread, each data
+     * source (compared by identity) maps to the head of a chain of open transactions, the newest first (see
+     * {@link TransactionContext}).
      */
     enum CreatedBy {
         /**
@@ -1375,6 +1378,7 @@ public final class SqlTransaction implements AutoCloseable {
         // depending on a mutable or user-defined DataSource.equals/hashCode on every JDBC operation.
         private final ThreadLocal<IdentityHashMap<javax.sql.DataSource, TransactionContext>> registrations = new ThreadLocal<>();
 
+        /** Returns the head of this thread's transaction chain registered for {@code ds}, or {@code null} if none is. */
         TransactionContext current(final javax.sql.DataSource ds) {
             final IdentityHashMap<javax.sql.DataSource, TransactionContext> contexts = registrations.get();
             return contexts == null ? null : contexts.get(ds);
@@ -1406,6 +1410,16 @@ public final class SqlTransaction implements AutoCloseable {
             return false;
         }
 
+        /**
+         * Applies {@code action} to the rollback log of every transaction registered on this thread that participates in
+         * {@code owner}'s Spring-managed transaction, also one shadowed by a newer transaction. Every log is visited; the
+         * first failure of {@code action} is then rethrown with the later ones suppressed (a {@link VirtualMachineError}
+         * takes precedence).
+         *
+         * @param owner the Spring transaction owner, compared by identity
+         * @param createIfAbsent whether to create the log of a participant that has none yet
+         * @param action the operation to apply to each log
+         */
         void forEachParticipantLog(final SpringTransactionOwners.Owner owner, final boolean createIfAbsent, final Consumer<RollbackActionLog> action) {
             final IdentityHashMap<javax.sql.DataSource, TransactionContext> contexts = registrations.get();
             if (contexts == null) {

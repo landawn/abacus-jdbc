@@ -127,7 +127,8 @@ public @interface PrefixFieldMapping {
      * <ul>
      *   <li><b>Mapping syntax (this element's value):</b> a comma-separated list of {@code prefix=fieldName}
      *       pairs. The left side ({@code prefix}) is the alias prefix; the right side ({@code fieldName}) must name a
-     *       direct property on the target entity (e.g., {@code "addr=address"} or {@code "bill=billing"}). Deeper
+     *       direct property on the target entity (e.g., {@code "addr=address"} or {@code "bill=billing"}), or, for a
+     *       {@link MergedById @MergedById}/{@link MappedByKey @MappedByKey} method, of a bean nested in it. Deeper
      *       nesting is expressed in the SQL column alias after the prefix (e.g., {@code "bill.address.street"}).
      *       The {@code =} separates the two. A {@code fieldName} that names no such property &mdash; a misspelled name,
      *       or a nested path such as {@code "bill=billing.address"} &mdash; fails DAO initialization with

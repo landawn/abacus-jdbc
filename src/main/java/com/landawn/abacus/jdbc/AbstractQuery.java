@@ -55,6 +55,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.IntConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -451,7 +452,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * @param closeHandler a task to execute after this query is closed
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalStateException if this query is already closed
+     * @throws IllegalStateException if this query is already closed, or it was prepared in a {@code JdbcUtil} transaction and is
+     *         called on another thread or after that transaction has completed (see the class documentation); the handler is not
+     *         registered then
      * @throws IllegalArgumentException if {@code closeHandler} is {@code null}; this query is then closed (running the handlers
      *         already registered) before the exception is thrown
      */
@@ -1625,6 +1628,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
     /**
      * Sets a java.util.Date parameter value as a SQL Timestamp.
+     * A {@link Timestamp} is bound unchanged, keeping its nanoseconds; any other {@code Date} (including
+     * {@code java.sql.Date} and {@code java.sql.Time}) is converted by its millisecond value.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1635,8 +1640,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameterIndex the 1-based index of the parameter to set
      * @param value the Date value to set as Timestamp, or {@code null} to set SQL {@code NULL}
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if the value is outside the range of {@link Timestamp}.
-     *         This closes the query
+     * @throws IllegalArgumentException if the value is outside the range of {@link Timestamp}; this query is closed before the
+     *         exception is thrown
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
@@ -1680,8 +1685,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameterIndex the 1-based index of the parameter to set
      * @param value the LocalDateTime value to set, or {@code null} to set SQL {@code NULL}
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if the value is outside the range of {@link Timestamp}.
-     *         This closes the query
+     * @throws IllegalArgumentException if the value is outside the range of {@link Timestamp}; this query is closed before the
+     *         exception is thrown
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
@@ -1706,7 +1711,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameterIndex the 1-based index of the parameter to set
      * @param value the ZonedDateTime value to set, or {@code null} to set SQL {@code NULL}
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if the instant is outside the range of {@link Timestamp}. This closes the query
+     * @throws IllegalArgumentException if the instant is outside the range of {@link Timestamp}; this query is closed before the
+     *         exception is thrown
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
@@ -1731,7 +1737,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameterIndex the 1-based index of the parameter to set
      * @param value the OffsetDateTime value to set, or {@code null} to set SQL {@code NULL}
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if the instant is outside the range of {@link Timestamp}. This closes the query
+     * @throws IllegalArgumentException if the instant is outside the range of {@link Timestamp}; this query is closed before the
+     *         exception is thrown
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
@@ -1755,7 +1762,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameterIndex the 1-based index of the parameter to set
      * @param value the Instant value to set, or {@code null} to set SQL {@code NULL}
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if the instant is outside the range of {@link Timestamp}. This closes the query
+     * @throws IllegalArgumentException if the instant is outside the range of {@link Timestamp}; this query is closed before the
+     *         exception is thrown
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
@@ -2407,7 +2415,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * using the Abacus {@link Type} resolved from its runtime class, which maps it to an
      * appropriate SQL type. Note that a bean/entity value is not expanded into columns: it is bound as
      * its JSON string via {@code setString}. Input streams and readers use the built-in stream handlers
-     * unless the runtime class has a registered conversion.
+     * unless the runtime class has a registered conversion. A {@code java.util.Optional}, {@link Optional},
+     * {@link Nullable} or {@code Holder} value is unwrapped and its content bound; an empty one binds SQL {@code NULL}.
      *
      * <p>A {@code null} value is passed to {@code PreparedStatement.setObject(parameterIndex, null)} without a SQL type.
      * Not all drivers accept an untyped {@code NULL}; for portability use {@link #setNull(int, int)} or
@@ -2423,7 +2432,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameterIndex the 1-based index of the parameter to set
      * @param value the object to set, or {@code null} to set SQL {@code NULL}
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow
+     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow (this query is not closed)
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
@@ -2588,7 +2597,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param type the Type handler for custom serialization. Must not be {@code null}.
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalArgumentException if {@code type} is {@code null} (closing the query) or a built-in
-     *         conversion to {@link Timestamp} would overflow
+     *         conversion to {@link Timestamp} would overflow (leaving the query open)
      * @throws SQLException if {@code type} fails to bind the {@code value}, for example because {@code parameterIndex} does not correspond to a
      *         parameter marker in the SQL statement or the statement is closed
      */
@@ -2784,7 +2793,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param param2 the second parameter
      * @param param3 the third parameter
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow
+     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow (this query is not closed)
      * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has fewer than three parameter markers, the statement is closed,
      *         the driver fails to bind a value, or buffering a repeated input fails
@@ -2813,7 +2822,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param param3 the third parameter
      * @param param4 the fourth parameter
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow
+     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow (this query is not closed)
      * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has fewer than four parameter markers, the statement is closed,
      *         the driver fails to bind a value, or buffering a repeated input fails
@@ -2844,7 +2853,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param param4 the fourth parameter
      * @param param5 the fifth parameter
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow
+     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow (this query is not closed)
      * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has fewer than five parameter markers, the statement is closed,
      *         the driver fails to bind a value, or buffering a repeated input fails
@@ -2877,7 +2886,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param param5 the fifth parameter
      * @param param6 the sixth parameter
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow
+     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow (this query is not closed)
      * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has fewer than six parameter markers, the statement is closed,
      *         the driver fails to bind a value, or buffering a repeated input fails
@@ -2913,7 +2922,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param param6 the sixth parameter
      * @param param7 the seventh parameter
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow
+     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow (this query is not closed)
      * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has fewer than seven parameter markers, the statement is closed,
      *         the driver fails to bind a value, or buffering a repeated input fails
@@ -2951,7 +2960,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param param7 the seventh parameter
      * @param param8 the eighth parameter
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow
+     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow (this query is not closed)
      * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has fewer than eight parameter markers, the statement is closed,
      *         the driver fails to bind a value, or buffering a repeated input fails
@@ -2991,7 +3000,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param param8 the eighth parameter
      * @param param9 the ninth parameter
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow
+     * @throws IllegalArgumentException if a built-in conversion to {@link Timestamp} would overflow (this query is not closed)
      * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has fewer than nine parameter markers, the statement is closed,
      *         the driver fails to bind a value, or buffering a repeated input fails
@@ -3084,7 +3093,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameters the array of values to set
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalArgumentException if {@code parameters} is {@code null} (this query is closed before the exception is thrown),
-     *         or if a built-in conversion to {@link Timestamp} would overflow
+     *         or if a built-in conversion to {@link Timestamp} would overflow (this query is not closed)
      * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has fewer parameter markers than {@code parameters} has elements, the statement
      *         is closed, a value cannot be bound, or a repeated input cannot be buffered
@@ -3108,7 +3117,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param parameters the collection of values to set
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalArgumentException if {@code parameters} is {@code null} (this query is closed before the exception is thrown),
-     *         or if a built-in conversion to {@link Timestamp} would overflow
+     *         or if a built-in conversion to {@link Timestamp} would overflow (this query is not closed)
      * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has fewer parameter markers than {@code parameters} has elements, the statement
      *         is closed, a value cannot be bound, or a repeated input cannot be buffered
@@ -3135,7 +3144,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param type the class type of the parameters
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalArgumentException if {@code parameters} or {@code type} is {@code null} (this query is closed before the exception is thrown),
-     *         or if a built-in conversion to {@link Timestamp} would overflow
+     *         or if a built-in conversion to {@link Timestamp} would overflow (this query is not closed)
      * @throws RuntimeException if resolving the {@link Type} of {@code type} fails (whatever {@link Type#of(Class)} throws, such as an
      *         {@code IllegalArgumentException} from a malformed custom type handler; an {@code Error} or an undeclared checked exception is
      *         rethrown the same way), also for an empty collection: this query is then closed before any value is bound, and a close
@@ -3339,7 +3348,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalArgumentException if {@code startParameterIndex} is not positive, {@code parameters} is {@code null},
      *         or {@code startParameterIndex + parameters.length - 1} overflows {@code int} (this query is closed before the exception is thrown),
-     *         or if a built-in conversion to {@link Timestamp} would overflow
+     *         or if a built-in conversion to {@link Timestamp} would overflow (this query is not closed)
      * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has no parameter marker at one of the positions filled from {@code startParameterIndex}
      *         onward, the statement is closed, a value cannot be bound, or a repeated input cannot be buffered
@@ -3395,7 +3404,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalArgumentException if {@code startParameterIndex} is not positive, {@code parameters} is {@code null},
      *         or {@code startParameterIndex + parameters.size() - 1} overflows {@code int} (this query is closed before the exception is thrown),
-     *         or if a built-in conversion to {@link Timestamp} would overflow
+     *         or if a built-in conversion to {@link Timestamp} would overflow (this query is not closed)
      * @throws IllegalStateException if the query is closed and a repeated stream or reader needs buffering
      * @throws SQLException if the SQL statement has no parameter marker at one of the positions filled from {@code startParameterIndex}
      *         onward, the statement is closed, a value cannot be bound, or a repeated input cannot be buffered
@@ -3429,7 +3438,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalArgumentException if {@code startParameterIndex} is not positive, if {@code parameters} or {@code type} is {@code null},
      *         or if {@code startParameterIndex + parameters.size() - 1} overflows {@code int} (this query is closed before the exception is thrown),
-     *         or if a built-in conversion to {@link Timestamp} would overflow
+     *         or if a built-in conversion to {@link Timestamp} would overflow (this query is not closed)
      * @throws RuntimeException if resolving the {@link Type} of {@code type} fails (whatever {@link Type#of(Class)} throws, such as an
      *         {@code IllegalArgumentException} from a malformed custom type handler; an {@code Error} or an undeclared checked exception is
      *         rethrown the same way), also for an empty collection: this query is then closed before any value is bound, and a close
@@ -3574,7 +3583,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param sqlType the SQL type to set, as defined in {@link java.sql.Types}
      * @param parameterIndices the parameter positions to set to NULL
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index
+     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index (this query is closed
+     *         before the exception is thrown)
      * @throws SQLException if an index in {@code parameterIndices} does not correspond to a parameter marker in the SQL statement,
      *         the statement is closed, or the driver fails to bind the value
      * @see java.sql.Types
@@ -3601,7 +3611,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the Boolean value to set, or {@code null} to set SQL {@code NULL}
      * @param parameterIndices the parameter positions to set
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index
+     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index (this query is closed
+     *         before the exception is thrown)
      * @throws SQLException if an index in {@code parameterIndices} does not correspond to a parameter marker in the SQL statement, the statement
      *         is closed, or the driver fails to bind the {@code value}
      */
@@ -3628,7 +3639,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the Integer value to set, or {@code null} to set SQL {@code NULL}
      * @param parameterIndices the parameter positions to set
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index
+     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index (this query is closed
+     *         before the exception is thrown)
      * @throws SQLException if an index in {@code parameterIndices} does not correspond to a parameter marker in the SQL statement, the statement
      *         is closed, or the driver fails to bind the {@code value}
      */
@@ -3654,7 +3666,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the Long value to set, or {@code null} to set SQL {@code NULL}
      * @param parameterIndices the parameter positions to set
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index
+     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index (this query is closed
+     *         before the exception is thrown)
      * @throws SQLException if an index in {@code parameterIndices} does not correspond to a parameter marker in the SQL statement, the statement
      *         is closed, or the driver fails to bind the {@code value}
      */
@@ -3680,7 +3693,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the Double value to set, or {@code null} to set SQL {@code NULL}
      * @param parameterIndices the parameter positions to set
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index
+     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index (this query is closed
+     *         before the exception is thrown)
      * @throws SQLException if an index in {@code parameterIndices} does not correspond to a parameter marker in the SQL statement, the statement
      *         is closed, or the driver fails to bind the {@code value}
      */
@@ -3706,7 +3720,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the String value to set, or {@code null} to set SQL {@code NULL}
      * @param parameterIndices the parameter positions to set
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index
+     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index (this query is closed
+     *         before the exception is thrown)
      * @throws SQLException if an index in {@code parameterIndices} does not correspond to a parameter marker in the SQL statement, the statement
      *         is closed, or the driver fails to bind the {@code value}
      */
@@ -3733,7 +3748,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the Date value to set, or {@code null} to set SQL {@code NULL}
      * @param parameterIndices the parameter positions to set
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index
+     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index (this query is closed
+     *         before the exception is thrown)
      * @throws SQLException if an index in {@code parameterIndices} does not correspond to a parameter marker in the SQL statement, the statement
      *         is closed, or the driver fails to bind the {@code value}
      */
@@ -3760,7 +3776,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the Date value to set, or {@code null} to set SQL {@code NULL}
      * @param parameterIndices the parameter positions to set
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index
+     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index (this query is closed
+     *         before the exception is thrown)
      * @throws SQLException if an index in {@code parameterIndices} does not correspond to a parameter marker in the SQL statement, the statement
      *         is closed, or the driver fails to bind the {@code value}
      */
@@ -3789,7 +3806,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the Time value to set, or {@code null} to set SQL {@code NULL}
      * @param parameterIndices the parameter positions to set
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index
+     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index (this query is closed
+     *         before the exception is thrown)
      * @throws SQLException if an index in {@code parameterIndices} does not correspond to a parameter marker in the SQL statement, the statement
      *         is closed, or the driver fails to bind the {@code value}
      */
@@ -3816,7 +3834,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the Date value to set as Time, or {@code null} to set SQL {@code NULL}
      * @param parameterIndices the parameter positions to set
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index
+     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index (this query is closed
+     *         before the exception is thrown)
      * @throws SQLException if an index in {@code parameterIndices} does not correspond to a parameter marker in the SQL statement, the statement
      *         is closed, or the driver fails to bind the {@code value}
      */
@@ -3845,7 +3864,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the Timestamp value to set, or {@code null} to set SQL {@code NULL}
      * @param parameterIndices the parameter positions to set
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index
+     * @throws IllegalArgumentException if {@code parameterIndices} is null/empty or contains a non-positive index (this query is closed
+     *         before the exception is thrown)
      * @throws SQLException if an index in {@code parameterIndices} does not correspond to a parameter marker in the SQL statement, the statement
      *         is closed, or the driver fails to bind the {@code value}
      */
@@ -3909,7 +3929,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @throws IllegalStateException if this query is closed and a built-in stream or reader needs buffering
      * @throws IllegalArgumentException if {@code parameterIndices} is {@code null}, empty, or contains a non-positive index
      *         (this query is closed before the exception is thrown), or if a built-in conversion to {@link Timestamp}
-     *         would overflow
+     *         would overflow (this query is not closed)
      * @throws SQLException if an index in {@code parameterIndices} does not correspond to a parameter marker in the SQL statement, the statement
      *         is closed, or the driver fails to bind the {@code value}; also if buffering fails, in which case this query is closed
      */
@@ -4389,7 +4409,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *                         the setter must assign every position whose value can vary from the preceding row.
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalStateException if this query has already been closed
-     * @throws IllegalArgumentException if {@code batchParameters} or {@code parametersSetter} is null
+     * @throws IllegalArgumentException if {@code batchParameters} or {@code parametersSetter} is null (this query is closed before the
+     *         exception is thrown)
      * @throws SQLException if {@code parametersSetter} throws {@code SQLException} or adding a row to the batch fails; this query
      *         is closed before the exception is rethrown
      */
@@ -4491,7 +4512,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *                         the preceding row.
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalStateException if this query has already been closed
-     * @throws IllegalArgumentException if {@code batchParameters} or {@code parametersSetter} is null
+     * @throws IllegalArgumentException if {@code batchParameters} or {@code parametersSetter} is null (this query is closed before the
+     *         exception is thrown)
      * @throws SQLException if {@code parametersSetter} throws {@code SQLException} or adding a row to the batch fails; this query
      *         is closed before the exception is rethrown
      */
@@ -4632,7 +4654,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param addBatchAction the custom add-batch action; must not be {@code null}
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalStateException if this query has already been closed
-     * @throws IllegalArgumentException if {@code addBatchAction} is {@code null}
+     * @throws IllegalArgumentException if {@code addBatchAction} is {@code null}; this query is closed before the exception is thrown
      */
     This configAddBatchAction(final Throwables.BiConsumer<? super This, ? super Stmt, SQLException> addBatchAction)
             throws IllegalStateException, IllegalArgumentException {
@@ -4702,7 +4724,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *                  or {@link FetchDirection#UNKNOWN}
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalStateException if this query has already been closed
-     * @throws IllegalArgumentException if {@code direction} is {@code null}
+     * @throws IllegalArgumentException if {@code direction} is {@code null}; this query is closed before the exception is thrown
      * @throws SQLException if reading the statement's current fetch direction (captured on the first call so it can be restored on
      *         close) or setting the new {@code direction} fails; this query is closed before the exception is rethrown
      * @see FetchDirection
@@ -5092,7 +5114,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param stmtSetter the function to configure the statement
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalStateException if this query has already been closed
-     * @throws IllegalArgumentException if {@code stmtSetter} is null
+     * @throws IllegalArgumentException if {@code stmtSetter} is null; this query is closed before the exception is thrown
      * @throws SQLException if {@code stmtSetter} throws {@code SQLException}; this query is closed before the exception is rethrown
      */
     @Beta
@@ -5132,7 +5154,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param stmtSetter the function to configure the statement
      * @return this AbstractQuery instance for method chaining
      * @throws IllegalStateException if this query has already been closed
-     * @throws IllegalArgumentException if {@code stmtSetter} is null
+     * @throws IllegalArgumentException if {@code stmtSetter} is null; this query is closed before the exception is thrown
      * @throws SQLException if {@code stmtSetter} throws {@code SQLException}; this query is closed before the exception is rethrown
      */
     @Beta
@@ -5723,7 +5745,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         SQL {@code NULL}) when at least one row is returned; {@code Nullable.empty()} when the
      *         query returns no rows
      * @throws IllegalStateException if this query is closed
-     * @throws IllegalArgumentException if {@code targetValueType} is null
+     * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
      * @throws RuntimeException if resolving the {@link Type} of {@code targetValueType} fails (whatever {@link Type#of(Class)} throws, such as
      *         an {@code IllegalArgumentException} from a malformed custom type handler; an {@code Error} or an undeclared checked exception is
      *         rethrown the same way): this query is then closed before the statement runs, and a close failure is attached as suppressed
@@ -5740,8 +5762,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     /**
      * Executes the query and returns the first value from the result set using a custom Type handler.
      *
-     * <p>Only the first column of the first row is read; any remaining rows or columns are ignored.</p>
-     * Handles supplied by an explicit type handler remain its responsibility until delivery.
+     * <p>Only the first column of the first row is read; any remaining rows or columns are ignored.
+     * A JDBC array, LOB or SQLXML returned by the type handler is not freed by this query, even if a later
+     * failure prevents its delivery.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when the
      * query produces no rows. Otherwise the returned {@code Nullable} holds the value produced by
@@ -5762,7 +5785,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         SQL {@code NULL}) when at least one row is returned; {@code Nullable.empty()} when the
      *         query returns no rows
      * @throws IllegalStateException if this query is closed
-     * @throws IllegalArgumentException if {@code targetValueType} is null
+     * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
      * @throws SQLException if executing the query or reading the first row fails, or {@code targetValueType} throws {@code SQLException} while
      *         reading the first column; also if closing a consumed result set fails
      */
@@ -5803,7 +5826,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         one row is returned with a non-null value; {@code Optional.empty()} when the query
      *         returns no rows
      * @throws IllegalStateException if this query is closed
-     * @throws IllegalArgumentException if {@code targetValueType} is null
+     * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
      * @throws RuntimeException if resolving the {@link Type} of {@code targetValueType} fails (whatever {@link Type#of(Class)} throws, such as
      *         an {@code IllegalArgumentException} from a malformed custom type handler; an {@code Error} or an undeclared checked exception is
      *         rethrown the same way): this query is then closed before the statement runs, and a close failure is attached as suppressed
@@ -5823,8 +5846,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Executes the query and returns the first column of the first row using a custom Type handler,
      * wrapped in an {@link Optional} that is guaranteed to be non-null when present.
      *
-     * <p>Only the first column of the first row is read; any remaining rows or columns are ignored.</p>
-     * Handles supplied by an explicit type handler remain its responsibility until delivery.
+     * <p>Only the first column of the first row is read; any remaining rows or columns are ignored.
+     * A JDBC array, LOB or SQLXML returned by the type handler is not freed by this query, even if a later
+     * failure prevents its delivery.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code Optional.empty()} is returned <i>only</i> when the
      * query produces no rows. Otherwise the returned {@code Optional} holds the value produced by
@@ -5846,7 +5870,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         one row is returned with a non-null value; {@code Optional.empty()} when the query
      *         returns no rows
      * @throws IllegalStateException if this query is closed
-     * @throws IllegalArgumentException if {@code targetValueType} is null
+     * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
      * @throws SQLException if executing the query or reading the first row fails, or {@code targetValueType} throws {@code SQLException} while
      *         reading the first column; also if closing a consumed result set fails
      * @throws NullPointerException if a row is found but its type handler returns Java {@code null}
@@ -5889,7 +5913,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         for SQL {@code NULL}) when exactly one row is returned; {@code Nullable.empty()} when
      *         the query returns no rows
      * @throws IllegalStateException if this query is closed
-     * @throws IllegalArgumentException if {@code targetValueType} is null
+     * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
      * @throws RuntimeException if resolving the {@link Type} of {@code targetValueType} fails (whatever {@link Type#of(Class)} throws, such as
      *         an {@code IllegalArgumentException} from a malformed custom type handler; an {@code Error} or an undeclared checked exception is
      *         rethrown the same way): this query is then closed before the statement runs, and a close failure is attached as suppressed
@@ -5909,8 +5933,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Executes the query and returns the first column of the unique result row using a custom Type
      * handler. Throws {@link DuplicateResultException} if more than one row is found.
      *
-     * <p>Only the first column of the result row is read; any remaining columns are ignored.</p>
-     * Handles supplied by an explicit type handler remain its responsibility until delivery.
+     * <p>Only the first column of the result row is read; any remaining columns are ignored.
+     * A JDBC array, LOB or SQLXML returned by the type handler is not freed by this query, even if a duplicate
+     * row or a later failure prevents its delivery.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when the
      * query produces no rows. If exactly one row is found, the returned {@code Nullable} is
@@ -5933,7 +5958,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         for SQL {@code NULL}) when exactly one row is returned; {@code Nullable.empty()} when
      *         the query returns no rows
      * @throws IllegalStateException if this query is closed
-     * @throws IllegalArgumentException if {@code targetValueType} is null
+     * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
      * @throws SQLException if executing the query or advancing to check for a second row fails, or {@code targetValueType} throws {@code
      *         SQLException} while reading the first column; also if closing a consumed result set fails
      * @throws DuplicateResultException if more than one row is found
@@ -5978,7 +6003,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         one row is returned with a non-null value; {@code Optional.empty()} when the query
      *         returns no rows
      * @throws IllegalStateException if this query is closed
-     * @throws IllegalArgumentException if {@code targetValueType} is null
+     * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
      * @throws RuntimeException if resolving the {@link Type} of {@code targetValueType} fails (whatever {@link Type#of(Class)} throws, such as
      *         an {@code IllegalArgumentException} from a malformed custom type handler; an {@code Error} or an undeclared checked exception is
      *         rethrown the same way): this query is then closed before the statement runs, and a close failure is attached as suppressed
@@ -6000,8 +6025,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * handler, wrapped in an {@link Optional} that is guaranteed to be non-null when present.
      * Throws {@link DuplicateResultException} if more than one row is found.
      *
-     * <p>Only the first column of the result row is read; any remaining columns are ignored.</p>
-     * Handles supplied by an explicit type handler remain its responsibility until delivery.
+     * <p>Only the first column of the result row is read; any remaining columns are ignored.
+     * A JDBC array, LOB or SQLXML returned by the type handler is not freed by this query, even if a duplicate
+     * row or a later failure prevents its delivery.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code Optional.empty()} is returned <i>only</i> when the
      * query produces no rows. If exactly one row is found and the column value is non-null, the
@@ -6025,7 +6051,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         one row is returned with a non-null value; {@code Optional.empty()} when the query
      *         returns no rows
      * @throws IllegalStateException if this query is closed
-     * @throws IllegalArgumentException if {@code targetValueType} is null
+     * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
      * @throws SQLException if executing the query or advancing to check for a second row fails, or {@code targetValueType} throws {@code
      *         SQLException} while reading the first column; also if closing a consumed result set fails
      * @throws DuplicateResultException if more than one row is found
@@ -6061,41 +6087,56 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             throw e;
         } finally {
             // An explicitly supplied Type can return a borrowed handle.
-            closeAfterSingleRead(rs, failure, classMapped ? value : null, true);
+            closeAfterSingleRead(rs, failure, classMapped ? value : null, true, null);
         }
     }
 
     // The value belongs to the caller only after both closes succeed. Keep it in a local variable so
     // reading a single value needs neither a stateful extractor nor a separate holder on the hot path.
-    private void closeAfterSingleRead(final ResultSet rs, final Throwable primary, final Object ownedValue, final boolean singleColumn) {
+    private void closeAfterSingleRead(final ResultSet rs, final Throwable primary, final Object ownedValue, final boolean singleColumn,
+            final Jdbc.MixedRead mixed) {
         Throwable failure = primary;
         if (primary != null && ownedValue != null) {
             // A read failure (such as the duplicate-row check) is known before the close. Releasing the value after the
             // close freed it through a connection that a DataSource query had already returned to the pool.
             try {
-                releaseSingleRead(ownedValue, primary, singleColumn);
+                releaseSingleRead(ownedValue, primary, singleColumn, mixed);
             } catch (final Throwable releaseFailure) { // NOSONAR - only a VM error that took precedence; both closes still run
                 failure = releaseFailure;
             }
         }
 
         failure = JdbcFailures.closeAndMerge(rs, failure);
+        boolean released = primary != null;
+        if (!released && failure != null && ownedValue != null) {
+            // A failed result-set close (a streaming drain, for example) is also known before the query closes. Release the
+            // value now, while the statement and a DataSource query's connection are still held, as for a read failure.
+            released = true;
+            try {
+                releaseSingleRead(ownedValue, failure, singleColumn, mixed);
+            } catch (final Throwable releaseFailure) { // NOSONAR - only a VM error that took precedence; the query close still runs
+                failure = releaseFailure;
+            }
+        }
+
         try {
             closeAfterExecutionIfAllowed(failure);
         } catch (final Throwable closeFailure) { // NOSONAR - the query already merged any earlier failure
             failure = closeFailure;
         }
 
-        if (primary == null && failure != null && ownedValue != null) {
-            releaseSingleRead(ownedValue, failure, singleColumn);
+        if (!released && failure != null && ownedValue != null) {
+            releaseSingleRead(ownedValue, failure, singleColumn, mixed);
         }
         if (failure != primary) {
             throw JdbcFailures.rethrow(failure);
         }
     }
 
-    private static void releaseSingleRead(final Object ownedValue, final Throwable failure, final boolean singleColumn) {
-        if (singleColumn) {
+    private static void releaseSingleRead(final Object ownedValue, final Throwable failure, final boolean singleColumn, final Jdbc.MixedRead mixed) {
+        if (mixed != null) {
+            mixed.release(ownedValue, failure);
+        } else if (singleColumn) {
             JdbcUtil.releaseUndeliveredHandle(ownedValue, failure);
         } else {
             JdbcUtil.releaseUndeliveredRow(ownedValue, null, failure, null);
@@ -6251,7 +6292,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>For {@link BiResultExtractor#TO_DATASET} and {@link BiResultExtractor#toList(Class)},
      * the handle ownership rules of {@link #query()} and {@link #list(Class)} apply.
-     * Custom extractors manage their own resources.</p>
+     * {@link BiResultExtractor#toList(BiRowMapper)} also preserves the mapper's cleanup, including handles
+     * borrowed by custom getters in a mixed row. Other custom extractors manage their own resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6297,7 +6339,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>For {@link BiResultExtractor#TO_DATASET} and {@link BiResultExtractor#toList(Class)},
      * the handle ownership rules of {@link #query()} and {@link #list(Class)} apply.
-     * Custom extractors manage their own resources.</p>
+     * {@link BiResultExtractor#toList(BiRowMapper)} also preserves the mapper's cleanup, including handles
+     * borrowed by custom getters in a mixed row. Other custom extractors manage their own resources.</p>
      *
      * <p><b>Note:</b> When {@code closeAfterExecution(false)} has been set, any trailing results beyond
      * the two consumed here are drained before this method returns so the statement can be safely
@@ -6371,7 +6414,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>For {@link BiResultExtractor#TO_DATASET} and {@link BiResultExtractor#toList(Class)},
      * the handle ownership rules of {@link #query()} and {@link #list(Class)} apply.
-     * Custom extractors manage their own resources.</p>
+     * {@link BiResultExtractor#toList(BiRowMapper)} also preserves the mapper's cleanup, including handles
+     * borrowed by custom getters in a mixed row. Other custom extractors manage their own resources.</p>
      *
      * <p><b>Note:</b> When {@code closeAfterExecution(false)} has been set, any trailing results beyond
      * the three consumed here are drained before this method returns so the statement can be safely
@@ -6519,7 +6563,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>For {@link BiResultExtractor#TO_DATASET} and {@link BiResultExtractor#toList(Class)},
      * the handle ownership rules of {@link #query()} and {@link #list(Class)} apply.
-     * Custom extractors manage their own resources.</p>
+     * {@link BiResultExtractor#toList(BiRowMapper)} also preserves the mapper's cleanup, including handles
+     * borrowed by custom getters in a mixed row. Other custom extractors manage their own resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6835,7 +6880,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>This method maps the single result row to an instance of the specified class using
      * reflection-based mapping.</p>
-     * <p>For scalar, array, list and map rows, handle ownership follows {@link #findOnlyOne()}.</p>
+     * <p>For scalar, array, list and map rows, handle ownership follows {@link #findOnlyOne()}. A scalar
+     * {@code Blob}, {@code Clob} or {@code Object} target can also return a LOB handle: free it after use.
+     * The query frees it if a duplicate, cursor error or close failure prevents its delivery.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6873,7 +6920,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * {@link Jdbc.Columns.ColumnOne#GET_OBJECT} or {@link Jdbc.Columns.ColumnOne#get(Class)}, the query
      * releases undelivered handles on failure. Free returned arrays, LOBs and SQLXML after use and close
      * returned result sets. Explicit {@link Jdbc.Columns.ColumnOne#get(Type)} handlers and custom mappers
-     * manage their own resources until delivery.</p>
+     * manage their own resources until delivery. Getter-based array, collection and map mappers release the handles
+     * they own if a row cannot be completed. For mapper-created arrays, lists and maps, the query also releases
+     * those handles if a later failure prevents delivery. A supplied container keeps its values with its supplier.
+     * Borrowed handles remain with the getter even in a mixed row. See {@link Jdbc.RowMapper#toArray(Jdbc.ColumnGetter)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6891,7 +6941,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @return An {@code Optional} containing the mapped object if exactly one record is found, otherwise empty
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code rowMapper} is {@code null}
-     * @throws SQLException if executing the query or advancing to check for a second row fails, or {@code rowMapper} throws {@code
+     * @throws SQLException if executing the query or advancing to the first or a second row fails, or {@code rowMapper} throws {@code
      *         SQLException}; also if closing a consumed result set fails
      * @throws DuplicateResultException if the query finds more than one record
      * @throws NullPointerException if exactly one row is found and the mapped object is {@code null}
@@ -6927,8 +6977,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @return An {@code Optional} containing the mapped object if exactly one record is found, otherwise empty
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code rowMapper} is {@code null}
-     * @throws SQLException if executing the query, reading the column labels, or advancing to check for a second row fails, or {@code rowMapper}
-     *         throws {@code SQLException}; also if closing a consumed result set fails
+     * @throws SQLException if executing the query, advancing to the first or a second row, or reading the column labels fails, or
+     *         {@code rowMapper} throws {@code SQLException}; also if closing a consumed result set fails
      * @throws DuplicateResultException if the query finds more than one record
      * @throws NullPointerException if exactly one row is found and the mapped object is {@code null}
      */
@@ -7019,7 +7069,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @return The mapped object if exactly one record is found, otherwise {@code null}
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code rowMapper} is {@code null}
-     * @throws SQLException if executing the query or advancing to check for a second row fails, or {@code rowMapper} throws {@code
+     * @throws SQLException if executing the query or advancing to the first or a second row fails, or {@code rowMapper} throws {@code
      *         SQLException}; also if closing a consumed result set fails
      * @throws DuplicateResultException if the query finds more than one record
      * @throws NullPointerException if exactly one row is found and the mapped object is {@code null}
@@ -7053,8 +7103,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @return The mapped object if exactly one record is found, otherwise {@code null}
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code rowMapper} is {@code null}
-     * @throws SQLException if executing the query, reading the column labels, or advancing to check for a second row fails, or {@code rowMapper}
-     *         throws {@code SQLException}; also if closing a consumed result set fails
+     * @throws SQLException if executing the query, advancing to the first or a second row, or reading the column labels fails, or
+     *         {@code rowMapper} throws {@code SQLException}; also if closing a consumed result set fails
      * @throws DuplicateResultException if the query finds more than one record
      * @throws NullPointerException if exactly one row is found and the mapped object is {@code null}
      */
@@ -7101,7 +7151,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Executes a query and returns the first result as an {@code Optional} containing an object of the specified type.
      *
      * <p>This method maps the first result row to an instance of the specified class.</p>
-     * <p>For scalar, array, list and map rows, handle ownership follows {@link #findFirst()}.</p>
+     * <p>For scalar, array, list and map rows, handle ownership follows {@link #findFirst()}. A scalar
+     * {@code Blob}, {@code Clob} or {@code Object} target can also return a LOB handle: free it after use.
+     * The query frees it if a close failure prevents its delivery.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7136,7 +7188,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * {@link Jdbc.Columns.ColumnOne#GET_OBJECT} or {@link Jdbc.Columns.ColumnOne#get(Class)}, the query
      * releases undelivered handles on failure. Free returned arrays, LOBs and SQLXML after use and close
      * returned result sets. Explicit {@link Jdbc.Columns.ColumnOne#get(Type)} handlers and custom mappers
-     * manage their own resources until delivery.</p>
+     * manage their own resources until delivery. Getter-based array, collection and map mappers release the handles
+     * they own if a row cannot be completed. For mapper-created arrays, lists and maps, the query also releases
+     * those handles if a later failure prevents delivery. A supplied container keeps its values with its supplier.
+     * Borrowed handles remain with the getter even in a mixed row. See {@link Jdbc.RowMapper#toArray(Jdbc.ColumnGetter)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7151,8 +7206,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @return An {@code Optional} containing the first result, or empty if no result is found
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code rowMapper} is {@code null}
-     * @throws SQLException if executing the query fails or {@code rowMapper} throws {@code SQLException}; also if closing a consumed result set
-     *         fails
+     * @throws SQLException if executing the query or advancing to the first row fails, or {@code rowMapper} throws {@code SQLException}; also
+     *         if closing a consumed result set fails
      * @throws NullPointerException if the mapped object for the found row is {@code null}
      */
     public <T> Optional<T> findFirst(final Jdbc.RowMapper<? extends T> rowMapper)
@@ -7218,8 +7273,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @return An {@code Optional} containing the first result, or empty if no result is found
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code rowMapper} is {@code null}
-     * @throws SQLException if executing the query or reading the column labels fails, or {@code rowMapper} throws {@code SQLException}; also if
-     *         closing a consumed result set fails
+     * @throws SQLException if executing the query, advancing to the first row or reading the column labels fails, or {@code rowMapper} throws
+     *         {@code SQLException}; also if closing a consumed result set fails
      * @throws NullPointerException if the mapped object for the found row is {@code null}
      */
     public <T> Optional<T> findFirst(final Jdbc.BiRowMapper<? extends T> rowMapper)
@@ -7230,8 +7285,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     /**
      * Executes a query with the specified {@code BiRowFilter} and {@code BiRowMapper}, and returns the first matching result as an {@code Optional}.
      *
-     * <p>This method filters rows using column labels and maps the first matching row.</p>
-     * Handle ownership follows {@link #findFirst(Jdbc.BiRowMapper)}.
+     * <p>This method filters rows using column labels and maps the first matching row.
+     * Handle ownership follows {@link #findFirst(Jdbc.BiRowMapper)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7333,8 +7388,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @return The first result mapped by the rowMapper, or {@code null} if no result is found
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code rowMapper} is {@code null}
-     * @throws SQLException if executing the query fails or {@code rowMapper} throws {@code SQLException}; also if closing a consumed result set
-     *         fails
+     * @throws SQLException if executing the query or advancing to the first row fails, or {@code rowMapper} throws {@code SQLException}; also
+     *         if closing a consumed result set fails
      * @throws NullPointerException if the mapped object for the found row is {@code null}
      */
     public <T> T findFirstOrNull(final Jdbc.RowMapper<? extends T> rowMapper)
@@ -7403,8 +7458,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @return The first result mapped by the rowMapper, or {@code null} if no result is found
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code rowMapper} is {@code null}
-     * @throws SQLException if executing the query or reading the column labels fails, or {@code rowMapper} throws {@code SQLException}; also if
-     *         closing a consumed result set fails
+     * @throws SQLException if executing the query, advancing to the first row or reading the column labels fails, or {@code rowMapper} throws
+     *         {@code SQLException}; also if closing a consumed result set fails
      * @throws NullPointerException if the mapped object for the found row is {@code null}
      */
     public <T> T findFirstOrNull(final Jdbc.BiRowMapper<? extends T> rowMapper)
@@ -7419,8 +7474,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     /**
      * Executes a query with filtering and returns the first matching result extracted by the specified {@code BiRowMapper}.
      *
-     * <p>This method applies the filter with column labels awareness and returns the first matching row.</p>
-     * Handle ownership follows {@link #findFirst(Jdbc.BiRowMapper)}.
+     * <p>This method applies the filter with column labels awareness and returns the first matching row.
+     * Handle ownership follows {@link #findFirst(Jdbc.BiRowMapper)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7454,6 +7509,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     }
 
     private <T> T readMappedRow(final Jdbc.BiRowFilter filter, final Jdbc.BiRowMapper<? extends T> mapper, final boolean unique) throws SQLException {
+        final Jdbc.MixedRead mixed = mapper instanceof Jdbc.MixedColumns ? new Jdbc.MixedRead() : null;
         ResultSet rs = null;
         T row = null;
         Throwable failure = null;
@@ -7466,7 +7522,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             final List<String> labels = JdbcUtil.getColumnLabels(rs);
             do {
                 if (filter.test(rs, labels)) {
-                    row = mapper.apply(rs, labels);
+                    row = mixed == null ? mapper.apply(rs, labels) : mixed.read(rs, labels, mapper);
                     // The uniqueness check can fail after the first row acquired JDBC handles.
                     if (unique && rs.next()) {
                         throw new DuplicateResultException("Expected at most one row, but the query returned multiple rows");
@@ -7479,13 +7535,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             failure = e;
             throw e;
         } finally {
-            closeAfterSingleRead(rs, failure, mapper instanceof Jdbc.OwnedRowMapper<?> ? row : null, mapper instanceof Jdbc.SingleColumn);
+            closeAfterSingleRead(rs, failure, mapper instanceof Jdbc.OwnedRowMapper<?> ? row : null, mapper instanceof Jdbc.SingleColumn, mixed);
         }
     }
 
     // Class-based ColumnOne readers and the handle-returning constants transfer ownership until delivery.
     // An explicit Type or user mapper may return borrowed data. Row callbacks need no column labels.
     private <T> T readMappedRow(final Jdbc.RowFilter filter, final Jdbc.RowMapper<? extends T> mapper, final boolean unique) throws SQLException {
+        final Jdbc.MixedRead mixed = mapper instanceof Jdbc.MixedColumns ? new Jdbc.MixedRead() : null;
         ResultSet rs = null;
         T row = null;
         Throwable failure = null;
@@ -7493,7 +7550,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             rs = executeQuery();
             while (rs.next()) {
                 if (filter.test(rs)) {
-                    row = mapper.apply(rs);
+                    row = mixed == null ? mapper.apply(rs) : mixed.read(rs, mapper);
                     if (unique && rs.next()) {
                         throw new DuplicateResultException("Expected at most one row, but the query returned multiple rows");
                     }
@@ -7505,7 +7562,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             failure = e;
             throw e;
         } finally {
-            closeAfterSingleRead(rs, failure, mapper instanceof Jdbc.OwnedColumnMapper ? row : null, true);
+            final boolean ownedRow = mapper instanceof Jdbc.OwnedCollectionRowMapper;
+            closeAfterSingleRead(rs, failure, mapper instanceof Jdbc.OwnedColumnMapper || ownedRow ? row : null, !ownedRow, mixed);
         }
     }
 
@@ -7552,8 +7610,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * </ul>
      *
      * <p>Free any {@link java.sql.Array} or {@link java.sql.SQLXML} handles returned as scalar rows or
-     * as cells in array, list or map rows. If reading or cleanup prevents delivery, the query frees these
-     * handles. Custom row mappers manage their own resources.</p>
+     * as cells in array, list or map rows, and the LOB handles a scalar {@code Blob}, {@code Clob} or
+     * {@code Object} target returns. If reading or cleanup prevents delivery, the query frees these handles.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7623,8 +7681,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Lists the rows in the first ResultSet using the provided row mapper.
      * This method provides complete control over how each row is converted to an object.
      * Handle ownership follows {@link Jdbc.ResultExtractor#toList(Jdbc.RowMapper)}. Getter-based array, collection
-     * and map mappers release undelivered handles on extraction failure. Class-based first-column readers and
-     * {@code GET_BLOB}, {@code GET_CLOB} and {@code GET_OBJECT} also release handles if closing fails before delivery.
+     * and map mappers release owned handles on extraction failure. Class-based first-column readers,
+     * {@code GET_BLOB}, {@code GET_CLOB} and {@code GET_OBJECT}, and getter-based mappers that create their rows
+     * (arrays, lists and maps) also release owned handles if closing fails before delivery.
+     * See {@link Jdbc.RowMapper#toArray(Jdbc.ColumnGetter)} for the ownership of each getter's values.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7773,6 +7833,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     /**
      * Lists the rows in the first ResultSet and maps them using the provided BiRowMapper.
      * BiRowMapper receives both the ResultSet and column labels, providing more context for mapping.
+     * Built-in scalar, array, list and map mappers follow the handle ownership rules of {@link #list(Class)}.
+     * Custom mappers manage their own resources.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7816,6 +7878,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
     /**
      * Lists the rows in the first ResultSet using a BiRowMapper with a maximum result limit.
+     * Handle ownership follows {@link #list(Jdbc.BiRowMapper)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7844,6 +7907,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     /**
      * Lists the rows in the first ResultSet that match the specified BiRowFilter and maps them using the provided BiRowMapper.
      * Both the filter and mapper receive the ResultSet and column labels for maximum flexibility.
+     * Handle ownership follows {@link #list(Jdbc.BiRowMapper)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7877,7 +7941,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>This method provides the most flexible row processing, with both filtering and mapping having access to
      * the ResultSet and column metadata. Processing stops when either the ResultSet is exhausted or maxResult mapped objects
-     * have been created.</p>
+     * have been created. Handle ownership follows {@link #list(Jdbc.BiRowMapper)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7939,8 +8003,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Each ResultSet is processed independently and mapped to a list of the target type.</p>
      *
      * <p>Free any {@link java.sql.Array} or {@link java.sql.SQLXML} handles returned as scalar rows or
-     * as cells in array, list or map rows. If reading or cleanup prevents delivery, the query frees these
-     * handles. Custom row mappers manage their own resources.</p>
+     * as cells in array, list or map rows, and the LOB handles a scalar {@code Blob}, {@code Clob} or
+     * {@code Object} target returns. If reading or cleanup prevents delivery, the query frees these handles.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8061,6 +8125,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     /**
      * Lists all the ResultSets and maps them using the provided BiRowMapper.
      * The BiRowMapper receives both ResultSet and column labels for flexible mapping.
+     * Handle ownership follows {@link #list(Jdbc.BiRowMapper)} for each result set.
      *
      * <p>The same {@code rowMapper} instance is applied to every ResultSet. A custom mapper that caches column metadata
      * must therefore refresh it for each ResultSet when the ResultSets have different columns; the stateful mappers
@@ -8103,6 +8168,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Lists the matching rows from every ResultSet using the specified BiRowFilter and BiRowMapper.
      * Both filter and mapper receive ResultSet and column labels for maximum flexibility.
      * Each ResultSet contributes one inner list, including an empty list when no rows pass the filter.
+     * Handle ownership follows {@link #list(Jdbc.BiRowMapper)} for each result set.
      *
      * <p>The same {@code rowFilter} and {@code rowMapper} instances are applied to every ResultSet. A custom filter or
      * mapper that caches column metadata must therefore refresh it for each ResultSet when the ResultSets have different
@@ -8472,8 +8538,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * <p>The query executes when traversal begins, including traversal through an iterator.
      * Close the stream even after the cursor is exhausted, as described in {@link #stream()}.</p>
      *
-     * <p>Free JDBC arrays and SQLXML handles in scalar, array, list or map rows after use. The query
-     * releases the current row's handles if a deferred close fails before the row can be delivered.</p>
+     * <p>Free JDBC arrays and SQLXML handles in scalar, array, list or map rows, and the LOB handles a scalar
+     * {@code Blob}, {@code Clob} or {@code Object} target returns, after use. The query releases the current
+     * row's handles if a deferred close fails before the row can be delivered.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8523,7 +8590,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param <T> the target type
      * @param targetType the class to map each row to
      * @return the row mapper
-     * @throws IllegalArgumentException if {@code targetType} is a bean class with invalid property metadata; this query is then closed
+     * @throws IllegalArgumentException if {@code targetType} is a bean class with invalid property metadata; this query is then closed,
+     *         and a close failure is attached as suppressed
      */
     final <T> Jdbc.BiRowMapper<T> rowMapperOrClose(final Class<? extends T> targetType) throws IllegalArgumentException {
         try {
@@ -8563,7 +8631,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * {@link Jdbc.Columns.ColumnOne#GET_OBJECT} or {@link Jdbc.Columns.ColumnOne#get(Class)}, the query
      * releases undelivered handles on failure. Free returned arrays, LOBs and SQLXML after use and close
      * returned result sets. Explicit {@link Jdbc.Columns.ColumnOne#get(Type)} handlers and custom mappers
-     * manage their own resources until delivery.</p>
+     * manage their own resources until delivery. Getter-based array, collection and map mappers release the handles
+     * they own if a row cannot be completed. For mapper-created arrays, lists and maps, the query also releases
+     * those handles if a later failure prevents delivery. A supplied container keeps its values with its supplier.
+     * Borrowed handles remain with the getter even in a mixed row. See {@link Jdbc.RowMapper#toArray(Jdbc.ColumnGetter)}.</p>
      *
      * <p><b>Important:</b> The stream is lazy-evaluated and holds database resources open.
      * Always close the stream or use try-with-resources to ensure proper cleanup.</p>
@@ -8608,7 +8679,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return streamRows(rs -> JdbcUtil.iterate(rs, rowMapper, null), columnShape(rowMapper));
+        final Jdbc.MixedRead mixed = rowMapper instanceof Jdbc.MixedColumns ? new Jdbc.MixedRead() : null;
+        final Jdbc.RowMapper<? extends T> reader = mixed == null ? rowMapper : rs -> mixed.read(rs, rowMapper);
+        return streamRows(rs -> JdbcUtil.iterate(rs, reader, null), columnShape(rowMapper), mixed);
     }
 
     /**
@@ -8651,7 +8724,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return streamRows(rs -> JdbcUtil.iterate(rs, rowMapper, null), ResultShape.forMapper(rowMapper));
+        final Jdbc.MixedRead mixed = rowMapper instanceof Jdbc.MixedColumns ? new Jdbc.MixedRead() : null;
+        final Jdbc.BiRowMapper<? extends T> reader = mixed == null ? rowMapper : (rs, labels) -> mixed.read(rs, labels, rowMapper);
+        return streamRows(rs -> JdbcUtil.iterate(rs, reader, null), ResultShape.forMapper(rowMapper), mixed);
     }
 
     /**
@@ -8693,12 +8768,15 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(rowFilter, cs.rowFilter);
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return streamRows(rs -> JdbcUtil.iterate(rs, rowFilter, rowMapper, null), columnShape(rowMapper));
+        final Jdbc.MixedRead mixed = rowMapper instanceof Jdbc.MixedColumns ? new Jdbc.MixedRead() : null;
+        final Jdbc.RowMapper<? extends T> reader = mixed == null ? rowMapper : rs -> mixed.read(rs, rowMapper);
+        return streamRows(rs -> JdbcUtil.iterate(rs, rowFilter, reader, null), columnShape(rowMapper), mixed);
     }
 
     /**
      * Streams the rows in the first ResultSet, filtering with BiRowFilter and mapping with BiRowMapper.
      * Both filter and mapper receive ResultSet and column labels for maximum flexibility.
+     * Handle ownership follows {@link #stream(Jdbc.BiRowMapper)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8741,17 +8819,21 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(rowFilter, cs.rowFilter);
         checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return streamRows(rs -> JdbcUtil.iterate(rs, rowFilter, rowMapper), ResultShape.forMapper(rowMapper));
+        final Jdbc.MixedRead mixed = rowMapper instanceof Jdbc.MixedColumns ? new Jdbc.MixedRead() : null;
+        final Jdbc.BiRowMapper<? extends T> reader = mixed == null ? rowMapper : (rs, labels) -> mixed.read(rs, labels, rowMapper);
+        return streamRows(rs -> JdbcUtil.iterate(rs, rowFilter, reader), ResultShape.forMapper(rowMapper), mixed);
     }
 
-    // A built-in ColumnOne getter hands its handle to the query until delivery, like a single-column BiRowMapper.to(Class).
+    // A built-in ColumnOne getter hands its handle to the query until delivery, like a single-column BiRowMapper.to(Class);
+    // mapper-created containers transfer their owned columns. MixedRead protects borrowed values on a failed close.
     private static ResultShape columnShape(final Jdbc.RowMapper<?> rowMapper) {
-        return rowMapper instanceof Jdbc.OwnedColumnMapper ? ResultShape.COLUMN : ResultShape.OTHER;
+        return rowMapper instanceof Jdbc.OwnedColumnMapper ? ResultShape.COLUMN
+                : rowMapper instanceof Jdbc.OwnedCollectionRowMapper ? ResultShape.CELLS : ResultShape.OTHER;
     }
 
     @SuppressWarnings("resource")
-    private <T> Stream<T> streamRows(final Function<ResultSet, ObjIteratorEx<T>> iterate, final ResultShape shape) {
-        final QueryIterator<T> traversal = new QueryIterator<>(shape, this);
+    private <T> Stream<T> streamRows(final Function<ResultSet, ObjIteratorEx<T>> iterate, final ResultShape shape, final Jdbc.MixedRead mixed) {
+        final QueryIterator<T> traversal = new QueryIterator<>(shape, this, mixed);
         final QueryRows<T> rows = new QueryRows<>(this, traversal, iterate);
         return traversal.wrap(Stream.of(rows).onClose(rows::closeResource));
     }
@@ -9053,13 +9135,19 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         // leave the close to a traversal that had already finished and read a stale iterator, so nobody closed the source.
         private final AtomicReference<Stream<T>> source = new AtomicReference<>();
         private final ResultShape shape;
+        private final Jdbc.MixedRead mixed;
         private volatile DaoImpl.BoundInputs inputs;
         private volatile Iterator<T> iterator;
         private volatile ObjIteratorEx<T> activeRows;
         private volatile boolean traversing;
 
         QueryIterator(final ResultShape shape, final AbstractQuery<?, ?> query) {
+            this(shape, query, null);
+        }
+
+        QueryIterator(final ResultShape shape, final AbstractQuery<?, ?> query, final Jdbc.MixedRead mixed) {
             this.shape = shape;
+            this.mixed = mixed;
             inputs = shape == ResultShape.OTHER ? null : DaoImpl.BoundInputs.forStream(query);
         }
 
@@ -9142,7 +9230,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                     try {
                         closeResource();
                     } catch (final Throwable failure) { // NOSONAR - deferred close prevented delivery of the value just read
-                        if (shape != ResultShape.OTHER && value != null) {
+                        if (mixed != null && value != null) {
+                            mixed.release(value, failure);
+                        } else if (shape != ResultShape.OTHER && value != null) {
                             JdbcUtil.releaseUndeliveredOutputs(List.of(), failure, value, shape);
                         }
                         throw failure;
@@ -9156,6 +9246,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                 closeAfterFailure(primaryFailure);
                 throw primaryFailure;
             } finally {
+                if (mixed != null) {
+                    mixed.delivered();
+                }
                 if (previous != borrowed) {
                     DaoImpl.BoundInputs.restore(previous);
                 }
@@ -10284,25 +10377,25 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>This method provides a lightweight way to process rows using disposable arrays
      * that are automatically recycled. The DisposableObjArray contains all column values
-     * for the current row.</p>
+     * for the current row, each read with {@link JdbcUtil#getColumnValue(ResultSet, int)}
+     * (index {@code 0} holds column {@code 1}).</p>
      *
      * <p><b>Note on naming:</b> Unlike {@link #forEach(RowConsumer)}, whose {@code RowConsumer}
      * operates directly on a {@code ResultSet}, this method accepts a
      * {@code Consumer<DisposableObjArray>} for a simpler, array-based interface — hence the
      * distinct {@code foreach} name.</p>
      *
-     * <p><b>Note:</b> The DisposableObjArray is only valid within the consumer execution.
-     * Do not store references to it or its contents for later use.</p>
+     * <p><b>Note:</b> The DisposableObjArray is only valid within the consumer execution: its values are
+     * cleared after each callback. Do not store a reference to it; copy any values you need to retain.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Process rows with disposable arrays
+     * // Process rows with disposable arrays: SELECT id, name, salary FROM employees
      * preparedQuery.foreach(row -> {
-     *     Long id = (Long) row.get(0);
      *     String name = (String) row.get(1);
-     *     Double salary = (Double) row.get(2);
+     *     Number salary = (Number) row.get(2);   // the driver's class for the column, e.g. BigDecimal
      *
-     *     if (salary > 50000) {
+     *     if (salary != null && salary.doubleValue() > 50000) {
      *         System.out.println("High earner: " + name);
      *     }
      * });
@@ -10463,18 +10556,20 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>As with {@link #insert()}, the statement must have been prepared to return generated keys (for example with
      * {@code JdbcUtil.prepareQuery(conn, sql, true)}); otherwise, depending on the driver, no key is returned or a
-     * {@code SQLException} is thrown.</p>
+     * {@code SQLException} is thrown. Which columns the generated-key row contains, and their labels, depend on the
+     * driver; to read a column by name, name it when preparing the statement
+     * ({@link JdbcUtil#prepareQuery(java.sql.Connection, String, String[])}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Insert with custom key extraction
+     * // Insert with custom key extraction: ask the driver for the column read by name
      * Optional<String> generatedCode = JdbcUtil.prepareQuery(conn,
-     *         "INSERT INTO products (name, price) VALUES (?, ?)", true)   // true: return generated keys
+     *         "INSERT INTO products (name, price) VALUES (?, ?)", new String[] { "product_code" })
      *     .setString(1, "Widget")
      *     .setDouble(2, 19.99)
-     *     .insert(rs -> rs.getString("product_code"));   // Custom column
+     *     .insert(rs -> rs.getString("product_code"));
      *
-     * // Insert with composite key
+     * // Insert with composite key (statement prepared with new String[] { "id", "code" })
      * Optional<CompositeKey> key = preparedQuery.insert(rs ->
      *     new CompositeKey(rs.getLong("id"), rs.getString("code"))
      * );
@@ -10600,12 +10695,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     /**
      * Executes an INSERT statement and retrieves the auto-generated key, as {@link #insert(Jdbc.BiRowMapper, Predicate)} does,
      * running {@code afterExecution} as soon as the statement has executed, before its parameters are cleared, the SQL log
-     * handler runs and the generated keys are read: a failure reported after it ran came after the row was inserted.
+     * handler runs and the generated keys are read: a failure reported after it ran came after the row was inserted. The hook
+     * receives the statement's update count, so a caller can tell an INSERT that affected no row from one whose driver
+     * returned no key.
      *
      * @param <ID> the type of the auto-generated key (typically Long or Integer)
      * @param autoGeneratedKeyExtractor the extractor that receives both ResultSet and column labels
      * @param isDefaultIdTester the predicate to test if the generated key is a default/invalid value
-     * @param afterExecution run once the statement has executed; {@code null} for none
+     * @param afterExecution run with the update count once the statement has executed; {@code null} for none
      * @return An Optional containing the generated key if it exists and is valid, otherwise an empty Optional
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code autoGeneratedKeyExtractor} or {@code isDefaultIdTester} is {@code null}
@@ -10613,7 +10710,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         SQLException}; also if closing a consumed result set fails
      */
     <ID> Optional<ID> insert(final Jdbc.BiRowMapper<? extends ID> autoGeneratedKeyExtractor, final Predicate<Object> isDefaultIdTester,
-            final Runnable afterExecution) throws IllegalStateException, IllegalArgumentException, SQLException {
+            final IntConsumer afterExecution) throws IllegalStateException, IllegalArgumentException, SQLException {
         assertNotClosed();
         checkArgNotNull(autoGeneratedKeyExtractor, cs.autoGeneratedKeyExtractor);
         checkArgNotNull(isDefaultIdTester, cs.isDefaultIdTester);
@@ -10621,7 +10718,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         return executeAndClose(() -> {
             // The hook runs inside executeUpdate, right after the statement executed: run after it returned, the hook was
             // skipped when clearing the parameters or the SQL log handler threw an Error, although the row was inserted.
-            JdbcUtil.executeUpdate(stmt, afterExecution);
+            JdbcUtil.executeUpdateWithCount(stmt, afterExecution);
 
             return JdbcFailures.useAndClose(stmt.getGeneratedKeys(), rs -> {
                 if (rs != null && rs.next()) {
@@ -11087,6 +11184,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * // preparedQuery was prepared with new String[] { "id", "code" }, so both columns can be read by name
      * Tuple2<int[], List<CompositeKey>> result =
      *     preparedQuery.batchUpdateAndReturnGeneratedKeys((rs, labels) ->
      *         new CompositeKey(rs.getLong("id"), rs.getString("code"))
@@ -12282,8 +12380,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     /**
      * Validates that the provided argument is not {@code null}.
      *
-     * <p>If the argument is {@code null}, this method will attempt to close the query
-     * before throwing an IllegalArgumentException.</p>
+     * <p>If the argument is {@code null}, this method closes the query, even with {@code closeAfterExecution(false)},
+     * before throwing an IllegalArgumentException; a close failure is suppressed on it, except that a
+     * {@link VirtualMachineError} takes precedence (see {@link #closeSuppressingFailure(Throwable)}).</p>
      *
      * @param arg the argument to check
      * @param argName the name of the argument for error messaging
@@ -12302,7 +12401,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     /**
      * Validates that the provided argument is positive (greater than zero).
      *
-     * <p>If the argument is not positive, this method will attempt to close the query
+     * <p>If the argument is not positive, this method closes the query as {@link #checkArgNotNull(Object, String)} does
      * before throwing an IllegalArgumentException.</p>
      *
      * @param arg the argument to check
@@ -12322,7 +12421,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     /**
      * Validates a boolean condition.
      *
-     * <p>If the condition is {@code false}, this method will attempt to close the query
+     * <p>If the condition is {@code false}, this method closes the query as {@link #checkArgNotNull(Object, String)} does
      * before throwing an IllegalArgumentException with the provided error message.</p>
      *
      * @param b the condition to check

@@ -1707,15 +1707,20 @@ public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupp
     }
 
     // A top-level class can't share its simple name with a single-type import (JLS 7.5.1): a table named "data"
-    // derives class "Data", which clashes with the always-emitted "import lombok.Data;".
+    // derives class "Data", so Lombok's @Data is emitted fully qualified instead of imported (see
+    // JdbcCodeGenerationUtilLombokNamedClassTest); a requested "import lombok.Data;" still collides.
     @Test
     public void testGenerateEntityClass_RejectsClassNameCollidingWithImport() throws SQLException {
         setupFullGenerateEntityClassMock();
         final ResultSet pkRs = Mockito.mock(ResultSet.class);
         when(databaseMetaData.getPrimaryKeys(null, null, "data")).thenReturn(pkRs);
 
+        final String data = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "data", "SELECT * FROM order_history WHERE 1 > 2", null);
+        assertTrue(data.contains("@lombok.Data\n") && !data.contains("import lombok.Data;"), data);
+
         final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
-                () -> JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "data", "SELECT * FROM order_history WHERE 1 > 2", null));
+                () -> JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "data", "SELECT * FROM order_history WHERE 1 > 2",
+                        JdbcCodeGenerationUtil.EntityCodeConfig.builder().classNamesToImport(List.of("lombok.Data")).build()));
         assertTrue(ex.getMessage().contains("lombok.Data"), ex.getMessage());
 
         // A class named like the always-used column annotation can't import it: the annotation is emitted fully qualified

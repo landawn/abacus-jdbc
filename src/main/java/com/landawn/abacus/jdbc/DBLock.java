@@ -173,6 +173,12 @@ public final class DBLock implements AutoCloseable {
      */
     private static final int MAX_IDLE_TIME = 60 * 1000;
 
+    /**
+     * Latest expiry time written to the lock table: 9999-12-31T00:00:00Z, which date/time columns limited to year 9999
+     * can store in any JVM default time zone.
+     */
+    static final long MAX_EXPIRY_TIME_MILLIS = 253_402_214_400_000L;
+
     // WHY 64 chars even though newly created lock tables use VARCHAR(255): deployments upgrading from earlier
     // releases already have pre-existing lock tables created with host_name VARCHAR(64). Bounding host_name to
     // 64 chars with a deterministic prefix + SHA-256 suffix prevents truncation/SQL errors on pre-existing schemas
@@ -261,9 +267,8 @@ public final class DBLock implements AutoCloseable {
      *       the {@code update_time} and {@code expiry_time} of all currently held locks.</li>
      * </ol>
      *
-     * <p>The lock table schema is designed to support optimistic locking and automatic expiration.
-     * It includes a unique constraint on the {@code target} column to ensure only one active lock
-     * per resource at any given time.</p>
+     * <p>The created table has a unique constraint on the {@code target} column, so at most one row
+     * (one lease) exists per resource at any given time. An existing table is used as it is.</p>
      *
      * <p>This constructor is package-private; instances are normally obtained via
      * {@code JdbcUtil.createDBLock(DataSource, String)}.</p>
@@ -618,7 +623,8 @@ public final class DBLock implements AutoCloseable {
      * @param timeout the retry budget in milliseconds. Zero permits one attempt. Must be non-negative.
      * @return a unique {@code String} code representing the acquired lock, or {@code null} if the lock
      *         could not be acquired within the specified timeout, or if the calling thread was interrupted
-     *         while waiting (in which case the thread's interrupt status is preserved).
+     *         while waiting (in which case the thread's interrupt status is preserved). A final wait is followed
+     *         by one last attempt even when it used up the timeout.
      * @throws IllegalStateException if the lock is closed before a retry or acquisition. If a concurrent
      *         acquisition inserted a row, deletion of that row is attempted and no lock
      *         code is returned. If deletion fails, the row remains until it expires or is reclaimed as stale.
@@ -635,7 +641,8 @@ public final class DBLock implements AutoCloseable {
      * lock duration (live time) and acquisition timeout.
      *
      * <p>The acquired lock will automatically expire after {@code liveTime} milliseconds if not
-     * refreshed. A background task attempts to refresh active locks with a one-second delay between cycles. Choose a
+     * refreshed; a row that has not been refreshed for one minute can be reclaimed even when
+     * {@code liveTime} is longer. A background task attempts to refresh active locks with a one-second delay between cycles. Choose a
      * {@code liveTime} that allows for this interval, database latency, and scheduling delays;
      * renewal is not guaranteed before expiry. The {@code timeout} controls acquisition retries
      * and does not impose a timeout on individual database calls.</p>
@@ -666,11 +673,13 @@ public final class DBLock implements AutoCloseable {
      *
      * @param target the unique identifier of the resource to lock. Must not be {@code null} or empty.
      * @param liveTime the lease-expiry window in milliseconds; the background refresh task extends
-     *        this window while the lock remains held. Must be positive.
+     *        this window while the lock remains held. The stored expiry time is capped at
+     *        9999-12-31T00:00:00Z. Must be positive.
      * @param timeout the retry budget in milliseconds. Zero permits one attempt. Must be non-negative.
      * @return a unique {@code String} code representing the acquired lock, or {@code null} if the lock
      *         could not be acquired within the specified timeout, or if the calling thread was interrupted
-     *         while waiting (in which case the thread's interrupt status is preserved).
+     *         while waiting (in which case the thread's interrupt status is preserved). A final wait is followed
+     *         by one last attempt even when it used up the timeout.
      * @throws IllegalStateException if the lock is closed before a retry or acquisition. If a concurrent
      *         acquisition inserted a row, deletion of that row is attempted and no lock
      *         code is returned. If deletion fails, the row remains until it expires or is reclaimed as stale.
@@ -688,7 +697,9 @@ public final class DBLock implements AutoCloseable {
      *
      * <p>Before each insert, the caller tries to remove an expired or stale row for the target.
      * If an attempt fails or another caller on this instance is already attempting the same target,
-     * the caller waits up to {@code retryInterval} milliseconds before trying again. A lease that
+     * the caller waits up to {@code retryInterval} milliseconds, but no longer than the rest of the
+     * timeout, before trying again. The attempt after a wait is made even if the timeout ran out
+     * during that wait; no further wait follows it. A lease that
      * expires or is superseded on this instance before delivery also counts as a failed attempt.
      * The elapsed time includes the database calls, but the timeout does not cancel a call already in progress.</p>
      *
@@ -735,7 +746,8 @@ public final class DBLock implements AutoCloseable {
      *
      * @param target the unique identifier of the resource to lock. Must not be {@code null} or empty.
      * @param liveTime the lease-expiry window in milliseconds; the background refresh task extends
-     *        this window while the lock remains held. Must be positive.
+     *        this window while the lock remains held. The stored expiry time is capped at
+     *        9999-12-31T00:00:00Z. Must be positive.
      * @param timeout the retry budget in milliseconds. Zero permits one attempt. Must be non-negative.
      * @param retryInterval the time in milliseconds to wait between retry attempts. A value of 0 means
      *        an internal minimum (1 ms) delay is used to avoid a tight spin loop. Must be non-negative.
@@ -869,7 +881,10 @@ public final class DBLock implements AutoCloseable {
                 JdbcUtil.logSafely(() -> logger.warn("Interrupted while acquiring DB lock(target={}, attempts={})", target, attempt));
                 return null;
             }
-        } while (System.nanoTime() - startNanos < timeoutNanos);
+            // WHY no deadline check here: a wait that used up the rest of the budget must be followed by one more
+            // attempt. Otherwise a retryInterval >= timeout made the caller sleep out the whole timeout for nothing,
+            // returning null even if the holder had released the target long before. The check above ends the loop.
+        } while (true);
 
         final long attemptCount = attempts;
         final Exception failure = lastException;
@@ -885,8 +900,8 @@ public final class DBLock implements AutoCloseable {
 
     /**
      * Computes the expiry timestamp of a lock acquired or refreshed at {@code now} with the
-     * given live time. The result saturates at {@link Long#MAX_VALUE} milliseconds to avoid
-     * overflow when {@code now + liveTime} would exceed it.
+     * given live time. The result is capped at {@link #MAX_EXPIRY_TIME_MILLIS}, which also avoids
+     * overflow when {@code now + liveTime} would exceed {@link Long#MAX_VALUE}.
      *
      * @param now the current timestamp.
      * @param liveTime the lock live time in milliseconds.
@@ -895,7 +910,11 @@ public final class DBLock implements AutoCloseable {
     private static Timestamp expiryTimestamp(final Timestamp now, final long liveTime) {
         final long nowTime = now.getTime();
 
-        return Dates.createTimestamp(liveTime > Long.MAX_VALUE - nowTime ? Long.MAX_VALUE : nowTime + liveTime);
+        // WHY: saturating at Long.MAX_VALUE (year 292278994) made every INSERT and renewal fail on databases whose
+        // date/time columns stop at year 9999 (MySQL, SQL Server, Oracle, PostgreSQL, HSQLDB, ...), so a "practically
+        // unlimited" liveTime never acquired the lock. The cap changes nothing else: a row that is no longer refreshed is
+        // still reclaimed after MAX_IDLE_TIME.
+        return Dates.createTimestamp(liveTime >= MAX_EXPIRY_TIME_MILLIS - nowTime ? Math.max(nowTime, MAX_EXPIRY_TIME_MILLIS) : nowTime + liveTime);
     }
 
     private boolean acquisitionCancelled() {

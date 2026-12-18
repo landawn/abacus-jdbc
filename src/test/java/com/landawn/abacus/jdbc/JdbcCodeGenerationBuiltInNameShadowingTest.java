@@ -203,8 +203,7 @@ class JdbcCodeGenerationBuiltInNameShadowingTest extends TestBase {
     }
 
     // Still rejected, with the documented collision: an import that classNamesToImport requests, the body's own unqualified
-    // use of the annotation (which can only mean the built-in one), and the names of the annotations that are always
-    // imported.
+    // use of the annotation (which can only mean the built-in one).
     @Test
     void aClassNameStillCollidesWithAnImportThatIsRequestedOrUsed() {
         assertCollision("com.landawn.abacus.util.EnumType", "orders",
@@ -220,7 +219,8 @@ class JdbcCodeGenerationBuiltInNameShadowingTest extends TestBase {
                 config("Column").classNamesToImport(List.of("com.landawn.abacus.annotation.Column")).build());
         assertCollision("jakarta.persistence.Id", "orders",
                 config("Id").idAnnotationClass(jakarta.persistence.Id.class).additionalClassBodySource("    @Id private long other;\n").build());
-        assertCollision("lombok.Data", "orders", config("Data").build());
+        // A class named Data emits @lombok.Data fully qualified (JdbcCodeGenerationUtilLombokNamedClassTest), unless requested.
+        assertCollision("lombok.Data", "orders", config("Data").classNamesToImport(List.of("lombok.Data")).build());
     }
 
     // BUG FIX (consistency): a class named like the selected Table, Column or Id annotation was rejected for colliding with

@@ -767,8 +767,10 @@ final class SpringTransactionOwners {
     }
 
     /**
-     * Returns the failure class name and a single-line message, if available. At most
-     * {@link #MAX_FAILURE_MESSAGE_LENGTH} UTF-16 code units of the message are retained.
+     * Returns the failure class name and a single-line message, if available ({@code "<class>: <message>"}, line breaks
+     * replaced with spaces). At most {@link #MAX_FAILURE_MESSAGE_LENGTH} UTF-16 code units of the message are retained,
+     * without splitting a surrogate pair, and a truncated message ends with {@code "..."}. A {@code getMessage()} that
+     * throws an {@link Exception} or {@link LinkageError} yields the class name alone; other {@link Error}s propagate.
      *
      * @param failure the failure
      * @return the description

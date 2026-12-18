@@ -153,7 +153,7 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
      * @return the entities' IDs in input order after writing back generated keys, or an empty list if
      *         {@code entities} is {@code null} or empty. For a composite ID, the full ID is returned even
      *         when the driver supplies only the generated component.
-     * @throws IllegalArgumentException if an element of {@code entities} is {@code null}
+     * @throws IllegalArgumentException if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled
      *         and an entity's ID is not set, but {@link #generateId()} has not been overridden
      * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
@@ -190,7 +190,7 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         {@code entities} is {@code null} or empty. For a composite ID, the full ID is returned even
      *         when the driver supplies only the generated component.
      * @throws IllegalArgumentException if {@code batchSize} is not positive (checked even when {@code entities} is {@code null} or empty),
-     *         or if an element of {@code entities} is {@code null}
+     *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled
      *         and an entity's ID is not set, but {@link #generateId()} has not been overridden
      * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
@@ -224,6 +224,7 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         or contains a null, blank or unknown property of the DAO's declared entity class
      *         or one that is not a mapped column ({@code @Transient}, {@code @JoinedBy})
      *         (checked even when {@code entities} is null or empty), or if an element of {@code entities} is {@code null}
+     *         (checked for every element before any row is written)
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled,
      *         {@code propNamesToInsert} includes an ID property and an entity's ID is not set, but {@link #generateId()} has not been overridden
      * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
@@ -261,7 +262,7 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         or contains a null, blank or unknown property of the DAO's declared entity class
      *         or one that is not a mapped column ({@code @Transient}, {@code @JoinedBy}),
      *         or if {@code batchSize} is not positive (all checked even when {@code entities} is {@code null} or empty),
-     *         or if an element of {@code entities} is {@code null}
+     *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled,
      *         {@code propNamesToInsert} includes an ID property and an entity's ID is not set, but {@link #generateId()} has not been overridden
      * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
@@ -296,7 +297,7 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         or contains positional (unnamed) parameters (checked even when {@code entities} is {@code null} or empty),
      *         or, for a non-empty {@code entities}, if an element of {@code entities} has no property for a named parameter in
      *         {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
-     *         or if an element of {@code entities} is {@code null}
+     *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertWithSqlIfIdNotSet()} is
      *         enabled and an entity's ID is not set, but {@link #generateId()} has not been overridden; or if this is a non-update DAO (such as an
      *         {@link UncheckedNonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities}
@@ -338,7 +339,7 @@ sealed interface UncheckedCrudInsertOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         (all checked even when {@code entities} is {@code null} or empty),
      *         or, for a non-empty {@code entities}, if an element of {@code entities} has no property for a named parameter in
      *         {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
-     *         or if an element of {@code entities} is {@code null}
+     *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertWithSqlIfIdNotSet()} is
      *         enabled and an entity's ID is not set, but {@link #generateId()} has not been overridden; or if this is a non-update DAO (such as an
      *         {@link UncheckedNonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities}

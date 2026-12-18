@@ -479,7 +479,8 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      *
      * <p>When a record is found, the non-{@code null} non-ID properties of {@code entity} are copied into
      * the loaded record before it is updated; a {@code null} property keeps the existing value, so an
-     * upsert cannot clear a column to {@code NULL}. When the target entity class has no ID properties, properties absent from the
+    * upsert cannot clear a column to {@code NULL}. A mapped, updatable primitive property is never {@code null}, so its
+    * value, including a default such as {@code 0}, replaces the stored one. When the target entity class has no ID properties, properties absent from the
      * loaded entity are ignored, and the update addresses the row by {@code cond}. With ID properties, an unmatched non-ID
      * property is rejected, and the update never assigns the ID columns: it addresses the row by its loaded ID values, or, if
      * one of them is {@code null}, by {@code cond}, since a nullable ID need not be unique. When the class has no property

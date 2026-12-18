@@ -131,6 +131,7 @@ import com.landawn.abacus.util.ExceptionUtil;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.BiConsumers;
 import com.landawn.abacus.util.IOUtil;
+import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.N;
@@ -457,8 +458,10 @@ public final class JdbcUtil {
             "batchUpsert", "upsert", "execute");
 
     /**
-     * The public, non-static update methods declared by the built-in DAO interfaces in the DAO package,
-     * excluding methods annotated with {@link NonDBOperation}; used to recognize update operations on DAO proxies.
+     * The public, non-static methods declared by the built-in DAO interfaces (those reachable from {@link DaoBase} through its permitted subtypes) whose name
+     * contains, case-insensitively, one of the {@link #UPDATE_METHOD_NAME_SET} entries (not only as a prefix), excluding methods
+     * annotated with {@link NonDBOperation}; used to recognize built-in write methods, for example when deciding whether a
+     * DAO cache can skip an invalidation.
      */
     static final Set<Method> BUILT_IN_DAO_UPDATE_METHODS = StreamEx.of(builtInDaoInterfaces()) //
             .flatMapArray(Class::getDeclaredMethods)
@@ -826,7 +829,10 @@ public final class JdbcUtil {
     /**
      * Creates a {@code HikariDataSource} with the specified database connection details.
      * The caller owns the pool. Keep it open for the lifetime of the application and close it on shutdown.
-     * Closing a borrowed connection returns it to the pool.
+     * Closing a borrowed connection returns it to the pool. Pool sizes keep HikariCP's defaults.
+     *
+     * <p>HikariCP is a {@code provided} dependency of this library: the application must put it on the class path,
+     * otherwise this method fails with {@link NoClassDefFoundError}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -856,6 +862,7 @@ public final class JdbcUtil {
     /**
      * Creates a {@code HikariDataSource} with specified connection details and pool size configuration.
      * The caller is responsible for closing the pool once all borrowers have finished.
+     * As for {@link #createHikariDataSource(String, String, String)}, HikariCP must be on the class path.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -925,7 +932,10 @@ public final class JdbcUtil {
      * }</pre>
      *
      * <p>Any exception during creation/configuration is converted and rethrown as a
-     * {@link RuntimeException} by {@code ExceptionUtil.toRuntimeException(Throwable, boolean)}.</p>
+     * {@link RuntimeException} by {@code ExceptionUtil.toRuntimeException(Exception, boolean)}; an {@link Error} propagates
+     * as is. C3P0 opens no connection here: an unusable URL or wrong credentials surface on the first
+     * {@code getConnection()}. C3P0 is a {@code provided} dependency of this library: the application must put it on the
+     * class path, otherwise this method fails with {@link NoClassDefFoundError}.</p>
      *
      * @param url The JDBC URL for the database connection.
      * @param user The username for database authentication.
@@ -960,7 +970,9 @@ public final class JdbcUtil {
      * }</pre>
      *
      * <p>Any exception during creation/configuration is converted and rethrown as a
-     * {@link RuntimeException} by {@code ExceptionUtil.toRuntimeException(Throwable, boolean)}.</p>
+     * {@link RuntimeException} by {@code ExceptionUtil.toRuntimeException(Exception, boolean)}; an {@link Error} propagates
+     * as is. As for {@link #createC3p0DataSource(String, String, String)}, no connection is opened here and C3P0 must be
+     * on the class path.</p>
      *
      * @param url The JDBC URL for the database connection.
      * @param user The username for database authentication.
@@ -1176,6 +1188,9 @@ public final class JdbcUtil {
      * This method provides compile-time safety for specifying the JDBC driver and avoids potential
      * runtime errors from misspelled driver class names. An existing registration of this class is
      * reused. If the driver has been deregistered, it is registered again before opening the connection.
+     * The connection is then requested from {@link DriverManager#getConnection(String, String, String)}, which uses the
+     * first registered driver that accepts {@code url}: normally {@code driverClass}, but another registered driver
+     * that also accepts the URL can be chosen instead.
      *
      * <p>{@link DriverManager} hands this library only drivers whose class this library's class loader can see. If it
      * cannot see {@code driverClass} (for example, a driver in a web application's own jar while this library is loaded by
@@ -3358,8 +3373,10 @@ public final class JdbcUtil {
     }
 
     /**
-     * Preserves time-of-day when the declared type is a timestamp. As in {@link ResultSetProxy}, keep the value
-     * returned by the driver when no metadata is available to distinguish dates from timestamps.
+     * Preserves time-of-day when the declared type is a timestamp. When no metadata is available to distinguish dates
+     * from timestamps, the value returned by the driver is kept, also a raw {@code oracle.sql.DATE}. This differs from
+     * {@link ResultSetProxy}, which keeps a {@code java.sql.Date} but converts an {@code oracle.sql.DATE} to a
+     * {@code Timestamp} without metadata (an Oracle DATE carries a time of day).
      */
     private static Tuple2<ColumnConverterByIndex, ColumnConverterByLabel> dateConverters(final boolean oracleDate) {
         final ColumnConverterByIndex byIndex = (rs, columnIndex, val) -> {
@@ -4090,7 +4107,7 @@ public final class JdbcUtil {
      *
      * @param ds The {@link javax.sql.DataSource} to get the connection from.
      * @param sql The SQL statement to prepare.
-     * @param generatedKeyColumnIndexes An array of column indexes that should be made available for retrieval.
+     * @param generatedKeyColumnIndexes An array of 1-based column indexes (in the target table) that should be made available for retrieval.
      * @return A new {@link PreparedQuery} instance.
      * @throws IllegalArgumentException if {@code ds} is {@code null}, or {@code sql} or {@code generatedKeyColumnIndexes} is {@code null} or empty.
      * @throws UncheckedSQLException if acquiring a connection fails. Spring acquisition failures instead propagate as
@@ -4378,7 +4395,6 @@ public final class JdbcUtil {
 
     /**
      * Prepares a SQL query optimized for large result sets using a provided {@link Connection}.
-     * The caller is responsible for closing the connection.
      * Uses the same automatic fetch hints as {@link #prepareQueryForLargeResult(javax.sql.DataSource, String)}.
      *
      * <p>The supplied connection remains open. Its lifecycle stays with the caller or transaction manager,
@@ -4496,7 +4512,7 @@ public final class JdbcUtil {
      *
      * @param ds The {@link javax.sql.DataSource} to get the connection from.
      * @param namedSql The SQL query with named parameters (e.g., {@code :paramName}).
-     * @param generatedKeyColumnIndexes An array of column indexes that should be made available for retrieval.
+     * @param generatedKeyColumnIndexes An array of 1-based column indexes (in the target table) that should be made available for retrieval.
      * @return A new {@link NamedQuery} instance.
      * @throws IllegalArgumentException if {@code ds} is {@code null}; {@code namedSql} is {@code null}, empty, or blank, mixes parameter styles,
      *         contains a malformed parameter placeholder, or contains positional (unnamed) parameters; or {@code generatedKeyColumnIndexes} is
@@ -4677,7 +4693,7 @@ public final class JdbcUtil {
      *
      * @param conn The database {@link Connection} to use. It will not be closed by this method.
      * @param namedSql The SQL query with named parameters (e.g., {@code :paramName}).
-     * @param generatedKeyColumnIndexes An array of column indexes that should be made available for retrieval.
+     * @param generatedKeyColumnIndexes An array of 1-based column indexes (in the target table) that should be made available for retrieval.
      * @return A new {@link NamedQuery} instance.
      * @throws IllegalArgumentException if {@code conn} is {@code null}; {@code namedSql} is {@code null}, empty, or blank, mixes parameter styles,
      *         contains a malformed parameter placeholder, or contains positional (unnamed) parameters; or {@code generatedKeyColumnIndexes} is
@@ -4853,7 +4869,7 @@ public final class JdbcUtil {
      *
      * @param ds The {@link javax.sql.DataSource} to get the connection from.
      * @param namedSql The parsed SQL object containing the named SQL query.
-     * @param generatedKeyColumnIndexes An array of column indexes that should be made available for retrieval.
+     * @param generatedKeyColumnIndexes An array of 1-based column indexes (in the target table) that should be made available for retrieval.
      * @return A new {@link NamedQuery} instance.
      * @throws IllegalArgumentException if {@code ds} or {@code namedSql} is {@code null}, if {@code namedSql} contains positional parameters without
      *         names, or if {@code generatedKeyColumnIndexes} is {@code null} or empty.
@@ -5030,7 +5046,7 @@ public final class JdbcUtil {
      *
      * @param conn The database {@link Connection} to use. It will not be closed by this method.
      * @param namedSql The parsed SQL object containing the named SQL query.
-     * @param generatedKeyColumnIndexes An array of column indexes that should be made available for retrieval.
+     * @param generatedKeyColumnIndexes An array of 1-based column indexes (in the target table) that should be made available for retrieval.
      * @return A new {@link NamedQuery} instance.
      * @throws IllegalArgumentException if {@code conn} or {@code namedSql} is {@code null}, if {@code namedSql} contains positional parameters
      *         without names, or if {@code generatedKeyColumnIndexes} is {@code null} or empty.
@@ -5418,7 +5434,7 @@ public final class JdbcUtil {
      *
      * @param conn The database {@link Connection} to use.
      * @param sql The SQL statement to prepare.
-     * @param generatedKeyColumnIndexes An array of column indexes that should be made available for retrieval.
+     * @param generatedKeyColumnIndexes An array of 1-based column indexes (in the target table) that should be made available for retrieval.
      * @return A new {@link PreparedStatement}.
      * @throws SQLException if the connection is closed or the driver cannot prepare the SQL with the requested statement options.
      */
@@ -5536,7 +5552,7 @@ public final class JdbcUtil {
      *
      * @param conn The database {@link Connection} to use.
      * @param parsedSql The parsed SQL to prepare.
-     * @param generatedKeyColumnIndexes An array of column indexes that should be made available for retrieval.
+     * @param generatedKeyColumnIndexes An array of 1-based column indexes (in the target table) that should be made available for retrieval.
      * @return A new {@link PreparedStatement}.
      * @throws SQLException if the connection is closed or the driver cannot prepare the SQL with the requested statement options.
      */
@@ -5969,8 +5985,10 @@ public final class JdbcUtil {
      * }</pre>
      *
      * @param ds The {@link javax.sql.DataSource} to obtain a connection from, must not be {@code null}.
-     * @param sql The SQL SELECT statement to execute with optional {@code ?} parameter placeholders, must not be {@code null} or empty.
-     * @param parameters Variable number of parameters to bind to the SQL statement, matching the {@code ?} placeholders in order.
+     * @param sql The SQL SELECT statement to execute with optional positional ({@code ?}) or named ({@code :paramName}) parameter
+     *            placeholders, must not be {@code null} or empty.
+     * @param parameters Variable number of parameters to bind to the SQL statement, matching the placeholders in order. For named
+     *                   placeholders a single entity, {@link Map}, or {@link EntityId} may instead supply the values by name.
      *                   Can be empty if the SQL has no parameters. Supports primitive types, Strings, Dates, and other JDBC-compatible types.
      * @return A {@link Dataset} object containing all query results loaded into memory with row and column access methods.
      * @throws IllegalArgumentException if {@code ds} is {@code null}; {@code sql} is {@code null}, empty, or blank, mixes parameter styles, or
@@ -6139,9 +6157,10 @@ public final class JdbcUtil {
      * }</pre>
      *
      * @param ds The {@link javax.sql.DataSource} to obtain a connection from, must not be {@code null}.
-     * @param sql The SQL INSERT, UPDATE, DELETE, or DDL statement with optional {@code ?} parameter placeholders,
-     *            must not be {@code null} or empty.
-     * @param parameters Variable number of parameters to bind to the SQL statement, matching the {@code ?} placeholders in order.
+     * @param sql The SQL INSERT, UPDATE, DELETE, or DDL statement with optional positional ({@code ?}) or named ({@code :paramName})
+     *            parameter placeholders, must not be {@code null} or empty.
+     * @param parameters Variable number of parameters to bind to the SQL statement, matching the placeholders in order. For named
+     *                   placeholders a single entity, {@link Map}, or {@link EntityId} may instead supply the values by name.
      *                   Can be empty if the SQL has no parameters. Supports primitive types, Strings, Dates, and other JDBC-compatible types.
      * @return The number of rows affected by the statement. Returns 0 for DDL statements or when no rows match the WHERE clause.
      * @throws IllegalArgumentException if {@code ds} is {@code null}; {@code sql} is {@code null}, empty, or blank, mixes parameter styles, or
@@ -6465,7 +6484,7 @@ public final class JdbcUtil {
     /**
      * Executes a batch SQL update using the provided Connection with specified batch size.
      * This method does not close the provided Connection after the batch update is executed.
-     * Row selection follows {@link #executeBatchUpdate(javax.sql.DataSource, String, List, int)}.
+     * Parameter sets are snapshotted and read as by {@link #executeBatchUpdate(javax.sql.DataSource, String, List, int)}.
      *
      * <p>If the connection is in auto-commit mode and more than one parameter set is supplied,
      * auto-commit is temporarily disabled so that all batches execute as a single transaction. The original
@@ -6664,7 +6683,7 @@ public final class JdbcUtil {
     /**
      * Executes a large batch SQL update using the provided DataSource with specified batch size.
      * This method returns a {@code long} value to support updates affecting more than {@link Integer#MAX_VALUE} rows.
-     * Row selection follows {@link #executeBatchUpdate(javax.sql.DataSource, String, List, int)}.
+     * Parameter sets are snapshotted and read as by {@link #executeBatchUpdate(javax.sql.DataSource, String, List, int)}.
      *
      * <p>More than one parameter set runs in a transaction scope, even if all of them fit in one batch, so that all of them
      * commit or roll back together: if a transaction for {@code ds} is already active on the current thread, a nested scope of
@@ -6772,7 +6791,7 @@ public final class JdbcUtil {
     /**
      * Executes a large batch SQL update using the provided Connection with specified batch size.
      * This method does not close the provided Connection after the batch update is executed.
-     * Row selection follows {@link #executeBatchUpdate(javax.sql.DataSource, String, List, int)}.
+     * Parameter sets are snapshotted and read as by {@link #executeBatchUpdate(javax.sql.DataSource, String, List, int)}.
      *
      * <p>If the connection is in auto-commit mode and more than one parameter set is supplied,
      * auto-commit is temporarily disabled so that all batches execute as a single transaction. The original
@@ -7155,7 +7174,8 @@ public final class JdbcUtil {
     }
 
     /**
-     * Runs the after-execution hook of {@link #executeUpdate(PreparedStatement, Runnable)} / {@link #executeBatch(Statement, Runnable)}.
+     * Runs the after-execution hook of {@link #executeBatch(Statement, Runnable)} ({@link #executeUpdate(PreparedStatement, Runnable)}
+     * runs its hook through {@link #executeUpdateWithCount(PreparedStatement, IntConsumer)}).
      *
      * @param afterExecution the hook; {@code null} for none
      */
@@ -8374,7 +8394,7 @@ public final class JdbcUtil {
      *         {@link ResultSetMetaData} labels (or column names if no label is set), with duplicate or empty
      *         labels renamed as described above.
      * @throws IllegalArgumentException if {@code rs} is {@code null}.
-     * @throws SQLException if reading metadata, advancing or reading rows throws an SQL exception.
+     * @throws SQLException if the driver returns no result-set metadata, or reading metadata, advancing or reading rows throws an SQL exception.
      * @see #extractData(ResultSet, boolean)
      * @see #extractData(ResultSet, int, int, RowFilter, RowExtractor, boolean)
      */
@@ -8394,10 +8414,10 @@ public final class JdbcUtil {
      *
      * @param rs The {@link ResultSet} to extract data from.
      * @param offset The number of rows to skip from the current cursor position. Must be non-negative.
-     * @param count The maximum number of rows to extract.
+     * @param count The maximum number of rows to extract. Must be non-negative.
      * @return A {@link Dataset} containing the extracted data.
      * @throws IllegalArgumentException if {@code rs} is {@code null} or offset/count are negative.
-     * @throws SQLException if reading metadata, advancing or reading rows throws an SQL exception.
+     * @throws SQLException if the driver returns no result-set metadata, or reading metadata, advancing or reading rows throws an SQL exception.
      */
     public static Dataset extractData(final ResultSet rs, final int offset, final int count) throws IllegalArgumentException, SQLException {
         return extractData(rs, offset, count, false);
@@ -8430,7 +8450,7 @@ public final class JdbcUtil {
      *               Must not be {@code null}.
      * @return A {@link Dataset} containing the filtered data.
      * @throws IllegalArgumentException if {@code rs} or {@code filter} is {@code null}.
-     * @throws SQLException if reading metadata, advancing or reading rows, or invoking the supplied row filter throws an SQL exception.
+     * @throws SQLException if the driver returns no result-set metadata, or reading metadata, advancing or reading rows, or invoking the supplied row filter throws an SQL exception.
      * @see RowFilter
      * @see #extractData(ResultSet, RowFilter, RowExtractor)
      */
@@ -8447,8 +8467,11 @@ public final class JdbcUtil {
      * <pre>{@code
      * // Transform email addresses to lowercase during extraction
      * RowExtractor emailNormalizer = RowExtractor.builder()
-     *              // email is the 3rd column (1-based index 3)
-     *              .get(3, (rs, col) -> rs.getString(col).toLowerCase(java.util.Locale.ROOT)).build();
+     *              // email is the 3rd column (1-based index 3); a SQL NULL email stays null
+     *              .get(3, (rs, col) -> {
+     *                  String email = rs.getString(col);
+     *                  return email == null ? null : email.toLowerCase(java.util.Locale.ROOT);
+     *              }).build();
      *
      * try (ResultSet rs = stmt.executeQuery("SELECT id, name, email FROM users")) {
      *     Dataset normalizedData = JdbcUtil.extractData(rs, emailNormalizer);
@@ -8462,7 +8485,7 @@ public final class JdbcUtil {
      *                     the previous row's value. Must not be {@code null}.
      * @return A {@link Dataset} containing the extracted and transformed data.
      * @throws IllegalArgumentException if {@code rs} or {@code rowExtractor} is {@code null}.
-     * @throws SQLException if reading metadata, advancing or reading rows, or invoking the supplied row extractor throws an SQL exception.
+     * @throws SQLException if the driver returns no result-set metadata, or reading metadata, advancing or reading rows, or invoking the supplied row extractor throws an SQL exception.
      * @see RowExtractor
      * @see #extractData(ResultSet, RowFilter, RowExtractor)
      */
@@ -8499,7 +8522,7 @@ public final class JdbcUtil {
      *                     the previous row's value. Must not be {@code null}.
      * @return A {@link Dataset} containing the filtered and transformed data.
      * @throws IllegalArgumentException if {@code rs}, {@code filter}, or {@code rowExtractor} is {@code null}.
-     * @throws SQLException if reading metadata, advancing or reading rows, or invoking a supplied row filter or extractor throws an SQL exception.
+     * @throws SQLException if the driver returns no result-set metadata, or reading metadata, advancing or reading rows, or invoking a supplied row filter or extractor throws an SQL exception.
      * @see RowFilter
      * @see RowExtractor
      * @see #extractData(ResultSet, RowFilter)
@@ -8537,7 +8560,7 @@ public final class JdbcUtil {
      * @param closeResultSet Whether to close the ResultSet after extraction.
      * @return A {@link Dataset} containing the extracted data.
      * @throws IllegalArgumentException if {@code rs} is {@code null}.
-     * @throws SQLException if reading metadata, advancing or reading rows throws an SQL exception,
+     * @throws SQLException if the driver returns no result-set metadata, or reading metadata, advancing or reading rows throws an SQL exception,
      *         or a statement error occurs while closing the result set after successful extraction.
      */
     public static Dataset extractData(final ResultSet rs, final boolean closeResultSet) throws IllegalArgumentException, SQLException {
@@ -8561,11 +8584,11 @@ public final class JdbcUtil {
      *
      * @param rs The {@link ResultSet} to extract data from.
      * @param offset The number of rows to skip from the current cursor position. Must be non-negative.
-     * @param count The maximum number of rows to extract.
+     * @param count The maximum number of rows to extract. Must be non-negative.
      * @param closeResultSet Whether to close the ResultSet after extraction.
      * @return A {@link Dataset} containing the extracted data.
      * @throws IllegalArgumentException if {@code rs} is {@code null} or offset/count are negative.
-     * @throws SQLException if reading metadata, advancing or reading rows throws an SQL exception,
+     * @throws SQLException if the driver returns no result-set metadata, or reading metadata, advancing or reading rows throws an SQL exception,
      *         or a statement error occurs while closing the result set after successful extraction.
      */
     public static Dataset extractData(final ResultSet rs, final int offset, final int count, final boolean closeResultSet)
@@ -8598,7 +8621,7 @@ public final class JdbcUtil {
      * @param closeResultSet Whether to close the ResultSet after extraction.
      * @return A {@link Dataset} containing the extracted data.
      * @throws IllegalArgumentException if {@code rs} is {@code null}, {@code offset} or {@code count} is negative, or {@code filter} is {@code null}.
-     * @throws SQLException if reading metadata, advancing or reading rows, or invoking the supplied row filter throws an SQL exception,
+     * @throws SQLException if the driver returns no result-set metadata, or reading metadata, advancing or reading rows, or invoking the supplied row filter throws an SQL exception,
      *         or a statement error occurs while closing the result set after successful extraction.
      * @see #extractData(ResultSet, int, int, RowFilter, RowExtractor, boolean)
      */
@@ -8632,7 +8655,7 @@ public final class JdbcUtil {
      * @param closeResultSet Whether to close the ResultSet after extraction.
      * @return A {@link Dataset} containing the extracted and transformed data.
      * @throws IllegalArgumentException if {@code rs} is {@code null}, {@code offset} or {@code count} is negative, or {@code rowExtractor} is {@code null}.
-     * @throws SQLException if reading metadata, advancing or reading rows, or invoking the supplied row extractor throws an SQL exception,
+     * @throws SQLException if the driver returns no result-set metadata, or reading metadata, advancing or reading rows, or invoking the supplied row extractor throws an SQL exception,
      *         or a statement error occurs while closing the result set after successful extraction.
      * @see #extractData(ResultSet, int, int, RowFilter, RowExtractor, boolean)
      */
@@ -8680,7 +8703,7 @@ public final class JdbcUtil {
      * @return A {@link Dataset} containing the filtered and transformed data.
      * @throws IllegalArgumentException if {@code rs} is {@code null}, {@code offset} or {@code count} is negative, or {@code filter} or
      *         {@code rowExtractor} is {@code null}.
-     * @throws SQLException if reading metadata, advancing or reading rows, or invoking a supplied row filter or extractor throws an SQL exception,
+     * @throws SQLException if the driver returns no result-set metadata, or reading metadata, advancing or reading rows, or invoking a supplied row filter or extractor throws an SQL exception,
      *         or a statement error occurs while closing the result set after successful extraction.
      * @see RowFilter
      * @see RowExtractor
@@ -13329,10 +13352,18 @@ public final class JdbcUtil {
      *     stmt.setLong(1, userId);
      *     stmt.registerOutParameter(2, Types.VARCHAR);
      *     stmt.registerOutParameter(3, Types.INTEGER);
-     *     stmt.execute();
+     *     boolean hasResultSet = stmt.execute();
      *     // Drain all results before reading output parameters for driver portability.
-     *     while (stmt.getMoreResults() || stmt.getUpdateCount() != -1) {
-     *         // Discard results that are not needed by this example.
+     *     while (true) {
+     *         if (hasResultSet) {
+     *             ResultSet rs = stmt.getResultSet();
+     *             while (rs.next()) {
+     *                 // read to the end (not needed by this example); getMoreResults() closes it
+     *             }
+     *         } else if (stmt.getUpdateCount() == -1) {
+     *             break;
+     *         }
+     *         hasResultSet = stmt.getMoreResults();
      *     }
      *
      *     List<OutParam> outParams = Arrays.asList(
@@ -13426,6 +13457,11 @@ public final class JdbcUtil {
     static void releaseUndeliveredOutputs(final Collection<?> values, final Throwable failure, final Object result, final ResultShape shape) {
         // A failed free must not strand other handles, even if a later failure is a VM error.
         final ResultCleanup cleanup = new ResultCleanup(failure);
+        // The row holds borrowed identities in addition to its owned values. Register them before releasing any
+        // OUT value: a custom row getter can return the same JDBC handle as an OUT parameter.
+        if (result != null && shape != ResultShape.OTHER) {
+            cleanup.protectResult(result, shape);
+        }
         for (final Object value : values) {
             // Direct OUT values may be vendor objects. Only traverse materialized cursor outputs.
             cleanup.releaseResult(value, value instanceof Dataset ? ResultShape.CELLS : ResultShape.COLUMN);
@@ -13516,7 +13552,45 @@ public final class JdbcUtil {
             primary = failure;
         }
 
+        // Must mirror the containers visitResult descends through: protect a MixedRows before any of its cells can be
+        // released directly (ScalarCells, ROWS lists of result rows, RESULT_SETS lists of results).
+        void protectResult(final Object result, final ResultShape shape) {
+            if (result instanceof final Jdbc.MixedRows<?> rows) {
+                rows.protect(this);
+                return;
+            }
+
+            if (shape == ResultShape.COLUMN) {
+                return;
+            } else if (result instanceof final ScalarCells scalar) {
+                protectCells(scalar.cells());
+                return;
+            } else if (result instanceof final Dataset cursor) {
+                for (int i = 0, count = cursor.columnNames().size(); i < count; i++) {
+                    protectCells(cursor.getColumn(i));
+                }
+                return;
+            } else if (result instanceof Map<?, ?> || result instanceof Object[]) {
+                return;
+            } else if (result != null && result.getClass() == ArrayList.class && shape != ResultShape.CELLS) {
+                // Only the exact ArrayList created for a multi-result/tuple result is traversed here. A user-supplied
+                // collection can have a failing iterator; releaseResult already handles that failure as a secondary
+                // cleanup error, which this pre-protection pass must not turn into the primary exception.
+                final ResultShape elementShape = shape.elementShape();
+                for (final Object row : (ArrayList<?>) result) {
+                    protectResult(row, elementShape);
+                }
+            }
+        }
+
+        private void protectCells(final Collection<?> cells) {
+            if (cells instanceof final Jdbc.MixedRows<?> rows) {
+                rows.protect(this);
+            }
+        }
+
         void releaseResult(final Object result, final ResultShape shape) {
+            protectResult(result, shape);
             visitResult(result, shape, this::releaseHandle);
         }
 
@@ -13654,8 +13728,13 @@ public final class JdbcUtil {
                     // Failed cleanup prevents delivery. Avoid revisiting a broken row view.
                     freeMarked(true);
                 }
+                // A duplicate check or failed close can still prevent delivery. Displaced handles are already freed.
+                discarded = null;
             }
             rethrowIfChanged(failure);
+            if (failure == null && borrowedHandles != null && result instanceof final Jdbc.MixedRows<?> rows) {
+                rows.remember(borrowedHandles.keySet());
+            }
         }
 
         private void freeMarked(final boolean retained) {
@@ -13828,9 +13907,10 @@ public final class JdbcUtil {
     /**
      * Returns the property names suitable for INSERT operations for the given entity class.
      * This method analyzes the class structure to determine which properties should be
-     * included in INSERT statements. Relationship properties annotated with {@link JoinedBy}
-     * are excluded because they are populated from other tables rather than persisted in the
-     * entity's base table.
+     * included in INSERT statements. Writable ID properties are included; {@code @ReadOnly} and
+     * {@code @ReadOnlyId} properties, properties not mapped to a column and sub-entity properties are not.
+     * Relationship properties annotated with {@link JoinedBy} are excluded because they are populated
+     * from other tables rather than persisted in the entity's base table.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -13839,7 +13919,7 @@ public final class JdbcUtil {
      * }</pre>
      *
      * @param entityClass The entity class to analyze; must not be {@code null}.
-     * @return A collection of property names suitable for INSERT operations.
+     * @return An immutable collection of property names suitable for INSERT operations.
      * @throws IllegalArgumentException if {@code entityClass} is {@code null} or is not a bean (entity or record) class.
      */
     public static Collection<String> getInsertPropNames(final Class<?> entityClass) throws IllegalArgumentException {
@@ -13858,14 +13938,16 @@ public final class JdbcUtil {
      * }</pre>
      *
      * @param entityClass The entity class to analyze; must not be {@code null}.
-     * @param excludedPropNames Property names to exclude from the result.
-     * @return A collection of property names suitable for INSERT operations.
+     * @param excludedPropNames Property names to exclude from the result, or {@code null} to exclude none; the set is not modified.
+     *        A {@link java.util.SortedSet} matches names by its comparator (e.g. {@link String#CASE_INSENSITIVE_ORDER}), any other set
+     *        by exact spelling.
+     * @return An immutable collection of property names suitable for INSERT operations.
      * @throws IllegalArgumentException if {@code entityClass} is {@code null} or is not a bean (entity or record) class.
      */
     public static Collection<String> getInsertPropNames(final Class<?> entityClass, final Set<String> excludedPropNames) throws IllegalArgumentException {
         N.checkArgNotNull(entityClass, cs.entityClass);
 
-        return QueryUtil.insertPropNames(entityClass, withJoinedByPropertiesExcluded(entityClass, excludedPropNames));
+        return withJoinedByPropertiesExcluded(entityClass, excludedPropNames, exclusions -> QueryUtil.insertPropNames(entityClass, exclusions));
     }
 
     /**
@@ -13880,7 +13962,7 @@ public final class JdbcUtil {
      * }</pre>
      *
      * @param entityClass The entity class to analyze; must not be {@code null}.
-     * @return A collection of property names suitable for SELECT operations.
+     * @return An immutable collection of property names suitable for SELECT operations.
      * @throws IllegalArgumentException if {@code entityClass} is {@code null} or is not a bean (entity or record) class.
      */
     public static Collection<String> getSelectPropNames(final Class<?> entityClass) throws IllegalArgumentException {
@@ -13899,8 +13981,10 @@ public final class JdbcUtil {
      * }</pre>
      *
      * @param entityClass The entity class to analyze; must not be {@code null}.
-     * @param excludedPropNames Property names to exclude from the result.
-     * @return A collection of property names suitable for SELECT operations.
+     * @param excludedPropNames Property names to exclude from the result, or {@code null} to exclude none; the set is not modified.
+     *        A {@link java.util.SortedSet} matches names by its comparator (e.g. {@link String#CASE_INSENSITIVE_ORDER}), any other set
+     *        by exact spelling.
+     * @return An immutable collection of property names suitable for SELECT operations.
      * @throws IllegalArgumentException if {@code entityClass} is {@code null} or is not a bean (entity or record) class.
      */
     public static Collection<String> getSelectPropNames(final Class<?> entityClass, final Set<String> excludedPropNames) throws IllegalArgumentException {
@@ -13910,6 +13994,9 @@ public final class JdbcUtil {
     /**
      * Gets the property names suitable for SELECT operations for the given entity class,
      * with an option to include sub-entity properties and exclude specified property names.
+     * A sub-entity property (such as {@code address}) is never listed itself: with {@code includeSubEntityProperties}
+     * its own properties are listed one level deep in dot notation ({@code address.street}), and excluding the
+     * sub-entity property excludes them all.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -13920,15 +14007,18 @@ public final class JdbcUtil {
      *
      * @param entityClass The entity class to analyze; must not be {@code null}.
      * @param includeSubEntityProperties Whether to include properties of sub-entities.
-     * @param excludedPropNames Property names to exclude from the result.
-     * @return A collection of property names suitable for SELECT operations.
+     * @param excludedPropNames Property names to exclude from the result, or {@code null} to exclude none; the set is not modified.
+     *        A {@link java.util.SortedSet} matches names by its comparator (e.g. {@link String#CASE_INSENSITIVE_ORDER}), any other set
+     *        by exact spelling.
+     * @return An immutable collection of property names suitable for SELECT operations.
      * @throws IllegalArgumentException if {@code entityClass} is {@code null} or is not a bean (entity or record) class.
      */
     public static Collection<String> getSelectPropNames(final Class<?> entityClass, final boolean includeSubEntityProperties,
             final Set<String> excludedPropNames) throws IllegalArgumentException {
         N.checkArgNotNull(entityClass, cs.entityClass);
 
-        return QueryUtil.selectPropNames(entityClass, includeSubEntityProperties, withJoinedByPropertiesExcluded(entityClass, excludedPropNames));
+        return withJoinedByPropertiesExcluded(entityClass, excludedPropNames,
+                exclusions -> QueryUtil.selectPropNames(entityClass, includeSubEntityProperties, exclusions));
     }
 
     /**
@@ -13944,7 +14034,7 @@ public final class JdbcUtil {
      * }</pre>
      *
      * @param entityClass The entity class to analyze; must not be {@code null}.
-     * @return A collection of property names suitable for UPDATE operations.
+     * @return An immutable collection of property names suitable for UPDATE operations.
      * @throws IllegalArgumentException if {@code entityClass} is {@code null} or is not a bean (entity or record) class.
      */
     public static Collection<String> getUpdatePropNames(final Class<?> entityClass) throws IllegalArgumentException {
@@ -13963,14 +14053,16 @@ public final class JdbcUtil {
      * }</pre>
      *
      * @param entityClass The entity class to analyze; must not be {@code null}.
-     * @param excludedPropNames Property names to exclude from the result.
-     * @return A collection of property names suitable for UPDATE operations.
+     * @param excludedPropNames Property names to exclude from the result, or {@code null} to exclude none; the set is not modified.
+     *        A {@link java.util.SortedSet} matches names by its comparator (e.g. {@link String#CASE_INSENSITIVE_ORDER}), any other set
+     *        by exact spelling.
+     * @return An immutable collection of property names suitable for UPDATE operations.
      * @throws IllegalArgumentException if {@code entityClass} is {@code null} or is not a bean (entity or record) class.
      */
     public static Collection<String> getUpdatePropNames(final Class<?> entityClass, final Set<String> excludedPropNames) throws IllegalArgumentException {
         N.checkArgNotNull(entityClass, cs.entityClass);
 
-        return QueryUtil.updatePropNames(entityClass, withJoinedByPropertiesExcluded(entityClass, excludedPropNames));
+        return withJoinedByPropertiesExcluded(entityClass, excludedPropNames, exclusions -> QueryUtil.updatePropNames(entityClass, exclusions));
     }
 
     // A @JoinedBy Map can look like a persistable scalar to QueryUtil. Scan annotations once for
@@ -13994,21 +14086,43 @@ public final class JdbcUtil {
         }
     };
 
-    /** Combines relationship and caller exclusions without retaining or modifying the caller's set. */
-    private static Set<String> withJoinedByPropertiesExcluded(final Class<?> entityClass, final Set<String> excludedPropNames) {
+    /**
+     * Lists property names without the relationship properties or the caller's exclusions, without retaining or modifying
+     * the caller's set. A {@code @JoinedBy} name excludes only its exact spelling (with its sub-entity paths); the caller's
+     * names match as {@code QueryUtil} matches that set.
+     */
+    private static Collection<String> withJoinedByPropertiesExcluded(final Class<?> entityClass, final Set<String> excludedPropNames,
+            final Function<Set<String>, ImmutableList<String>> propNames) {
         final Set<String> joins = joinedByPropNames.get(entityClass);
 
         if (joins.isEmpty()) {
-            return excludedPropNames;
+            return propNames.apply(excludedPropNames);
         }
 
         if (N.isEmpty(excludedPropNames)) {
-            return joins;
+            return propNames.apply(joins);
         }
 
-        final Set<String> exclusions = N.newHashSet(excludedPropNames);
-        exclusions.addAll(joins);
-        return exclusions;
+        // WHY filter afterwards instead of merging the two sets: a merged set applies one matching rule to all names. A
+        // copy into a plain set ignored the comparator of a SortedSet (e.g. String.CASE_INSENSITIVE_ORDER), and a copy into
+        // a set with that comparator made a "status" relationship exclude a persistent "STATUS" property as well.
+        final ImmutableList<String> names = propNames.apply(excludedPropNames);
+        List<String> result = null;
+
+        for (int i = 0, size = names.size(); i < size; i++) {
+            final String name = names.get(i);
+            final int dot = name.indexOf('.');
+
+            if (joins.contains(dot < 0 ? name : name.substring(0, dot))) {
+                if (result == null) {
+                    result = new ArrayList<>(names.subList(0, i));
+                }
+            } else if (result != null) {
+                result.add(name);
+            }
+        }
+
+        return result == null ? names : ImmutableList.wrap(result);
     }
 
     /**
@@ -14075,9 +14189,10 @@ public final class JdbcUtil {
      * // The blob is automatically freed after writing
      * }</pre>
      *
-     * @param blob The Blob object containing the data to be written.
-     * @param output The File object representing the output file. Must not be {@code null}.
-     * @return The number of bytes written to the file, or {@code 0} if {@code blob} is {@code null}.
+     * @param blob The Blob object containing the data to be written; may be {@code null}.
+     * @param output The File object representing the output file. Must not be {@code null}. An existing file is
+     *        overwritten, and missing parent directories are created.
+     * @return The number of bytes written to the file, or {@code 0} if {@code blob} is {@code null} (the file is then left untouched).
      * @throws IllegalArgumentException if {@code output} is {@code null}, or if {@code blob} is not {@code null} and {@code output}
      *         denotes a directory.
      * @throws SQLException if obtaining the Blob stream or freeing the Blob fails.
@@ -14140,9 +14255,10 @@ public final class JdbcUtil {
      * // The clob is automatically freed after writing
      * }</pre>
      *
-     * @param clob The Clob object containing the data to be written.
-     * @param output The File object representing the output file. Must not be {@code null}.
-     * @return The number of characters written to the file, or {@code 0} if {@code clob} is {@code null}.
+     * @param clob The Clob object containing the data to be written; may be {@code null}.
+     * @param output The File object representing the output file. Must not be {@code null}. An existing file is
+     *        overwritten, and missing parent directories are created.
+     * @return The number of characters written to the file, or {@code 0} if {@code clob} is {@code null} (the file is then left untouched).
      * @throws IllegalArgumentException if {@code output} is {@code null}, or if {@code clob} is not {@code null} and {@code output}
      *         denotes a directory.
      * @throws SQLException if obtaining the Clob reader or freeing the Clob fails.
@@ -14740,7 +14856,9 @@ public final class JdbcUtil {
 
     /**
      * Sets the minimum execution time threshold for SQL performance logging in the current thread.
-     * Only SQL statements that take at least this long to execute will be logged for performance monitoring.
+     * Only SQL statements that take at least this long to execute will be logged for performance monitoring
+     * ({@code [SQL-PERF]} entries at INFO level on the {@code com.landawn.abacus.SQL} logger; a registered
+     * {@linkplain #setSqlLogHandler(TriConsumer) SQL log handler} is called regardless of this threshold).
      * Uses the default maximum SQL log length of {@value #DEFAULT_MAX_SQL_LOG_LENGTH} characters.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14790,7 +14908,7 @@ public final class JdbcUtil {
      * System.out.println("Performance logging threshold: " + threshold + "ms");
      * }</pre>
      *
-     * @return The minimum execution time in milliseconds (default is 1000ms); a negative value means SQL
+     * @return The minimum execution time in milliseconds (default {@link #DEFAULT_SQL_PERF_LOG_THRESHOLD_MILLIS}); a negative value means SQL
      *         performance logging is disabled on the current thread.
      */
     public static long getSqlPerfLogThresholdMillis() {
@@ -14937,7 +15055,8 @@ public final class JdbcUtil {
      *         {@code false} otherwise.
      * @throws IllegalArgumentException if {@code ds} is {@code null}.
      * @throws IllegalStateException if the ownership of a Spring connection holder bound to {@code ds} has to be determined
-     *         but its {@code isTransactionActive()} flag is not accessible to this library.
+     *         but its {@code isTransactionActive()} flag is not accessible to this library, or if Spring
+     *         {@code TransactionAwareDataSourceProxy} targets wrapping {@code ds} form a cycle.
      * @throws UncheckedSQLException if the auto-commit mode of a connection Spring bound to {@code ds} cannot be read.
      * @see SqlTransaction
      */
@@ -15063,7 +15182,8 @@ public final class JdbcUtil {
      *         if no {@link SpringTransactionTracker} is registered with the transaction manager of the
      *         Spring-managed transaction that owns {@code ds}, if the ownership of a Spring connection holder bound to {@code ds}
      *         cannot be determined, or if that transaction exposes the connection through a handle of its own but no JPA
-     *         transaction owning it can be identified (a rollback could not reach it).
+     *         transaction owning it can be identified (a rollback could not reach it), or if Spring
+     *         {@code TransactionAwareDataSourceProxy} targets wrapping {@code ds} form a cycle.
      * @throws UncheckedSQLException if acquiring a connection, reading its original state, disabling auto-commit, or applying the isolation level fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException} (see
      *         {@link #getConnection(javax.sql.DataSource)}).
@@ -15110,7 +15230,8 @@ public final class JdbcUtil {
      *         if no {@link SpringTransactionTracker} is registered with the transaction manager of the
      *         Spring-managed transaction that owns {@code ds}, if the ownership of a Spring connection holder bound to {@code ds}
      *         cannot be determined, or if that transaction exposes the connection through a handle of its own but no JPA
-     *         transaction owning it can be identified (a rollback could not reach it).
+     *         transaction owning it can be identified (a rollback could not reach it), or if Spring
+     *         {@code TransactionAwareDataSourceProxy} targets wrapping {@code ds} form a cycle.
      * @throws UncheckedSQLException if acquiring a connection, reading its original state, disabling auto-commit, or applying the isolation level fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException} (see
      *         {@link #getConnection(javax.sql.DataSource)}).
@@ -17136,7 +17257,9 @@ public final class JdbcUtil {
      *         (for example, it completes an enclosing scope, which exits this method's scope); {@link RollbackOnlyException} if this method's scope is the
      *         outermost one and the transaction was marked rollback-only, typically by a nested transactional failure that {@code cmd} caught: the
      *         transaction has been rolled back.
-     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails.
+     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails. A connection that Spring
+     *         fails to acquire propagates as {@code CannotGetJdbcConnectionException} instead (see
+     *         {@link #getConnection(javax.sql.DataSource)}).
      *         A rollback failure is suppressed when {@code cmd} has already failed, except a {@link VirtualMachineError}, which
      *         propagates instead, with {@code cmd}'s failure suppressed.
      * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).
@@ -17178,7 +17301,9 @@ public final class JdbcUtil {
      * @throws IllegalStateException if {@link #beginTransaction(javax.sql.DataSource, IsolationLevel)} refuses to begin the transaction;
      *         if {@code cmd} completes or invalidates the shared transaction before this method commits it; or {@link RollbackOnlyException}
      *         if this method's scope is the outermost one and the transaction was marked rollback-only.
-     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails.
+     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails. A connection that Spring
+     *         fails to acquire propagates as {@code CannotGetJdbcConnectionException} instead (see
+     *         {@link #getConnection(javax.sql.DataSource)}).
      *         A rollback failure is suppressed when {@code cmd} has already failed, except a {@link VirtualMachineError}, which
      *         propagates instead, with {@code cmd}'s failure suppressed.
      * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).
@@ -17244,7 +17369,9 @@ public final class JdbcUtil {
      *         (for example, it completes an enclosing scope, which exits this method's scope); {@link RollbackOnlyException} if this method's scope is the
      *         outermost one and the transaction was marked rollback-only, typically by a nested transactional failure that {@code cmd} caught: the
      *         transaction has been rolled back.
-     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails.
+     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails. A connection that Spring
+     *         fails to acquire propagates as {@code CannotGetJdbcConnectionException} instead (see
+     *         {@link #getConnection(javax.sql.DataSource)}).
      *         A rollback failure is suppressed when {@code cmd} has already failed, except a {@link VirtualMachineError}, which
      *         propagates instead, with {@code cmd}'s failure suppressed.
      * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).
@@ -17285,7 +17412,9 @@ public final class JdbcUtil {
      * @throws IllegalStateException if {@link #beginTransaction(javax.sql.DataSource, IsolationLevel)} refuses to begin the transaction;
      *         if {@code cmd} completes or invalidates the shared transaction before this method commits it; or {@link RollbackOnlyException}
      *         if this method's scope is the outermost one and the transaction was marked rollback-only.
-     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails.
+     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails. A connection that Spring
+     *         fails to acquire propagates as {@code CannotGetJdbcConnectionException} instead (see
+     *         {@link #getConnection(javax.sql.DataSource)}).
      *         A rollback failure is suppressed when {@code cmd} has already failed, except a {@link VirtualMachineError}, which
      *         propagates instead, with {@code cmd}'s failure suppressed.
      * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).
@@ -17354,7 +17483,9 @@ public final class JdbcUtil {
      *         (for example, it completes an enclosing scope, which exits this method's scope); {@link RollbackOnlyException} if this method's scope is the
      *         outermost one and the transaction was marked rollback-only, typically by a nested transactional failure that {@code cmd} caught: the
      *         transaction has been rolled back.
-     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails.
+     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails. A connection that Spring
+     *         fails to acquire propagates as {@code CannotGetJdbcConnectionException} instead (see
+     *         {@link #getConnection(javax.sql.DataSource)}).
      *         A rollback failure is suppressed when {@code cmd} has already failed, except a {@link VirtualMachineError}, which
      *         propagates instead, with {@code cmd}'s failure suppressed.
      * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).
@@ -17392,7 +17523,9 @@ public final class JdbcUtil {
      * @throws IllegalStateException if {@link #beginTransaction(javax.sql.DataSource, IsolationLevel)} refuses to begin the transaction;
      *         if {@code cmd} completes or invalidates the shared transaction before this method commits it; or {@link RollbackOnlyException}
      *         if this method's scope is the outermost one and the transaction was marked rollback-only.
-     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails.
+     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails. A connection that Spring
+     *         fails to acquire propagates as {@code CannotGetJdbcConnectionException} instead (see
+     *         {@link #getConnection(javax.sql.DataSource)}).
      *         A rollback failure is suppressed when {@code cmd} has already failed, except a {@link VirtualMachineError}, which
      *         propagates instead, with {@code cmd}'s failure suppressed.
      * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).
@@ -17458,7 +17591,9 @@ public final class JdbcUtil {
      *         (for example, it completes an enclosing scope, which exits this method's scope); {@link RollbackOnlyException} if this method's scope is the
      *         outermost one and the transaction was marked rollback-only, typically by a nested transactional failure that {@code cmd} caught: the
      *         transaction has been rolled back.
-     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails.
+     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails. A connection that Spring
+     *         fails to acquire propagates as {@code CannotGetJdbcConnectionException} instead (see
+     *         {@link #getConnection(javax.sql.DataSource)}).
      *         A rollback failure is suppressed when {@code cmd} has already failed, except a {@link VirtualMachineError}, which
      *         propagates instead, with {@code cmd}'s failure suppressed.
      * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).
@@ -17497,7 +17632,9 @@ public final class JdbcUtil {
      * @throws IllegalStateException if {@link #beginTransaction(javax.sql.DataSource, IsolationLevel)} refuses to begin the transaction;
      *         if {@code cmd} completes or invalidates the shared transaction before this method commits it; or {@link RollbackOnlyException}
      *         if this method's scope is the outermost one and the transaction was marked rollback-only.
-     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails.
+     * @throws UncheckedSQLException if beginning, committing, or rolling back the transaction fails. A connection that Spring
+     *         fails to acquire propagates as {@code CannotGetJdbcConnectionException} instead (see
+     *         {@link #getConnection(javax.sql.DataSource)}).
      *         A rollback failure is suppressed when {@code cmd} has already failed, except a {@link VirtualMachineError}, which
      *         propagates instead, with {@code cmd}'s failure suppressed.
      * @throws E if {@code cmd} throws an exception (the transaction is rolled back before propagating).

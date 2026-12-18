@@ -94,7 +94,7 @@ class JdbcRowMapperDeclinedCollectionHandleTest extends TestBase {
         when(rs.getObject(2)).thenReturn(second);
 
         // GET_OBJECT would materialize the Blob. Keep the actual handles to exercise HashSet's equality check.
-        final Jdbc.ColumnGetter<Object> lob = (resultSet, columnIndex) -> resultSet.getObject(columnIndex);
+        final Jdbc.ColumnGetter<Object> lob = Jdbc.ColumnGetter.owned(ResultSet::getObject);
         final Set<Object> row = Jdbc.RowMapper.toCollection(lob, size -> new HashSet<Object>()).apply(rs);
 
         assertEquals(1, row.size());

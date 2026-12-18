@@ -96,6 +96,9 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Many-to-Many:</b> Relationship through an intermediate join table</li>
  * </ul>
  *
+ * <p>A {@code Map}-valued join property holds at most one joined entity, keyed by the owner's join key; a second match
+ * is rejected with {@link IllegalArgumentException}.</p>
+ *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * @Table(name = "employees")
@@ -260,7 +263,8 @@ public final class JoinInfo {
      * {@link #getPropJoinInfo(Class, Class, String, String)}.</p>
      *
      * @param entityClass the entity class containing the join property, must not be {@code null}.
-     * @param tableName the database table name for the entity, must not be {@code null}.
+     * @param tableName the database table name for the entity, must not be {@code null}; it is only validated, as the join SQL
+     *                  names only the referenced and junction tables.
      * @param joinEntityPropName the name of the property annotated with {@code @JoinedBy}, must not be {@code null}.
      * @param allowNullOrDefaultJoinKeys if {@code true}, allows join operations when join property values are {@code null} or default;
      *                                         if {@code false}, an {@code IllegalArgumentException} is thrown later from the generated
@@ -1090,7 +1094,7 @@ public final class JoinInfo {
      * JoinInfo joinInfo = JoinInfo.getPropJoinInfo(EmployeeDao.class, Employee.class,
      *                                               "employees", "projects");
      * Tuple2<Function<Collection<String>, String>, Jdbc.BiParametersSetter<PreparedStatement, Object>>
-     *     plan = joinInfo.selectSqlPlan(PSC);
+     *     plan = joinInfo.selectSqlPlan(Dsl.PSC);
      *
      * // Build SQL with specific columns
      * String sql = plan._1.apply(Arrays.asList("id", "name", "description"));
@@ -1135,7 +1139,7 @@ public final class JoinInfo {
      * JoinInfo joinInfo = JoinInfo.getPropJoinInfo(EmployeeDao.class, Employee.class,
      *                                               "employees", "projects");
      * Tuple2<BiFunction<Collection<String>, Integer, String>, Jdbc.BiParametersSetter<PreparedStatement, Collection<?>>>
-     *     batchPlan = joinInfo.batchSelectSqlPlan(PSC);
+     *     batchPlan = joinInfo.batchSelectSqlPlan(Dsl.PSC);
      *
      * // Build SQL for batch of entities
      * List<Employee> employees = getEmployees();
@@ -1183,7 +1187,7 @@ public final class JoinInfo {
      * JoinInfo joinInfo = JoinInfo.getPropJoinInfo(EmployeeDao.class, Employee.class,
      *                                               "employees", "projects");
      * Tuple3<String, String, Jdbc.BiParametersSetter<PreparedStatement, Object>>
-     *     deletePlan = joinInfo.deleteSqlPlan(PSC);
+     *     deletePlan = joinInfo.deleteSqlPlan(Dsl.PSC);
      *
      * String deleteSql = deletePlan._1;             // Main delete SQL
      * String middleTableDeleteSql = deletePlan._2;  // Always null in current implementation
@@ -1227,7 +1231,7 @@ public final class JoinInfo {
      * JoinInfo joinInfo = JoinInfo.getPropJoinInfo(EmployeeDao.class, Employee.class,
      *                                               "employees", "projects");
      * Tuple3<IntFunction<String>, IntFunction<String>, Jdbc.BiParametersSetter<PreparedStatement, Collection<?>>>
-     *     batchDeletePlan = joinInfo.batchDeleteSqlPlan(PSC);
+     *     batchDeletePlan = joinInfo.batchDeleteSqlPlan(Dsl.PSC);
      *
      * List<Employee> employees = getEmployeesToDelete();
      * String deleteSql = batchDeletePlan._1.apply(employees.size());   // Main delete SQL
@@ -1336,8 +1340,9 @@ public final class JoinInfo {
      * <pre>{@code
      * JoinInfo joinInfo = JoinInfo.getPropJoinInfo(EmployeeDao.class, Employee.class,
      *                                               "employees", "projects");
-     * List<Employee> employees = Arrays.asList(new Employee(1L), new Employee(2L));
-     * List<Project> projects = Arrays.asList(new Project(1L), new Project(2L));
+     * List<Employee> employees = employeeDao.list(Filters.in("employeeId", List.of(1L, 2L)));
+     * List<Project> projects = projectDao.list(Filters.in("employeeId", List.of(1L, 2L)));
+     * // Each employee receives the projects whose employeeId equals its own (an empty list if none).
      * joinInfo.setJoinPropEntities(employees, projects);
      * }</pre>
      *
@@ -1419,10 +1424,11 @@ public final class JoinInfo {
      * <pre>{@code
      * JoinInfo joinInfo = JoinInfo.getPropJoinInfo(EmployeeDao.class, Employee.class,
      *                                               "employees", "projects");
-     * List<Employee> employees = Arrays.asList(new Employee(1L), new Employee(2L));
+     * List<Employee> employees = employeeDao.list(Filters.in("employeeId", List.of(1L, 2L)));
      * Map<Object, List<Object>> projectsByEmployeeId = new HashMap<>();
-     * projectsByEmployeeId.put(1L, Arrays.asList(new Project(1L)));
-     * projectsByEmployeeId.put(2L, Arrays.asList(new Project(2L)));
+     * Project project1 = new Project(1L), project2 = new Project(2L), project3 = new Project(3L);
+     * projectsByEmployeeId.put(1L, List.of(project1, project2));
+     * projectsByEmployeeId.put(2L, List.of(project3));
      * joinInfo.setJoinPropEntities(employees, projectsByEmployeeId);
      * }</pre>
      *
@@ -1629,10 +1635,9 @@ public final class JoinInfo {
      * parameter setters of the select and delete plans apply to each key while they bind it.
      *
      * <p>Loads validate all requested keys first so a bad key in a later property or batch cannot leave earlier
-     * associations partially populated. A join delete of several properties or entities runs in a transaction scope of its own, and the key was
-     * rejected only while the first DELETE was bound, inside that scope, whose failure then marked the caller's transaction
-     * rollback-only. The scope-opening methods call this before the scope begins, as they check the names and
-     * {@code null} elements.</p>
+     * associations partially populated. A join delete of several properties or entities runs in a transaction scope of
+     * its own; it calls this, together with its name and {@code null}-element checks, before that scope begins, so a
+     * rejected key throws before any statement runs and does not mark an enclosing transaction rollback-only.</p>
      *
      * @param entity the source entity
      * @throws IllegalArgumentException if {@code entity} is {@code null}, or if a source join-key value is {@code null} or
@@ -1820,7 +1825,8 @@ public final class JoinInfo {
      *
      * @param daoClass the DAO class associated with the entity, must not be {@code null}.
      * @param entityClass the entity class to inspect for join properties, must not be {@code null}.
-     * @param tableName the database table name for the entity, must not be {@code null}.
+     * @param tableName the database table name for the entity, must not be {@code null}; it does not affect the result, as the join SQL
+     *                  names only the referenced and junction tables.
      * @return an unmodifiable map of property names to JoinInfo objects, never {@code null}, empty if no join properties exist.
      * @throws IllegalArgumentException if any argument is {@code null}, or a {@code @JoinedBy}-annotated property on {@code entityClass} is misconfigured
      *                                  (raised whenever the map is built; a failed build is not cached).
@@ -1871,7 +1877,8 @@ public final class JoinInfo {
      *
      * @param daoClass the DAO class associated with the entity, must not be {@code null}.
      * @param entityClass the entity class containing the join property, must not be {@code null}.
-     * @param tableName the database table name for the entity, must not be {@code null}.
+     * @param tableName the database table name for the entity, must not be {@code null}; it does not affect the result, as the join SQL
+     *                  names only the referenced and junction tables.
      * @param joinEntityPropName the name of the property with the {@code @JoinedBy} annotation, must not be {@code null}.
      * @return the JoinInfo for the specified property, never {@code null}.
      * @throws IllegalArgumentException if any argument is {@code null}, no {@code @JoinedBy} join property is found with the given name on the entity,
@@ -1938,7 +1945,8 @@ public final class JoinInfo {
      *
      * @param daoClass the DAO class associated with the entity, must not be {@code null}.
      * @param entityClass the entity class to search for join properties, must not be {@code null}.
-     * @param tableName the database table name for the entity, must not be {@code null}.
+     * @param tableName the database table name for the entity, must not be {@code null}; it does not affect the result, as the join SQL
+     *                  names only the referenced and junction tables.
      * @param joinPropEntityClass the class of the joined entity to search for, must not be {@code null}.
      * @return an unmodifiable list of property names that join to the specified entity class, never {@code null}, empty if none found.
      * @throws IllegalArgumentException if any argument is {@code null}, or a {@code @JoinedBy}-annotated property on {@code entityClass} is misconfigured

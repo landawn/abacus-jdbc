@@ -151,6 +151,15 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * Routing metadata uses weak references so that it does not keep retired data sources alive; live data sources
      * retain stable cache namespaces when the route changes and later returns to them.</p>
      *
+     * <p>If an override returns {@code null}, no transaction can be opened: multi-row work that runs in one transaction
+     * (a batch save, insert, update, delete or upsert of more than one entity or ID, deleting join entities of more than one
+     * entity or property, and a custom batch {@code @Query} with more than one row) throws {@link IllegalStateException}
+     * before any statement runs, and so does a method annotated with
+     * {@link com.landawn.abacus.jdbc.annotation.Transactional @Transactional} whose propagation is not
+     * {@link com.landawn.abacus.jdbc.Propagation#SUPPORTS SUPPORTS}, before its body runs. Other calls that do not open a
+     * transaction are not affected by this check; a singleton {@code batchInsert} can still open one when ID generation
+     * leaves the entity's ID unset (see {@link CrudInsertOps#batchInsert(Collection)}).</p>
+     *
      * @return the data source configured for this DAO
      */
     @NonDBOperation
@@ -673,7 +682,7 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * try {
      *     ContinuableFuture<Void> reportFuture = dao.runAsync(
      *         d -> {
-     *             long highValue = d.list(Filters.gt("amount", 1000)).size();
+     *             int highValue = d.count(Filters.gt("amount", 1000));
      *             System.out.println("high-value rows: " + highValue);
      *         },
      *         scheduler

@@ -37,7 +37,8 @@ sealed interface UncheckedCrudDeleteOps<T, ID, TD extends UncheckedDaoBase<T, TD
         permits UncheckedCrudDao {
     /**
      * Deletes an entity from the database, using the values of its ID properties.
-     * Populate every ID component before calling this method.
+     * Populate every ID component before calling this method: a {@code null} component is bound as
+     * {@code key = NULL}, which matches no row, so nothing is deleted.
      *
      * @param entity the entity to delete (must have its ID populated)
      * @return the number of rows deleted (typically 1 if successful, 0 if not found)

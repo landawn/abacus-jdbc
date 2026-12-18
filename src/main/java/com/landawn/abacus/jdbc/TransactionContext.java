@@ -455,6 +455,18 @@ final class TransactionContext {
         return enterScope(isolationLevel, null);
     }
 
+    /**
+     * Opens a scope as {@link #enterScope(IsolationLevel)} does, running {@code beforePushLog} (a diagnostic, such as the
+     * "reusing" debug log) once the scope is created but before it is pushed: if it throws, no scope is opened and a changed
+     * isolation level is restored.
+     *
+     * @param isolationLevel the isolation level requested for the scope, must not be {@code null} or {@link IsolationLevel#NONE}
+     * @param beforePushLog the diagnostic to run before the scope is pushed, or {@code null}
+     * @return the new scope
+     * @throws IllegalStateException see {@link #enterScope(IsolationLevel)}
+     * @throws IllegalArgumentException if {@code isolationLevel} is {@code null} or {@link IsolationLevel#NONE}
+     * @throws UncheckedSQLException see {@link #enterScope(IsolationLevel)}
+     */
     SqlTransaction enterScope(final IsolationLevel isolationLevel, final Runnable beforePushLog)
             throws IllegalStateException, IllegalArgumentException, UncheckedSQLException {
         assertOwnerThread();
@@ -531,9 +543,15 @@ final class TransactionContext {
     }
 
     /**
-     * Attempts to restore isolation after a failed change. A second failure makes the transaction rollback-only.
-     * Ordinary restoration and rollback action failures are attached to the original failure.
+     * Attempts to set the connection back to {@code isolationLevel} after a failed change (the driver may have applied the
+     * change before reporting the failure). If that fails too, an {@link Status#ACTIVE} transaction is marked rollback-only
+     * and its pending rollback actions run (unless it participates in a Spring-managed transaction). Ordinary restoration
+     * and rollback action failures are attached to {@code failure}.
      *
+     * @param isolationLevel the scope level to restore ({@link IsolationLevel#DEFAULT}: the connection's original level)
+     * @param failure the failure to propagate
+     * @param original the exception the failed change threw (the cause of {@code failure}, or {@code failure} itself), not
+     *        attached again if the restore rethrows it
      * @return the failure to propagate, with a {@link VirtualMachineError} taking precedence over ordinary failures
      */
     private Throwable restoreIsolationLevel(final IsolationLevel isolationLevel, final Throwable failure, final Throwable original) {
@@ -1389,7 +1407,7 @@ final class TransactionContext {
      *
      * @param key identifies the action: an action whose key equals that of one registered before is not registered (it does
      *        the same); {@code null} to register it in any case
-     * @param action the action to run
+     * @param action the action to run, must not be {@code null} (not checked)
      * @throws IllegalStateException if called from a thread other than the transaction's owner thread
      */
     void addCommitAction(final Object key, final Runnable action) throws IllegalStateException {
@@ -1904,8 +1922,10 @@ final class TransactionContext {
      * @param methodName the calling method to identify in leak diagnostics
      * @param cmd the operation to run outside the suspended transaction
      * @return the callback result
-     * @throws E if the callback fails, with any leak report attached as a suppressed exception
-     * @throws IllegalStateException if the callback returns with a transaction still open
+     * @throws E if the callback fails, with any leak report or cleanup failure attached as a suppressed exception (a
+     *         {@link VirtualMachineError} of the cleanup propagates instead, with the callback's failure suppressed)
+     * @throws IllegalStateException if the callback returns with a transaction still open (rolled back before this throws);
+     *         a failure resuming Spring participation for {@code ds} propagates in preference to it
      */
     static <R, E extends Throwable> R callOutsideTransaction(final javax.sql.DataSource ds, final CreatedBy creator, final String methodName,
             final Throwables.Callable<? extends R, E> cmd) throws IllegalStateException, E {
@@ -2079,6 +2099,7 @@ final class TransactionContext {
      * @param ds the data source
      * @param creator the transaction creator type, must not be {@code null}
      * @return the active transaction, or {@code null} if none exists (or it is hidden)
+     * @throws IllegalArgumentException if {@code creator} is {@code null}
      */
     static TransactionContext getTransaction(final javax.sql.DataSource ds, final CreatedBy creator) throws IllegalArgumentException {
         N.checkArgNotNull(creator, cs.creator);

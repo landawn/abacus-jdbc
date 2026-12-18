@@ -154,14 +154,19 @@ public enum CacheSerialization {
      * result whose declared type the parser cannot read it as (an abstract class, or an interface it has no type for,
      * such as {@code Comparable<Long>}), bound or declared directly, is rebuilt as its runtime class.</p>
      *
-     * <p>A top-level collection or map whose runtime class is not public and cannot be constructed by the JSON
-     * parser (such as the class of {@code List.of(...)}, of a JDK stream's {@code toList()}, of
-     * {@code Arrays.asList(...)} or of a {@code Collections.unmodifiable*} view) is rebuilt instead as the default
-     * container of its kind, if the method's return type accepts that container: an {@code ArrayList},
-     * {@code LinkedHashSet} or {@code LinkedHashMap}, iterating like the source, or, for a sorted one, a
-     * {@code TreeSet} or {@code TreeMap} with the source's ordering (its comparator, see below). If the return type
-     * does not accept that container (for example a declared {@code Queue} returning
-     * {@code Collections.asLifoQueue(...)}), the copy fails. A library {@code ImmutableCollection} of such a class that
+     * <p>A top-level collection or map whose runtime class the JSON parser cannot construct (a class that is not
+     * public, such as the class of {@code List.of(...)}, of a JDK stream's {@code toList()}, of
+     * {@code Arrays.asList(...)}, of a {@code Collections.unmodifiable*} view or of {@code Collections.asLifoQueue(...)},
+     * or a public JDK class without a no-argument constructor, such as {@code ArrayBlockingQueue}) is rebuilt instead
+     * as the first default container of its kind that the method's return type accepts, iterating like the source: for a
+     * collection an {@code ArrayList}, else a {@code LinkedList} (a declared {@code Queue} or {@code Deque}), else a
+     * {@code LinkedBlockingDeque} (a declared {@code BlockingQueue} or {@code BlockingDeque}); for a set a
+     * {@code LinkedHashSet}; for a map a {@code LinkedHashMap}; for a sorted set a {@code TreeSet}; and for a sorted
+     * map a {@code TreeMap}, else a {@code ConcurrentSkipListMap} (a declared {@code ConcurrentNavigableMap}, such as a
+     * {@code descendingMap()} view); a sorted one keeps the source's ordering (its comparator, see below). Only if the
+     * return type accepts none of them, because it names the runtime class itself (for example a declared
+     * {@code ArrayBlockingQueue} or {@code ConcurrentHashMap.KeySetView}), does the copy fail. A library
+     * {@code ImmutableCollection} of such a class that
      * is not a {@code Set} (for example the one {@code N.slice(Collection, int, int)} returns for a collection that is
      * not a {@code List}) is rebuilt as an {@code ImmutableList} instead. Such a container held by an optional/nullable wrapper
      * whose declared value type is not resolved beyond {@code Object}, or is a type variable that the DAO interface binds

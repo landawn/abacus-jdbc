@@ -76,8 +76,8 @@ public @interface SqlScript {
     /**
      * Supplies an optional identifier that overrides the annotated field name when the SQL is
      * registered. When left empty, the declaration name (for example {@code sql_listUserWithBiggerId})
-     * becomes the key. Setting a custom id makes it possible to share the same SQL across
-     * differently named constants or to shorten the token referenced from {@link Query}.
+     * becomes the key. Setting a custom id decouples the token referenced from {@link Query} from the
+     * field name (for example to keep a short or stable id while renaming the constant).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

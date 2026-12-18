@@ -57,9 +57,9 @@ import com.landawn.abacus.util.u.OptionalLong;
 import com.landawn.abacus.util.u.OptionalShort;
 
 /**
- * Read capability of {@link CrudDao}: id-based reads ({@code get}/{@code getOrNull}/{@code batchGet}),
- * {@code exists}/{@code count} by id, {@code queryForXxx(propName, id)}, and {@code refresh}.
- * Extends {@link ReadOps}.
+ * Read capability of the CRUD DAOs ({@link CrudDao}, {@link NonUpdateCrudDao}, {@link ReadOnlyCrudDao}): id-based reads
+ * ({@code get}/{@code getOrNull}/{@code batchGet}), {@code exists}/{@code count} by id, {@code queryForXxx(propName, id)},
+ * and {@code refresh}/{@code batchRefresh}. Extends {@link ReadOps}.
  *
  * <p>For non-unique single-property queries ({@code queryForBoolean} through {@code queryForSingleNonNull}), if more than
  * one record matches {@code id} (for example, on a table or view without a unique key), only the first record is read;
@@ -745,7 +745,8 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      *
      * <p>Different IDs can select the same row, for example {@code "abc"} and {@code "ABC"} under a
      * case-insensitive collation. Such a row is returned once across batches when all ID properties are
-     * selected. Otherwise it can appear once per matching batch.</p>
+     * selected. Otherwise it can appear once per matching batch. If an override of {@code list} removes an ID
+     * property from the supplied selection, rows from that batch are kept without comparing their IDs.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -757,7 +758,8 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * }</pre>
      *
      * @param ids IDs to retrieve, or {@code null} for an empty result
-     * @param selectPropNames properties to load, or {@code null} or empty for all mapped non-join properties
+     * @param selectPropNames properties to load, or {@code null} or empty for all mapped non-join properties. The collection
+     *        is copied once, before the DAO's entity class is resolved, and every batch uses that copy.
      * @param batchSize maximum number of distinct, matchable IDs per query
      * @return matching entities, with duplicate IDs treated as one
      * @throws IllegalArgumentException if {@code batchSize} is not positive, the ID representations are invalid
@@ -773,8 +775,14 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException {
         N.checkArgPositive(batchSize, cs.batchSize);
 
+        // WHY a snapshot: targetEntityClass() and the dataSource() that pins a multi-batch read are overridable and run after
+        // the check below but before any batch reads the names. A callback that changed the caller's collection made the
+        // batches select other columns than the ones the de-duplication below was decided on: with an ID-less projection
+        // every row read as the same null ID, and only the rows of the first batch were returned.
+        final List<String> selection = DaoUtil.snapshotArguments(selectPropNames);
+
         // Before the early returns below: whether a bad name was reported depended on the contents of ids.
-        DaoUtil.checkSelectPropNames(selectPropNames, cs.selectPropNames);
+        DaoUtil.checkSelectPropNames(selection, cs.selectPropNames);
 
         if (N.isEmpty(ids)) {
             return new ArrayList<>();
@@ -788,22 +796,67 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
 
         // A case-insensitive database can return one row for "abc" in one query and for "ABC" in another.
         // Track the first batch for each returned ID only when all ID properties are available.
-        final Function<T, ID> rowIdExtractor = idList.size() > batchSize && selectsIdProps(selectPropNames, idPropNameList, entityInfo)
+        final Function<T, ID> rowIdExtractor = idList.size() > batchSize && selectsIdProps(selection, idPropNameList, entityInfo)
                 ? DaoUtil.createIdExtractor(idPropNameList, entityInfo)
                 : null;
         final Map<Object, Object> firstBatchById = rowIdExtractor == null ? null : N.newHashMap(idList.size());
+        // An application override of list(Collection, Condition) may derive a projection without editing the collection
+        // it received. Then the argument is not evidence of the selected columns, so skip cross-batch ID matching
+        // instead of dropping distinct rows that share a default ID.
+        final boolean trustProjection = rowIdExtractor != null && !DaoUtil.hasApplicationListOverride(this);
 
         return DaoUtil.readBatches(this, idList.size() > batchSize, () -> {
             for (int i = 0, end, size = idList.size(); i < size; i = end) {
                 end = i + Math.min(batchSize, size - i);
-                final List<T> entities = list(selectPropNames, idList.condition(i, end));
+                // A fresh mutable copy per batch: an override of list(...) may edit the selection it is given (as it may
+                // outside a batch), but such an edit must not change the columns the next batch selects.
+                final List<String> batchSelection = selection == null ? null : new ArrayList<>(selection);
+                final List<T> entities;
+                final Collection<String> actualSelection;
+                final boolean selectionIsKnown;
+
+                if (!trustProjection) {
+                    entities = list(batchSelection, idList.condition(i, end));
+                    actualSelection = null;
+                    selectionIsKnown = false;
+                } else {
+                    final Condition condition = idList.condition(i, end);
+                    final Object unreportedSelection = new Object();
+                    final Object[] effectiveSelection = { unreportedSelection };
+                    final Object observation = DaoUtil.observeForwardedArgument(this, argument -> {
+                        // Snapshot at report time: handlers may edit or restore the collection again in afterInvoke.
+                        effectiveSelection[0] = argument instanceof final Collection<?> observed ? new ArrayList<>(observed) : argument;
+                    });
+                    try {
+                        entities = list(batchSelection, condition);
+
+                        if (effectiveSelection[0] == unreportedSelection) {
+                            actualSelection = batchSelection;
+                            selectionIsKnown = true;
+                        } else if (effectiveSelection[0] == null) {
+                            actualSelection = null;
+                            selectionIsKnown = true;
+                        } else if (effectiveSelection[0] instanceof final Collection<?> observed) {
+                            @SuppressWarnings("unchecked")
+                            final Collection<String> strings = (Collection<String>) observed;
+                            actualSelection = strings;
+                            selectionIsKnown = true;
+                        } else {
+                            actualSelection = null;
+                            selectionIsKnown = false;
+                        }
+                    } finally {
+                        DaoUtil.stopObservingForwardedArgument(observation);
+                    }
+                }
 
                 if (entities.size() > end - i) {
                     throw new DuplicateResultException("The size of result: " + entities.size() + " is bigger than the size of the current id batch: "
                             + (end - i) + " (batchSize=" + batchSize + ", total distinct ids=" + idList.size() + ")");
                 }
 
-                if (firstBatchById == null) {
+                // Check the projection after list returns. An omitted ID can have any initializer, and zero can be a real key.
+                if (firstBatchById == null || !selectionIsKnown || !selectsIdProps(actualSelection, idPropNameList, entityInfo)) {
                     resultList.addAll(entities);
                 } else if (!entities.isEmpty()) {
                     // Keep different rows with the same ID within a batch. A token identifies the batch without
@@ -1135,7 +1188,8 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     /**
      * Refreshes multiple entities from the database using the default batch size
      * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}). The (non-join) properties of the DAO's entity class are reloaded.
-     * Returns the count of entities that were successfully refreshed.
+     * Returns the count of entities that were successfully refreshed. An entity whose ID (or a component of its composite ID)
+     * is {@code null} is skipped and not counted; see {@link #batchRefresh(Collection, Collection, int)} for how rows are matched.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1165,7 +1219,9 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     /**
      * Refreshes multiple entities from the database with a specified batch size.
      * The (non-join) properties of the DAO's entity class are reloaded.
-     * Large collections will be processed in batches of the specified size.
+     * Large collections will be processed in batches of the specified size. An entity whose ID (or a component of its
+     * composite ID) is {@code null} is skipped and not counted; see {@link #batchRefresh(Collection, Collection, int)} for how
+     * rows are matched.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1208,7 +1264,9 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     /**
      * Refreshes specific properties of multiple entities using the default batch size
      * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}).
-     * Only the specified properties will be reloaded and copied into the input entities in place.
+     * Only the specified properties will be reloaded and copied into the input entities in place. An entity whose ID (or a
+     * component of its composite ID) is {@code null} is skipped and not counted; see
+     * {@link #batchRefresh(Collection, Collection, int)} for how rows are matched.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

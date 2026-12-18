@@ -24,9 +24,11 @@ import java.util.function.Supplier;
 import com.landawn.abacus.type.Type;
 
 /**
- * Binds one row in JDBC order. The same reader or stream can occur at different positions,
- * even across SET and WHERE or an expanded list. A driver can consume it in the first setter,
- * so defer the row from the first stream onwards and replay only inputs used more than once.
+ * Binds one row of positional parameters in JDBC order, starting at a given index. The same reader or
+ * stream can occur at different positions, even across SET and WHERE or an expanded list. A driver can
+ * consume it in the first setter, so the row is deferred from the first stream onwards and only inputs
+ * used more than once are buffered and replayed. Call {@link #finish()} (or {@link #finishRow()} for a
+ * batch) after the last value so deferred bindings reach the statement. Not thread-safe.
  */
 final class PositionalBindings {
     private final AbstractQuery<?, ?> query;
@@ -36,22 +38,26 @@ final class PositionalBindings {
     private Type<Object> lastType;
     private AbstractQuery.PendingBindings<Integer> pending;
 
+    /** Binds through {@code query}: values are reported to its binding observer and repeated inputs are buffered by it. */
     PositionalBindings(final AbstractQuery<?, ?> query, final int firstIndex) {
         this.query = query;
         statement = query.stmt;
         next = firstIndex;
     }
 
+    /** Binds directly to a caller-owned statement from index 1; the caller owns all cleanup. */
     PositionalBindings(final PreparedStatement statement) {
         query = null;
         this.statement = statement;
         next = 1;
     }
 
+    /** Returns the one-based JDBC index the next value will be bound to. */
     int nextIndex() {
         return next;
     }
 
+    /** Binds {@code value} with the handler of its runtime class; {@code null} is bound with {@code setObject(index, null)}. */
     void add(final Object value) throws SQLException {
         if (value == null) {
             add(null, null);
@@ -68,6 +74,7 @@ final class PositionalBindings {
         }
     }
 
+    /** Binds {@code value} with {@code type}, unwrapping a built-in holder first; a {@code null} type falls back to {@code setObject}. */
     void add(final Object value, final Type<?> type) throws SQLException {
         // Unwrap before checking for shared streams, keeping custom handlers and typed nulls intact.
         if (Jdbc.needsHolderUnwrap(value, type)) {
@@ -100,7 +107,10 @@ final class PositionalBindings {
         Jdbc.setUnwrappedTypedParameter(statement, index, handler, value);
     }
 
-    /** Adds one {@code @BindList} expansion. Keep the common primitive arrays unboxed on the direct path. */
+    /**
+     * Adds one {@code @BindList} expansion: every element of a collection or array, in iteration order. A {@code null}
+     * list binds nothing, matching its empty rendering. Keep the common primitive arrays unboxed on the direct path.
+     */
     void addList(final Object values) throws SQLException {
         if (values instanceof final Collection<?> collection) {
             for (final Object value : collection) {
@@ -141,6 +151,7 @@ final class PositionalBindings {
         }
     }
 
+    /** Binds the deferred part of the row, buffering only inputs that occur more than once. */
     void finish() throws SQLException {
         if (pending != null) {
             pending.bind();

@@ -60,7 +60,9 @@ import org.springframework.transaction.support.DefaultTransactionStatus;
  * Avoid mixing these calls when that package is closed to reflection. Otherwise callbacks can remain
  * associated with the manager dispatching them. A listener that aborts a nested begin can
  * prevent Spring from reporting the failure. While the failed status is reachable, savepoints
- * on another manager can then delay ID restoration until that manager completes.</p>
+ * on another manager can then delay ID restoration until that manager completes. A nested scope whose commit
+ * fails before its savepoint is released (Spring then reports a rollback without rolling back to the
+ * savepoint) keeps its generated IDs until the enclosing transaction completes.</p>
  *
  * <p>For a manual {@code TransactionStatus.createSavepoint()}, create the savepoint while its own
  * manager controls synchronization. The creation callback supplies only the savepoint object, so
@@ -207,6 +209,7 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
     /**
      * Returns an immutable snapshot of transactions with cache-affecting writes and failed or missing completion reports.
      * Active transactions are excluded. Concurrent completion or failure can change the registry after this snapshot.
+     * Logs the one-time warning of each listed transaction not warned of yet.
      *
      * @return unresolved transactions, ordered by ID
      */
@@ -223,7 +226,8 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
     }
 
     /**
-     * Returns the current monitoring count; concurrent completion or failure can change it immediately.
+     * Returns the current monitoring count; concurrent completion or failure can change it immediately. Like
+     * {@link #unresolvedTransactions()}, logs the one-time warning of each counted transaction not warned of yet.
      *
      * @return number of unresolved transactions with cache-affecting writes
      */
@@ -248,7 +252,8 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
      * present remain ineligible to cache their results.</p>
      *
      * @param transactionId ID from {@link #unresolvedTransactions()} or its warning log
-     * @return {@code true} if this call resolved the record; {@code false} if it was already resolved or is unknown
+     * @return {@code true} if this call resolved the record; {@code false} if it was already resolved or is unknown (an
+     *         ID of a transaction that wrote no table through a DAO with a cache is unknown: it blocks no cache)
      * @throws IllegalStateException if the ID belongs to a transaction still active with no failure report
      */
     public static boolean confirmSettled(final long transactionId) throws IllegalStateException {
@@ -412,7 +417,13 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
     public void afterRollback(final TransactionExecution transaction, final Throwable rollbackFailure) {
         final SpringTransactionOwners.Owner nestedOwner = ownerOfNestedScope(transaction);
         if (nestedOwner != null) {
-            if (rollbackFailure == null) {
+            if (rollbackFailure == null && ((DefaultTransactionStatus) transaction).hasSavepoint()) {
+                // WHY: a failed savepoint release, or a RuntimeException from a beforeCommit listener, of a nested scope makes
+                // Spring report a clean rollback (doRollbackOnCommitException) without rolling back to the savepoint, which a
+                // successful rollback always clears. The nested work is still in the enclosing transaction, so its IDs follow
+                // that transaction's outcome, as after a nested commit, instead of being restored now.
+                completed(transaction, null);
+            } else if (rollbackFailure == null) {
                 if (nestedOwner.synchronization() instanceof final JdbcUtil.SpringRollbackActions actions) {
                     actions.nestedScopeRolledBack(transaction);
                 } else {

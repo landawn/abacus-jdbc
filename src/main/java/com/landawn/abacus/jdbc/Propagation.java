@@ -28,7 +28,8 @@ package com.landawn.abacus.jdbc;
  *
  * <p>{@link com.landawn.abacus.jdbc.annotation.Transactional#isolationLevel()} applies to scopes opened by
  * {@link #REQUIRED}, {@link #MANDATORY} and {@link #REQUIRES_NEW}. Spring controls isolation when an existing
- * Spring-managed transaction owns the connection. The other propagation modes ignore this setting.</p>
+ * Spring-managed transaction owns the connection. With these three, {@link IsolationLevel#NONE} is rejected with
+ * {@link IllegalArgumentException} at DAO creation. The other propagation modes ignore this setting.</p>
  *
  * <p>For a live query, Java or Abacus stream, {@code Seq} or {@link java.util.Iterator}, only {@link #SUPPORTS}
  * and {@link #MANDATORY} can preserve the caller's execution context after the method returns. An incompatible
@@ -46,7 +47,9 @@ public enum Propagation {
      * <p>This is the default and most commonly used propagation behavior; it is the value
      * returned by {@link com.landawn.abacus.jdbc.annotation.Transactional#propagation()} when
      * the element is not specified. If a transaction is already active, the method participates
-     * in it. If no transaction exists, a new one is created for the method execution.</p>
+     * in it (in a nested scope). If no transaction exists, a new one is created for the method execution, committed when
+     * the method returns normally and rolled back when it throws. A failure (any exception or error) escaping the method
+     * marks a joined transaction rollback-only: its outermost commit then rolls back.</p>
      *
      * <p>Use this for methods that need transactional behavior regardless of whether the
      * transaction is new or inherited from an outer call.</p>
@@ -70,7 +73,8 @@ public enum Propagation {
      *
      * <p>This behavior requires that a transaction already be active when the method
      * is called. If no transaction exists, an {@link IllegalStateException} will be thrown.
-     * The method will never create a new transaction.</p>
+     * The method will never create a new transaction: it runs in a nested scope of the existing one, and a failure (any
+     * exception or error) escaping the method marks that transaction rollback-only.</p>
      *
      * <p>Use this for methods that must be part of a larger transactional operation
      * and should never execute outside a transaction context.</p>

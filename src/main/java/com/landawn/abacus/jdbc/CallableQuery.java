@@ -248,7 +248,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *
      * @param parameterName the name of the parameter to set to {@code NULL}
      * @param sqlType the SQL type code from {@link java.sql.Types} (e.g., {@code STRUCT}, {@code REF})
-     * @param typeName the fully-qualified name of the SQL user-defined type
+     * @param typeName the fully-qualified name of the SQL user-defined type; the driver ignores it if the parameter is not a
+     *        user-defined or {@code REF} type
      * @return this CallableQuery instance for method chaining
      * @throws SQLException if the driver rejects {@code parameterName} (for example, it is not a parameter of the procedure)
      *         or {@code sqlType}, the statement is closed, or the driver fails to bind the value
@@ -1681,8 +1682,9 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
     /**
      * Sets the specified named parameter to an object value.
      * The appropriate SQL type is automatically inferred from the runtime class of {@code value}
-     * via the abacus type system. If {@code value} is {@code null}, the parameter will be
-     * set to SQL {@code NULL} by delegating to {@link CallableStatement#setObject(String, Object)}.
+     * via the abacus type system. If {@code value} is {@code null}, it is passed to
+     * {@link CallableStatement#setObject(String, Object)} without a SQL type. Not all drivers accept an untyped
+     * {@code NULL}; for portability use {@link #setNull(String, int)} or {@link #setObject(String, Object, int)} instead.
      * Note that a bean/entity value is not mapped to a structured SQL type: it is bound as its JSON string
      * via {@code setString}, as with {@link AbstractQuery#setObject(int, Object)}.
      * Input streams and readers use the built-in stream handlers unless the runtime class has a registered conversion.
@@ -1786,7 +1788,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
 
     /**
      * Sets an object value for the specified named parameter using a JDBC 4.2 {@link SQLType}.
-     * The value may be {@code null} to set SQL {@code NULL}. The driver receives the supplied {@link SQLType} directly.
+     * The value may be {@code null} to set SQL {@code NULL}. The driver receives the supplied {@link SQLType} directly;
+     * {@link CallableStatement} has no {@code setNull(String, SQLType)}, so a {@code null} value is passed through as well.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1799,7 +1802,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @return this CallableQuery instance for method chaining
      * @throws IllegalArgumentException if {@code sqlType} is {@code null}; this query is closed before the exception is thrown
      * @throws SQLException if the driver rejects {@code parameterName} (for example, it is not a parameter of the procedure) or {@code sqlType},
-     *         the statement is closed, or the driver fails to bind the {@code value}
+     *         the driver does not implement this JDBC 4.2 method (the {@code CallableStatement} default throws
+     *         {@code SQLFeatureNotSupportedException}), the statement is closed, or the driver fails to bind the {@code value}
      */
     public CallableQuery setObject(final String parameterName, final Object value, final SQLType sqlType) throws IllegalArgumentException, SQLException {
         checkArgNotNull(sqlType, cs.sqlType);
@@ -1827,7 +1831,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @return this CallableQuery instance for method chaining
      * @throws IllegalArgumentException if {@code sqlType} is {@code null}; this query is closed before the exception is thrown
      * @throws SQLException if the driver rejects {@code parameterName} (for example, it is not a parameter of the procedure) or {@code sqlType},
-     *         the statement is closed, or the driver fails to bind the {@code value}
+     *         the driver does not implement this JDBC 4.2 method (the {@code CallableStatement} default throws
+     *         {@code SQLFeatureNotSupportedException}), the statement is closed, or the driver fails to bind the {@code value}
      */
     public CallableQuery setObject(final String parameterName, final Object value, final SQLType sqlType, final int scaleOrLength)
             throws IllegalArgumentException, SQLException {
@@ -1890,7 +1895,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *
      * @param parameters parameter values keyed by nonblank procedure parameter names
      * @return this CallableQuery instance for method chaining
-     * @throws IllegalArgumentException if the map is null or a key is not a nonblank string. The query is closed on failure.
+     * @throws IllegalArgumentException if the map is null, a key is not a nonblank string, or a built-in conversion of a value to
+     *         {@link Timestamp} would overflow. The query is closed on failure.
      * @throws IllegalStateException if the query is closed and a shared input needs buffering
      * @throws SQLException if buffering or binding a value fails, for example because the driver rejects a key of {@code parameters}
      *         that is not a parameter of the stored procedure or the statement is closed; this query is closed before the exception is rethrown
@@ -2024,8 +2030,9 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @throws IllegalArgumentException if {@code entity} is {@code null}, is not a bean class (it has no property getter/setter method and no
      *         public field) or its class has invalid property metadata (for example a blank-padded {@code @Column} name), or if
      *         {@code parameterNamesToSet} is {@code null}, contains a {@code null} element, or contains a name that does
-     *         not correspond to a property of the {@code entity} class; all listed names are checked before any property value is read or bound,
-     *         and this query is closed before the exception is thrown
+     *         not correspond to a property of the {@code entity} class (all listed names are checked before any property value is read or bound),
+     *         or if a built-in conversion of a property value to {@link Timestamp} would overflow; this query is closed before the exception
+     *         is thrown
      * @throws IllegalStateException if the query is closed and a shared input needs buffering
      * @throws SQLException if buffering or binding a value fails, for example because the driver rejects a name in {@code parameterNamesToSet}
      *         that is not a parameter of the stored procedure or the statement is closed; this query is closed before the exception is rethrown
@@ -2143,7 +2150,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @param parameters a bean/entity whose properties supply the values, or a {@link Map} of name-&gt;value
      * @return this CallableQuery instance for method chaining
      * @throws IllegalArgumentException if the input is null, is neither a bean nor a map, contains a key other than a nonblank string,
-     *         or has invalid bean property metadata. The query is closed on failure.
+     *         or has invalid bean property metadata, or if a built-in conversion of a value to {@link Timestamp} would overflow.
+     *         The query is closed on failure.
      * @throws IllegalStateException if the query is closed and a shared input needs buffering
      * @throws SQLException if buffering or binding a value fails, for example because the driver rejects a bean property name or map key
      *         that is not a parameter of the stored procedure or the statement is closed; this query is closed before the exception is rethrown
@@ -3136,15 +3144,15 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * <pre>{@code
      * String result = query.registerOutParameter(1, Types.VARCHAR).executeThenApply(stmt -> {
      *     // Consume all results and update counts before reading OUT parameters.
-     *     boolean hasRows = stmt.getResultSet() != null;
-     *     while (hasRows || stmt.getUpdateCount() != -1) {
-     *         if (hasRows) {
-     *             ResultSet rs = stmt.getResultSet();
+     *     // Call getResultSet() and getUpdateCount() at most once per result.
+     *     ResultSet rs = stmt.getResultSet();
+     *     while (rs != null || stmt.getUpdateCount() != -1) {
+     *         if (rs != null) {
      *             while (rs.next()) {
      *                 // Discard this row.
      *             }
      *         }
-     *         hasRows = stmt.getMoreResults();
+     *         rs = stmt.getMoreResults() ? stmt.getResultSet() : null; // also closes the current result
      *     }
      *     return stmt.getString(1);
      * });
@@ -3176,17 +3184,28 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * // Returns the rows of the first result set, or the first update count, and discards the other results.
      * Object result = query.executeThenApply((stmt, isResultSet) -> {
-     *     if (isResultSet) {
-     *         List<Object> rows = new ArrayList<>();
-     *         try (ResultSet rs = stmt.getResultSet()) {
-     *             while (rs.next()) {
+     *     Object first = null;
+     *     boolean hasRows = isResultSet;
+     *     int updateCount = hasRows ? -1 : stmt.getUpdateCount();
+     *     while (hasRows || updateCount != -1) {
+     *         if (hasRows) {
+     *             ResultSet rs = stmt.getResultSet();
+     *             List<Object> rows = new ArrayList<>();
+     *             while (rs.next()) {   // read to the end; getMoreResults() closes it
      *                 rows.add(rs.getObject(1));
      *             }
+     *             if (first == null) {
+     *                 first = rows;
+     *             }
+     *         } else if (first == null) {
+     *             first = updateCount;
      *         }
-     *         return rows;
+     *         hasRows = stmt.getMoreResults();
+     *         updateCount = hasRows ? -1 : stmt.getUpdateCount();
      *     }
-     *     return stmt.getUpdateCount();
+     *     return first;
      * });
      * }</pre>
      *
@@ -3228,10 +3247,9 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *         while (true) {
      *             if (hasResultSet) {
      *                 List<Object> rows = new ArrayList<>();
-     *                 try (ResultSet rs = stmt.getResultSet()) {
-     *                     while (rs.next()) {
-     *                         rows.add(rs.getObject(1));
-     *                     }
+     *                 ResultSet rs = stmt.getResultSet();
+     *                 while (rs.next()) {   // read to the end; getMoreResults() closes it
+     *                     rows.add(rs.getObject(1));
      *                 }
      *                 resultSets.add(rows);
      *             } else if (stmt.getUpdateCount() == -1) {
@@ -3258,7 +3276,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @param func the tri-function to apply. Parameters are:
      *               1. The executed CallableStatement
      *               2. List of registered OUT parameters (never {@code null}; empty if none were registered)
-     *               3. Boolean indicating if the first result is a ResultSet
+     *               3. Boolean indicating if the first result is a ResultSet.
+     *               Must not be {@code null}.
      * @return the result of applying the tri-function
      * @throws IllegalStateException if this CallableQuery is closed
      * @throws IllegalArgumentException if {@code func} is {@code null}; this query is closed before the exception is thrown
@@ -3299,11 +3318,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *
      *     while (rs != null || stmt.getUpdateCount() != -1) {
      *         if (rs != null) {
-     *             ResultSet current = rs;
-     *             try (current) {
-     *                 while (current.next()) {
-     *                     System.out.println(current.getObject(1));
-     *                 }
+     *             while (rs.next()) {   // read to the end; getMoreResults() closes it
+     *                 System.out.println(rs.getObject(1));
      *             }
      *         }
      *         rs = stmt.getMoreResults(java.sql.Statement.CLOSE_CURRENT_RESULT)
@@ -3338,16 +3354,18 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * <pre>{@code
      * query.executeThenAccept((stmt, isResultSet) -> {
      *     boolean hasRows = isResultSet;
-     *     while (hasRows || stmt.getUpdateCount() != -1) {
+     *     int updateCount = hasRows ? -1 : stmt.getUpdateCount();   // at most once per result
+     *     while (hasRows || updateCount != -1) {
      *         if (hasRows) {
      *             ResultSet rs = stmt.getResultSet();
      *             while (rs.next()) {
      *                 System.out.println(rs.getString(1));
      *             }
      *         } else {
-     *             System.out.println("Updated rows: " + stmt.getUpdateCount());
+     *             System.out.println("Updated rows: " + updateCount);
      *         }
      *         hasRows = stmt.getMoreResults();
+     *         updateCount = hasRows ? -1 : stmt.getUpdateCount();
      *     }
      * });
      * }</pre>
@@ -3382,10 +3400,9 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *     boolean hasResultSet = isResultSet;
      *     while (true) {
      *         if (hasResultSet) {
-     *             try (ResultSet rs = stmt.getResultSet()) {
-     *                 while (rs.next()) {
-     *                     System.out.println(rs.getObject(1));
-     *                 }
+     *             ResultSet rs = stmt.getResultSet();
+     *             while (rs.next()) {   // read to the end; getMoreResults() closes it
+     *                 System.out.println(rs.getObject(1));
      *             }
      *         } else if (stmt.getUpdateCount() == -1) {
      *             break;
@@ -3406,7 +3423,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @param consumer the tri-consumer to apply. Parameters are:
      *                 1. The executed CallableStatement
      *                 2. List of registered OUT parameters (never {@code null}; empty if none were registered)
-     *                 3. Boolean indicating if the first result is a ResultSet
+     *                 3. Boolean indicating if the first result is a ResultSet.
+     *                 Must not be {@code null}.
      * @throws IllegalStateException if this CallableQuery is closed
      * @throws IllegalArgumentException if {@code consumer} is {@code null}; this query is closed before the exception is thrown
      * @throws SQLException if executing the stored procedure fails, or {@code consumer} throws {@code SQLException}

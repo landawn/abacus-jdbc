@@ -36,14 +36,17 @@ import com.landawn.abacus.jdbc.Jdbc;
  *
  * <p>Handlers can be applied at two levels:</p>
  * <ul>
- *   <li><strong>Method level:</strong> Applies only to the specific annotated method</li>
+ *   <li><strong>Method level:</strong> Applies only to the specific annotated method, in addition to any
+ *       matching type-level handlers</li>
  *   <li><strong>Type level:</strong> Applies to all methods in the DAO interface (with filtering options)</li>
  * </ul>
  *
  * <p>This annotation is {@link java.lang.annotation.Repeatable @Repeatable}: multiple {@code @Handler}
  * declarations may be placed on the same method or type, in which case they are collected into a
  * {@link Handlers} container. The proxy calls {@code beforeInvoke()} in declaration order
- * and {@code afterInvoke()} in reverse order.</p>
+ * and {@code afterInvoke()} in reverse order. Type-level and method-level handlers are combined, not
+ * replaced: the matching type-level handlers (those of the super-interfaces first) run outside the
+ * method-level ones (see {@link Handlers}).</p>
  *
  * <p>When creating a proxy, the framework resolves handlers on the thread calling
  * {@link com.landawn.abacus.jdbc.JdbcUtil#createDao(Class, javax.sql.DataSource) createDao}.

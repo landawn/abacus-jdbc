@@ -40,6 +40,7 @@ final class MappedSelect {
     private MappedSelect() {
     }
 
+    /** Selects one column, labelled with {@code name} when it resolves to a property spelled differently. */
     static SqlBuilder column(final Dsl dsl, final BeanInfo bean, final String name) {
         return column(dsl, name, canonicalName(bean, name));
     }
@@ -51,6 +52,12 @@ final class MappedSelect {
     /**
      * Applies the table mapping before the query predicates. Ordered projections need no extra copy
      * unless the SQL builder needs a different property spelling.
+     *
+     * <p>{@code from} adds only the FROM clause and may be applied several times (to render a projection
+     * that mixes raw expressions with relabelled properties column by column), so it must be side-effect
+     * free. {@code finish} appends the predicates and builds the statement; it is
+     * applied exactly once. A mixed projection that cannot be spliced unambiguously into the rendered SQL
+     * fails with {@link IllegalStateException}.</p>
      */
     static SP build(final Dsl dsl, final BeanInfo bean, final Collection<String> names, final Function<SqlBuilder, SqlBuilder> from,
             final Function<SqlBuilder, SP> finish) {

@@ -49,6 +49,11 @@ import com.landawn.abacus.util.u.OptionalShort;
  * Dialect detection or an enclosing scope can select that source before the first page is read.
  * Closing the page stream from the setter skips that execution. Closing it during extraction discards the page.
  *
+ * <p>Besides the per-method argument checks, every read that takes a {@code Condition} or selected
+ * property names throws {@link IllegalArgumentException} for SQL text it cannot pass on safely, for
+ * example a literal predicate with an unclosed block comment or a selected expression that contains a
+ * comment. A lazy stream can report this when it is first read.</p>
+ *
  * <p><b>&#9888; Warning:</b> The caller owns streams returned by this API and must close them. Fetch
  * size is a driver hint, not a portable guarantee of cursor streaming or bounded memory use.
  * During acquisition, a Spring failure with an SQL cause is translated to {@link UncheckedSQLException}.
@@ -643,6 +648,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
     /**
      * Queries a single non-null value from one column for the first record matching the condition, mapping it with a custom row mapper.
      * Only the first matching record is read; any remaining matching records are ignored.
+     * {@code rowMapper} is also called when the column value is SQL {@code NULL}, so it must handle that case.
      *
      * @param <V> the value type
      * @param singleSelectPropName the name of the single property/column to select
@@ -715,6 +721,7 @@ sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends
 
     /**
      * Queries a unique non-null value from one column using a custom row mapper, throwing if more than one record matches.
+     * {@code rowMapper} is also called when the column value is SQL {@code NULL}, so it must handle that case.
      *
      * @param <V> the value type
      * @param singleSelectPropName the name of the single property/column to select

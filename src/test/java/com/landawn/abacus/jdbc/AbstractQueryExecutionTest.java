@@ -177,15 +177,16 @@ class AbstractQueryExecutionTest extends AbstractQueryTestSupport {
     // as if it had never executed, and the application-generated ID of a committed row was put back.
     @Test
     public void testInsert_AfterExecutionHookRunsBeforeTheParametersAreCleared() throws SQLException {
-        final boolean[] hookRan = { false };
+        final int[] hookCount = { -1 };
         when(preparedStatement.executeUpdate()).thenReturn(1);
         doThrow(new AssertionError("cleanup failed")).when(preparedStatement).clearParameters();
 
         final AssertionError e = assertThrows(AssertionError.class,
-                () -> query.insert((Jdbc.BiRowMapper<Long>) (rs, labels) -> rs.getLong(1), id -> id == null, () -> hookRan[0] = true));
+                () -> query.insert((Jdbc.BiRowMapper<Long>) (rs, labels) -> rs.getLong(1), id -> id == null, count -> hookCount[0] = count));
 
         assertEquals("cleanup failed", e.getMessage());
-        assertTrue(hookRan[0], "the hook must have run before the parameter cleanup threw");
+        // The hook receives the update count, so a caller can tell an INSERT of no row from one that returned no key.
+        assertEquals(1, hookCount[0], "the hook must have run, with the update count, before the parameter cleanup threw");
         final org.mockito.InOrder inOrder = Mockito.inOrder(preparedStatement);
         inOrder.verify(preparedStatement).executeUpdate();
         inOrder.verify(preparedStatement).clearParameters();

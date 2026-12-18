@@ -37,7 +37,9 @@ import com.landawn.abacus.util.u.OptionalLong;
 import com.landawn.abacus.util.u.OptionalShort;
 
 /**
- * Unchecked-exception read capability of {@link UncheckedCrudDao} (throws {@link UncheckedSQLException}).
+ * Unchecked-exception read capability of the unchecked CRUD DAOs ({@link UncheckedCrudDao}, {@link UncheckedNonUpdateCrudDao},
+ * {@link UncheckedReadOnlyCrudDao}): the methods of {@link CrudReadOps}, throwing {@link UncheckedSQLException} instead of
+ * {@link SQLException}.
  *
  * <p>For non-unique single-property queries ({@code queryForBoolean} through {@code queryForSingleNonNull}), if more than
  * one record matches {@code id} (for example, on a table or view without a unique key), only the first record is read;
@@ -580,10 +582,12 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * <p>Different IDs can select the same row, for example {@code "abc"} and {@code "ABC"} under a
      * case-insensitive collation. Such a row is returned once across batches when all ID properties are
-     * selected. Otherwise it can appear once per matching batch.</p>
+     * selected. Otherwise it can appear once per matching batch. If an override of {@code list} removes an ID
+     * property from the supplied selection, rows from that batch are kept without comparing their IDs.</p>
      *
      * @param ids IDs to retrieve, or {@code null} for an empty result
-     * @param selectPropNames properties to load, or {@code null} or empty for all mapped non-join properties
+     * @param selectPropNames properties to load, or {@code null} or empty for all mapped non-join properties. The collection
+     *         is copied once, before the DAO's entity class is resolved, and every batch uses that copy.
      * @param batchSize maximum number of distinct, matchable IDs per query
      * @return matching entities, with duplicate IDs treated as one
      * @throws IllegalArgumentException if {@code batchSize} is not positive, the ID representations are invalid
@@ -752,7 +756,8 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
     /**
      * Refreshes multiple entities from the database using the default batch size
      * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}). The (non-join) properties of the DAO's entity class are reloaded.
-     * Returns the count of entities that were successfully refreshed.
+     * Returns the count of entities that were successfully refreshed. An entity whose ID (or a component of its composite ID)
+     * is {@code null} is skipped and not counted; see {@link #batchRefresh(Collection, Collection, int)} for how rows are matched.
      *
      * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}
      * @return the number of entities (input elements) that were updated from a matching database row, or {@code 0} if {@code entities} is {@code null} or empty.
@@ -776,7 +781,9 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
     /**
      * Refreshes multiple entities from the database with a specified batch size.
      * The (non-join) properties of the DAO's entity class are reloaded.
-     * Large collections will be processed in batches of the specified size.
+     * Large collections will be processed in batches of the specified size. An entity whose ID (or a component of its
+     * composite ID) is {@code null} is skipped and not counted; see {@link #batchRefresh(Collection, Collection, int)} for how
+     * rows are matched.
      *
      * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}
      * @param batchSize maximum number of distinct, matchable IDs per query, including follow-up queries
@@ -805,7 +812,9 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
     /**
      * Refreshes specific properties of multiple entities using the default batch size
      * ({@link JdbcUtil#DEFAULT_BATCH_SIZE}).
-     * Only the specified properties will be reloaded and copied into the input entities in place.
+     * Only the specified properties will be reloaded and copied into the input entities in place. An entity whose ID (or a
+     * component of its composite ID) is {@code null} is skipped and not counted; see
+     * {@link #batchRefresh(Collection, Collection, int)} for how rows are matched.
      *
      * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}. The collection is
      *         copied once, before the DAO's entity class is resolved.

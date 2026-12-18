@@ -169,6 +169,10 @@ public @interface Transactional {
      * with a propagation other than {@link Propagation#SUPPORTS}/{@link Propagation#MANDATORY} is instead rejected at DAO
      * initialization with {@code UnsupportedOperationException} (see the type-level documentation).</p>
      *
+     * <p>Every propagation other than {@link Propagation#SUPPORTS} opens, joins, checks or suspends a transaction of the
+     * DAO's {@code DataSource}: if the DAO's {@code dataSource()} returns {@code null}, such a method throws
+     * {@link IllegalStateException} before the method body runs.</p>
+     *
      * <p>Example scenarios:</p>
      * <pre>{@code
      * // Main business operation - needs transaction

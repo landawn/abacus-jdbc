@@ -137,7 +137,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *                                  or if {@code entities} is not empty and no join property of the specified type is found in the entity class,
      *                                  or a join being deleted has a disallowed null/default key,
      *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
-     * @throws IllegalStateException if more than one join property is to be deleted while the DAO's {@code dataSource()} returns
+     * @throws IllegalStateException if more than one entity or join property is to be deleted while the DAO's {@code dataSource()} returns
      *         {@code null}, so no transaction can be opened or detected (rejected before any statement runs); or if the call runs inside a
      *         Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
@@ -268,7 +268,9 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
      *         (required when more than one entity opens a transaction scope), the ownership of the Spring connection holder bound to the data source
      *         cannot be determined, or that transaction exposes its connection through a handle of its own while no JPA transaction owning it can be
-     *         identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)})
+     *         identified (see {@link com.landawn.abacus.jdbc.JdbcUtil#beginTransaction(javax.sql.DataSource)});
+     *         also if {@code entities} holds more than one entity while the DAO's {@code dataSource()} returns {@code null}, so the
+     *         shared transaction cannot be opened (rejected before any statement runs)
      * @throws UncheckedSQLException if acquiring a required database connection fails outside Spring or through an unchecked DAO that translates SQL causes,
      *         or starting or completing an internally required transaction fails; untranslated Spring acquisition failures propagate as
      *         {@code CannotGetJdbcConnectionException}
@@ -509,7 +511,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *                                  or is not annotated with {@code @JoinedBy},
      *                                  or a join being deleted has a disallowed null/default key,
      *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
-     * @throws IllegalStateException if more than one join property is to be deleted while the DAO's {@code dataSource()} returns
+     * @throws IllegalStateException if more than one entity or join property is to be deleted while the DAO's {@code dataSource()} returns
      *         {@code null}, so no transaction can be opened or detected (rejected before any statement runs); or if the call runs inside a
      *         Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
@@ -575,7 +577,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *                                  or is not annotated with {@code @JoinedBy},
      *                                  or a join being deleted has a disallowed null/default key,
      *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
-     * @throws IllegalStateException if more than one join property is to be deleted while the DAO's {@code dataSource()} returns
+     * @throws IllegalStateException if more than one entity or join property is to be deleted while the DAO's {@code dataSource()} returns
      *         {@code null}, so no transaction can be opened or detected (rejected before any statement runs); or if the call runs inside a
      *         Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
@@ -643,7 +645,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *                                  {@code joinEntityPropNames} is {@code null}, empty, does not exist, or is not annotated with {@code @JoinedBy},
      *                                  or a join being deleted has a disallowed null/default key,
      *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
-     * @throws IllegalStateException if more than one join property is to be deleted while the DAO's {@code dataSource()} returns
+     * @throws IllegalStateException if more than one entity or join property is to be deleted while the DAO's {@code dataSource()} returns
      *         {@code null}, so no transaction can be opened or detected (rejected before any statement runs); or if the call runs inside a
      *         Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
@@ -736,7 +738,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * }</pre>
      *
      * @param entity the entity for which to delete all join entities
-     * @return the total number of deleted records
+     * @return the total number of deleted records, or 0 if the entity class has no {@code @JoinedBy} property
      * @throws IllegalArgumentException if {@code entity} is {@code null},
      *                                  or a join being deleted has a disallowed null/default key
      * @throws IllegalStateException if more than one join property is to be deleted while the DAO's {@code dataSource()} returns
@@ -774,7 +776,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *
      * @param entity the entity for which to delete all join entities
      * @param inParallel if {@code true}, join entities will be deleted in parallel
-     * @return the total number of deleted records
+     * @return the total number of deleted records, or 0 if the entity class has no {@code @JoinedBy} property
      * @throws IllegalArgumentException if {@code entity} is {@code null},
      *                                  or a join being deleted has a disallowed null/default key
      * @throws IllegalStateException if more than one join property is to be deleted while the DAO's {@code dataSource()} returns
@@ -837,7 +839,7 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @param entity the entity for which to delete all join entities
      * @param executor the executor to use for parallel deletion; not used inside a transaction on the DAO's data source, where the
      *        joins are deleted on the calling thread, in the transaction
-     * @return the total number of deleted records
+     * @return the total number of deleted records, or 0 if the entity class has no {@code @JoinedBy} property
      * @throws IllegalArgumentException if {@code entity} or {@code executor} is {@code null},
      *                                  or a join being deleted has a disallowed null/default key
      * @throws IllegalStateException if more than one join property is to be deleted while the DAO's {@code dataSource()} returns
@@ -895,10 +897,11 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *
      * @param entities the collection of entities for which to delete all join entities.
      *                 If {@code null} or empty, this method returns 0 without executing a DELETE statement
-     * @return the total number of deleted records, or 0 if {@code entities} is {@code null} or empty
+     * @return the total number of deleted records, or 0 if {@code entities} is {@code null} or empty or the entity class
+     *         has no {@code @JoinedBy} property
      * @throws IllegalArgumentException if a join being deleted has a disallowed null/default key,
      *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
-     * @throws IllegalStateException if more than one join property is to be deleted while the DAO's {@code dataSource()} returns
+     * @throws IllegalStateException if more than one entity or join property is to be deleted while the DAO's {@code dataSource()} returns
      *         {@code null}, so no transaction can be opened or detected (rejected before any statement runs); or if the call runs inside a
      *         Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
@@ -936,10 +939,11 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      *
      * @param entities the collection of entities for which to delete all join entities. If {@code null} or empty, 0 is returned
      * @param inParallel if {@code true}, join entities will be deleted in parallel
-     * @return the total number of deleted records, or 0 if {@code entities} is {@code null} or empty
+     * @return the total number of deleted records, or 0 if {@code entities} is {@code null} or empty or the entity class
+     *         has no {@code @JoinedBy} property
      * @throws IllegalArgumentException if a join being deleted has a disallowed null/default key,
      *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
-     * @throws IllegalStateException if more than one join property is to be deleted while the DAO's {@code dataSource()} returns
+     * @throws IllegalStateException if more than one entity or join property is to be deleted while the DAO's {@code dataSource()} returns
      *         {@code null}, so no transaction can be opened or detected (rejected before any statement runs); or if the call runs inside a
      *         Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began
@@ -999,11 +1003,12 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
      * @param entities the collection of entities for which to delete all join entities. If {@code null} or empty, 0 is returned
      * @param executor the executor to use for parallel deletion; not used inside a transaction on the DAO's data source, where the
      *        joins are deleted on the calling thread, in the transaction
-     * @return the total number of deleted records, or 0 if {@code entities} is {@code null} or empty
+     * @return the total number of deleted records, or 0 if {@code entities} is {@code null} or empty or the entity class
+     *         has no {@code @JoinedBy} property
      * @throws IllegalArgumentException if {@code executor} is {@code null},
      *                                  or a join being deleted has a disallowed null/default key,
      *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
-     * @throws IllegalStateException if more than one join property is to be deleted while the DAO's {@code dataSource()} returns
+     * @throws IllegalStateException if more than one entity or join property is to be deleted while the DAO's {@code dataSource()} returns
      *         {@code null}, so no transaction can be opened or detected (rejected before any statement runs); or if the call runs inside a
      *         Spring-managed transaction it cannot participate in: no
      *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} was registered with its transaction manager before that transaction began

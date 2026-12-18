@@ -40,7 +40,7 @@ class JoinEntityDeleteOpsNullDataSourceTest extends TestBase {
         final JoinEntityDeleteOps<Parent, ?> dao = newDao(unchecked);
 
         final Parent parent = new Parent();
-        final List<Parent> parents = List.of(parent, new Parent());
+        final List<Parent> parents = List.of(parent);
         final List<String> properties = List.of("orders", "addresses");
         final Executor executor = Runnable::run;
 
@@ -78,7 +78,7 @@ class JoinEntityDeleteOpsNullDataSourceTest extends TestBase {
         final JoinEntityDeleteOps<Parent, ?> dao = newDao(unchecked);
 
         final Parent parent = new Parent();
-        final List<Parent> parents = List.of(parent, new Parent());
+        final List<Parent> parents = List.of(parent);
         final List<String> properties = List.of("orders");
         final Executor executor = Runnable::run;
 

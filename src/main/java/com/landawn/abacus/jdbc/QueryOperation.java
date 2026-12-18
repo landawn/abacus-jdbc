@@ -297,7 +297,8 @@ public enum QueryOperation {
      *
      * <p>A DAO method may expose that count as {@code int}/{@code Integer},
      * {@code long}/{@code Long}, {@code boolean}/{@code Boolean} ({@code true} when the count is
-     * positive), or {@code void}/{@code Void}. Note: {@code INSERT} statements are
+     * positive), or {@code void}/{@code Void}; any other return type fails DAO creation with
+     * {@link UnsupportedOperationException}. Note: {@code INSERT} statements are
      * always dispatched to the dedicated insert path, which returns the generated key(s) (or
      * {@code void}/{@code Void}), not an affected-row count — this operation does not apply to them.</p>
      *
@@ -327,8 +328,8 @@ public enum QueryOperation {
      * <p>Use this operation when the number of affected rows might exceed the range of {@code int}.
      * This is particularly relevant for bulk operations on large tables. A DAO method may return
      * {@code long}/{@code Long}, {@code int}/{@code Integer} (with an exact-range check),
-     * {@code boolean}/{@code Boolean} ({@code true} when the count is positive), or {@code void}/{@code Void}.
-     * Note: {@code INSERT} statements are always dispatched to the dedicated insert path, which
+     * {@code boolean}/{@code Boolean} ({@code true} when the count is positive), or {@code void}/{@code Void};
+     * any other return type fails DAO creation. Note: {@code INSERT} statements are always dispatched to the dedicated insert path, which
      * returns the generated key(s) (or {@code void}/{@code Void}), not an affected-row count &mdash; this operation
      * does not apply to them. As with {@link #update}, declaring it on a plain {@code SELECT} fails DAO
      * creation.</p>

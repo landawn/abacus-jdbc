@@ -68,7 +68,11 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
     record TransactionState(DaoBase<?, ?> dao, DataSource dataSource, boolean inTransaction) {
     }
 
-    /** Loads properties on the calling thread when transaction participation may be required. */
+    /**
+     * Runs {@code action} for each name: one at a time on the calling thread, stopping at the first failure, when the DAO
+     * is in a transaction, its transaction state cannot be determined, or it has no data source; otherwise as one task per
+     * name on {@code requested}, waiting for every task before the first failure is thrown.
+     */
     static void load(final JoinEntityBase<?, ?> dao, final Collection<String> names, final Executor requested,
             final Throwables.Consumer<String, SQLException> action) throws SQLException {
         // A separate thread would miss uncommitted writes and could block on a connection held by this caller.
@@ -78,7 +82,7 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
         if (txState.inTransaction()) {
             // WHY: run sequentially and fail-fast on the calling thread without FutureTask/executor
             // overhead while preserving the Executor-overload SQL exception translation and caller
-            // interrupt restoration (matching JoinEntityDeleteOps in-transaction behavior).
+            // interrupt restoration, so a caller sees the same failure types on both paths.
             final Throwables.Supplier<Void, SQLException> sequentialLoad = () -> {
                 for (final String name : names) {
                     try {
@@ -421,7 +425,8 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
      * @param names the properties to process
      * @param taskSubmitter submits the task for a property
      * @return all accepted futures in submission order
-     * @throws RejectedExecutionException if the executor rejects a task and no earlier task throws an error
+     * @throws RejectedExecutionException if the executor rejects a task and no earlier task throws an error; any other
+     *         submission failure is likewise rethrown as itself, with the failures of earlier tasks suppressed on it
      */
     static <R> List<ContinuableFuture<R>> submit(final Collection<String> names, final Function<? super String, ContinuableFuture<R>> taskSubmitter) {
         final List<ContinuableFuture<R>> futures = new ArrayList<>(names.size());

@@ -69,8 +69,9 @@ import com.landawn.abacus.util.u.Optional;
  * <p>When a load targets multiple properties by name or by class, it checks all required
  * keys before populating any of them. Materialized reads check the complete parent list. A stream checks
  * one batch at a time. Database or mapping failures can still leave earlier associations
- * populated. Inside a transaction on the DAO's data source, parallel loaders run on the calling thread so
- * they can see uncommitted writes. Outside a transaction they run on the executor. A class or property name listed more than once in
+ * populated. Inside a transaction on the DAO's data source (or when its {@code dataSource()} returns {@code null},
+ * which disables executor use), parallel loaders run on the calling thread so they can see uncommitted writes.
+ * Otherwise they run on the executor. A class or property name listed more than once in
  * a collection is processed once. Reads capture the requested classes and columns before querying
  * the parent. Built-in loads retain the selected owners, properties and columns across routing
  * and executor callbacks. An empty property selection at the time of the copy skips loading,
@@ -1139,7 +1140,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     /**
      * Loads multiple join entities for a single entity with optional parallel execution.
      * When parallel execution is enabled, join entities are loaded concurrently for better performance.
-     * Inside a transaction on the DAO's data source, the loads run on the calling thread, in the transaction.
+     * Inside a transaction on the DAO's data source (or when its {@code dataSource()} returns {@code null}, which disables
+     * executor use), the loads run on the calling thread; in a transaction they can see uncommitted writes.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1199,8 +1201,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *
      * @param entity the entity for which to load join entities
      * @param joinEntityPropNames the property names of the join entities to load. If {@code null} or empty, no associations are loaded after argument validation
-     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source, where the joins
-     *        are loaded on the calling thread, in the transaction
+     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source or when
+     *        {@code dataSource()} returns {@code null}, where the joins are loaded on the calling thread
      * @throws IllegalArgumentException if {@code entity} or {@code executor} is {@code null}, or if any of the {@code joinEntityPropNames}
      *                                  is {@code null}, empty, does not exist, or is not properly annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
@@ -1293,7 +1295,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     /**
      * Loads multiple join entities for a collection of entities with optional parallel execution.
      * When parallel execution is enabled, the join properties are loaded concurrently, one task per property name.
-     * Inside a transaction on the DAO's data source, the loads run on the calling thread, in the transaction.
+     * Inside a transaction on the DAO's data source (or when its {@code dataSource()} returns {@code null}, which disables
+     * executor use), the loads run on the calling thread; in a transaction they can see uncommitted writes.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1352,8 +1355,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param entities the collection of entities for which to load join entities.
      *                 If {@code null} or empty, this method returns after checking {@code joinEntityPropNames}
      * @param joinEntityPropNames the property names of the join entities to load. If {@code null} or empty, no associations are loaded after argument validation
-     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source, where the joins
-     *        are loaded on the calling thread, in the transaction
+     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source or when
+     *        {@code dataSource()} returns {@code null}, where the joins are loaded on the calling thread
      * @throws IllegalArgumentException if {@code executor} is {@code null}, or if any of the
      *                                  {@code joinEntityPropNames} is {@code null}, empty, does not exist, or is not properly annotated with {@code @JoinedBy},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
@@ -1432,7 +1435,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     /**
      * Loads all join entities for a single entity with optional parallel execution.
      * When parallel execution is enabled, all join entities are loaded concurrently for better performance.
-     * Inside a transaction on the DAO's data source, the loads run on the calling thread, in the transaction.
+     * Inside a transaction on the DAO's data source (or when its {@code dataSource()} returns {@code null}, which disables
+     * executor use), the loads run on the calling thread; in a transaction they can see uncommitted writes.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1489,8 +1493,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param entity the entity for which to load all join entities
-     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source, where the joins
-     *        are loaded on the calling thread, in the transaction
+     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source or when
+     *        {@code dataSource()} returns {@code null}, where the joins are loaded on the calling thread
      * @throws IllegalArgumentException if {@code entity} or {@code executor} is {@code null},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws RejectedExecutionException if {@code executor} rejects a join task
@@ -1551,7 +1555,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     /**
      * Loads all join entities for a collection of entities with optional parallel execution.
      * When parallel execution is enabled, the join properties are loaded concurrently, one task per property name.
-     * Inside a transaction on the DAO's data source, the loads run on the calling thread, in the transaction.
+     * Inside a transaction on the DAO's data source (or when its {@code dataSource()} returns {@code null}, which disables
+     * executor use), the loads run on the calling thread; in a transaction they can see uncommitted writes.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1606,8 +1611,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *
      * @param entities the collection of entities for which to load all join entities.
      *                 If {@code null} or empty, no associations are loaded after argument validation
-     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source, where the joins
-     *        are loaded on the calling thread, in the transaction
+     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source or when
+     *        {@code dataSource()} returns {@code null}, where the joins are loaded on the calling thread
      * @throws IllegalArgumentException if {@code executor} is {@code null},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
      *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
@@ -2087,7 +2092,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     /**
      * Loads multiple join entities for a single entity only if they are currently {@code null},
      * with optional parallel execution.
-     * Inside a transaction on the DAO's data source, the loads run on the calling thread, in the transaction.
+     * Inside a transaction on the DAO's data source (or when its {@code dataSource()} returns {@code null}, which disables
+     * executor use), the loads run on the calling thread; in a transaction they can see uncommitted writes.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2154,8 +2160,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *
      * @param entity the entity for which to load join entities
      * @param joinEntityPropNames the property names of the join entities to load. If {@code null} or empty, no associations are loaded after argument validation
-     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source, where the joins
-     *        are loaded on the calling thread, in the transaction
+     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source or when
+     *        {@code dataSource()} returns {@code null}, where the joins are loaded on the calling thread
      * @throws IllegalArgumentException if {@code entity} or {@code executor} is {@code null}, or if any of the
      *                                  {@code joinEntityPropNames} is {@code null} or empty or is not the exact name of a property of the DAO's entity class
      *                                  (names are case- and underscore-sensitive, so a variant such as {@code "ORDERS"} for {@code "orders"} is rejected,
@@ -2248,7 +2254,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     /**
      * Loads multiple join entities for a collection of entities only if they are currently {@code null},
      * with optional parallel execution.
-     * Inside a transaction on the DAO's data source, the loads run on the calling thread, in the transaction.
+     * Inside a transaction on the DAO's data source (or when its {@code dataSource()} returns {@code null}, which disables
+     * executor use), the loads run on the calling thread; in a transaction they can see uncommitted writes.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2315,8 +2322,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param entities the collection of entities for which to load join entities.
      *                 If {@code null} or empty, this method returns after checking {@code joinEntityPropNames}
      * @param joinEntityPropNames the property names of the join entities to load. If {@code null} or empty, no associations are loaded after argument validation
-     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source, where the joins
-     *        are loaded on the calling thread, in the transaction
+     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source or when
+     *        {@code dataSource()} returns {@code null}, where the joins are loaded on the calling thread
      * @throws IllegalArgumentException if {@code executor} is {@code null}, or if any of the
      *                                  {@code joinEntityPropNames} is {@code null} or empty or is not the exact name of a property of the DAO's entity class
      *                                  (names are case- and underscore-sensitive, so a variant such as {@code "ORDERS"} for {@code "orders"} is rejected,
@@ -2387,7 +2394,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     /**
      * Loads all join entities for a single entity only if they are currently {@code null},
      * with optional parallel execution.
-     * Inside a transaction on the DAO's data source, the loads run on the calling thread, in the transaction.
+     * Inside a transaction on the DAO's data source (or when its {@code dataSource()} returns {@code null}, which disables
+     * executor use), the loads run on the calling thread; in a transaction they can see uncommitted writes.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2444,8 +2452,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * }</pre>
      *
      * @param entity the entity for which to load join entities
-     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source, where the joins
-     *        are loaded on the calling thread, in the transaction
+     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source or when
+     *        {@code dataSource()} returns {@code null}, where the joins are loaded on the calling thread
      * @throws IllegalArgumentException if {@code entity} or {@code executor} is {@code null},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property
      * @throws RejectedExecutionException if {@code executor} rejects a join task
@@ -2505,7 +2513,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     /**
      * Loads all join entities for a collection of entities only if they are currently {@code null},
      * with optional parallel execution.
-     * Inside a transaction on the DAO's data source, the loads run on the calling thread, in the transaction.
+     * Inside a transaction on the DAO's data source (or when its {@code dataSource()} returns {@code null}, which disables
+     * executor use), the loads run on the calling thread; in a transaction they can see uncommitted writes.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2564,8 +2573,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      *
      * @param entities the collection of entities for which to load join entities.
      *                 If {@code null} or empty, no associations are loaded after argument validation
-     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source, where the joins
-     *        are loaded on the calling thread, in the transaction
+     * @param executor the executor to use for parallel loading; not used inside a transaction on the DAO's data source or when
+     *        {@code dataSource()} returns {@code null}, where the joins are loaded on the calling thread
      * @throws IllegalArgumentException if {@code executor} is {@code null},
      *                                  or a join being loaded has a disallowed null/default key or multiple rows for a map-valued property,
      *         or if {@code entities} contains a {@code null} element (rejected before any statement runs)
@@ -2702,7 +2711,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * @param entity the owner whose properties are inspected
      * @param joinEntityPropNames the requested property names
      * @return distinct names of null join properties in first-seen order
-     * @throws IllegalArgumentException if a name is empty or unknown, a missing property is not a join,
+     * @throws IllegalArgumentException if a name is {@code null}, empty or unknown, a missing property is not a join,
      *         or a missing association requires a disallowed join key
      */
     @SuppressWarnings("deprecation")

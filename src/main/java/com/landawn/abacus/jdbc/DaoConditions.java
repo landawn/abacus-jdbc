@@ -69,13 +69,25 @@ abstract class DaoConditions {
         this.named = named;
     }
 
-    /** Returns the original string when its spelling is already suitable for the builder. */
+    /**
+     * Rewrites dialect-specific literals in a SQL fragment so the builder reads them as the database does.
+     *
+     * @param sql the fragment: a column, table or join entity name, or a predicate expression
+     * @param column {@code true} for a name or projection, {@code false} for a predicate expression
+     * @return the original string instance when its spelling is already suitable for the builder, otherwise the rewrite
+     */
     abstract String normalize(String sql, boolean column);
 
     private String column(final String name) {
         return normalize(name, true);
     }
 
+    /**
+     * Normalizes a table or join entity name; by default the same as a column name.
+     *
+     * @param name the table or join entity, possibly with an alias
+     * @return the original string instance if unchanged, otherwise the rewrite
+     */
     String table(final String name) {
         return column(name);
     }
@@ -86,12 +98,31 @@ abstract class DaoConditions {
         return cond.getClass().getPackage() == CONDITION_PACKAGE;
     }
 
+    /**
+     * Adapts a condition tree, normalizing every literal it renders, including a single outer literal.
+     *
+     * @param cond the condition; may be {@code null}
+     * @return {@code cond} itself when nothing needs to change, {@code null} for {@code null}, otherwise a rebuilt tree
+     *         that reuses unchanged built-in subtrees where possible; rebuilding a parent may materialize an unchanged
+     *         application-defined operand once as a snapshot so its getters are not evaluated again during binding
+     * @throws IllegalArgumentException if the tree is cyclic, or an application condition reports a structure the
+     *         builder would reject (for example a clause inside a logical condition, or a SQL expression without a literal)
+     */
     final Condition adapt(final Condition cond) {
         return adapt(cond, false);
     }
 
-    // A single outer literal may become an ORDER BY or disappear when the DAO handles
-    // limits. Leave it to that scan, while still adapting operands, joins and HAVING.
+    /**
+     * Adapts a condition tree as {@link #adapt(Condition)} does, optionally leaving a single outer literal unchanged.
+     * Such a literal may become an ORDER BY or disappear when the DAO handles limits, so the caller's own scan
+     * normalizes it; operands, joins and HAVING are still adapted.
+     *
+     * @param cond the condition; may be {@code null}
+     * @param keepOuterLiteral whether to leave the outer literal (the condition itself, the operand of a WHERE, including
+     *        the WHERE of a criteria, or the end of an unbranched chain of single-operand junctions) to the caller
+     * @return {@code cond} itself when nothing needs to change, otherwise a rebuilt tree
+     * @throws IllegalArgumentException as for {@link #adapt(Condition)}
+     */
     final Condition adapt(final Condition cond, final boolean keepOuterLiteral) {
         if (cond == null) {
             return null;

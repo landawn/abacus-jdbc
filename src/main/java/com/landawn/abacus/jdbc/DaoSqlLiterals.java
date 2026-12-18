@@ -31,9 +31,15 @@ final class DaoSqlLiterals {
     private DaoSqlLiterals() {
     }
 
+    /**
+     * Where the scanned text is rendered. {@code COLUMN} and {@code UPPER_COLUMN} are projections whose prefixes follow the
+     * builder's lower- or upper-case naming policy; {@code TABLE} is a table or join entity; {@code PREDICATE} and
+     * {@code NAMED_FRAGMENT} are condition text.
+     */
     enum LiteralContext {
         COLUMN, UPPER_COLUMN, TABLE, PREDICATE, NAMED_FRAGMENT;
 
+        /** Returns {@code true} for a name or projection, where comments are not skipped between string segments. */
         boolean isIdentifierOrProjection() {
             return this == COLUMN || this == UPPER_COLUMN || this == TABLE;
         }
@@ -50,8 +56,22 @@ final class DaoSqlLiterals {
         return false;
     }
 
-    // H2 and HSQLDB join adjacent string segments before decoding them. Inserting a
-    // prefix partway through a chain breaks typed literals such as DATE '2024-' '01-01'.
+    /**
+     * Returns the rewrite of an H2 or HSQLDB string whose first segment (or HSQLDB character-set introducer) starts at
+     * {@code tokenStart}, covering its adjacent segments and any {@code UESCAPE} clause (and, in a column, a trailing bare
+     * alias). H2 and HSQLDB join adjacent string segments before decoding them, and inserting a prefix partway through a
+     * chain breaks typed literals such as {@code DATE '2024-' '01-01'}, so the whole chain becomes one literal.
+     *
+     * @param sql the SQL text
+     * @param tokenStart the index of the first segment's opening quote, or of an HSQLDB {@code _charset} introducer
+     * @param column whether the text is a name or projection, where comments are not skipped
+     * @param style {@link SqlCommentStyle#H2} or {@link SqlCommentStyle#HSQLDB}
+     * @param lastCr the HSQLDB line-comment carriage-return hint, or {@code -1}
+     * @return the chain to rewrite, or {@code null} if the named parser already reads it correctly, it has another
+     *         prefix, its first segment is unterminated, or it must be left for the database to reject
+     * @throws IllegalArgumentException if H2 segments are separated by text that does not join them, or a later segment
+     *         is unterminated
+     */
     static StringChain stringChain(final String sql, final int tokenStart, final boolean column, final SqlCommentStyle style, final int lastCr) {
         final int start;
         if (sql.charAt(tokenStart) == '_') {
@@ -358,9 +378,19 @@ final class DaoSqlLiterals {
                 || sql.indexOf('\u202f', first) >= 0);
     }
 
-    // Return -1 for a pair of separate H2 string tokens. H2 permits nonbreaking spaces and
-    // dash comments before UESCAPE or an alias, but only joins segments across Java whitespace
-    // and slash comments. Flattening the gap to a space could turn invalid SQL into a match.
+    /**
+     * Returns the index of the next token after a string's closing quote, past whitespace and (outside a column)
+     * comments, or {@code -1} for a pair of separate H2 string tokens. H2 permits nonbreaking spaces and dash comments
+     * before UESCAPE or an alias, but only joins segments across Java whitespace and slash comments. Flattening the gap
+     * to a space could turn invalid SQL into a match.
+     *
+     * @param sql the SQL text
+     * @param closing the index of the closing quote
+     * @param column whether comments are kept (not skipped)
+     * @param style the comment style
+     * @param lastCr the HSQLDB line-comment carriage-return hint, or {@code -1}
+     * @return the next token index ({@code sql.length()} at the end), or {@code -1} as described
+     */
     static int afterString(final String sql, final int closing, final boolean column, final SqlCommentStyle style, final int lastCr) {
         final int next = nextToken(sql, closing + 1, column, style, lastCr);
         if (style == SqlCommentStyle.H2 && next < sql.length() && sql.charAt(next) == '\'') {
@@ -686,6 +716,20 @@ final class DaoSqlLiterals {
         return quote < sql.length() && sql.charAt(quote) == '\'';
     }
 
+    /**
+     * Appends a dollar-quoted, Oracle q/nq or plain (optionally national) literal as an ordinary quoted string the
+     * builder and named parser read correctly: apostrophes doubled, and backslashes escaped with the dialect's
+     * mechanism ({@code E'...'}, Snowflake backslash escapes, or an Oracle {@code REPLACE} that is cast back to
+     * {@code CHAR}/{@code NCHAR} when the length is unambiguous) when the literal contains a backslash the named parser
+     * could misread.
+     *
+     * @param result the output
+     * @param sql the SQL text
+     * @param start the index of the literal's first character, including any prefix
+     * @param end the exclusive end of the literal
+     * @param style the comment style of the dialect
+     * @throws IllegalArgumentException if an Oracle q literal uses a whitespace delimiter
+     */
     static void appendQuotedLiteral(final StringBuilder result, final String sql, final int start, final int end, final SqlCommentStyle style) {
         final boolean dollar = sql.charAt(start) == '$';
         final boolean national = sql.charAt(start) == 'n' || sql.charAt(start) == 'N';

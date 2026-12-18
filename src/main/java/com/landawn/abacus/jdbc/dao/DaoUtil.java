@@ -34,6 +34,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.AbstractList;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
@@ -110,6 +111,10 @@ import com.landawn.abacus.util.function.Function;
  *   <li>Asynchronous operation completion and result aggregation — joining batches of futures,
  *       restoring the interrupt status when needed, and combining failures without losing their causes</li>
  *   <li>Join metadata retrieval — looking up {@link JoinInfo} for an entity's join properties</li>
+ *   <li>Data-source pinning — keeping a multi-statement operation (a join load, batched read or upsert) on one
+ *       data source of the calling thread (see {@link #withPinnedDataSource(DaoBase, DataSource, Throwables.Supplier)})</li>
+ *   <li>Key matching — typed bind parameters ({@link TypedParameter}) and comparison hints that group batch lookup
+ *       results with their requested keys; the SQL predicate, never a hint, decides whether two keys match</li>
  * </ul>
  *
  * <p>
@@ -312,6 +317,8 @@ public final class DaoUtil {
      * Reports each group of executor deletes to the calling proxy after all its workers finish,
      * including on failure. A forwarding default method can read the affected tables before it
      * returns. Observing only the helper leaves its executor and unrelated tasks untouched.
+     * Observers nest per thread: the innermost one registered for the deleting DAO is notified, and the thread-local
+     * entry is removed when the outermost call returns.
      *
      * @param <T> the invocation result type
      * @param <E> the failure type of the invocation
@@ -771,10 +778,13 @@ public final class DaoUtil {
     }
 
     /**
-     * Indicates whether a declared key can contain a JDBC scalar whose Java equality is by identity.
+     * Indicates whether a declared key can contain a JDBC scalar whose Java equality is by identity
+     * ({@link StringBuilder}, {@link StringBuffer} or an atomic number/boolean): {@code true} for those types and their
+     * supertypes such as {@code Object}, {@code CharSequence} or {@code Number}.
      *
-     * @param type the declared component type
-     * @return whether the key may need a value snapshot for comparison
+     * @param type the declared component type; must not be {@code null}
+     * @return whether the key may need a value snapshot for comparison (see {@link #keyComponent(Object)})
+     * @throws NullPointerException if {@code type} is {@code null}
      */
     @Internal
     public static boolean hasIdentityKeyType(final Class<?> type) {
@@ -787,8 +797,9 @@ public final class DaoUtil {
      * Recognizes scalar JDBC types that also expose bean properties. Both DAO creation and ID batch
      * validation must allow these when the entity actually declares the corresponding scalar.
      *
-     * @param type the declared ID type
-     * @return whether this type has a scalar binding despite its bean accessors
+     * @param type the declared ID type; may be {@code null}
+     * @return whether this type (a {@link Calendar} or {@link AtomicBoolean}, or a subclass) has a scalar binding despite
+     *         its bean accessors; {@code false} for {@code null}
      */
     @Internal
     public static boolean isScalarIdWithAccessors(final Class<?> type) {
@@ -824,7 +835,8 @@ public final class DaoUtil {
      * new keys takes one query, and a single hidden match takes logarithmically many queries.
      *
      * @param <K> the key or input type
-     * @param keys the distinct inputs to check, within the original query size limit
+     * @param keys the distinct inputs to check, within the original query size limit; a single input goes straight to
+     *        {@code verifyOne}, and an empty list runs no lookup
      * @param hasMatch tests whether a group of two or more inputs selects any row
      * @param verifyOne runs the individual lookup for a possible match, which can still be absent
      * @throws SQLException if either lookup fails
@@ -852,8 +864,8 @@ public final class DaoUtil {
      * {@link BigDecimal} (canonicalized by {@code stripTrailingZeros()}), and floating-point signed
      * zero ({@code float}/{@code double}) are fully covered by local hints.
      *
-     * @param type the declared key component type
-     * @return whether an unmatched key can need a further SQL lookup
+     * @param type the declared key component type, or {@code null} if unknown
+     * @return whether an unmatched key can need a further SQL lookup; {@code true} for {@code null}
      */
     @Internal
     public static boolean mayMatchOutsideHint(final Class<?> type) {
@@ -866,8 +878,8 @@ public final class DaoUtil {
      * For example, the default enum mapping binds names, so a case-insensitive column can
      * match two different constants even when the enum does not implement {@link CharSequence}.
      *
-     * @param type the declared key component type
-     * @return whether this component can need verification against the database
+     * @param type the declared key component type, or {@code null} if unknown
+     * @return whether this component can need verification against the database; {@code true} for {@code null}
      */
     @Internal
     public static boolean mayHaveKeyAliases(final Class<?> type) {
@@ -994,15 +1006,16 @@ public final class DaoUtil {
     }
 
     /**
-     * Selects one comparison hint for all stored and requested keys in a lookup.
-     * Primary-strength collations can equate Y with Ü or Ű in Swedish, aa with å in Danish
+     * Selects, from the keys of a lookup index, one comparison hint function to apply to all stored and requested keys
+     * of that lookup. Primary-strength collations can equate Y with Ü or Ű in Swedish, aa with å in Danish
      * and Norwegian, and æ with ä in Danish. Accent folding alone hides such collisions
      * when both spellings have exact hits. Broaden these hints only for batches containing
      * the affected letters, so ordinary U and Y keys can still share one batch lookup.
      *
-     * @param keys the keys in the lookup index
+     * @param keys the keys in the lookup index; must not be {@code null}
      * @param composite whether each key contains several components
-     * @return a function for grouping candidate matches. The original SQL predicate still decides equality
+     * @return a function for grouping candidate matches ({@link #normalizedMatchCandidate(Object)} when no key contains an
+     *         affected letter). The original SQL predicate still decides equality
      */
     @Internal
     public static Function<Object, Object> matchHintForBatch(final Collection<?> keys, final boolean composite) {
@@ -1232,8 +1245,9 @@ public final class DaoUtil {
      * Returns the {@code idExtractor()} declared by the given DAO when it is a CRUD-insert-capable DAO
      * (any {@code CrudInsertOps} variant, including {@link CrudDao} and {@link NonUpdateCrudDao}), otherwise {@code null}.
      *
-     * @param dao the DAO instance to inspect.
-     * @return the DAO's declared id extractor, or {@code null} if the DAO has none.
+     * @param dao the DAO instance to inspect; may be {@code null}.
+     * @return the DAO's declared id extractor, or {@code null} if {@code dao} is {@code null}, is not CRUD-insert-capable,
+     *         or declares none.
      */
     public static Jdbc.BiRowMapper<?> getDeclaredIdExtractor(final DaoBase<?, ?> dao) {
         return dao instanceof final CrudInsertOps<?, ?, ?> inserts ? inserts.idExtractor() : null;
@@ -1395,8 +1409,9 @@ public final class DaoUtil {
      * @param <ID> the ID type of the entity
      * @param entity the entity instance from which to extract the ID. Must not be {@code null}.
      * @param idPropNameList the list of ID property names. Must not be {@code null} or empty.
-     * @param entityInfo the bean information for the entity class
-     * @return the extracted ID value (simple value for single ID, {@link Seid} for composite ID)
+     * @param entityInfo the bean information for the entity class. Must not be {@code null}.
+     * @return the extracted ID value (simple value for single ID, possibly {@code null}; a new {@link Seid} for a
+     *         composite ID, which holds {@code null} for a {@code null} component)
      * @throws IllegalArgumentException if an argument is null or the ID property list is empty or contains an unknown name
      */
     static <T, ID> ID extractId(final T entity, final List<String> idPropNameList, final BeanInfo entityInfo) throws IllegalArgumentException {
@@ -1437,9 +1452,10 @@ public final class DaoUtil {
      *
      * @param <T> the entity type
      * @param <ID> the ID type of the entity
-     * @param idPropNameList the list of ID property names. Must not be {@code null} or empty.
-     * @param entityInfo the bean information for the entity class
-     * @return a function that extracts ID values from entities
+     * @param idPropNameList the list of ID property names. Must not be {@code null} or empty. The names are resolved
+     *        once, when the function is created.
+     * @param entityInfo the bean information for the entity class. Must not be {@code null}.
+     * @return a function that extracts ID values from entities (a new {@link Seid} per call for a composite ID)
      * @throws IllegalArgumentException if an argument is null or the ID property list is empty or contains an unknown name
      */
     static <T, ID> Function<T, ID> createIdExtractor(final List<String> idPropNameList, final BeanInfo entityInfo) throws IllegalArgumentException {
@@ -2180,6 +2196,119 @@ public final class DaoUtil {
         return arguments == null ? null : ArgumentSnapshot.copyOf(arguments);
     }
 
+    private static final ThreadLocal<ArrayDeque<ForwardedArgumentObserver>> FORWARDED_ARGUMENT_OBSERVERS = new ThreadLocal<>();
+
+    private static final class ForwardedArgumentObserver {
+        final Object proxy;
+        final Consumer<Object> observer;
+
+        ForwardedArgumentObserver(final Object proxy, final Consumer<Object> observer) {
+            this.proxy = proxy;
+            this.observer = observer;
+        }
+    }
+
+    /**
+     * Observes the argument a handler finally passes to the next forwarded {@code list} call. {@code batchGet} uses
+     * this to tell which projection its overridable {@code list} call actually received.
+     *
+     * @param proxy the DAO proxy the forwarded call is made on
+     * @param observer receives the argument after {@code beforeInvoke} handlers have run
+     * @return a token to pass to {@link #stopObservingForwardedArgument(Object)}
+     */
+    @Internal
+    public static Object observeForwardedArgument(final Object proxy, final Consumer<Object> observer) {
+        ArrayDeque<ForwardedArgumentObserver> observers = FORWARDED_ARGUMENT_OBSERVERS.get();
+        if (observers == null) {
+            observers = new ArrayDeque<>(2);
+            FORWARDED_ARGUMENT_OBSERVERS.set(observers);
+        }
+        final ForwardedArgumentObserver entry = new ForwardedArgumentObserver(proxy, observer);
+        observers.push(entry);
+        return entry;
+    }
+
+    /**
+     * Claims the pending forwarded-argument observation for the exact DAO proxy and method invocation. Claiming at
+     * invocation entry, before {@code beforeInvoke} handlers run, keeps a reentrant/overloaded nested {@code list}
+     * call from consuming the observation and lets the handlers of this invocation report into their own token.
+     *
+     * @param proxy the DAO proxy being invoked
+     * @param methodName the fully qualified DAO method name
+     * @return the claimed token, or {@code null} if this invocation is not the awaited forwarded {@code list} call
+     */
+    @Internal
+    public static Object claimForwardedArgumentObserver(final Object proxy, final String methodName) {
+        if (!methodName.endsWith(".list")) {
+            return null;
+        }
+        final ArrayDeque<ForwardedArgumentObserver> observers = FORWARDED_ARGUMENT_OBSERVERS.get();
+        if (observers == null || observers.isEmpty()) {
+            return null;
+        }
+        final ForwardedArgumentObserver entry = observers.peek();
+        if (entry.proxy != proxy) {
+            return null;
+        }
+        observers.pop();
+        if (observers.isEmpty()) {
+            FORWARDED_ARGUMENT_OBSERVERS.remove();
+        }
+        return entry;
+    }
+
+    /**
+     * Removes a forwarded-argument observation that was not consumed by a handler dispatch.
+     *
+     * @param token the value returned by {@link #observeForwardedArgument(Object, Consumer)}
+     */
+    @Internal
+    public static void stopObservingForwardedArgument(final Object token) {
+        final ArrayDeque<ForwardedArgumentObserver> observers = FORWARDED_ARGUMENT_OBSERVERS.get();
+        if (observers == null) {
+            return;
+        }
+        observers.remove(token);
+        if (observers.isEmpty()) {
+            FORWARDED_ARGUMENT_OBSERVERS.remove();
+        }
+    }
+
+    /**
+     * Reports the effective argument of the exact invocation that claimed {@code token}.
+     *
+     * @param token a token returned by {@link #claimForwardedArgumentObserver(Object, String)}
+     * @param argument the effective first invocation argument
+     */
+    @Internal
+    public static void reportForwardedArgument(final Object token, final Object argument) {
+        if (token instanceof final ForwardedArgumentObserver entry) {
+            entry.observer.accept(argument);
+        }
+    }
+
+    /**
+     * Returns whether the DAO interface overrides the two-argument {@code list(Collection, Condition)} method.
+     * Such an override may derive a different projection than the collection it receives; {@code batchGet} cannot
+     * infer which columns that override read, so it must not use the supplied projection for cross-batch ID matching.
+     *
+     * @param dao the DAO proxy
+     * @return {@code true} if the DAO interface declares a default override of that {@code list} method
+     */
+    @Internal
+    public static boolean hasApplicationListOverride(final Object dao) {
+        for (final Class<?> iface : dao.getClass().getInterfaces()) {
+            try {
+                if (iface.getMethod("list", Collection.class, Condition.class).isDefault()) {
+                    return true;
+                }
+            } catch (final NoSuchMethodException ignored) {
+                // This interface does not expose the two-argument list operation.
+            }
+        }
+        return false;
+    }
+
     /**
      * Keeps the same owners in encounter order through join-key validation, routing and execution.
      * The snapshot is shallow. Callers must keep the entities' join keys stable. It preserves
@@ -2189,7 +2318,7 @@ public final class DaoUtil {
      *
      * @param <T> the owner type
      * @param entities the owners to process, or {@code null} for none
-     * @return an unmodifiable list of owners
+     * @return an unmodifiable list of owners; empty for a {@code null} or empty input
      */
     @Internal
     public static <T> List<T> snapshotJoinOwners(final Collection<T> entities) {
@@ -2432,10 +2561,12 @@ public final class DaoUtil {
 
     /**
      * Resolves a selected name to its mapped property, including column spellings recognized by the row mapper.
+     * Only a Java identifier is resolved: a nested path ({@code "address.street"}), a quoted name or an expression
+     * yields {@code null}.
      *
-     * @param bean the entity mapping
-     * @param name the selected name
-     * @return the property or {@code null} for an expression or an unmapped name
+     * @param bean the entity mapping; must not be {@code null}
+     * @param name the selected name; may be {@code null}
+     * @return the property or {@code null} for a {@code null}/empty name, an expression or an unmapped name
      */
     @Internal
     public static PropInfo selectedProperty(final BeanInfo bean, final String name) {
@@ -2512,8 +2643,9 @@ public final class DaoUtil {
     /**
      * A consumer that converts an exception to {@link UncheckedSQLException} (or another runtime exception) and throws it.
      * <p>
-     * Used by {@link #uncheckedComplete(List)} and {@link #uncheckedCompleteSum(List)} to surface
-     * failures from completed futures. An existing {@link UncheckedSQLException} is rethrown as itself, not wrapped
+     * Used by {@link #uncheckedComplete(List)}, {@link #uncheckedCompleteSum(List)} and the join tasks of unchecked DAOs to
+     * surface failures from completed futures. An {@link InterruptedException} never sets the calling thread's interrupt
+     * status here (the failure may come from a worker thread); the callers restore it themselves. An existing {@link UncheckedSQLException} is rethrown as itself, not wrapped
      * again: unchanged when it is the exception passed in; when it is found under carrier wrappers
      * ({@link ExecutionException}, {@link CompletionException}, {@link InvocationTargetException}, {@link UndeclaredThrowableException}),
      * failures suppressed on the dropped wrappers are added to it. A {@link SQLException}, or an exception
@@ -2591,8 +2723,8 @@ public final class DaoUtil {
     /**
      * A consumer that re-throws an exception as a checked {@link SQLException} when possible, or as a runtime exception otherwise.
      * <p>
-     * Used by {@link #complete(List)} and {@link #completeSum(List)} to surface failures from
-     * completed futures. If the exception is a {@link SQLException} or has a SQLException as its
+     * Used by {@link #complete(List)}, {@link #completeSum(List)} and the join tasks of checked DAOs to surface failures from
+     * completed futures; like {@link #throwUncheckedSQLException}, it never sets the interrupt status. If the exception is a {@link SQLException} or has a SQLException as its
      * cause, the SQLException is re-thrown. Suppressed failures collected on an enclosing exception, or on any
      * wrapper unwrapped to reach the SQLException, are transferred to that SQLException. An {@link Error} a future's
      * task threw is rethrown as itself. Otherwise, the exception is converted to a runtime exception via {@link ExceptionUtil#toRuntimeException}.
@@ -3303,7 +3435,10 @@ public final class DaoUtil {
      * @param action the action to execute
      * @return the result of {@code action}
      * @throws NullPointerException if {@code action} is {@code null}
-     * @throws UncheckedSQLException if the action fails with a SQL-related exception; other runtime failures are propagated
+     * @throws UncheckedSQLException if the action fails with a SQL-related exception (an existing
+     *         {@code UncheckedSQLException} is rethrown as itself); other runtime failures and errors are propagated, and an
+     *         undeclared checked exception is converted to a runtime exception (an {@link InterruptedException} thrown on
+     *         this thread to an {@link UncheckedInterruptedException}, restoring the interrupt status)
      */
     public static <R> R uncheckedSql(final Throwables.Supplier<R, SQLException> action) throws NullPointerException, UncheckedSQLException {
         try {

@@ -34,7 +34,8 @@ import com.landawn.abacus.jdbc.JdbcUtil;
 sealed interface CrudDeleteOps<T, ID, TD extends DaoBase<T, TD>> extends DeleteOps<T, TD> permits CrudDao, UncheckedCrudDeleteOps {
     /**
      * Deletes an entity from the database, using the values of its ID properties.
-     * Populate every ID component before calling this method.
+     * Populate every ID component before calling this method: a {@code null} component is bound as
+     * {@code key = NULL}, which matches no row, so nothing is deleted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

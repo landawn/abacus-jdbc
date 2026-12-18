@@ -55,6 +55,11 @@ import com.landawn.abacus.util.u.OptionalShort;
  * metadata, a row stream defers that lookup until traversal. Pagination can resolve the dialect while
  * checking the required ordering before returning a page stream.
  *
+ * <p>Besides the per-method argument checks, every read that takes a {@code Condition} or selected
+ * property names throws {@link IllegalArgumentException} for SQL text it cannot pass on safely, for
+ * example a literal predicate with an unclosed block comment or a selected expression that contains a
+ * comment. A lazy stream can report this when it is first read.</p>
+ *
  * <p>Contains no data-modifying operations, so it is the root capability mixed into read-only DAOs
  * ({@link ReadOnlyDao}).</p>
  *
@@ -820,12 +825,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     /**
      * Queries a single non-null value from one column for the first record matching the condition, mapping it with a custom row mapper.
      * Only the first matching record is read; any remaining matching records are ignored.
+     * {@code rowMapper} is also called when the column value is SQL {@code NULL}, so it must handle that case.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Optional<LocalDateTime> createdDate = dao.queryForSingleNonNull(
      *     "created_at",
-     *     Filters.eq("id", 123),
+     *     Filters.and(Filters.eq("id", 123), Filters.isNotNull("created_at")),
      *     rs -> rs.getTimestamp(1).toLocalDateTime()
      * );
      * }</pre>
@@ -919,12 +925,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Queries a unique non-null value from one column using a custom row mapper, throwing if more than one record matches.
+     * {@code rowMapper} is also called when the column value is SQL {@code NULL}, so it must handle that case.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Optional<ZonedDateTime> lastLogin = dao.queryForUniqueNonNull(
      *     "last_login",
-     *     Filters.eq("username", "john_doe"),
+     *     Filters.and(Filters.eq("username", "john_doe"), Filters.isNotNull("last_login")),
      *     rs -> ZonedDateTime.ofInstant(
      *         rs.getTimestamp(1).toInstant(),
      *         ZoneId.systemDefault()
