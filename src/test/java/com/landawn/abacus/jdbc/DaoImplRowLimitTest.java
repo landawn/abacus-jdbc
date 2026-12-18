@@ -95,7 +95,8 @@ class DaoImplRowLimitTest extends DaoImplAnnotatedQueryTestSupport {
         final String text = "score >= 3 " + opener + " outer /* inner */ LIMIT 1 */ AND id < 10";
         final var predicate = Filters.expr(text);
 
-        assertEquals(0, dao.count(Filters.where(predicate)));
+        // Clause constructors reject a MySQL executable comment whose body holds another comment opener; pass bare expr for "/*!".
+        assertEquals(0, dao.count("/*!".equals(opener) ? predicate : Filters.where(predicate)));
 
         final String sql = preparedSql();
         assertTrue(sql.endsWith("WHERE SCORE >= 3 AND ID < 10"), sql);
@@ -532,17 +533,29 @@ class DaoImplRowLimitTest extends DaoImplAnnotatedQueryTestSupport {
     void sqliteNamedSubQueryRetainsItsLineBoundaryAndParameters(final boolean configured) throws SQLException {
         when(database.getDatabaseProductName()).thenReturn("SQLite");
         final LimitDao dao = configured ? dialect("SQLite") : create(LimitDao.class);
-        final String subSql = "SELECT id FROM coverage_record WHERE id>0 --hint\r AND id=4\n AND id<=?";
-        final SubQuery raw = new SubQuery(subSql, List.of(3L));
-        try (var query = dao.prepareNamedQuery(List.of("id"), Filters.in("id", raw))) {
+        // ParsedSql rejects ambiguous lone-CR '--' comments in raw SubQuery SQL, so verify SQLite's lone-CR
+        // line-comment boundary in a structured SubQuery and raw SubQuery rewrite/immutability with SQLite escapes.
+        final SubQuery structured = Filters.subQuery("coverage_record", List.of("id"),
+                Filters.and(Filters.expr("id>0 --hint\r AND id=4\n"), Filters.le("id", 3L)));
+        try (var query = dao.prepareNamedQuery(List.of("id"), Filters.in("id", structured))) {
             final String sql = preparedSql();
             // SQLite ignores a lone CR until LF. Ending the comment early adds an impossible restriction.
             assertFalse(sql.contains("ID=4"), sql);
-            assertTrue(sql.contains("ID<=?"), sql);
+            assertTrue(sql.contains("ID <= ?"), sql);
             verify(statement).setLong(1, 3L);
         }
+
+        clearInvocations(connection, statement);
+        final String subSql = "SELECT id FROM coverage_record WHERE id<=? AND note = 'a\\'";
+        final SubQuery raw = new SubQuery(subSql, List.of(5L));
+        try (var query = dao.prepareNamedQuery(List.of("id"), Filters.in("id", raw))) {
+            final String sql = preparedSql();
+            assertTrue(sql.contains("ID<=?"), sql);
+            assertTrue(sql.contains("REPLACE('A\\\\', '\\\\', CHAR(92))"), sql);
+            verify(statement).setLong(1, 5L);
+        }
         assertEquals(subSql, raw.rawSql());
-        assertEquals(List.of(3L), raw.parameters());
+        assertEquals(List.of(5L), raw.parameters());
     }
 
     @ParameterizedTest
@@ -599,13 +612,24 @@ class DaoImplRowLimitTest extends DaoImplAnnotatedQueryTestSupport {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "$tag$", "$x(o'neil)", ":x((part)", "@tag(ns's)" })
+    @ValueSource(strings = { "$tag$", "$x((part)", ":x((part)", "@tag((part)" })
     void sqliteParameterNamesDoNotConcealTheOuterOrdering(final String name) throws SQLException {
         when(database.getDatabaseProductName()).thenReturn("SQLite");
         final var dao = create(DaoImplReadOperationsTestSupport.RecordDao.class);
         assertEquals(0, dao.count(Filters.expr("id = " + name + " AND score = 3 ORDER BY id")));
         final String sql = preparedSql();
         assertTrue(sql.endsWith("WHERE ID = " + name.toUpperCase(Locale.ROOT) + " AND SCORE = 3"), sql);
+    }
+
+    @Test
+    void sqliteQuotedParameterNamesDoNotMisparseQuotedOrOuterOrdering() throws SQLException {
+        when(database.getDatabaseProductName()).thenReturn("SQLite");
+        final var dao = create(DaoImplReadOperationsTestSupport.RecordDao.class);
+        // Pair two SQLite parameters containing apostrophes around a quoted 'ORDER BY score' literal so the
+        // dialect-neutral builder sees balanced quotes while a non-SQLite scanner would misread the ORDER BY clauses.
+        assertEquals(0, dao.count(Filters.expr("id = $x(o'neil) AND name = 'ORDER BY score' AND score = @tag(ns's) ORDER BY id")));
+        final String sql = preparedSql().toUpperCase(Locale.ROOT);
+        assertTrue(sql.endsWith("WHERE ID = $X(O'NEIL) AND NAME = 'ORDER BY SCORE' AND SCORE = @TAG(NS'S)"), sql);
     }
 
     @Test

@@ -418,6 +418,17 @@ public final class Jdbc {
     private interface MixedBiReader<T> extends OwnedRowMapper<T>, MixedColumns {
     }
 
+    // Named subinterfaces rather than intersection casts on method references: Eclipse's ECJ drops marker interfaces
+    // (and even subtypes) when compiling an intersection-cast method reference inside a conditional expression.
+    private interface SingleColumnOwnedRowMapper<T> extends OwnedRowMapper<T>, SingleColumn {
+    }
+
+    private interface SingleColumnMixedBiReader<T> extends MixedBiReader<T>, SingleColumn {
+    }
+
+    private interface SingleColumnOwnedResultExtractor<R> extends OwnedResultExtractor<R>, SingleColumn {
+    }
+
     private interface OwnedCollectionReader<T> extends CollectionRowMapper<T>, OwnedCollectionRowMapper {
     }
 
@@ -453,14 +464,14 @@ public final class Jdbc {
     private static <T> BiRowMapper<T> builderBiRow(final ColumnGetter<?> defaultGetter, final Map<String, ColumnGetter<?>> getters,
             final OwnedRowMapper<T> reader, final boolean singleColumn) {
         if (defaultGetter instanceof OwnedColumnGetter && allOwned(getters.values())) {
-            return singleColumn ? (OwnedRowMapper<T> & SingleColumn) reader::read : reader;
+            return singleColumn ? (SingleColumnOwnedRowMapper<T>) reader::read : reader;
         }
-        return singleColumn ? (MixedBiReader<T> & SingleColumn) reader::read : (MixedBiReader<T>) reader::read;
+        return singleColumn ? (SingleColumnMixedBiReader<T>) reader::read : (MixedBiReader<T>) reader::read;
     }
 
     private static <T> BiRowMapper<T> asBiReader(final CollectionRowMapper<? extends T> reader) {
         if (reader instanceof MixedColumns) {
-            return reader instanceof SingleColumn ? (MixedBiReader<T> & SingleColumn) (rs, ignored, cleanup) -> reader.read(rs, cleanup)
+            return reader instanceof SingleColumn ? (SingleColumnMixedBiReader<T>) (rs, ignored, cleanup) -> reader.read(rs, cleanup)
                     : (MixedBiReader<T>) (rs, ignored, cleanup) -> reader.read(rs, cleanup);
         }
         return reader instanceof OwnedCollectionRowMapper ? (OwnedRowMapper<T>) (rs, ignored, cleanup) -> reader.read(rs, cleanup)
@@ -636,7 +647,7 @@ public final class Jdbc {
         };
         // The enclosing query also owns built-in scalar handles and mapper-created rows until its close succeeds.
         if (mapper instanceof SingleColumn) {
-            return (OwnedResultExtractor<List<T>> & SingleColumn) extractor::apply;
+            return (SingleColumnOwnedResultExtractor<List<T>>) extractor::apply;
         }
         return mapper instanceof OwnedRowMapper<?> ? (OwnedResultExtractor<List<T>>) extractor::apply : extractor;
     }
