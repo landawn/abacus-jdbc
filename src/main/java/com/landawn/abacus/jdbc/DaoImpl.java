@@ -2866,6 +2866,44 @@ final class DaoImpl {
         return method.getReturnType();
     }
 
+    // A cached default method can use either side of a pair or a map for its rows.
+    // Resolve inherited bindings at each level and visit recursive type bounds only once.
+    private static Set<Class<?>> cachedRowTypes(final Method method, final Map<TypeVariable<?>, Type> bindings) {
+        final Set<Class<?>> rows = new HashSet<>();
+        collectCachedRowTypes(method.getGenericReturnType(), bindings, rows, new HashSet<>(), 0);
+        return rows.isEmpty() ? Set.of(Object.class) : Set.copyOf(rows);
+    }
+
+    private static void collectCachedRowTypes(final Type declared, final Map<TypeVariable<?>, Type> bindings, final Set<Class<?>> rows, final Set<Type> visited,
+            final int depth) {
+        final Type type = resolveBoundType(declared, bindings);
+        if (type == null || depth >= 32) {
+            rows.add(Object.class); // Inspect erased or deeply nested results only during an active batch.
+        } else if (visited.add(type)) {
+            if (type instanceof final WildcardType wildcard) {
+                collectCachedRowTypes(wildcard.getUpperBounds()[0], bindings, rows, visited, depth + 1);
+            } else if (type instanceof final TypeVariable<?> variable) {
+                collectCachedRowTypes(variable.getBounds()[0], bindings, rows, visited, depth + 1);
+            } else if (type instanceof final GenericArrayType array) {
+                collectCachedRowTypes(array.getGenericComponentType(), bindings, rows, visited, depth + 1);
+            } else {
+                final Class<?> raw = rawClassOfBoundType(type, bindings);
+                if (raw == null) {
+                    rows.add(Object.class);
+                } else if (raw.isArray()) {
+                    collectCachedRowTypes(raw.getComponentType(), bindings, rows, visited, depth + 1);
+                } else if (Map.class.isAssignableFrom(raw) || raw == Tuple2.class) {
+                    collectCachedRowTypes(typeArgument(type, 0, bindings), bindings, rows, visited, depth + 1);
+                    collectCachedRowTypes(typeArgument(type, 1, bindings), bindings, rows, visited, depth + 1);
+                } else if (Iterable.class.isAssignableFrom(raw) || Jdbc.isHolderClass(raw)) {
+                    collectCachedRowTypes(typeArgument(type, 0, bindings), bindings, rows, visited, depth + 1);
+                } else {
+                    rows.add(raw);
+                }
+            }
+        }
+    }
+
     /**
      * Returns the method's parameter types with each parameter declared by a type variable of a parameterized DAO super-interface
      * or an array of that type (e.g. {@code T} or {@code T[]}) resolved through {@code daoTypeBindings}.
@@ -12988,6 +13026,10 @@ final class DaoImpl {
                     }
 
                     final boolean isCacheableReadMethod = isAnnotatedCacheResult || isLocalThreadCacheableQueryMethod;
+                    // Resolve this once per invoker, including inherited List<T> declarations. A query
+                    // can return the active batch's entity even when its declaring DAO targets another table.
+                    final Set<Class<?>> cachedRows = isCacheableReadMethod ? cachedRowTypes(method, daoTypeBindings) : Set.of();
+                    final boolean inspectRows = cachedRows.contains(Object.class);
 
                     // A JSON round trip through the runtime class alone erases generic type arguments (a cached
                     // List<User> came back as a List of Maps), so resolve the declared element/key/value types.
@@ -13267,7 +13309,7 @@ final class DaoImpl {
                         // of its own, as no read that may have fetched the rows of the unsettled work can store them.
                         // A cached list may already have redacted IDs and cannot tell batchGet which columns
                         // were mapped. Include delegated reads here. The final batchGet result remains cacheable.
-                        final boolean readAllowed = mayReadCache && cacheBypassed_TL.get() == null && !BatchProjection.isReading(proxy, entityClass)
+                        final boolean readAllowed = mayReadCache && cacheBypassed_TL.get() == null && !BatchProjection.isReading(proxy, entityClass, cachedRows)
                                 && (joinBeanInfo == null || !DaoUtil.isReadingJoinParent(proxy)) && !PendingCommits.isPending(tableGeneration);
                         // A write (an UPDATE/DELETE, or a custom @Query executed as one) must never be served from or stored in
                         // the result cache: the next identical call would skip the SQL. @RefreshCache is the write-side annotation.
@@ -13305,6 +13347,9 @@ final class DaoImpl {
                         final Jdbc.DaoCache readCache = isLocalThreadCacheEnabled ? localThreadCache : cacheResultEnabled ? daoCacheToUseInMethod : null;
                         if (readCache != null && Strings.isNotEmpty(cacheKey)) {
                             result = readCache.get(cacheKey, proxy, cacheArguments(readCache, args), methodSignature);
+                            if (result != null && inspectRows && BatchProjection.containsRows(result)) {
+                                result = null; // A cached bean has no mapper identity for the active batch.
+                            }
                         }
 
                         if (result != null) {
@@ -13409,7 +13454,8 @@ final class DaoImpl {
                                         .equals(args[0] instanceof List<?> ? args[0] : DaoUtil.snapshotArguments((Collection<?>) args[0]))) {
                                     return result;
                                 }
-                                if (!isCacheableResult(result, resultKind, isLocalThreadCacheEnabled ? null : cacheResultAnno)) {
+                                if (!isCacheableResult(result, resultKind, isLocalThreadCacheEnabled ? null : cacheResultAnno)
+                                        || inspectRows && BatchProjection.containsRows(result)) {
                                     return result;
                                 }
                             } catch (final Throwable failure) { // NOSONAR

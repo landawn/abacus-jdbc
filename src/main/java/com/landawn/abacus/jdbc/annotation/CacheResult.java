@@ -51,8 +51,11 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * same instance with every caller.</p>
  *
  * <p>A multi-batch {@code batchGet} may need the original mapped IDs and JDBC handles to match rows and
- * release discarded duplicates. During capture, reads on that DAO and on delegates for the same entity
- * class bypass both caches. The completed {@code batchGet} result follows its own cache policy.</p>
+ * release discarded duplicates. During capture, reads on that DAO and delegated reads targeting or
+ * returning the same entity class bypass both caches. This includes rows declared through a supertype,
+ * an optional, map keys or values, either element of a {@code Tuple2} or nested procedure result sets.
+ * For {@code Object} results the DAO checks the values for matching rows. The completed
+ * {@code batchGet} result follows its own cache policy.</p>
  *
  * <p>Built-in reads that request join entities bypass both caches, including the nested lookup of
  * the parent. The helper populates the parent in place, and a write to a related table can change

@@ -750,16 +750,21 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * selection. A row with an incomplete selection can appear once per matching batch.</p>
      *
      * <p>When a default method or {@code @Query} overrides {@code list}, an {@code afterInvoke} handler can
-     * edit the results, or the entity can hold JDBC handles, matching uses the IDs captured by the JDBC
+     * edit the results, or the effective selection can return JDBC handles, matching uses IDs captured by the JDBC
      * bean mapper on the calling thread. Each ID is converted once, including when a column getter supplies
      * a stream or reader. Arrays, collections and maps are copied for comparison before application edits.
-     * Copying the list preserves this information. Rows with omitted ID columns and replacement objects
-     * without a captured ID are kept in every matching batch.</p>
+     * Copying the list preserves this information. Rows with omitted ID columns, cyclic ID containers
+     * or replacement objects without a captured ID are kept in every matching batch.</p>
      *
-     * <p>During capture, this DAO and other DAOs for the same entity class bypass both result caches.
-     * The completed {@code batchGet} result remains eligible for caching. Direct JDBC handles owned by
-     * the mapper on discarded duplicates are released after checking all batches for shared handles.
-     * The caller remains responsible for handles in the returned entities. Custom getters retain ownership
+     * <p>During capture, reads on this DAO and delegated reads targeting or returning the same entity
+     * class bypass both result caches. This includes rows declared through supertypes, optionals and
+     * nested result containers. A built-in list that omits handle columns needs no capture solely for
+     * handle cleanup. The completed {@code batchGet} result remains eligible for caching. The mapper
+     * releases owned handles on discarded duplicates after checking the returned entities for shared
+     * handles. This includes locators wrapped by the mapper in optional values, single-element
+     * collections or arrays and those moved to other direct properties by a handler.
+     * Close any LOB streams opened by the mapper and delivered in the returned entities. The caller
+     * remains responsible for delivered handles. Custom getters retain ownership of their locators
      * unless explicitly marked with {@code Jdbc.ColumnGetter.owned}.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -815,7 +820,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
                 : null;
         final Map<Object, Object> firstBatchById = idProperties == null ? null : N.newHashMap(idList.size());
         final boolean listOverride = idProperties != null && DaoUtil.hasApplicationListOverride(this);
-        final boolean trackHandles = idProperties != null && BatchProjection.mayReadHandles(entityInfo);
+        final boolean trackHandles = idProperties != null && !listOverride && BatchProjection.mayReadHandles(entityInfo, selection);
 
         // Even a built-in list must reach the mapper when a discarded duplicate could own a JDBC
         // handle. A cached locator may still belong to the cache or another caller.
@@ -843,8 +848,13 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
                 // selection later. Leave invalid replacements to the invoked method's argument validation.
                 includesIds = argument == null || (argument instanceof final Collection<?> names && allStringsOrNull(names)
                         && selectsIdProps((Collection<String>) names, idPropNameList, entityInfo));
-                if (includesIds && afterInvoke && projection == null) {
+                // A beforeInvoke handler can add a locator column to an otherwise cacheable selection.
+                final boolean capture = includesIds && (afterInvoke || BatchProjection.mayReadHandles(entityInfo, (Collection<String>) argument));
+                if (capture && projection == null) {
                     projection = new BatchProjection(CrudReadOps.this, entityInfo, idProperties);
+                } else if (!capture && projection != null) {
+                    projection.close();
+                    projection = null;
                 }
             }
 

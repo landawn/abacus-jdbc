@@ -3636,7 +3636,7 @@ public final class JdbcUtil {
      * @return the complete binary contents, or an empty array if the value has zero length
      * @throws SQLException if reading or freeing the value fails, or its length exceeds {@link Integer#MAX_VALUE}.
      */
-    private static byte[] materializeBlob(final Blob blob, final boolean owned) throws SQLException {
+    static byte[] materializeBlob(final Blob blob, final boolean owned) throws SQLException {
         Throwable primaryFailure = null;
 
         try {
@@ -3672,7 +3672,7 @@ public final class JdbcUtil {
      * @return the complete character contents, or an empty string if the value has zero length
      * @throws SQLException if reading or freeing the value fails, or its length exceeds {@link Integer#MAX_VALUE}.
      */
-    private static String materializeClob(final Clob clob, final boolean owned) throws SQLException {
+    static String materializeClob(final Clob clob, final boolean owned) throws SQLException {
         Throwable primaryFailure = null;
 
         try {
@@ -13770,7 +13770,15 @@ public final class JdbcUtil {
                 return;
             }
             try {
-                releaseUndeliveredOutput(value);
+                // BatchProjection registers streams it opened from LOBs. Closing one also
+                // releases its locator if owned. Ordinary stream getters remain caller-owned.
+                if (value instanceof final InputStream stream) {
+                    stream.close();
+                } else if (value instanceof final Reader reader) {
+                    reader.close();
+                } else {
+                    releaseUndeliveredOutput(value);
+                }
             } catch (final Throwable failure) { // NOSONAR - one failing handle must not strand the next
                 recordFailure(failure);
             }
@@ -19267,7 +19275,8 @@ public final class JdbcUtil {
      * Their writes still invalidate cached results.</p>
      *
      * <p>When a multi-batch {@code batchGet} needs the original mapped IDs or JDBC handles, reads on that
-     * DAO and delegated reads through other DAOs for the same entity class bypass the cache during capture.
+     * DAO and delegated reads targeting or returning the same entity class bypass the cache during capture.
+     * This includes rows declared through supertypes, optional values and nested result containers.
      * The completed {@code batchGet} result remains eligible for caching.</p>
      *
      * <p><b>Usage Example:</b></p>

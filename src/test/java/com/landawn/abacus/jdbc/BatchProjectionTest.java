@@ -12,10 +12,14 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.sql.Blob;
+import java.sql.Clob;
 import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLXML;
 import java.time.Month;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -25,6 +29,8 @@ import java.util.concurrent.CompletableFuture;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.JsonXmlField;
@@ -191,6 +197,22 @@ class BatchProjectionTest {
     }
 
     @Test
+    void inspectingCachedRowsLeavesCurrentAndEnclosingScopesOpen() {
+        final BeanInfo nested = ParserUtil.getBeanInfo(LongItem.class);
+        final Item item = new Item(new byte[] { 1 }, 2, "outer");
+        final LongItem other = new LongItem(3L);
+        try (var outer = new BatchProjection(dao, bean, ids)) {
+            try (var inner = new BatchProjection(null, nested, new PropInfo[] { nested.getPropInfo("id") })) {
+                assertTrue(BatchProjection.containsRows(List.of(item)));
+                assertTrue(BatchProjection.containsRows(List.of(other)));
+            }
+            assertFalse(BatchProjection.containsRows(other));
+            assertTrue(BatchProjection.containsRows(item));
+        }
+        assertFalse(BatchProjection.containsRows(item));
+    }
+
+    @Test
     void failureRestoresTheOuterScopeAndDoesNotAffectOtherThreads() {
         final ItemDao other = mock(ItemDao.class);
         try (var outer = new BatchProjection(dao, bean, ids)) {
@@ -273,6 +295,159 @@ class BatchProjectionTest {
     }
 
     public record ContainerId(@Id Map<String, List<Integer>> id) {
+    }
+
+    public record ObjectId(@Id Object id) {
+    }
+
+    @Test
+    void cyclesAreUnverifiableButRepeatedAcyclicComponentsAreCopied() {
+        final List<Object> list = new ArrayList<>();
+        final Map<String, Object> map = new LinkedHashMap<>();
+        final Object[] array = new Object[1];
+        list.add(list);
+        map.put("self", map);
+        array[0] = array;
+        final BeanInfo info = ParserUtil.getBeanInfo(ObjectId.class);
+        final PropInfo[] fields = { info.getPropInfo("id") };
+        try (var scope = new BatchProjection(dao, info, fields)) {
+            for (final Object cycle : List.of(list, map, array, List.of(Map.of("nested", array)))) {
+                final BatchProjection.Row row = BatchProjection.beginRow(info, fields, null);
+                final ObjectId record = new ObjectId(row.read(0, cycle));
+                row.finish(record);
+                assertSame(cycle, record.id());
+                assertNull(scope.idOf(record));
+            }
+            final List<Integer> shared = new ArrayList<>(List.of(7));
+            final BatchProjection.Row row = BatchProjection.beginRow(info, fields, null);
+            final ObjectId record = new ObjectId(row.read(0, List.of(shared, shared)));
+            row.finish(record);
+            shared.clear();
+            assertEquals(List.of(List.of(7), List.of(7)), scope.idOf(record)[0]);
+        }
+    }
+
+    public record CloseableRow(@Id int id, AutoCloseable value) {
+    }
+
+    public record WrapperRow(@Id int id, java.sql.Wrapper value) {
+    }
+
+    @Test
+    void getObjectCursorsInSuperinterfacePropertiesAreTrackedAndClosedOnDiscard() throws SQLException {
+        for (final Class<?> type : List.of(CloseableRow.class, WrapperRow.class)) {
+            final BeanInfo info = ParserUtil.getBeanInfo(type);
+            assertTrue(BatchProjection.mayReadHandles(info));
+            assertTrue(BatchProjection.mayReadHandles(info, List.of("id", "value")));
+            assertFalse(BatchProjection.mayReadHandles(info, List.of("id")));
+            final ResultSet rs = mock(ResultSet.class);
+            final ResultSet cursor = mock(ResultSet.class);
+            when(rs.getObject(2)).thenReturn(cursor);
+            try (var scope = new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("id") });
+                 var pending = new BatchProjection.Handles()) {
+                final Object row = Jdbc.BiRowMapper.to(type).apply(rs, List.of("id", "value"));
+                assertSame(cursor, info.getPropInfo("value").getPropValue(row));
+                pending.capture(scope, List.of(row));
+                pending.deliver(List.of());
+            }
+            verify(cursor).close();
+        }
+    }
+
+    public record Materialized(@Id String code, byte[] payload, String xml, String numbers) {
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "retained", "discarded", "aborted", "borrowed", "ordinary" })
+    void temporaryHandlesFollowConversionOwnershipIndependentlyOfDelivery(final String mode) throws SQLException {
+        final Clob text = mock(Clob.class);
+        final Blob binary = mock(Blob.class);
+        final SQLXML xml = mock(SQLXML.class);
+        final java.sql.Array numbers = mock(java.sql.Array.class);
+        when(text.length()).thenReturn(3L);
+        when(text.getSubString(1, 3)).thenReturn("abc");
+        when(binary.length()).thenReturn(2L);
+        when(binary.getBytes(1, 2)).thenReturn(new byte[] { 1, 2 });
+        when(xml.getString()).thenReturn("<x/>");
+        when(numbers.getArray()).thenReturn(new Integer[] { 1, 2 });
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.getClob(1)).thenReturn(text);
+        when(rs.getBlob(2)).thenReturn(binary);
+        when(rs.getSQLXML(3)).thenReturn(xml);
+        when(rs.getArray(4)).thenReturn(numbers);
+        final boolean borrowed = mode.equals("borrowed");
+        final var builder = Jdbc.BiRowMapper.builder();
+        if (borrowed) {
+            builder.get("code", (r, i) -> text).get("payload", (r, i) -> binary).get("xml", (r, i) -> xml).get("numbers", (r, i) -> numbers);
+        } else {
+            builder.get("code", Jdbc.ColumnGetter.GET_CLOB)
+                    .get("payload", Jdbc.ColumnGetter.GET_BLOB)
+                    .getObject("xml", SQLXML.class)
+                    .getObject("numbers", java.sql.Array.class);
+        }
+        final BeanInfo info = ParserUtil.getBeanInfo(Materialized.class);
+        try (var scope = mode.equals("ordinary") ? null : new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("code") });
+             var pending = new BatchProjection.Handles()) {
+            final Materialized row = builder.to(Materialized.class).apply(rs, List.of("code", "payload", "xml", "numbers"));
+            assertEquals("abc", row.code());
+            assertArrayEquals(new byte[] { 1, 2 }, row.payload());
+            assertEquals("<x/>", row.xml());
+            assertEquals("[1, 2]", row.numbers());
+            if (scope != null) {
+                assertArrayEquals(new Object[] { "abc" }, scope.idOf(row));
+                pending.capture(scope, List.of(row));
+                if (!mode.equals("aborted")) {
+                    pending.deliver(mode.equals("retained") ? List.of(row) : List.of());
+                }
+            }
+        }
+        final var calls = borrowed ? never() : org.mockito.Mockito.times(1);
+        verify(text, calls).free();
+        verify(binary, calls).free();
+        verify(xml, calls).free();
+        verify(numbers, calls).free();
+    }
+
+    @Test
+    void failedConversionReleasesTheTemporaryHandleAndPreservesTheReadFailure() throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final Blob blob = mock(Blob.class);
+        when(rs.getBlob(2)).thenReturn(blob);
+        final SQLException read = new SQLException("read");
+        final SQLException free = new SQLException("free");
+        when(blob.length()).thenThrow(read);
+        doThrow(free).when(blob).free();
+        final var mapper = Jdbc.BiRowMapper.builder().get("payload", Jdbc.ColumnGetter.GET_BLOB).to(Materialized.class);
+        assertSame(read, assertThrows(SQLException.class, () -> mapper.apply(rs, List.of("code", "payload"))));
+        assertArrayEquals(new Throwable[] { free }, read.getSuppressed());
+        verify(blob).free();
+    }
+
+    @Test
+    void failedSqlXmlIdConversionStillReleasesOnlyOwnedInputs() throws SQLException {
+        final BeanInfo info = ParserUtil.getBeanInfo(Materialized.class);
+        for (final boolean borrowed : new boolean[] { false, true }) {
+            final ResultSet rs = mock(ResultSet.class);
+            final SQLXML xml = mock(SQLXML.class);
+            final SQLException read = new SQLException("read XML");
+            final SQLException free = new SQLException("free XML");
+            when(rs.getSQLXML(1)).thenReturn(xml);
+            when(xml.getString()).thenThrow(read);
+            doThrow(free).when(xml).free();
+            final var builder = Jdbc.BiRowMapper.builder();
+            if (borrowed) {
+                builder.get("code", (r, i) -> xml);
+            } else {
+                builder.getObject("code", SQLXML.class);
+            }
+            try (var scope = new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("code") })) {
+                final var mapper = builder.to(Materialized.class);
+                final RuntimeException failure = assertThrows(RuntimeException.class, () -> mapper.apply(rs, List.of("code")));
+                assertSame(read, failure.getCause());
+                assertArrayEquals(borrowed ? new Throwable[0] : new Throwable[] { free }, failure.getSuppressed());
+            }
+            verify(xml, borrowed ? never() : org.mockito.Mockito.times(1)).free();
+        }
     }
 
     @Test

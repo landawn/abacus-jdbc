@@ -39,21 +39,28 @@ import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.type.BlobType;
 import com.landawn.abacus.type.ClobType;
+import com.landawn.abacus.type.HolderType;
+import com.landawn.abacus.type.JdkOptionalType;
 import com.landawn.abacus.type.NClobType;
+import com.landawn.abacus.type.NullableType;
 import com.landawn.abacus.type.ObjectType;
+import com.landawn.abacus.type.OptionalType;
 import com.landawn.abacus.type.SQLArrayType;
 import com.landawn.abacus.type.SQLXMLType;
+import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Tuple.Tuple2;
 
 /**
- * Tracks mapped IDs and direct JDBC handles during one {@code batchGet} call to {@code list}.
+ * Tracks mapped IDs, JDBC handles and streams opened from LOBs during one {@code batchGet} call to {@code list}.
  * An override or handler can omit a key, restore its input arguments or redact IDs before returning.
  * Only the mapper knows which values came from direct ID columns.
  */
 @Internal
 public final class BatchProjection implements AutoCloseable {
     private static final ThreadLocal<BatchProjection> CURRENT = new ThreadLocal<>();
+    private static final Object CYCLIC = new Object();
 
     private final long ownerThreadId = Thread.currentThread().threadId();
     private BatchProjection previous = CURRENT.get();
@@ -90,14 +97,69 @@ public final class BatchProjection implements AutoCloseable {
      * @return whether the read must reach the mapper for an active batch on this DAO
      */
     public static boolean isReading(final DaoBase<?, ?> dao) {
-        return isReading(dao, null);
+        return isReading(dao, null, Set.of());
     }
 
-    // A delegate mapping the same entity on a different proxy also needs fresh rows. Using the
-    // invoker's resolved class avoids calling targetEntityClass() again during cache lookup.
-    static boolean isReading(final DaoBase<?, ?> dao, final Class<?> entityClass) {
+    // A delegated @Query can map a different type from its DAO's own entity. Cached copies
+    // have no mapper identity, so a warm cache would change the number of rows returned.
+    static boolean isReading(final DaoBase<?, ?> dao, final Class<?> entityClass, final Set<Class<?>> rowClasses) {
         for (BatchProjection scope = CURRENT.get(); scope != null; scope = scope.previous) {
             if (scope.dao == dao || scope.bean.clazz == entityClass) {
+                return true;
+            }
+            for (final Class<?> rowClass : rowClasses) {
+                if (rowClass != Object.class && rowClass.isAssignableFrom(scope.bean.clazz)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Only an erased or Object-valued result needs inspection. Never call bean getters or
+    // consume a lazy Iterable just to test a cache entry. A repeated container is visited once.
+    static boolean containsRows(final Object value) {
+        final BatchProjection active = CURRENT.get();
+        return active != null && active.containsRows(value, new IdentityHashMap<>(4), 0);
+    }
+
+    private boolean containsRows(final Object value, final IdentityHashMap<Object, Boolean> seen, final int depth) {
+        final Object item = Jdbc.unwrapHolders(value);
+        if (item == null) {
+            return false;
+        }
+        // The batch reads own these scopes. Check the current row type before walking the enclosing reads.
+        if (bean.clazz.isInstance(item)) {
+            return true;
+        }
+        for (BatchProjection scope = previous; scope != null; scope = scope.previous) {
+            if (scope.bean.clazz.isInstance(item)) {
+                return true;
+            }
+        }
+        if (!(item instanceof Collection<?> || item instanceof Map<?, ?> || item instanceof Object[] || item instanceof Tuple2<?, ?>)) {
+            return item instanceof Iterable<?>; // An opaque iterable cannot be inspected safely.
+        }
+        if (seen.put(item, Boolean.TRUE) != null) {
+            return false;
+        }
+        if (depth >= 32) {
+            return true;
+        }
+        if (item instanceof final Tuple2<?, ?> pair) {
+            return containsRows(pair._1, seen, depth + 1) || containsRows(pair._2, seen, depth + 1);
+        }
+        if (item instanceof final Map<?, ?> map) {
+            for (final Map.Entry<?, ?> entry : map.entrySet()) {
+                if (containsRows(entry.getKey(), seen, depth + 1) || containsRows(entry.getValue(), seen, depth + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        final Collection<?> elements = item instanceof final Object[] array ? Arrays.asList(array) : (Collection<?>) item;
+        for (final Object element : elements) {
+            if (containsRows(element, seen, depth + 1)) {
                 return true;
             }
         }
@@ -109,36 +171,80 @@ public final class BatchProjection implements AutoCloseable {
      *
      * @param row a row returned by the list call
      * @return the captured ID components in declaration order, or {@code null} for a null row, an incomplete ID,
-     *         or an instance the JDBC bean mapper did not populate on this thread during this scope
+     *         a cyclic ID, or an instance the JDBC bean mapper did not populate on this thread during this scope
      */
     public Object[] idOf(final Object row) {
         return byRow.get(row);
     }
 
     /**
-     * Checks whether even a built-in read can return a direct JDBC handle in a bean property.
+     * Checks whether a built-in read can return a JDBC handle directly or through a holder
+     * such as {@code Optional<Blob>}.
      *
      * @param bean entity metadata
      * @return whether to observe handle ownership during cross-batch matching
      */
     public static boolean mayReadHandles(final BeanInfo bean) {
         for (final PropInfo property : bean.propInfoList) {
-            final Class<?> type = property.clazz;
-            if (type == Object.class || Blob.class.isAssignableFrom(type) || Clob.class.isAssignableFrom(type) || ResultSet.class.isAssignableFrom(type)
-                    || java.sql.Array.class.isAssignableFrom(type) || SQLXML.class.isAssignableFrom(type)) {
+            if (canHoldHandle(Jdbc.holderElementType(property.type).javaType())) {
                 return true;
             }
         }
         return false;
     }
 
+    /**
+     * Checks the effective projection of a built-in list call. A raw expression or alias with an
+     * unknown target can still populate a handle property, so it needs the full bean check.
+     *
+     * @param bean entity metadata
+     * @param selection selected properties, or null or empty for the default projection
+     * @return whether the selection can supply a JDBC handle directly or through a holder
+     */
+    public static boolean mayReadHandles(final BeanInfo bean, final Collection<String> selection) {
+        if (N.isEmpty(selection)) {
+            return mayReadHandles(bean);
+        }
+        for (final String name : selection) {
+            final PropInfo property = DaoUtil.selectedProperty(bean, name);
+            if (property == null) {
+                return mayReadHandles(bean);
+            }
+            if (canHoldHandle(Jdbc.holderElementType(property.type).javaType())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean canHoldHandle(final Class<?> type) {
+        // ObjectType uses getObject for ResultSet's parent interfaces as well as Object.
+        return type.isAssignableFrom(ResultSet.class) || ResultSet.class.isAssignableFrom(type) || Blob.class.isAssignableFrom(type)
+                || Clob.class.isAssignableFrom(type) || java.sql.Array.class.isAssignableFrom(type) || SQLXML.class.isAssignableFrom(type);
+    }
+
     private record Handle(PropInfo property, Object value, boolean owned, Handle next) {
     }
 
     static boolean ownsHandles(final PropInfo property) {
-        final Class<?> type = property.dbType.getClass();
+        // The built-in holder readers delegate to the element's JDBC getter. A registered
+        // application Type can instead lend a locator, even when its Java type is Optional.
+        Type<?> reader = property.dbType;
+        Class<?> type = reader.getClass();
+        while (type == JdkOptionalType.class || type == OptionalType.class || type == NullableType.class || type == HolderType.class) {
+            reader = reader.elementType();
+            if (reader == null) {
+                return false;
+            }
+            type = reader.getClass();
+        }
         return type == BlobType.class || type == ClobType.class || type == NClobType.class || type == SQLArrayType.class || type == SQLXMLType.class
                 || type == ObjectType.class;
+    }
+
+    static boolean ownsHandle(final PropInfo property, final Jdbc.ColumnGetter<?> getter, final Object value) {
+        // Check bound inputs before a nested proxy returns and pops its input scope.
+        return (getter == null ? ownsHandles(property) : getter instanceof Jdbc.OwnedColumnGetter) && !DaoImpl.BoundInputs.isCurrentInput(value);
     }
 
     /**
@@ -156,7 +262,8 @@ public final class BatchProjection implements AutoCloseable {
         }
 
         /**
-         * Registers the direct handles of the actual list result, excluding unrelated reads by the override.
+         * Registers handles mapped into the actual list result, including locators wrapped by a
+         * property conversion. Unrelated reads by the override do not participate.
          *
          * @param projection this batch's mapping scope, if any
          * @param rows rows returned by the list call
@@ -174,12 +281,31 @@ public final class BatchProjection implements AutoCloseable {
                     }
                     if (handle.owned) {
                         cleanup.discard(handle.value);
+                        if (properties.isEmpty()) {
+                            // A setter or handler may move a locator to a different property, including
+                            // a null or unselected column. Resolve the possible destinations once.
+                            for (final PropInfo candidate : projection.bean.propInfoList) {
+                                if (canRetainHandle(candidate)) {
+                                    properties.add(candidate);
+                                }
+                            }
+                        }
                         properties.add(handle.property);
                     } else {
                         cleanup.borrowHandle(handle.value);
                     }
                 }
             }
+        }
+
+        private static boolean canRetainHandle(final PropInfo property) {
+            final Class<?> type = property.clazz;
+            if (Collection.class.isAssignableFrom(type) || Object[].class.isAssignableFrom(type)) {
+                final var element = property.type.elementType();
+                return element == null || canHoldHandle(element.javaType());
+            }
+            return canHoldHandle(type) || Jdbc.isHolderClass(type) || java.io.Reader.class.isAssignableFrom(type)
+                    || java.io.InputStream.class.isAssignableFrom(type);
         }
 
         /**
@@ -193,13 +319,25 @@ public final class BatchProjection implements AutoCloseable {
             if (pending == null || rowCount == rows.size() || properties.isEmpty()) {
                 return;
             }
-            // As for merged rows, inspect only the columns that actually supplied handles. A handler
-            // may have copied a discarded row's locator to another row before the list was returned.
+            // Inspect possible direct destinations without traversing unrelated bean properties.
             try {
                 for (final Object row : rows) {
                     if (row != null) {
                         for (final PropInfo property : properties) {
-                            pending.retainIfDiscarded(property.getPropValue(row));
+                            final Object value = Jdbc.unwrapHolders(property.getPropValue(row));
+                            // A handler can add more elements to a singleton after conversion.
+                            // Protect pending identities only, never take ownership of other elements.
+                            if (value instanceof final Collection<?> items) {
+                                for (final Object item : items) {
+                                    pending.retainIfDiscarded(item);
+                                }
+                            } else if (value instanceof final Object[] items) {
+                                for (final Object item : items) {
+                                    pending.retainIfDiscarded(item);
+                                }
+                            } else {
+                                pending.retainIfDiscarded(value);
+                            }
                         }
                     }
                 }
@@ -321,34 +459,59 @@ public final class BatchProjection implements AutoCloseable {
 
     // Container-valued keys must keep their mapped contents even if a handler edits a nested
     // value. These copies are for comparison only. Never substitute them for the bean's values.
-    private static Object snapshot(final Object value) {
-        if (value instanceof final Collection<?> items) {
-            final Collection<Object> copy = items instanceof Set ? new LinkedHashSet<>() : new ArrayList<>(items.size());
-            for (final Object item : items) {
-                copy.add(snapshot(item));
+    private static Object snapshot(final Object value, final IdentityHashMap<Object, Boolean> ancestors) {
+        if (!(value instanceof Collection<?> || value instanceof Map<?, ?> || value instanceof Object[])) {
+            return RollbackActionLog.IdSnapshot.copyIdValue(DaoUtil.keyComponent(value));
+        }
+        // Only ancestors indicate a cycle. Sibling components may legitimately share a container.
+        // Never put a cyclic copy into a comparison key: hashCode and equals could recurse as well.
+        final IdentityHashMap<Object, Boolean> path = ancestors == null ? new IdentityHashMap<>(4) : ancestors;
+        if (path.put(value, Boolean.TRUE) != null) {
+            return CYCLIC;
+        }
+        try {
+            if (value instanceof final Collection<?> items) {
+                final Collection<Object> copy = items instanceof Set ? new LinkedHashSet<>() : new ArrayList<>(items.size());
+                for (final Object item : items) {
+                    final Object component = snapshot(item, path);
+                    if (component == CYCLIC) {
+                        return CYCLIC;
+                    }
+                    copy.add(component);
+                }
+                return copy;
             }
-            return copy;
-        }
-        if (value instanceof final Map<?, ?> entries) {
-            final Map<Object, Object> copy = new LinkedHashMap<>();
-            entries.forEach((key, item) -> copy.put(snapshot(key), snapshot(item)));
-            return copy;
-        }
-        if (value instanceof final Object[] items) {
+            if (value instanceof final Map<?, ?> entries) {
+                final Map<Object, Object> copy = new LinkedHashMap<>();
+                for (final Map.Entry<?, ?> entry : entries.entrySet()) {
+                    final Object key = snapshot(entry.getKey(), path);
+                    final Object item = snapshot(entry.getValue(), path);
+                    if (key == CYCLIC || item == CYCLIC) {
+                        return CYCLIC;
+                    }
+                    copy.put(key, item);
+                }
+                return copy;
+            }
+            final Object[] items = (Object[]) value;
             final Object[] copy = new Object[items.length];
             for (int i = 0; i < items.length; i++) {
-                copy[i] = snapshot(items[i]);
+                copy[i] = snapshot(items[i], path);
+                if (copy[i] == CYCLIC) {
+                    return CYCLIC;
+                }
             }
             return copy;
+        } finally {
+            path.remove(value);
         }
-        return RollbackActionLog.IdSnapshot.copyIdValue(DaoUtil.keyComponent(value));
     }
 
     static final class Row {
         private final BatchProjection scope;
         private final int[] positions;
         private final PropInfo[] properties;
-        private final Object[] values;
+        private Object[] values;
         private Handle handles;
 
         Row(final BatchProjection scope) {
@@ -362,13 +525,15 @@ public final class BatchProjection implements AutoCloseable {
             return read(column, value, null);
         }
 
+        void handle(final PropInfo property, final Object value, final boolean owned) {
+            handles = new Handle(property, value, owned, handles);
+        }
+
         Object read(final int column, final Object value, final Jdbc.ColumnGetter<?> getter) {
-            if (JdbcUtil.isResultHandle(value)) {
-                final PropInfo property = properties[column];
-                // Explicit Type handlers and custom getters may lend a locator. Check bound inputs
-                // while the originating query is still on the stack, before a nested proxy returns.
-                final boolean owned = getter == null ? ownsHandles(property) : getter instanceof Jdbc.OwnedColumnGetter;
-                handles = new Handle(property, value, owned && !DaoImpl.BoundInputs.isCurrentInput(value), handles);
+            final PropInfo mapped = properties[column];
+            final Object handle = mapped != null && Jdbc.isHolderClass(mapped.clazz) ? Jdbc.unwrapHolders(value) : value;
+            if (JdbcUtil.isResultHandle(handle) && mapped != null && mapped.clazz.isInstance(value)) {
+                handle(mapped, handle, ownsHandle(mapped, getter, handle));
             }
             final int index = positions[column];
             if (index < 0) {
@@ -395,7 +560,12 @@ public final class BatchProjection implements AutoCloseable {
 
             // A setter or handler can edit a binary or temporal key in place. Snapshot it before
             // assignment without calling a bean getter on unrelated results.
-            values[index] = snapshot(converted);
+            if (values != null) {
+                values[index] = snapshot(converted, null);
+                if (values[index] == CYCLIC) {
+                    values = null; // Preserve the row as an unverified ID and still track its handles.
+                }
+            }
             return converted;
         }
 
@@ -404,7 +574,9 @@ public final class BatchProjection implements AutoCloseable {
             // instances, but must never pick up a key from a different, equal-looking instance.
             for (BatchProjection current = scope; current != null; current = current.previous) {
                 if (current.bean == scope.bean) {
-                    current.byRow.put(row, values);
+                    if (values != null) {
+                        current.byRow.put(row, values);
+                    }
                     if (handles != null) {
                         if (current.handlesByRow == null) {
                             current.handlesByRow = new WeakIdentityConcurrentMap<>();

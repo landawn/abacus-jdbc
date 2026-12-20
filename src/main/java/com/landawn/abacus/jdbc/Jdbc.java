@@ -927,6 +927,41 @@ public final class Jdbc {
         return ((com.landawn.abacus.util.Holder<?>) value).value();
     }
 
+    static boolean isHolderClass(final Class<?> type) {
+        return type == java.util.Optional.class || type == com.landawn.abacus.util.u.Optional.class || type == com.landawn.abacus.util.u.Nullable.class
+                || type == com.landawn.abacus.util.Holder.class;
+    }
+
+    static Type<?> holderElementType(Type<?> type) {
+        while (isHolderClass(type.javaType())) {
+            final Type<?> nested = type.elementType();
+            if (nested == null || nested == type) {
+                break;
+            }
+            type = nested;
+        }
+        return type;
+    }
+
+    // Compare locator identities inside the holders on both sides of a merge or batch read.
+    // Only mutable Holder instances can form a cycle.
+    static Object unwrapHolders(Object value) {
+        IdentityHashMap<Object, Boolean> holders = null;
+        while (value instanceof java.util.Optional<?> || value instanceof com.landawn.abacus.util.u.Optional<?>
+                || value instanceof com.landawn.abacus.util.u.Nullable<?> || value instanceof com.landawn.abacus.util.Holder<?>) {
+            if (value instanceof com.landawn.abacus.util.Holder<?>) {
+                if (holders == null) {
+                    holders = new IdentityHashMap<>(2);
+                }
+                if (holders.put(value, Boolean.TRUE) != null) {
+                    return null;
+                }
+            }
+            value = unwrapHolderValue(value);
+        }
+        return value;
+    }
+
     private static boolean canUseTypeBinding(final Type<?> type, final Object value) {
         // WHY: A null type cannot invoke type.set(...), so fall back to statement.setObject(...) instead of throwing NPE.
         if (type == null) {
@@ -1054,6 +1089,110 @@ public final class Jdbc {
 
         final String fieldName = mappedPropertyName(columnToPropNameMap, label);
         return Strings.isEmpty(fieldName) ? null : entityInfo.getPropInfo(fieldName);
+    }
+
+    private static void setBeanProperty(final Object bean, final PropInfo property, final int column, final Object value, final ColumnGetter<?> getter,
+            final BatchProjection.Row row) throws SQLException {
+        if (value == null || property.clazz.isInstance(value) || !JdbcUtil.isResultHandle(value)) {
+            property.setPropValue(bean, row == null ? value : row.read(column, value, getter));
+            return;
+        }
+
+        // An Optional<Clob> retains its locator, an Optional<Reader> needs it until close,
+        // and an Optional<Integer> needs only its text. The same distinction applies to bare values.
+        final boolean owned = BatchProjection.ownsHandle(property, getter, value);
+        final Type<?> target = holderElementType(property.type);
+        final Class<?> dest = target.javaType();
+        final boolean container = Collection.class.isAssignableFrom(dest) || Object[].class.isAssignableFrom(dest);
+        // A compatible collection or array wraps the locator itself as its sole element.
+        // Materializing a Clob first would lose the locator even for List<Object>.
+        final Type<?> element = container ? target.elementType() : null;
+        final boolean acceptsLocator = container && (element == null || element.javaType().isInstance(value));
+        final Object input;
+        if (value instanceof final Blob blob && dest == byte[].class) {
+            input = JdbcUtil.materializeBlob(blob, owned);
+        } else if (value instanceof final Clob clob && !dest.isInstance(value) && !acceptsLocator && !Reader.class.isAssignableFrom(dest)) {
+            // ClobType.stringOf frees even a borrowed locator, including on numeric conversions.
+            input = JdbcUtil.materializeClob(clob, owned);
+        } else if (value instanceof Clob && Reader.class.isAssignableFrom(dest) || value instanceof Blob && InputStream.class.isAssignableFrom(dest)) {
+            final AutoCloseable stream = openLobStream(value, target, owned);
+            try {
+                property.setPropValue(bean, row == null ? stream : row.read(column, stream, getter));
+                if (row != null && stream != null) {
+                    // Even when the locator is borrowed, the mapper opened this stream.
+                    row.handle(property, stream, true);
+                }
+            } catch (final Throwable failure) {
+                throw JdbcFailures.rethrow(JdbcFailures.closeAndMerge(stream, failure));
+            }
+            return;
+        } else {
+            // SQLXML and Array conversions do not free their input. A failed Blob conversion
+            // also leaves it open. Inspect the actual converted value before transferring ownership.
+            Throwable failure = null;
+            boolean transferred = false;
+            try {
+                final Object assigned = container || isHolderClass(property.clazz) ? N.convert(value, property.type) : value;
+                final Object content = assigned == value ? null : unwrapHolders(assigned);
+                final boolean wrapped = content == value
+                        || content instanceof final Collection<?> items && items.size() == 1 && items.iterator().next() == value
+                        || content instanceof final Object[] array && array.length == 1 && array[0] == value;
+                property.setPropValue(bean, row == null ? assigned : row.read(column, assigned, getter));
+                if (row != null && wrapped && content != value) {
+                    // Row.read already tracks bare locators and optionals. Do not inspect arbitrary
+                    // collection-valued getters or assume the mapper owns their elements.
+                    row.handle(property, value, owned);
+                }
+                transferred = wrapped;
+            } catch (final Throwable ex) {
+                failure = ex;
+                throw ex;
+            } finally {
+                if (owned && !transferred) {
+                    JdbcUtil.releaseUndeliveredHandle(value, failure);
+                }
+            }
+            return;
+        }
+        property.setPropValue(bean, row == null ? input : row.read(column, input, getter));
+    }
+
+    private static AutoCloseable openLobStream(final Object value, final Type<?> target, final boolean owned) throws SQLException {
+        // The standard adapters release an owned locator on open failure or stream close. A
+        // borrowed locator supplies only its stream. Acquire before adapting to a concrete class
+        // so rejection of an unsupported stream type cannot strand an owned locator.
+        final Class<?> dest = target.javaType();
+        final AutoCloseable opened;
+        if (value instanceof final Clob clob) {
+            final Reader reader = owned ? N.convert(clob, Reader.class) : clob.getCharacterStream();
+            if (reader == null || dest.isInstance(reader)) {
+                return reader;
+            }
+            if (dest == java.io.BufferedReader.class) {
+                return new java.io.BufferedReader(reader);
+            }
+            if (dest == java.io.PushbackReader.class || dest == java.io.FilterReader.class) {
+                return new java.io.PushbackReader(reader);
+            }
+            opened = reader;
+        } else {
+            final InputStream stream = owned ? N.convert(value, InputStream.class) : ((Blob) value).getBinaryStream();
+            if (stream == null || dest.isInstance(stream)) {
+                return stream;
+            }
+            if (dest == java.io.BufferedInputStream.class || dest == java.io.FilterInputStream.class) {
+                return new java.io.BufferedInputStream(stream);
+            }
+            if (dest == java.io.PushbackInputStream.class) {
+                return new java.io.PushbackInputStream(stream);
+            }
+            if (dest == java.io.DataInputStream.class) {
+                return new java.io.DataInputStream(stream);
+            }
+            opened = stream;
+        }
+        // The remaining supported concrete types hold an independent copy of the content.
+        return JdbcFailures.useAndClose(opened, input -> (AutoCloseable) N.convert(input, target));
     }
 
     private static String mappedPropertyName(final Map<String, String> columnToPropNameMap, final String label) {
@@ -2439,29 +2578,10 @@ public final class Jdbc {
             return merged;
         }
 
-        // The extractor may have already wrapped a handle, or the setter may wrap a raw handle during
-        // the merge. Compare the identities inside the holders on both sides. Only Holder can form a cycle.
-        private static Object mergeValue(Object value) {
-            IdentityHashMap<Object, Boolean> holders = null;
-            while (value instanceof java.util.Optional<?> || value instanceof com.landawn.abacus.util.u.Optional<?>
-                    || value instanceof com.landawn.abacus.util.u.Nullable<?> || value instanceof com.landawn.abacus.util.Holder<?>) {
-                if (value instanceof com.landawn.abacus.util.Holder<?>) {
-                    if (holders == null) {
-                        holders = new IdentityHashMap<>(2);
-                    }
-                    if (holders.put(value, Boolean.TRUE) != null) {
-                        return null;
-                    }
-                }
-                value = unwrapHolderValue(value);
-            }
-            return value;
-        }
-
         private static void releaseMergeHandles(final Dataset dataset, final JdbcUtil.ResultCleanup cleanup, final Throwable failure) {
             for (int i = 0, count = dataset.columnCount(); i < count; i++) {
                 for (final Object cell : dataset.getColumn(i)) {
-                    cleanup.releaseHandle(mergeValue(cell));
+                    cleanup.releaseHandle(unwrapHolders(cell));
                 }
             }
             cleanup.rethrowIfChanged(failure);
@@ -2477,7 +2597,7 @@ public final class Jdbc {
             for (int i = 0, count = labels.size(); i < count; i++) {
                 boolean mapped = false;
                 for (final Object cell : dataset.getColumn(i)) {
-                    final Object value = mergeValue(cell);
+                    final Object value = unwrapHolders(cell);
                     if (JdbcUtil.isResultHandle(value)) {
                         if (unmerged == null) {
                             unmerged = new IdentityHashMap<>();
@@ -2559,7 +2679,7 @@ public final class Jdbc {
             if (wrapped == null || unmerged.isEmpty()) {
                 return;
             }
-            final Object value = mergeValue(wrapped);
+            final Object value = unwrapHolders(wrapped);
             if (value == null || unmerged.remove(value) != null || visited.put(value, Boolean.TRUE) != null) {
                 return;
             }
@@ -4770,7 +4890,15 @@ public final class Jdbc {
          * (the raw {@code ResultSet.getObject} value) can return LOB handles. The array, list and map mappers release
          * handles in an incomplete row. A map uses the same rules for displaced handles as {@link #TO_MAP}.
          * A bean target normally leaves handle management to the caller. During multi-batch {@code batchGet}
-         * matching, the DAO tracks directly mapped JDBC handles to release those on discarded duplicates.</p>
+         * matching, the DAO tracks directly mapped JDBC handles to release those on discarded duplicates.
+         * The mapper releases an owned temporary locator when converting it to a materialized value
+         * such as a number, text, binary data or a collection, including when conversion fails.
+         * A locator wrapped by a built-in holder reader or converted to a single-element collection
+         * or array stays with the row. The DAO also tracks these locators when discarding duplicates.
+         * Close a returned LOB reader or stream after use so it can release its owned locator.
+         * Custom getters retain ownership of their locators unless marked with
+         * {@link ColumnGetter#owned(ColumnGetter)}. The mapper does not claim handles inside
+         * application-supplied collections or arrays.</p>
          *
          * <p>
          * <b>Warning:</b> The returned mapper is stateful. It caches metadata (like property and column mappings)
@@ -5369,7 +5497,7 @@ public final class Jdbc {
                         if (property != null) {
                             final Object value = property.dbType.get(rs, i + 1);
                             if (paths == null || paths[i] == null) {
-                                property.setPropValue(result, id == null ? value : id.read(i, value));
+                                setBeanProperty(result, property, i, value, null, id);
                             } else {
                                 entityInfo.setPropValue(result, paths[i], value);
                             }
@@ -6700,7 +6828,7 @@ public final class Jdbc {
                             for (int i = 0; i < properties.length; i++) {
                                 if (properties[i] != null) {
                                     final Object value = getters[i].get(rs, i + 1);
-                                    properties[i].setPropValue(result, id == null ? value : id.read(i, value, getters[i]));
+                                    setBeanProperty(result, properties[i], i, value, getters[i], id);
                                 }
                             }
 
@@ -7947,7 +8075,9 @@ public final class Jdbc {
 
         /**
          * Marks a getter as transferring its JDBC handles to the mapper. Use this only for newly read handles
-         * the mapper may release if the result cannot be delivered. Other custom getters retain ownership.
+         * the mapper may release after materializing a property or if the result cannot be delivered.
+         * Other custom getters retain ownership of their handles. The mapper owns any streams it opens
+         * on those handles until it delivers them to the caller.
          *
          * @param <V> the column value type
          * @param getter the getter that transfers ownership

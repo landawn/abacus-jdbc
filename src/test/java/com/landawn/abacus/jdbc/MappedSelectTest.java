@@ -245,9 +245,11 @@ class MappedSelectTest {
         assertEquals("SELECT " + positionalAndIdent + ", " + expectedCol1 + " FROM items", nonDollarResult.query());
     }
 
+    // Supply malformed SQL through finish so the scanner sees it even when the builder rejects an open quote in from().
     @ParameterizedTest
     @ValueSource(strings = { "", "   ", "SELECT", "WITH", "WITHER c AS (SELECT 1) SELECT 1 FROM items", "UPDATE items SET id = 0", "/* no statement */",
-            "-- no statement", "WITH sample AS (SELECT 1) $unfinished", "SELECT 'unfinished", "SELECT 'only a literal'", "SELECT name FROM items_extra" })
+            "-- no statement", "WITH sample AS (SELECT 1) $unfinished", "SELECT 'unfinished", "SELECT 'unfinished FROM items",
+            "SELECT 'unfinished [ FROM items", "SELECT 'only a literal'", "SELECT name FROM items_extra" })
     void mixed_rejectsMissingOuterProjectionOrPartialTableName(final String sql) {
         final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> MappedSelect.build(PSC, ITEM_BEAN,
                 List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class), sb -> new SP(sql, ImmutableList.empty())));
@@ -359,7 +361,7 @@ class MappedSelectTest {
         final Dsl h2 = dslFor("H2", "2");
         assertMixedExpression(h2, "arr[$tag$] AS a");
         assertMixedExpression(h2, "arr[$tag$ + '] FROM items'] AS a");
-        assertMixedExpression(h2, "E'it\\'s FROM items' AS a");
+        assertMixedExpression(h2, "'it''s FROM items' AS a");
         assertMixedExpression(h2, "1 + colE'path\\'");
         assertMixedExpression(h2, "E'path\\' AS a");
         assertMixedWithPredicate(h2, "E'path\\' AS a", "E'path\\' AS a");
@@ -482,7 +484,7 @@ class MappedSelectTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "'unfinished", "'unfinished [", "COUNT($price$", "(E'path\\'", "q'[a' FROM items 'b'" })
+    @ValueSource(strings = { "COUNT($price$", "(E'path\\'", "q'[a' FROM items 'b'" })
     void mixedDoesNotAcceptAnIncompleteProjection(final String expression) {
         assertThrows(IllegalStateException.class,
                 () -> MappedSelect.build(PSC, ITEM_BEAN, List.of(expression, "OWNERCODE"), sb -> sb.from("items", SampleItem.class), SqlBuilder::build));
@@ -709,6 +711,8 @@ class MappedSelectTest {
                 Arguments.of("MySQL", "8", "1 # note\r ) SELECT 9 FROM items\n"), Arguments.of("MariaDB", "11", "1 -- note\r ) SELECT 9 FROM items\n"),
                 Arguments.of("CockroachDB", "24", "1 -- note\r ) SELECT 9 FROM items\n /* a /* ) SELECT */ b */"),
                 Arguments.of("H2", "2", "$$ ) SELECT $$ // ) SELECT\n"), Arguments.of("H2", "2", "1 // ) SELECT\r"),
+                // A finished statement can contain a PostgreSQL escape string even though the H2 builder uses standard quotes.
+                Arguments.of("H2", "2", "E'it\\'s ) SELECT 9 FROM items'"),
                 Arguments.of("HSQL Database Engine", "2.7", "1 -- first\n ) SELECT 9 FROM items\r\n"),
                 Arguments.of("SQLite", "3", "1 -- first\r ) SELECT 9 FROM items\n"), Arguments.of("SQLite", "3", "$p::field(isn't)"),
                 Arguments.of("SQLite", "3", ":p((field)"), Arguments.of("SQLite", "3", "@p(--)"), Arguments.of("SQLite", "3", "#p(/*)"),
