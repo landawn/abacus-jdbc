@@ -50,6 +50,10 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * {@link #serialization()} strategy appropriate to the result's mutability. The default shares the
  * same instance with every caller.</p>
  *
+ * <p>A multi-batch {@code batchGet} may need the original mapped IDs and JDBC handles to match rows and
+ * release discarded duplicates. During capture, reads on that DAO and on delegates for the same entity
+ * class bypass both caches. The completed {@code batchGet} result follows its own cache policy.</p>
+ *
  * <p>Built-in reads that request join entities bypass both caches, including the nested lookup of
  * the parent. The helper populates the parent in place, and a write to a related table can change
  * the assembled result without changing the parent row. Passing {@code false} or an empty collection

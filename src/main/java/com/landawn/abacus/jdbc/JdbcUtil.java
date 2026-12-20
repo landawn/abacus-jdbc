@@ -13678,6 +13678,14 @@ public final class JdbcUtil {
             discarded.put(handle, Boolean.FALSE);
         }
 
+        // A replacement bean may hold an application-supplied handle. Protect a shared handle
+        // without taking ownership of a new one if cleanup later prevents delivery.
+        void retainIfDiscarded(final Object handle) {
+            if (discarded != null) {
+                discarded.replace(handle, Boolean.TRUE);
+            }
+        }
+
         void discardRow(final Object row, final ResultShape shape) {
             if (borrowedRows != null && borrowedRows.containsKey(row)) {
                 return;
@@ -19257,6 +19265,10 @@ public final class JdbcUtil {
      * lets them see rows inserted or deleted by work outside the scope since an earlier read.
      * The same bypass applies to default methods overriding those lookup-and-write operations.
      * Their writes still invalidate cached results.</p>
+     *
+     * <p>When a multi-batch {@code batchGet} needs the original mapped IDs or JDBC handles, reads on that
+     * DAO and delegated reads through other DAOs for the same entity class bypass the cache during capture.
+     * The completed {@code batchGet} result remains eligible for caching.</p>
      *
      * <p><b>Usage Example:</b></p>
      * <pre>{@code

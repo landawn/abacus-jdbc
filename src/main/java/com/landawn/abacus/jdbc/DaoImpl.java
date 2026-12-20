@@ -3164,8 +3164,8 @@ final class DaoImpl {
         };
     }
 
-    // A batch row or a single Collection/array input is bound after prepareCall(), which can run application code.
-    // Copy the mutable container itself; its scalar elements are read once by the binding setter and need no clone.
+    // A decomposed collection or array is bound after prepareCall(), which can run application code.
+    // Capture its positions before validation. Each element remains a single JDBC value.
     private static Object snapshotProcedureInput(final Object value) {
         if (value instanceof final Collection<?> values) {
             return DaoUtil.snapshotArguments(values);
@@ -3173,16 +3173,44 @@ final class DaoImpl {
         return value instanceof final Object[] values ? values.clone() : value;
     }
 
-    private static List<?> snapshotProcedureBatchRows(final Collection<?> rows) {
-        final List<?> captured = DaoUtil.snapshotArguments(rows);
-        if (captured == null) {
-            return null;
+    private static List<?> snapshotBatchParameters(final QueryInfo query, final Collection<?> rows) {
+        final List<?> captured = orderedBatchRows(rows);
+        // Only decomposed procedure rows supply a variable number of positions. A collection bound as one
+        // value must keep its runtime class: substituting a list snapshot bypasses its registered JDBC Type.
+        if (!query.isProcedure || query.isSingleParameter || N.isEmpty(captured)) {
+            return captured;
         }
-        final Object[] snapshot = captured.toArray();
-        for (int i = 0; i < snapshot.length; i++) {
-            snapshot[i] = snapshotProcedureInput(snapshot[i]);
+        // AbstractQuery chooses one binding strategy from the first row of each chunk. In a mixed
+        // procedure batch, give every row the same shape before splitting. Otherwise a collection
+        // following a scalar binds as one JSON value, or a scalar following an array fails a cast.
+        final Object first = captured.getFirst();
+        final boolean collections = first instanceof Collection<?>;
+        final boolean arrays = first instanceof Object[];
+        boolean mixed = false;
+        Object[] snapshot = null;
+        for (int i = 0; i < captured.size(); i++) {
+            final Object row = captured.get(i);
+            mixed |= collections != (row instanceof Collection<?>) || arrays != (row instanceof Object[]);
+            final Object copy = snapshotProcedureInput(row);
+            if (copy != row) {
+                if (snapshot == null) {
+                    snapshot = captured.toArray();
+                }
+                snapshot[i] = copy;
+            }
         }
-        return Arrays.asList(snapshot);
+        if (mixed) {
+            if (snapshot == null) {
+                snapshot = captured.toArray();
+            }
+            for (int i = 0; i < snapshot.length; i++) {
+                final Object row = snapshot[i];
+                if (!(row instanceof Object[])) {
+                    snapshot[i] = row instanceof final Collection<?> values ? values.toArray() : new Object[] { row };
+                }
+            }
+        }
+        return snapshot == null ? captured : Arrays.asList(snapshot);
     }
 
     private static int procedureInputWidth(final Object value) {
@@ -6991,9 +7019,14 @@ final class DaoImpl {
         // Whether a handler running for an external (or a nested) call can fail or replace the result afterwards.
         final boolean externalAfterInvoke = N.anyMatch(handlers, MethodHandler::actsAfterInvoke);
         final boolean nestedAfterInvoke = N.anyMatch(handlers, handler -> handler.actsAfterInvoke && !handler.externalOnly);
+        // A cache callback on an unhandled list can itself call another handled list overload on this proxy.
+        // Only the exact method used by batchGet may claim its pending selection.
+        final boolean batchList = "list".equals(signature._1.getName()) && signature._2.size() == 2 && signature._2.get(0) == Collection.class
+                && signature._2.get(1) == Condition.class;
         return (proxy, args) -> {
             final boolean nested = Boolean.TRUE.equals(isInDaoMethod_TL.get());
-            final Object forwardedArgumentObserver = DaoUtil.claimForwardedArgumentObserver(proxy, methodName);
+            final Object forwardedArgumentObserver = batchList && args != null && args.length == 2 ? DaoUtil.claimForwardedArgumentObserver(proxy, methodName)
+                    : null;
 
             if (nested && externalOnly) {
                 // No handler will see this result. Leave even large projections untouched.
@@ -7020,8 +7053,17 @@ final class DaoImpl {
                         }
                     }
 
-                    DaoUtil.reportForwardedArgument(forwardedArgumentObserver, args == null || args.length == 0 ? null : args[0]);
-                    result = call.apply(proxy, args);
+                    // A handler's set can report contains("id") even when its iteration omits the ID.
+                    // Observe and execute the same ordered snapshot. Keep the original arguments for afterInvoke.
+                    Object[] forwarded = args;
+                    if (forwardedArgumentObserver != null) {
+                        if (args[0] instanceof final Collection<?> selection) {
+                            forwarded = args.clone();
+                            forwarded[0] = DaoUtil.snapshotArguments(selection);
+                        }
+                        DaoUtil.reportForwardedArgument(forwardedArgumentObserver, forwarded[0], nested ? nestedAfterInvoke : externalAfterInvoke);
+                    }
+                    result = call.apply(proxy, forwarded);
                     // afterInvoke can change both the arguments and the returned cells. Retain the
                     // original handles so rejection never frees a replacement supplied by a handler.
                     pending = pendingResource(result, args, resultKind);
@@ -12487,7 +12529,7 @@ final class DaoImpl {
                                 N.checkArgPositive(batchSize, cs.batchSize);
 
                                 // Rendering a fragment can invoke application code. Capture rows before expansion, even for a single chunk.
-                                final List<?> batchParameters = queryInfo.isProcedure ? snapshotProcedureBatchRows(input) : orderedBatchRows(input);
+                                final List<?> batchParameters = snapshotBatchParameters(queryInfo, input);
 
                                 // Checked before the transaction scope begins, also for a null or empty batch (see expandSingleBatchParameterSql).
                                 final ExpandedSql expandedSql = expandsSingleBatchParameterSql
@@ -12637,7 +12679,7 @@ final class DaoImpl {
                                 N.checkArgPositive(batchSize, cs.batchSize);
 
                                 final Collection<?> batchInput = (Collection<?>) args[stmtParamIndexes[0]];
-                                final List<?> batchParameters = queryInfo.isProcedure ? snapshotProcedureBatchRows(batchInput) : orderedBatchRows(batchInput);
+                                final List<?> batchParameters = snapshotBatchParameters(queryInfo, batchInput);
 
                                 // Checked before the transaction scope begins, also for a null or empty batch (see expandSingleBatchParameterSql).
                                 final ExpandedSql expandedSql = expandsSingleBatchParameterSql
@@ -13223,7 +13265,9 @@ final class DaoImpl {
                         // transaction is pending (or unresolved) never stores its result, also when the block ends while it runs.
                         // WHY that is enough: ending a block (a clean report, or a confirmed settlement) then needs no invalidation
                         // of its own, as no read that may have fetched the rows of the unsettled work can store them.
-                        final boolean readAllowed = mayReadCache && cacheBypassed_TL.get() == null
+                        // A cached list may already have redacted IDs and cannot tell batchGet which columns
+                        // were mapped. Include delegated reads here. The final batchGet result remains cacheable.
+                        final boolean readAllowed = mayReadCache && cacheBypassed_TL.get() == null && !BatchProjection.isReading(proxy, entityClass)
                                 && (joinBeanInfo == null || !DaoUtil.isReadingJoinParent(proxy)) && !PendingCommits.isPending(tableGeneration);
                         // A write (an UPDATE/DELETE, or a custom @Query executed as one) must never be served from or stored in
                         // the result cache: the next identical call would skip the SQL. @RefreshCache is the write-side annotation.
@@ -13267,8 +13311,8 @@ final class DaoImpl {
                             return cloneFunc.apply(result);
                         }
 
-                        // A cache hit cannot replay an override's edits to the projection. batchGet uses those edits
-                        // to tell whether it can compare IDs. Keep caching list results when the projection is unchanged.
+                        // A cache hit cannot replay a list override's edits to the caller's selection.
+                        // Keep caching ordinary list results when the projection is unchanged.
                         final List<?> originalProjection = customProjection && readCache != null && args[0] instanceof final Collection<?> selection
                                 ? new ArrayList<>(selection)
                                 : null;

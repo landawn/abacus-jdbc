@@ -737,7 +737,8 @@ final class RollbackActionLog {
             }
         }
 
-        private static Object copyIdValue(final Object value) {
+        // Batch reads also need a stable ID if an override edits a mutable key in place.
+        static Object copyIdValue(final Object value) {
             if (value == null) {
                 return null;
             } else if (value instanceof final byte[] bytes) {

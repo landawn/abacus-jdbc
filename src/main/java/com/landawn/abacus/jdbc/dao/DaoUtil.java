@@ -16,6 +16,7 @@
 package com.landawn.abacus.jdbc.dao;
 
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.lang.reflect.UndeclaredThrowableException;
 import java.math.BigDecimal;
@@ -56,6 +57,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 import javax.sql.DataSource;
@@ -69,6 +71,7 @@ import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.JoinInfo;
 import com.landawn.abacus.jdbc.PreparedQuery;
 import com.landawn.abacus.jdbc.SqlTransaction;
+import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
@@ -1185,8 +1188,8 @@ public final class DaoUtil {
     }
 
     /**
-     * Captures the values used to pair batch upserts. An array of components is much smaller than an
-     * EntityId and its map per row. A non-array scalar can serve as its own comparison key.
+     * Captures the values used to match rows in batch reads and upserts. An array of components is
+     * smaller than an EntityId and its map per row. A non-array scalar can serve as its own comparison key.
      */
     static Object matchKey(final Object entity, final PropInfo[] properties) {
         if (properties.length == 1) {
@@ -1198,6 +1201,13 @@ public final class DaoUtil {
             values[i] = properties[i].getPropValue(entity);
         }
         return new IdValuesKey(values, properties);
+    }
+
+    // All rows in this lookup use the same entity mapping. Reuse the mapper's captured components
+    // directly, including a null scalar ID, instead of wrapping each ID in another array.
+    static Object mappedIdKey(final Object[] values) {
+        // BatchProjection has already normalized every component for comparison.
+        return values.length == 1 && (values[0] == null || !values[0].getClass().isArray()) ? values[0] : new IdValuesKey(values, null, values);
     }
 
     /** Returns the original JDBC value, including a scalar array wrapped by {@link #valueKey(Object)}. */
@@ -1480,7 +1490,7 @@ public final class DaoUtil {
         return property;
     }
 
-    private static PropInfo[] idProperties(final List<String> names, final BeanInfo info) {
+    static PropInfo[] idProperties(final List<String> names, final BeanInfo info) {
         final PropInfo[] properties = new PropInfo[names.size()];
         int index = 0;
         for (final String name : names) {
@@ -2200,24 +2210,26 @@ public final class DaoUtil {
 
     private static final class ForwardedArgumentObserver {
         final Object proxy;
-        final Consumer<Object> observer;
+        final BiConsumer<Object, Boolean> observer;
 
-        ForwardedArgumentObserver(final Object proxy, final Consumer<Object> observer) {
+        ForwardedArgumentObserver(final Object proxy, final BiConsumer<Object, Boolean> observer) {
             this.proxy = proxy;
             this.observer = observer;
         }
     }
 
     /**
-     * Observes the argument a handler finally passes to the next forwarded {@code list} call. {@code batchGet} uses
-     * this to tell which projection its overridable {@code list} call actually received.
+     * Observes the selection a handler finally passes to the next built-in {@code list(Collection, Condition)} call.
+     * {@code batchGet} uses this to tell which projection the built-in {@code list} method actually received and
+     * whether an applicable {@code afterInvoke} handler can edit its results.
      *
-     * @param proxy the DAO proxy the forwarded call is made on
-     * @param observer receives the argument after {@code beforeInvoke} handlers have run
+     * @param proxy the DAO proxy the built-in {@code list} call is made on
+     * @param observer receives the forwarded selection snapshot after {@code beforeInvoke} handlers have run, along
+     *        with whether any applicable {@code afterInvoke} handler will run on the returned rows
      * @return a token to pass to {@link #stopObservingForwardedArgument(Object)}
      */
     @Internal
-    public static Object observeForwardedArgument(final Object proxy, final Consumer<Object> observer) {
+    public static Object observeForwardedArgument(final Object proxy, final BiConsumer<Object, Boolean> observer) {
         ArrayDeque<ForwardedArgumentObserver> observers = FORWARDED_ARGUMENT_OBSERVERS.get();
         if (observers == null) {
             observers = new ArrayDeque<>(2);
@@ -2234,7 +2246,7 @@ public final class DaoUtil {
      * call from consuming the observation and lets the handlers of this invocation report into their own token.
      *
      * @param proxy the DAO proxy being invoked
-     * @param methodName the fully qualified DAO method name
+     * @param methodName the fully qualified DAO method name after the dispatcher has matched {@code list(Collection, Condition)}
      * @return the claimed token, or {@code null} if this invocation is not the awaited forwarded {@code list} call
      */
     @Internal
@@ -2260,7 +2272,7 @@ public final class DaoUtil {
     /**
      * Removes a forwarded-argument observation that was not consumed by a handler dispatch.
      *
-     * @param token the value returned by {@link #observeForwardedArgument(Object, Consumer)}
+     * @param token the value returned by {@link #observeForwardedArgument(Object, BiConsumer)}
      */
     @Internal
     public static void stopObservingForwardedArgument(final Object token) {
@@ -2275,31 +2287,33 @@ public final class DaoUtil {
     }
 
     /**
-     * Reports the effective argument of the exact invocation that claimed {@code token}.
+     * Reports the selection before the query runs so an observer can capture IDs before a handler edits the result.
      *
-     * @param token a token returned by {@link #claimForwardedArgumentObserver(Object, String)}
-     * @param argument the effective first invocation argument
+     * @param token the claimed observation
+     * @param argument the selection passed to the built-in list method
+     * @param afterInvoke whether any applicable handler can change the returned rows
      */
     @Internal
-    public static void reportForwardedArgument(final Object token, final Object argument) {
+    public static void reportForwardedArgument(final Object token, final Object argument, final boolean afterInvoke) {
         if (token instanceof final ForwardedArgumentObserver entry) {
-            entry.observer.accept(argument);
+            entry.observer.accept(argument, afterInvoke);
         }
     }
 
     /**
      * Returns whether the DAO interface overrides the two-argument {@code list(Collection, Condition)} method.
-     * Such an override may derive a different projection than the collection it receives; {@code batchGet} cannot
-     * infer which columns that override read, so it must not use the supplied projection for cross-batch ID matching.
+     * A default implementation or an explicit {@code @Query} can select different columns from the ones requested.
+     * A plain abstract redeclaration still uses the built-in projection.
      *
      * @param dao the DAO proxy
-     * @return {@code true} if the DAO interface declares a default override of that {@code list} method
+     * @return {@code true} if the application controls the projection of that {@code list} method
      */
     @Internal
     public static boolean hasApplicationListOverride(final Object dao) {
         for (final Class<?> iface : dao.getClass().getInterfaces()) {
             try {
-                if (iface.getMethod("list", Collection.class, Condition.class).isDefault()) {
+                final Method list = iface.getMethod("list", Collection.class, Condition.class);
+                if (list.isDefault() || list.isAnnotationPresent(Query.class)) {
                     return true;
                 }
             } catch (final NoSuchMethodException ignored) {

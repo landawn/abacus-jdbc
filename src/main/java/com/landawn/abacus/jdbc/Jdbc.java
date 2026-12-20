@@ -4768,8 +4768,9 @@ public final class Jdbc {
          * which materializes {@code Blob} and {@code Clob} values. A scalar or array target reads through the {@code Type}
          * of the target or its component, so {@code to(Blob.class)}, {@code to(Clob[].class)} or {@code to(Object.class)}
          * (the raw {@code ResultSet.getObject} value) can return LOB handles. The array, list and map mappers release
-         * handles in an incomplete row. A map uses the same rules for displaced handles as {@link #TO_MAP}. A bean
-         * target does not track the handles it reads.</p>
+         * handles in an incomplete row. A map uses the same rules for displaced handles as {@link #TO_MAP}.
+         * A bean target normally leaves handle management to the caller. During multi-batch {@code batchGet}
+         * matching, the DAO tracks directly mapped JDBC handles to release those on discarded duplicates.</p>
          *
          * <p>
          * <b>Warning:</b> The returned mapper is stateful. It caches metadata (like property and column mappings)
@@ -5361,19 +5362,24 @@ public final class Jdbc {
                     // Keep both parts of this row's layout even if that nested call rebinds the cache.
                     final PropInfo[] props = properties;
                     final String[] paths = nestedPaths;
+                    final BatchProjection.Row id = BatchProjection.beginRow(entityInfo, props, paths);
                     final Object result = entityInfo.createBeanResult();
                     for (int i = 0; i < props.length; i++) {
                         final PropInfo property = props[i];
                         if (property != null) {
                             final Object value = property.dbType.get(rs, i + 1);
                             if (paths == null || paths[i] == null) {
-                                property.setPropValue(result, value);
+                                property.setPropValue(result, id == null ? value : id.read(i, value));
                             } else {
                                 entityInfo.setPropValue(result, paths[i], value);
                             }
                         }
                     }
-                    return entityInfo.finishBeanResult(result);
+                    final T row = entityInfo.finishBeanResult(result);
+                    if (id != null) {
+                        id.finish(row);
+                    }
+                    return row;
                 }
 
                 private void bind(final ResultSet rs, final List<String> columnLabelList) {
@@ -6675,7 +6681,9 @@ public final class Jdbc {
                                                     "No property in class: " + ClassUtil.getCanonicalClassName(targetClass) + " mapping to column: " + label);
                                         }
                                     } else if (columnGetters[index] == ColumnGetter.GET_OBJECT) {
-                                        columnGetters[index] = ColumnGetter.forType(property.dbType);
+                                        final ColumnGetter<?> getter = ColumnGetter.forType(property.dbType);
+                                        // A resolved default JDBC getter still owns its locator. An explicit Type can lend one.
+                                        columnGetters[index] = BatchProjection.ownsHandles(property) ? ColumnGetter.owned(getter) : getter;
                                     }
                                     localPropInfos[index++] = property;
                                 }
@@ -6687,15 +6695,20 @@ public final class Jdbc {
 
                             final PropInfo[] properties = propInfos;
                             final ColumnGetter<?>[] getters = rsColumnGetters;
+                            final BatchProjection.Row id = BatchProjection.beginRow(entityInfo, properties, null);
                             final Object result = entityInfo.createBeanResult();
                             for (int i = 0; i < properties.length; i++) {
                                 if (properties[i] != null) {
-                                    // setPropValue converts mismatched setter and record constructor arguments.
-                                    properties[i].setPropValue(result, getters[i].get(rs, i + 1));
+                                    final Object value = getters[i].get(rs, i + 1);
+                                    properties[i].setPropValue(result, id == null ? value : id.read(i, value, getters[i]));
                                 }
                             }
 
-                            return entityInfo.finishBeanResult(result);
+                            final T row = entityInfo.finishBeanResult(result);
+                            if (id != null) {
+                                id.finish(row);
+                            }
+                            return row;
                         }
                     };
                 } else {

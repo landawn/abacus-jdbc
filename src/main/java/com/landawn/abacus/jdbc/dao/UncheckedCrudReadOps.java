@@ -505,8 +505,8 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * See {@link #batchGet(Collection, Collection, int)} for ID matching rules.
      *
      * @param ids IDs to retrieve, or {@code null} for an empty result
-     * @return matching entities in database result order within each batch. Duplicate IDs and IDs that the
-     *         database matches to one row are treated as one.
+     * @return matching entities in database result order within each batch. Duplicate input IDs are treated
+     *         as one. A row matched by different IDs is returned once across batches when its ID can be verified.
      * @throws IllegalArgumentException for invalid IDs as described in {@link #batchGet(Collection, Collection, int)},
      *         or if selected columns cannot be mapped to the entity type
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
@@ -525,8 +525,8 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * @param ids IDs to retrieve, or {@code null} for an empty result
      * @param batchSize maximum number of distinct, matchable IDs per query
-     * @return matching entities in database result order within each batch. Duplicate IDs and IDs that the
-     *         database matches to one row are treated as one.
+     * @return matching entities in database result order within each batch. Duplicate input IDs are treated
+     *         as one. A row matched by different IDs is returned once across batches when its ID can be verified.
      * @throws IllegalArgumentException if {@code batchSize} is not positive, IDs violate the rules in
      *         {@link #batchGet(Collection, Collection, int)} or selected columns cannot be mapped to the entity type
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
@@ -547,8 +547,8 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      *
      * @param ids IDs to retrieve, or {@code null} for an empty result
      * @param selectPropNames properties to load, or {@code null} or empty for all mapped non-join properties
-     * @return matching entities, with duplicate IDs treated as one. If the projection omits an ID property,
-     *         a row matched by different IDs can appear in more than one batch.
+     * @return matching entities, with duplicate input IDs treated as one. A row matched by different IDs can
+     *         appear in multiple batches if any ID property is omitted or its mapping cannot be verified.
      * @throws IllegalArgumentException for invalid IDs as described in {@link #batchGet(Collection, Collection, int)},
      *         null or blank property names, or selected columns that cannot be mapped to the entity type
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, executing the query,
@@ -581,15 +581,28 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * bound by name in one ID and by ordinal in another, remain distinct.</p>
      *
      * <p>Different IDs can select the same row, for example {@code "abc"} and {@code "ABC"} under a
-     * case-insensitive collation. Such a row is returned once across batches when all ID properties are
-     * selected. Otherwise it can appear once per matching batch. If an override of {@code list} removes an ID
-     * property from the supplied selection, rows from that batch are kept without comparing their IDs.</p>
+     * case-insensitive collation. A matching row is returned once across batches when the selection includes
+     * every ID property and the returned ID can be verified. A handler can change an individual batch's
+     * selection. A row with an incomplete selection can appear once per matching batch.</p>
+     *
+     * <p>When a default method or {@code @Query} overrides {@code list}, an {@code afterInvoke} handler can
+     * edit the results, or the entity can hold JDBC handles, matching uses the IDs captured by the JDBC
+     * bean mapper on the calling thread. Each ID is converted once, including when a column getter supplies
+     * a stream or reader. Arrays, collections and maps are copied for comparison before application edits.
+     * Copying the list preserves this information. Rows with omitted ID columns and replacement objects
+     * without a captured ID are kept in every matching batch.</p>
+     *
+     * <p>During capture, this DAO and other DAOs for the same entity class bypass both result caches.
+     * The completed {@code batchGet} result remains eligible for caching. Direct JDBC handles owned by
+     * the mapper on discarded duplicates are released after checking all batches for shared handles.
+     * The caller remains responsible for handles in the returned entities. Custom getters retain ownership
+     * unless explicitly marked with {@code Jdbc.ColumnGetter.owned}.</p>
      *
      * @param ids IDs to retrieve, or {@code null} for an empty result
      * @param selectPropNames properties to load, or {@code null} or empty for all mapped non-join properties. The collection
      *         is copied once, before the DAO's entity class is resolved, and every batch uses that copy.
      * @param batchSize maximum number of distinct, matchable IDs per query
-     * @return matching entities, with duplicate IDs treated as one
+     * @return matching entities, with duplicate input IDs treated as one and verified IDs matched across batches
      * @throws IllegalArgumentException if {@code batchSize} is not positive, the ID representations are invalid
      *         or mixed, a nonempty composite ID collection contains only nulls, a property name is null or blank,
      *         or selected columns cannot be mapped to the entity type

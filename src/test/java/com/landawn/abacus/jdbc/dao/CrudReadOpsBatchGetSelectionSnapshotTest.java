@@ -1,21 +1,31 @@
 package com.landawn.abacus.jdbc.dao;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Method;
+import java.sql.Blob;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
@@ -23,9 +33,15 @@ import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.jdbc.BatchProjection;
 import com.landawn.abacus.jdbc.Jdbc;
 import com.landawn.abacus.jdbc.JdbcUtil;
+import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.annotation.Handler;
+import com.landawn.abacus.jdbc.annotation.Query;
+import com.landawn.abacus.jdbc.annotation.SqlFragment;
+import com.landawn.abacus.jdbc.annotation.SqlFragmentList;
+import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.ImmutableList;
@@ -145,6 +161,626 @@ public class CrudReadOpsBatchGetSelectionSnapshotTest extends TestBase {
     public interface CodeDao extends CrudDao<CodeRow, EntityId, CodeDao> {
     }
 
+    public interface ForwardingCodeDao extends CrudDao<CodeRow, EntityId, ForwardingCodeDao> {
+        @Override
+        default List<CodeRow> list(final Collection<String> names, final Condition cond) throws SQLException {
+            return prepareQuery(names, cond).list(CodeRow.class);
+        }
+    }
+
+    public interface UncheckedForwardingCodeDao extends UncheckedCrudDao<CodeRow, EntityId, UncheckedForwardingCodeDao> {
+        @Override
+        default List<CodeRow> list(final Collection<String> names, final Condition cond) {
+            try {
+                return List.copyOf(prepareQuery(names, cond).list(Jdbc.BiRowMapper.builder().getString("code").to(CodeRow.class)));
+            } catch (final SQLException e) {
+                throw new UncheckedSQLException(e);
+            }
+        }
+    }
+
+    @Tag("integration")
+    @ParameterizedTest
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void forwardingOverridesDeduplicateCompleteIdsAcrossBatches(final boolean cache, final boolean unchecked) throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try (var scope = cache ? JdbcUtil.openDaoCacheScope() : null) {
+            final CrudDao<CodeRow, EntityId, ?> dao = unchecked ? JdbcUtil.createDao(UncheckedForwardingCodeDao.class, ds)
+                    : JdbcUtil.createDao(ForwardingCodeDao.class, ds);
+            final List<EntityId> ids = List.of(EntityId.of("code", "abc", "line", 0), EntityId.of("code", "ABC", "line", 0));
+            final List<String> all = List.of("code", "line", "name");
+            // The comparison uses the ID actually read, including a zero-valued component. An omitted line is also zero.
+            assertEquals(1, dao.batchGet(ids, all, 2).size());
+            assertEquals(1, dao.batchGet(ids, all, 1).size());
+            assertEquals(1, dao.batchGet(ids, 1).size());
+            assertEquals(2, dao.batchGet(ids, List.of("code", "name"), 1).size());
+            final List<EntityId> extended = new ArrayList<>(ids);
+            extended.add(EntityId.of("code", "absent", "line", 0));
+            assertEquals(List.of("row-0"), dao.batchGet(extended, all, 1).stream().map(row -> row.name).toList());
+        } finally {
+            close(keeper[0]);
+        }
+    }
+
+    @CacheResult(enabled = true, filter = { "list", "batchGet" })
+    public interface DelegatingCodeDao extends ReadOnlyCrudDao<CodeRow, EntityId, DelegatingCodeDao> {
+        @Override
+        default List<CodeRow> list(final Collection<String> names, final Condition cond) throws SQLException {
+            return list(cond);
+        }
+    }
+
+    public interface NestedCodeDao extends CrudDao<CodeRow, EntityId, NestedCodeDao> {
+        @Override
+        default List<CodeRow> list(final Collection<String> names, final Condition cond) throws SQLException {
+            if (names != null) {
+                return prepareQuery(names, cond).list(CodeRow.class);
+            }
+            // The outer query's aliases both resolve to this one row via an independently batched lookup.
+            return batchGet(List.of(EntityId.of("code", "abc", "line", 0), EntityId.of("code", "missing", "line", 0)), List.of("code", "line", "name"), 1);
+        }
+    }
+
+    @Tag("integration")
+    @Test
+    void nestedBatchGetSharesOnlyTheMappedRowsItReturnsWithTheOuterRead() throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try (var scope = JdbcUtil.openDaoCacheScope()) {
+            final NestedCodeDao dao = JdbcUtil.createDao(NestedCodeDao.class, ds);
+            final List<EntityId> ids = List.of(EntityId.of("code", "abc", "line", 0), EntityId.of("code", "ABC", "line", 0));
+            assertEquals(List.of("row-0"), dao.batchGet(ids, 1).stream().map(row -> row.name).toList());
+            assertFalse(BatchProjection.isReading(dao));
+        } finally {
+            close(keeper[0]);
+        }
+    }
+
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void aNestedListCacheHitCannotHideTheMappedIdsFromAnotherBatchGet(final boolean localCache) throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try (var scope = localCache ? JdbcUtil.openDaoCacheScope() : null;
+             Statement stmt = keeper[0].createStatement()) {
+            final DelegatingCodeDao dao = JdbcUtil.createDao(DelegatingCodeDao.class, ds,
+                    JdbcUtil.DaoCreationOptions.builder().cache(Jdbc.DaoCache.createByMap()).build());
+            final List<EntityId> ids = List.of(EntityId.of("code", "abc", "line", 0), EntityId.of("code", "ABC", "line", 0));
+            // A single batch can populate both list caches. Multi-batch reads must observe the actual rows.
+            assertEquals(1, dao.batchGet(ids.subList(0, 1), 1).size());
+            assertEquals(List.of("row-0"), dao.batchGet(ids, 1).stream().map(row -> row.name).toList());
+            stmt.executeUpdate("UPDATE bgs_code SET name = 'changed'");
+            // Direct SQL does not invalidate the completed batchGet. A new lookup must read through to SQL.
+            assertEquals(List.of("row-0"), dao.batchGet(ids, 1).stream().map(row -> row.name).toList());
+            final List<EntityId> extended = new ArrayList<>(ids);
+            extended.add(EntityId.of("code", "absent", "line", 0));
+            assertEquals(List.of("changed"), dao.batchGet(extended, 1).stream().map(row -> row.name).toList());
+        } finally {
+            close(keeper[0]);
+        }
+    }
+
+    @CacheResult(enabled = true, filter = "list")
+    public interface CachedDelegate extends ReadOnlyCrudDao<CodeRow, EntityId, CachedDelegate> {
+    }
+
+    public interface OtherProxyDao extends CrudDao<CodeRow, EntityId, OtherProxyDao> {
+        ThreadLocal<CachedDelegate> DELEGATE = new ThreadLocal<>();
+
+        @Override
+        default List<CodeRow> list(final Collection<String> names, final Condition cond) throws SQLException {
+            return DELEGATE.get().list(names, cond);
+        }
+    }
+
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void anotherProxysWarmCacheCannotChangeTheResultOfBatchGet(final boolean localCache) throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try (var scope = localCache ? JdbcUtil.openDaoCacheScope() : null) {
+            final CachedDelegate delegate = JdbcUtil.createDao(CachedDelegate.class, ds,
+                    JdbcUtil.DaoCreationOptions.builder().cache(Jdbc.DaoCache.createByMap()).build());
+            OtherProxyDao.DELEGATE.set(delegate);
+            final OtherProxyDao dao = JdbcUtil.createDao(OtherProxyDao.class, ds);
+            final List<EntityId> ids = List.of(EntityId.of("code", "abc", "line", 0), EntityId.of("code", "ABC", "line", 0));
+            // Warm each delegate list entry without populating the outer DAO's completed batchGet cache.
+            for (final EntityId id : ids) {
+                assertEquals(1, delegate.batchGet(List.of(id), 1).size());
+            }
+            assertEquals(List.of("row-0"), dao.batchGet(ids, 1).stream().map(row -> row.name).toList());
+            assertEquals(1, dao.batchGet(ids.reversed(), 1).size());
+            assertFalse(BatchProjection.isReading(dao));
+        } finally {
+            OtherProxyDao.DELEGATE.remove();
+            close(keeper[0]);
+        }
+    }
+
+    public interface StreamIdDao extends CrudDao<CodeRow, EntityId, StreamIdDao> {
+        @Override
+        default List<CodeRow> list(final Collection<String> names, final Condition cond) throws SQLException {
+            final Jdbc.ColumnGetter<?> getter = names == null ? Jdbc.ColumnGetter.GET_CHARACTER_STREAM : Jdbc.ColumnGetter.GET_BINARY_STREAM;
+            return prepareQuery(names, cond).list(Jdbc.BiRowMapper.builder().get("code", getter).to(CodeRow.class));
+        }
+    }
+
+    @Tag("integration")
+    @Test
+    void oneShotIdColumnsAreConsumedOnceForBothTheKeyAndTheEntity() throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try {
+            final StreamIdDao dao = JdbcUtil.createDao(StreamIdDao.class, ds);
+            final List<EntityId> ids = List.of(EntityId.of("code", "abc", "line", 0), EntityId.of("code", "ABC", "line", 0));
+            for (final int size : new int[] { 2, 1 }) {
+                assertEquals(List.of("abc"), dao.batchGet(ids, size).stream().map(row -> row.code).toList());
+                assertEquals(List.of("abc"), dao.batchGet(ids, List.of("code", "line", "name"), size).stream().map(row -> row.code).toList());
+            }
+        } finally {
+            close(keeper[0]);
+        }
+    }
+
+    @Table(name = "bgs_lists")
+    public static final class ListKeyRow {
+        @Id
+        public List<Integer> code;
+        @Id
+        public int line;
+        public String name;
+    }
+
+    public interface ListKeyDao extends CrudDao<ListKeyRow, EntityId, ListKeyDao> {
+        @Override
+        default List<ListKeyRow> list(final Collection<String> names, final Condition cond) throws SQLException {
+            final List<ListKeyRow> rows = prepareQuery(names, cond).list(ListKeyRow.class);
+            rows.forEach(row -> row.code.clear());
+            return rows;
+        }
+    }
+
+    @Table(name = "bgs_lists")
+    public record SingleListKeyRow(@Id List<Integer> code, String name) {
+    }
+
+    public interface SingleListKeyDao extends CrudDao<SingleListKeyRow, Object, SingleListKeyDao> {
+        @Override
+        default List<SingleListKeyRow> list(final Collection<String> names, final Condition cond) throws SQLException {
+            final List<SingleListKeyRow> rows = prepareQuery(names, cond).list(SingleListKeyRow.class);
+            rows.forEach(row -> row.code().clear());
+            return rows;
+        }
+    }
+
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void clearingACollectionInAScalarOrCompositeIdCannotMergeDistinctRows(final boolean composite) throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try (Statement stmt = keeper[0].createStatement()) {
+            stmt.execute("CREATE TABLE bgs_lists (code VARCHAR(20), line INT, name VARCHAR(20), PRIMARY KEY (code, line))");
+            stmt.execute("INSERT INTO bgs_lists VALUES ('[1]', 4, 'A'), ('[2]', 4, 'B')");
+            if (composite) {
+                final ListKeyDao dao = JdbcUtil.createDao(ListKeyDao.class, ds);
+                final List<EntityId> ids = List.of(EntityId.of("code", List.of(1), "line", 4), EntityId.of("code", List.of(2), "line", 4));
+                final List<ListKeyRow> rows = dao.batchGet(ids, 1);
+                assertEquals(List.of("A", "B"), rows.stream().map(row -> row.name).toList());
+                rows.forEach(row -> assertTrue(row.code.isEmpty()));
+            } else {
+                final SingleListKeyDao dao = JdbcUtil.createDao(SingleListKeyDao.class, ds);
+                final List<SingleListKeyRow> rows = dao.batchGet(List.of(List.of(1), List.of(2)), 1);
+                assertEquals(List.of("A", "B"), rows.stream().map(SingleListKeyRow::name).toList());
+                rows.forEach(row -> assertTrue(row.code().isEmpty()));
+            }
+        } finally {
+            close(keeper[0]);
+        }
+    }
+
+    @Table(name = "bgs_lobs")
+    public record LobRow(@Id String code, Blob payload) {
+        private static final ThreadLocal<List<Blob>> READ = ThreadLocal.withInitial(ArrayList::new);
+
+        public LobRow {
+            // Observe the original locator even when batchGet uses the unhandled, built-in list.
+            READ.get().add(payload);
+        }
+    }
+
+    public interface PlainLobDao extends CrudDao<LobRow, String, PlainLobDao> {
+    }
+
+    public interface LobDao extends CrudDao<LobRow, String, LobDao> {
+        @Override
+        default List<LobRow> list(final Collection<String> names, final Condition cond) throws SQLException {
+            return names == null ? prepareQuery(names, cond).list(LobRow.class)
+                    : prepareQuery(names, cond).list(Jdbc.BiRowMapper.builder().getString("code").to(LobRow.class));
+        }
+    }
+
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(strings = { "builtin", "override", "builder" })
+    void discardedLocatorsAreFreedWhileTheReturnedBlobRemainsReadable(final String mode) throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try (Statement stmt = keeper[0].createStatement()) {
+            stmt.execute("CREATE TABLE bgs_lobs (code VARCHAR_IGNORECASE(20) PRIMARY KEY, payload BLOB)");
+            stmt.execute("INSERT INTO bgs_lobs VALUES ('abc', X'010203')");
+            final CrudDao<LobRow, String, ?> dao = mode.equals("builtin") ? JdbcUtil.createDao(PlainLobDao.class, ds) : JdbcUtil.createDao(LobDao.class, ds);
+            final var transaction = JdbcUtil.beginTransaction(ds);
+            try {
+                final List<LobRow> rows = dao.batchGet(List.of("abc", "ABC"), mode.equals("builder") ? List.of("code", "payload") : null, 1);
+                assertEquals(1, rows.size());
+                assertEquals(2, LobRow.READ.get().size());
+                assertEquals(3L, rows.getFirst().payload().length());
+                assertThrows(SQLException.class, () -> LobRow.READ.get().getLast().length());
+                rows.getFirst().payload().free();
+            } finally {
+                transaction.rollback();
+            }
+        } finally {
+            LobRow.READ.remove();
+            close(keeper[0]);
+        }
+    }
+
+    public interface MixedGetterDao extends CrudDao<CodeRow, EntityId, MixedGetterDao> {
+        @Override
+        default List<CodeRow> list(final Collection<String> names, final Condition cond) throws SQLException {
+            final boolean useString = cond.parameters()
+                    .stream()
+                    .anyMatch(p -> "ABC".equals(p instanceof final DaoUtil.TypedParameter typed ? typed.value() : p));
+            return useString ? prepareQuery(names, cond).list(Jdbc.BiRowMapper.builder().getString("line").to(CodeRow.class))
+                    : prepareQuery(names, cond).list(CodeRow.class);
+        }
+    }
+
+    @Tag("integration")
+    @Test
+    void customStringAndDefaultIntegerGettersMatchTheSameCompositeId() throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try {
+            final MixedGetterDao dao = JdbcUtil.createDao(MixedGetterDao.class, ds);
+            final List<EntityId> ids = List.of(EntityId.of("code", "abc", "line", 0), EntityId.of("code", "ABC", "line", 0));
+            assertEquals(List.of("row-0"), dao.batchGet(ids, 1).stream().map(row -> row.name).toList());
+        } finally {
+            close(keeper[0]);
+        }
+    }
+
+    @Table(name = "bgs_binary")
+    public static final class BinaryRow {
+        @Id
+        public byte[] id;
+        public String name;
+    }
+
+    public interface BinaryDao extends CrudDao<BinaryRow, byte[], BinaryDao> {
+        @Override
+        default List<BinaryRow> list(final Collection<String> names, final Condition cond) throws SQLException {
+            final List<BinaryRow> rows = prepareQuery(names, cond).list(BinaryRow.class);
+            rows.forEach(row -> row.id[0] = 0);
+            return rows;
+        }
+    }
+
+    @Tag("integration")
+    @Test
+    void inPlaceEditsOfBinaryIdsCannotMergeDistinctRows() throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try (Statement stmt = keeper[0].createStatement()) {
+            stmt.execute("CREATE TABLE bgs_binary (id VARBINARY(1) PRIMARY KEY, name VARCHAR(20))");
+            stmt.execute("INSERT INTO bgs_binary VALUES (X'01', 'first'), (X'02', 'second')");
+            final BinaryDao dao = JdbcUtil.createDao(BinaryDao.class, ds);
+            final List<BinaryRow> rows = dao.batchGet(List.of(new byte[] { 1 }, new byte[] { 2 }), 1);
+            assertEquals(List.of("first", "second"), rows.stream().map(row -> row.name).toList());
+            rows.forEach(row -> assertEquals(0, row.id[0]));
+        } finally {
+            close(keeper[0]);
+        }
+    }
+
+    public interface ExtraReadDao extends CrudDao<CodeRow, EntityId, ExtraReadDao> {
+        @Override
+        default List<CodeRow> list(final Collection<String> names, final Condition cond) throws SQLException {
+            if (names == null) {
+                throw new SQLException("failed override");
+            }
+            // The second query maps the full ID, but those are not the rows being returned.
+            final List<CodeRow> partial = prepareQuery(List.of("code", "name"), cond).list(CodeRow.class);
+            prepareQuery(names, cond).list(CodeRow.class);
+            return partial;
+        }
+    }
+
+    @Tag("integration")
+    @Test
+    void unrelatedReadsCannotSupplyTheMissingPartOfAnIdAndFailuresRestoreTheScope() throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try {
+            final ExtraReadDao dao = JdbcUtil.createDao(ExtraReadDao.class, ds);
+            final List<EntityId> ids = List.of(EntityId.of("code", "abc", "line", 0), EntityId.of("code", "ABC", "line", 0));
+            assertThrows(SQLException.class, () -> dao.batchGet(ids, 1));
+            assertFalse(BatchProjection.isReading(dao));
+            assertEquals(2, dao.batchGet(ids, List.of("code", "line", "name"), 1).size());
+            assertFalse(BatchProjection.isReading(dao));
+        } finally {
+            close(keeper[0]);
+        }
+    }
+
+    public static final class ObserveList implements Jdbc.Handler<DaoBase<?, ?>> {
+        @Override
+        public void beforeInvoke(final DaoBase<?, ?> proxy, final Object[] args, final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> signature) {
+            // Force handler dispatch for the nested overload only.
+        }
+    }
+
+    public interface CachedListDao extends ReadOnlyCrudDao<CodeRow, EntityId, CachedListDao> {
+        @Override
+        @CacheResult(enabled = true)
+        List<CodeRow> list(Collection<String> names, Condition cond) throws SQLException;
+
+        @Handler(impl = ObserveList.class)
+        default List<CodeRow> list() {
+            return List.of();
+        }
+
+        @Override
+        @Handler(impl = ObserveList.class)
+        default List<CodeRow> list(final Condition cond) {
+            return List.of();
+        }
+
+        @Handler(impl = ObserveList.class)
+        default List<CodeRow> list(final String name, final Condition cond) {
+            return List.of();
+        }
+    }
+
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 1, 2 })
+    void cacheCallbackCallingAnotherHandledListOverloadLeavesTheOuterReadAlone(final int arity) throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try {
+            class ReentrantCache extends HashMap<String, Object> {
+                CachedListDao dao;
+                int calls;
+
+                @Override
+                public Object get(final Object key) {
+                    if (calls++ == 0) {
+                        switch (arity) {
+                            case 0 -> dao.list();
+                            case 1 -> dao.list(Filters.eq("line", 0));
+                            default -> dao.list("name", Filters.eq("line", 0));
+                        }
+                    }
+                    return super.get(key);
+                }
+            }
+            final ReentrantCache cache = new ReentrantCache();
+            cache.dao = JdbcUtil.createDao(CachedListDao.class, ds, JdbcUtil.DaoCreationOptions.builder().cache(Jdbc.DaoCache.createByMap(cache)).build());
+            // Consuming the first batch's observation would also disable matching for these aliases.
+            final List<EntityId> ids = List.of(EntityId.of("code", "abc", "line", 0), EntityId.of("code", "ABC", "line", 0));
+            assertEquals(List.of("row-0"), cache.dao.batchGet(ids, 1).stream().map(row -> row.name).toList());
+            assertTrue(cache.calls > 0);
+        } finally {
+            close(keeper[0]);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "scalar", "nonStringList", "mixedList" })
+    void anInvalidForwardedSelectionCannotBeCastOrUsedForIdComparison(final String kind) throws SQLException {
+        final ItemDao dao = Mockito.mock(ItemDao.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(Item.class).when(dao).targetEntityClass();
+        final Object forwarded = switch (kind) {
+            case "scalar" -> "invalid selection";
+            case "nonStringList" -> List.of(123);
+            default -> List.of("id", 123);
+        };
+        Mockito.doAnswer(invocation -> {
+            // Isolate the observer from the built-in method's own argument validation.
+            final Object token = DaoUtil.claimForwardedArgumentObserver(dao, "ItemDao.list");
+            DaoUtil.reportForwardedArgument(token, forwarded, true);
+            return List.of(new Item());
+        }).when(dao).list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
+        assertEquals(2, dao.batchGet(List.of(1L, 2L), List.of("id"), 1).size());
+        assertFalse(BatchProjection.isReading(dao));
+    }
+
+    public static final class RedactIds implements Jdbc.Handler<DaoBase<?, ?>> {
+        @Override
+        public void afterInvoke(final Object result, final DaoBase<?, ?> proxy, final Object[] args,
+                final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> signature) {
+            for (final Object row : (List<?>) result) {
+                if (row instanceof final BoxedRow boxed) {
+                    boxed.id = null;
+                } else {
+                    ((CodeRow) row).code = null;
+                }
+            }
+        }
+    }
+
+    @Handler(impl = RedactIds.class, filter = "list")
+    public interface RedactedListDao extends ReadOnlyCrudDao<BoxedRow, Long, RedactedListDao> {
+    }
+
+    @Handler(impl = RedactIds.class, filter = "list")
+    @CacheResult(enabled = true, filter = "list")
+    public interface RedactedCodeDao extends ReadOnlyCrudDao<CodeRow, EntityId, RedactedCodeDao> {
+    }
+
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void afterInvokeCannotMergeDistinctIdsOrHideMatchesAcrossBatches(final boolean localCache) throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try (var scope = localCache ? JdbcUtil.openDaoCacheScope() : null) {
+            final RedactedListDao distinct = JdbcUtil.createDao(RedactedListDao.class, ds);
+            final List<BoxedRow> rows = distinct.batchGet(List.of(1L, 2L), 1);
+            assertEquals(List.of("row-1", "row-2"), rows.stream().map(row -> row.name).toList());
+            rows.forEach(row -> assertNull(row.id));
+            assertFalse(BatchProjection.isReading(distinct));
+
+            final RedactedCodeDao aliases = JdbcUtil.createDao(RedactedCodeDao.class, ds,
+                    JdbcUtil.DaoCreationOptions.builder().cache(Jdbc.DaoCache.createByMap()).build());
+            final List<EntityId> ids = List.of(EntityId.of("code", "abc", "line", 0), EntityId.of("code", "ABC", "line", 0));
+            // A cached single-batch result already has its ID removed. The multi-batch read needs fresh mapped IDs.
+            assertNull(aliases.batchGet(ids.subList(0, 1), 1).get(0).code);
+            assertEquals(List.of("row-0"), aliases.batchGet(ids, 1).stream().map(row -> row.name).toList());
+            assertFalse(BatchProjection.isReading(aliases));
+        } finally {
+            close(keeper[0]);
+        }
+    }
+
+    public static final class RejectRows implements Jdbc.Handler<DaoBase<?, ?>> {
+        @Override
+        public void afterInvoke(final Object result, final DaoBase<?, ?> proxy, final Object[] args,
+                final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> signature) {
+            assertTrue(BatchProjection.isReading(proxy));
+            throw new IllegalStateException("rejected rows");
+        }
+    }
+
+    @Handler(impl = RejectRows.class, filter = "list")
+    public interface RejectingDao extends CrudDao<BoxedRow, Long, RejectingDao> {
+    }
+
+    @Tag("integration")
+    @Test
+    void failingAfterInvokeReleasesBothTheObservationAndMappingScope() throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try {
+            final RejectingDao dao = JdbcUtil.createDao(RejectingDao.class, ds);
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> dao.batchGet(List.of(1L, 2L), 1));
+            assertEquals("rejected rows", failure.getMessage());
+            assertFalse(BatchProjection.isReading(dao));
+            assertNull(DaoUtil.claimForwardedArgumentObserver(dao, "RejectingDao.list"));
+        } finally {
+            close(keeper[0]);
+        }
+    }
+
+    public static final class CountAndRedactIds implements Jdbc.Handler<DaoBase<?, ?>> {
+        static final AtomicInteger LIST_AFTER_CALLS = new AtomicInteger();
+
+        @Override
+        public void afterInvoke(final Object result, final DaoBase<?, ?> proxy, final Object[] args,
+                final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> signature) {
+            if ("list".equals(signature._1.getName())) {
+                LIST_AFTER_CALLS.incrementAndGet();
+                for (final Object row : (List<?>) result) {
+                    ((CodeRow) row).code = null;
+                }
+            }
+        }
+    }
+
+    @Handler(impl = CountAndRedactIds.class, filter = "list", externalCallsOnly = true)
+    @CacheResult(enabled = true, filter = "list")
+    public interface ExternalOnlyListDao extends ReadOnlyCrudDao<CodeRow, EntityId, ExternalOnlyListDao> {
+    }
+
+    @Handler(impl = CountAndRedactIds.class, filter = ".*", externalCallsOnly = true)
+    @CacheResult(enabled = true, filter = "list")
+    public interface ExternalOnlyAllDao extends ReadOnlyCrudDao<CodeRow, EntityId, ExternalOnlyAllDao> {
+    }
+
+    @Tag("integration")
+    @Test
+    void externalCallsOnlyHandlerTracksIdsWhenBatchGetIsUnhandledAndPreservesCacheWhenHandled() throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try (Statement stmt = keeper[0].createStatement()) {
+            final List<EntityId> ids = List.of(EntityId.of("code", "abc", "line", 0), EntityId.of("code", "ABC", "line", 0));
+
+            // batchGet has no handler, so list is not considered nested and its externalCallsOnly afterInvoke still runs.
+            CountAndRedactIds.LIST_AFTER_CALLS.set(0);
+            final ExternalOnlyListDao listOnly = JdbcUtil.createDao(ExternalOnlyListDao.class, ds,
+                    JdbcUtil.DaoCreationOptions.builder().cache(Jdbc.DaoCache.createByMap()).build());
+            assertNull(listOnly.batchGet(ids.subList(0, 1), 1).get(0).code);
+            assertEquals(List.of("row-0"), listOnly.batchGet(ids, 1).stream().map(row -> row.name).toList());
+            assertTrue(CountAndRedactIds.LIST_AFTER_CALLS.get() >= 3);
+            assertFalse(BatchProjection.isReading(listOnly));
+
+            // batchGet IS handled, so nested list skips externalCallsOnly handlers and can still hit the list cache.
+            CountAndRedactIds.LIST_AFTER_CALLS.set(0);
+            final ExternalOnlyAllDao allMethods = JdbcUtil.createDao(ExternalOnlyAllDao.class, ds,
+                    JdbcUtil.DaoCreationOptions.builder().cache(Jdbc.DaoCache.createByMap()).build());
+            assertEquals(List.of("row-0"), allMethods.batchGet(ids.subList(0, 1), 1).stream().map(row -> row.name).toList());
+            stmt.executeUpdate("UPDATE bgs_code SET name = 'changed'");
+            // Batch 1 ("abc") hits the cached "row-0", batch 2 ("ABC") reads "changed", and both deduplicate to "row-0".
+            assertEquals(List.of("row-0"), allMethods.batchGet(ids, 1).stream().map(row -> row.name).toList());
+            assertEquals(0, CountAndRedactIds.LIST_AFTER_CALLS.get());
+            assertFalse(BatchProjection.isReading(allMethods));
+        } finally {
+            close(keeper[0]);
+        }
+    }
+
+    public static final class ReplaceWithInvalidSelection implements Jdbc.Handler<DaoBase<?, ?>> {
+        static volatile Object replacement;
+        static volatile boolean sawReadingInAfterInvoke;
+
+        @Override
+        public void beforeInvoke(final DaoBase<?, ?> proxy, final Object[] args, final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> signature) {
+            args[0] = replacement;
+        }
+
+        @Override
+        public void afterInvoke(final Object result, final DaoBase<?, ?> proxy, final Object[] args,
+                final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> signature) {
+            sawReadingInAfterInvoke = BatchProjection.isReading(proxy);
+        }
+    }
+
+    @Handler(impl = ReplaceWithInvalidSelection.class, filter = "list")
+    public interface InvalidSelectionDao extends CrudDao<BoxedRow, Long, InvalidSelectionDao> {
+    }
+
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(strings = { "scalar", "nonStringList", "mixedList" })
+    void invalidSelectionFromBeforeInvokeReachesListValidationThroughRealProxy(final String kind) throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try {
+            ReplaceWithInvalidSelection.replacement = switch (kind) {
+                case "scalar" -> "invalid selection";
+                case "nonStringList" -> List.of(123);
+                default -> List.of("id", 123);
+            };
+            ReplaceWithInvalidSelection.sawReadingInAfterInvoke = true;
+
+            final InvalidSelectionDao dao = JdbcUtil.createDao(InvalidSelectionDao.class, ds);
+            final ClassCastException failure = assertThrows(ClassCastException.class, () -> dao.batchGet(List.of(1L, 2L), List.of("id"), 1));
+            assertFalse(ReplaceWithInvalidSelection.sawReadingInAfterInvoke);
+            assertFalse(BatchProjection.isReading(dao));
+            assertNull(DaoUtil.claimForwardedArgumentObserver(dao, "InvalidSelectionDao.list"));
+            assertTrue(Stream.of(failure.getStackTrace())
+                    .noneMatch(frame -> frame.getClassName().endsWith("DaoUtil") && "reportForwardedArgument".equals(frame.getMethodName())));
+        } finally {
+            close(keeper[0]);
+        }
+    }
+
     public static final class ReplaceSelection implements Jdbc.Handler<DaoBase<?, ?>> {
         @Override
         public void beforeInvoke(final DaoBase<?, ?> proxy, final Object[] args, final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> signature) {
@@ -156,6 +792,87 @@ public class CrudReadOpsBatchGetSelectionSnapshotTest extends TestBase {
 
     @Handler(impl = ReplaceSelection.class, filter = "list")
     public interface HandledDao extends CrudDao<BoxedRow, Long, HandledDao> {
+    }
+
+    public static final class ReplaceWithSet implements Jdbc.Handler<DaoBase<?, ?>> {
+        @Override
+        public void beforeInvoke(final DaoBase<?, ?> proxy, final Object[] args, final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> signature) {
+            // contains("id") is true under this comparator, but the only column sent to SQL is "name".
+            final TreeSet<String> selection = new TreeSet<>((left, right) -> 0);
+            selection.add("name");
+            args[0] = selection;
+        }
+    }
+
+    @Handler(impl = ReplaceWithSet.class, filter = "list")
+    public interface SetSelectionDao extends CrudDao<BoxedRow, Long, SetSelectionDao> {
+    }
+
+    public interface RedactingDao extends CrudDao<BoxedRow, Long, RedactingDao> {
+        @Override
+        default List<BoxedRow> list(final Collection<String> names, final Condition cond) throws SQLException {
+            final List<BoxedRow> rows = prepareQuery(names, cond).list(BoxedRow.class);
+            rows.forEach(row -> row.id = null);
+            return rows;
+        }
+    }
+
+    public interface ReplacingDao extends CrudDao<BoxedRow, Long, ReplacingDao> {
+        @Override
+        default List<BoxedRow> list(final Collection<String> names, final Condition cond) throws SQLException {
+            return prepareQuery(names, cond).list(BoxedRow.class).stream().map(row -> {
+                final BoxedRow replacement = new BoxedRow();
+                replacement.name = row.name;
+                return replacement;
+            }).toList();
+        }
+    }
+
+    public interface CompleteQueryDao extends CrudDao<BoxedRow, Long, CompleteQueryDao> {
+        @Override
+        @Query("SELECT CASE WHEN id <= 2 THEN CAST(1 AS BIGINT) ELSE NULL END AS id, name FROM (SELECT {columns} FROM bgs_boxed) WHERE {condition}")
+        List<BoxedRow> list(@SqlFragmentList("columns") Collection<String> names, @SqlFragment("condition") Condition cond) throws SQLException;
+    }
+
+    @Tag("integration")
+    @Test
+    void annotatedListMatchesBothNonNullAndNullScalarIdsWhenTheColumnWasMapped() throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try {
+            final CompleteQueryDao dao = JdbcUtil.createDao(CompleteQueryDao.class, ds);
+            final List<BoxedRow> rows = dao.batchGet(List.of(1L, 2L, 3L, 4L), List.of("id", "name"), 1);
+            assertEquals(List.of("row-1", "row-3"), rows.stream().map(row -> row.name).toList());
+            assertEquals(1L, rows.get(0).id);
+            assertNull(rows.get(1).id);
+        } finally {
+            close(keeper[0]);
+        }
+    }
+
+    public interface AnnotatedListDao extends CrudDao<BoxedRow, Long, AnnotatedListDao> {
+        @Override
+        @Query("SELECT name FROM (SELECT {columns} FROM bgs_boxed) WHERE {condition}")
+        List<BoxedRow> list(@SqlFragmentList("columns") Collection<String> names, @SqlFragment("condition") Condition cond) throws SQLException;
+    }
+
+    @Tag("integration")
+    @ParameterizedTest
+    @CsvSource({ "set,false", "set,true", "redacted,false", "redacted,true", "replacement,false", "replacement,true", "annotated,false", "annotated,true" })
+    void overriddenOrHandledReadsCannotMergeDistinctRowsByAnUnselectedOrRedactedId(final String kind, final boolean cache) throws SQLException {
+        final Connection[] keeper = new Connection[1];
+        final JdbcDataSource ds = database(keeper);
+        try (var scope = cache ? JdbcUtil.openDaoCacheScope() : null) {
+            final CrudDao<BoxedRow, Long, ?> dao = switch (kind) {
+                case "set" -> JdbcUtil.createDao(SetSelectionDao.class, ds);
+                case "redacted" -> JdbcUtil.createDao(RedactingDao.class, ds);
+                case "replacement" -> JdbcUtil.createDao(ReplacingDao.class, ds);
+                default -> JdbcUtil.createDao(AnnotatedListDao.class, ds);
+            };
+            assertEquals(List.of("row-1", "row-2"), dao.batchGet(List.of(1L, 2L), List.of("id", "name"), 1).stream().map(row -> row.name).toList());
+        } finally {
+            close(keeper[0]);
+        }
     }
 
     public static final class ReentrantReplaceSelection implements Jdbc.Handler<DaoBase<?, ?>> {

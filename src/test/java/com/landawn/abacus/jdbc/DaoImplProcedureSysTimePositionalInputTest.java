@@ -1,5 +1,7 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -7,16 +9,18 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Method;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.sql.Types;
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -25,12 +29,16 @@ import java.util.Set;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.jdbc.annotation.OutParameter;
 import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.jdbc.annotation.SqlFragment;
 import com.landawn.abacus.jdbc.dao.Dao;
 import com.landawn.abacus.jdbc.dao.DaoBase;
+import com.landawn.abacus.type.AbstractType;
+import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.Tuple.Tuple3;
 
@@ -193,6 +201,43 @@ class DaoImplProcedureSysTimePositionalInputTest extends JdbcUtilTestSupport {
         verify(mockCallableStatement, times(2)).addBatch();
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 2, 3 })
+    void laterMutableProcedureRowsAreSnapshottedAlongsideAnEarlierScalar(final int batchSize) throws SQLException {
+        final VariableBatchDao dao = JdbcUtil.createDao(VariableBatchDao.class, mockDataSource);
+        final List<String> list = new ArrayList<>(List.of("second"));
+        final Object[] array = { "third" };
+        when(mockConnection.prepareCall(anyString())).thenAnswer(invocation -> {
+            list.set(0, "changed");
+            array[0] = "changed";
+            return mockCallableStatement;
+        });
+        when(mockCallableStatement.executeBatch()).thenReturn(batchSize == 1 ? new int[] { 1 } : batchSize == 2 ? new int[] { 1, 1 } : new int[] { 1, 1, 1 },
+                new int[] { 1 });
+
+        // The first copy is needed at index 1. Changing the chunk boundaries must not change what gets bound.
+        assertEquals(3, dao.run(List.of("first", list, array), batchSize));
+        assertEquals("changed", list.get(0));
+        assertEquals("changed", array[0]);
+        verify(mockCallableStatement).setString(1, "first");
+        verify(mockCallableStatement).setString(1, "second");
+        verify(mockCallableStatement).setString(1, "third");
+        verify(mockCallableStatement, never()).setString(1, "changed");
+        verify(mockCallableStatement, times(3)).setTimestamp(eq("now"), any(Timestamp.class));
+    }
+
+    @Test
+    void collectionAndArrayFirstChunksAcceptScalarAndNullRows() throws SQLException {
+        final VariableBatchDao dao = JdbcUtil.createDao(VariableBatchDao.class, mockDataSource);
+        when(mockCallableStatement.executeBatch()).thenReturn(new int[] { 1, 1 });
+        assertEquals(4, dao.run(java.util.Arrays.asList(List.of("one"), "two", new String[] { "three" }, null), 2));
+        verify(mockCallableStatement).setString(1, "one");
+        verify(mockCallableStatement).setString(1, "two");
+        verify(mockCallableStatement).setString(1, "three");
+        verify(mockCallableStatement).setObject(1, null);
+        verify(mockCallableStatement, times(4)).setTimestamp(eq("now"), any(Timestamp.class));
+    }
+
     @Test
     void preparationCannotGrowASingleCallIntoTheTimePosition() throws SQLException {
         final TrailingNowListDao dao = JdbcUtil.createDao(TrailingNowListDao.class, mockDataSource);
@@ -279,6 +324,9 @@ class DaoImplProcedureSysTimePositionalInputTest extends JdbcUtilTestSupport {
     interface VariableBatchDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, VariableBatchDao> {
         @Query(value = "{call p(:a, :now)}", procedure = true, batch = true, op = QueryOperation.update, injectCurrentTimeParameters = true)
         int run(List<Object> rows) throws SQLException;
+
+        @Query(value = "{call p(:a, :now)}", procedure = true, batch = true, op = QueryOperation.update, injectCurrentTimeParameters = true)
+        int run(List<Object> rows, int batchSize) throws SQLException;
     }
 
     interface LeadingNowListDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, LeadingNowListDao> {
@@ -330,6 +378,101 @@ class DaoImplProcedureSysTimePositionalInputTest extends JdbcUtilTestSupport {
     interface LeadingNowMapDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, LeadingNowMapDao> {
         @Query(value = "{call p(:now, :a)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
         Jdbc.OutParamResult run(Map<String, Object> inputs) throws SQLException;
+    }
+
+    static final class Labels extends ArrayList<String> {
+        private static final long serialVersionUID = 1L;
+
+        static {
+            TypeFactory.registerType(Labels.class.getCanonicalName(), new AbstractType<Labels>("ProcedureBatchLabels") {
+                @Override
+                public Class<Labels> javaType() {
+                    return Labels.class;
+                }
+
+                @Override
+                public String stringOf(final Labels labels) {
+                    return "encoded-" + labels.getFirst();
+                }
+
+                @Override
+                public Labels valueOf(final String value) {
+                    return new Labels(value);
+                }
+
+                @Override
+                public void set(final PreparedStatement stmt, final int index, final Labels labels) throws SQLException {
+                    stmt.setString(index, stringOf(labels));
+                }
+            });
+        }
+
+        Labels(final String value) {
+            add(value);
+        }
+    }
+
+    interface EncodedBatchDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, EncodedBatchDao> {
+        @Query(value = "{call p(?)}", procedure = true, batch = true, collectionAsSingleParameter = true, op = QueryOperation.update)
+        int plain(List<Labels> rows) throws SQLException;
+
+        @Query(value = "{call p(:a, :now)}", procedure = true, batch = true, batchSize = 1, collectionAsSingleParameter = true, op = QueryOperation.update, injectCurrentTimeParameters = true)
+        int timed(List<Labels> rows) throws SQLException;
+
+        @Query(value = "INSERT INTO t(v) VALUES (?)", batch = true, collectionAsSingleParameter = true)
+        void insertPlain(List<Labels> rows) throws SQLException;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void aCollectionBoundAsOneParameterKeepsItsRegisteredJdbcType(final boolean timed) throws SQLException {
+        final List<Labels> rows = List.of(new Labels("alpha"), new Labels("beta"));
+        final EncodedBatchDao dao = JdbcUtil.createDao(EncodedBatchDao.class, mockDataSource);
+        when(mockCallableStatement.executeBatch()).thenReturn(timed ? new int[] { 1 } : new int[] { 1, 1 });
+        assertEquals(2, timed ? dao.timed(rows) : dao.plain(rows));
+        verify(mockCallableStatement).setString(1, "encoded-alpha");
+        verify(mockCallableStatement).setString(1, "encoded-beta");
+        verify(mockCallableStatement, times(timed ? 2 : 0)).setTimestamp(eq("now"), any(Timestamp.class));
+        verify(mockCallableStatement, times(2)).addBatch();
+        verify(mockCallableStatement, times(timed ? 2 : 1)).executeBatch();
+        verify(mockCallableStatement).close();
+    }
+
+    @Test
+    void aCollectionBoundAsOneParameterKeepsItsRegisteredJdbcTypeInBatchInsert() throws SQLException {
+        final List<Labels> rows = List.of(new Labels("alpha"), new Labels("beta"));
+        final EncodedBatchDao dao = JdbcUtil.createDao(EncodedBatchDao.class, mockDataSource);
+        when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1, 1 });
+        dao.insertPlain(rows);
+        verify(mockPreparedStatement).setString(1, "encoded-alpha");
+        verify(mockPreparedStatement).setString(1, "encoded-beta");
+        verify(mockPreparedStatement, times(2)).addBatch();
+        verify(mockPreparedStatement).executeBatch();
+        verify(mockPreparedStatement).close();
+    }
+
+    @Test
+    void aSingleValueProcedureBatchSkipsEmptyInputAndClosesOnBindingFailure() throws SQLException {
+        final EncodedBatchDao dao = JdbcUtil.createDao(EncodedBatchDao.class, mockDataSource);
+        assertEquals(0, dao.plain(null));
+        assertEquals(0, dao.timed(List.of()));
+        verify(mockConnection, never()).prepareCall(anyString());
+
+        final SQLException failure = new SQLException("binding failed");
+        doThrow(failure).when(mockCallableStatement).setString(1, "encoded-bad");
+        assertSame(failure, assertThrows(SQLException.class, () -> dao.plain(List.of(new Labels("bad")))));
+        verify(mockCallableStatement, never()).executeBatch();
+        verify(mockCallableStatement).close();
+    }
+
+    @Test
+    void aRegisteredCollectionStillSuppliesPositionsWhenDecompositionIsEnabled() throws SQLException {
+        final VariableBatchDao dao = JdbcUtil.createDao(VariableBatchDao.class, mockDataSource);
+        when(mockCallableStatement.executeBatch()).thenReturn(new int[] { 1 });
+        assertEquals(1, dao.run(List.of(new Labels("alpha"))));
+        verify(mockCallableStatement).setString(1, "alpha");
+        verify(mockCallableStatement).setTimestamp(eq("now"), any(Timestamp.class));
+        verify(mockCallableStatement).close();
     }
 
     interface SingleValueBatchDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, SingleValueBatchDao> {

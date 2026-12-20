@@ -594,7 +594,10 @@ public @interface Query {
      *   <li>Exactly one {@code Collection} parameter supplies the rows, one element per batch row.
      *       With named SQL, entities and maps bind properties by name. Reference arrays (including {@code T[]}) and
      *       collections supply values in parameter order unless {@link #collectionAsSingleParameter()}
-     *       is enabled. A single value can also supply a row. The DAO takes a shallow snapshot of
+     *       is enabled. A single value can also supply a row. A procedure batch can mix these row shapes.
+     *       Each scalar (including {@code null}) supplies one position, and each collection or reference
+     *       array supplies its elements in order, independently of the batch size. With
+     *       {@code collectionAsSingleParameter = true} every row supplies just one value. The DAO takes a shallow snapshot of
      *       the rows and any {@link SqlFragmentList} arguments before routing or expanding the SQL.
      *       Keep the row objects and fragment elements stable during execution.</li>
      *   <li>For an INSERT that can write generated IDs back to DAO entities, a batch declared to hold
@@ -677,7 +680,7 @@ public @interface Query {
      *       parameters, the call fails with {@code IllegalArgumentException} once the expanded SQL is known, before
      *       a connection is obtained or any statement is prepared; a batch call also before a transaction scope
      *       begins, also for an empty batch)</li>
-     *   <li>For a Java array or collection that type binds the value's text form with
+     *   <li>The default type for a Java array or collection binds the value's text form with
      *       {@code PreparedStatement.setString}, for example {@code ["a", "b"]} for
      *       {@code new String[] { "a", "b" }}; it is not converted to a database-native {@code ARRAY}.
      *       A {@code byte[]} or {@code Byte[]} is the exception: it is bound as binary data with
@@ -719,7 +722,9 @@ public @interface Query {
      *   <li>For batch methods, each element of the batch collection is bound as one value, even when the
      *       element is itself a collection or array: at parameter 1 with positional SQL or on a stored-procedure
      *       call, and by the name of the only named parameter (as above; an {@code @Bind} on the batch collection
-     *       is not used) with named SQL, so the injected system-time parameters are still set for every row</li>
+     *       is not used) with named SQL, so the injected system-time parameters are still set for every row.
+     *       Procedure batches also pass the original element to its registered JDBC type. Keep each element
+     *       stable during execution. Only the outer collection is copied in this mode</li>
      *   <li>This option does not call {@code Connection.createArrayOf}; to bind a database-native array,
      *       create the {@link java.sql.Array} yourself and bind it with {@code prepareQuery(...).setArray(...)}</li>
      * </ul>

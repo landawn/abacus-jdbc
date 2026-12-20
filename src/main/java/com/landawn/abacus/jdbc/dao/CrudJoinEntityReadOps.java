@@ -573,9 +573,10 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *
      * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param joinEntityClass the class of the join entities to load for each entity
-     * @return a list of entities with the specified join entities loaded (order is not guaranteed to match the input IDs; duplicate ids,
-     *         and ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation,
-     *         are treated as one)
+     * @return matching entities with the specified join entities loaded. The order may differ from the input order.
+     *         Duplicate input IDs are treated as one. When different IDs select the same row in separate batches,
+     *         the row is returned once if all ID properties are selected and their mapping can be verified.
+     *         Otherwise it can appear once per matching batch.
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null},
      *                                  or if a single-column ID is not a scalar, composite IDs mix representations,
      *                                  or the IDs otherwise violate the
@@ -612,9 +613,10 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      * @param ids the collection of IDs to retrieve; if {@code null} or empty, an empty list is returned after argument validation
      * @param includeAllJoinEntities if {@code true}, all join entities will be loaded;
      *                                  if {@code false}, no join entities are loaded
-     * @return a list of entities with join entities loaded as specified (order is not guaranteed to match the input IDs; duplicate ids,
-     *         and ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation,
-     *         are treated as one)
+     * @return matching entities with join entities loaded as specified. The order may differ from the input order.
+     *         Duplicate input IDs are treated as one. When different IDs select the same row in separate batches,
+     *         the row is returned once if all ID properties are selected and their mapping can be verified.
+     *         Otherwise it can appear once per matching batch.
      * @throws IllegalArgumentException if a single-column ID is not a scalar, composite IDs mix representations,
      *                                  or the IDs otherwise violate the
      *                                  <a href="CrudDao.html#batchGet(java.util.Collection,java.util.Collection,int)">ID rules for batchGet</a>,
@@ -650,9 +652,10 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *                       otherwise, any required source join key properties are included automatically
      * @param joinEntityClass the class of the join entities to load for each entity
-     * @return a list of entities with selected properties and join entities loaded (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
-     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
-     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
+     * @return matching entities with selected properties and join entities loaded. The order may differ from the input order.
+     *         Duplicate input IDs are treated as one. When different IDs select the same row in separate batches,
+     *         the row is returned once if all ID properties are selected and their mapping can be verified.
+     *         Otherwise it can appear once per matching batch.
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null},
      *                                  or if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
      *                                  (also for empty {@code ids}),
@@ -695,9 +698,10 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                       If {@code null} or empty, all default (non-join) properties of the entities are selected;
      *                       otherwise, any required source join key properties are included automatically
      * @param joinEntityClasses the collection of join entity classes to load for each entity
-     * @return a list of entities with selected properties and specified join entities loaded (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
-     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
-     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
+     * @return matching entities with selected properties and specified join entities loaded. The order may differ from the input order.
+     *         Duplicate input IDs are treated as one. When different IDs select the same row in separate batches,
+     *         the row is returned once if all ID properties are selected and their mapping can be verified.
+     *         Otherwise it can appear once per matching batch.
      * @throws IllegalArgumentException if {@code joinEntityClasses} contains a {@code null} element,
      *                                  or if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
      *                                  (also for empty {@code ids}),
@@ -743,9 +747,10 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                       are included automatically
      * @param includeAllJoinEntities if {@code true}, all join entities will be loaded;
      *                                  if {@code false}, no join entities are loaded
-     * @return a list of entities with selected properties and join entities as specified (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
-     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
-     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
+     * @return matching entities with selected properties and join entities as specified. The order may differ from the input order.
+     *         Duplicate input IDs are treated as one. When different IDs select the same row in separate batches,
+     *         the row is returned once if all ID properties are selected and their mapping can be verified.
+     *         Otherwise it can appear once per matching batch.
      * @throws IllegalArgumentException if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
      *                                  (also for empty {@code ids}),
      *                                  or, when {@code sourceSelectPropNames} is not empty and join entities are to be loaded, if a join
@@ -788,9 +793,10 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      * @param joinEntityClass the class of the join entities to load for each entity
      * @param batchSize maximum number of distinct, matchable IDs per parent query and maximum number
      *         of returned parents passed to a join loader at once
-     * @return a list of entities with selected properties and join entities loaded (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
-     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
-     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
+     * @return matching entities with selected properties and join entities loaded. The order may differ from the input order.
+     *         Duplicate input IDs are treated as one. When different IDs select the same row in separate batches,
+     *         the row is returned once if all ID properties are selected and their mapping can be verified.
+     *         Otherwise it can appear once per matching batch.
      * @throws IllegalArgumentException if {@code joinEntityClass} is {@code null}, or {@code batchSize} is not positive,
      *                                  or if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
      *                                  (also for empty {@code ids}),
@@ -858,9 +864,10 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      * @param joinEntityClasses the collection of join entity classes to load for each entity
      * @param batchSize maximum number of distinct, matchable IDs per parent query and maximum number
      *         of returned parents passed to a join loader at once
-     * @return a list of entities with selected properties and specified join entities loaded (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
-     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
-     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
+     * @return matching entities with selected properties and specified join entities loaded. The order may differ from the input order.
+     *         Duplicate input IDs are treated as one. When different IDs select the same row in separate batches,
+     *         the row is returned once if all ID properties are selected and their mapping can be verified.
+     *         Otherwise it can appear once per matching batch.
      * @throws IllegalArgumentException if {@code joinEntityClasses} contains a {@code null} element,
      *                                  or if {@code batchSize} is not positive,
      *                                  or if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
@@ -936,9 +943,10 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
      *                                  if {@code false}, no join entities are loaded
      * @param batchSize maximum number of distinct, matchable IDs per parent query and maximum number
      *         of returned parents passed to a join loader at once
-     * @return a list of entities with selected properties and join entities as specified (order is not guaranteed to match the input IDs; duplicate ids are treated as one;
-     *         ids the database matches to one row, such as {@code "abc"} and {@code "ABC"} under a case-insensitive collation, are too
-     *         if the id properties are selected; otherwise that row is returned once per query batch matching it)
+     * @return matching entities with selected properties and join entities as specified. The order may differ from the input order.
+     *         Duplicate input IDs are treated as one. When different IDs select the same row in separate batches,
+     *         the row is returned once if all ID properties are selected and their mapping can be verified.
+     *         Otherwise it can appear once per matching batch.
      * @throws IllegalArgumentException if {@code batchSize} is not positive,
      *                                  or if {@code sourceSelectPropNames} contains a {@code null}, empty, or blank property name
      *                                  (also for empty {@code ids}),
