@@ -13,6 +13,7 @@ import java.sql.Statement;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
@@ -616,6 +617,28 @@ class DaoConditionsTest {
     }
 
     @ParameterizedTest
+    @EnumSource(value = Operator.class, names = { "ALL", "ANY", "SOME" })
+    void quantifiedComparisonsRewriteOnlyTheNestedProjection(final Operator operator) {
+        final SubQuery original = new SubQuery("events", "old_column", Filters.eq("id", 3L));
+        final Condition quantifier = switch (operator) {
+            case ALL -> Filters.all(original);
+            case ANY -> Filters.any(original);
+            case SOME -> Filters.some(original);
+            default -> throw new AssertionError(operator);
+        };
+        final Binary comparison = Filters.gt("score", quantifier);
+        final Binary adapted = assertInstanceOf(Binary.class, ADAPTER.adapt(comparison));
+        final Condition operand = assertInstanceOf(Condition.class, adapted.propValue());
+
+        assertEquals(quantifier.getClass(), operand.getClass());
+        assertEquals(operator, operand.operator());
+        assertEquals(quantifier.toString().replace("old_column", "new_column"), operand.toString());
+        assertEquals(List.of(3L), adapted.parameters());
+        assertSame(adapted, ADAPTER.adapt(adapted));
+        assertSame(quantifier, comparison.propValue());
+    }
+
+    @ParameterizedTest
     @MethodSource("operators")
     void changedExpressionsKeepTheOperatorAndParameterOrder(final Condition condition) {
         final String original = condition.toString();
@@ -696,7 +719,8 @@ class DaoConditionsTest {
                 operand -> Criteria.builder().where(operand).having(Filters.and(Filters.expr("COUNT(*) > 1"), literal)).build(),
                 // Only WHERE changes, so the Criteria is rebuilt around the original HAVING.
                 operand -> Criteria.builder().where(literal).groupBy("score").having(Filters.or(operand, other)).build(),
-                operand -> new Where(Filters.and(operand, other)) {
+                operand -> Criteria.builder().where(literal).groupBy(Filters.and(operand, other)).build(),
+                operand -> Criteria.builder().where(literal).orderBy(Filters.and(operand, other)).build(), operand -> new Where(Filters.and(operand, other)) {
                 }, operand -> Criteria.builder().join("old_column", Filters.on(Filters.and(operand, Filters.expr("t.id = 7")))).build(),
                 operand -> Criteria.builder().join("old_column", Filters.and(operand, Filters.expr("t.id = 7"))).build());
     }
@@ -835,5 +859,21 @@ class DaoConditionsTest {
         assertSame(cross, ADAPTER.adapt(cross));
         assertSame(using, ADAPTER.adapt(using));
         assertSame(join, ADAPTER.adapt(join));
+    }
+
+    @Test
+    void customHavingReturningNullAfterConstructionThrowsIllegalArgumentException() {
+        // Criteria builders can validate the operand more than once. Invalidate it only after build().
+        final AtomicBoolean built = new AtomicBoolean();
+        final Having customHaving = new Having(Filters.eq("score", 1)) {
+            @Override
+            public Condition condition() {
+                return built.get() ? null : super.condition();
+            }
+        };
+        final Criteria criteria = Criteria.builder().where(Filters.expr("old_expr = 1")).groupBy("score").add(customHaving).build();
+        built.set(true);
+
+        assertThrows(IllegalArgumentException.class, () -> ADAPTER.adapt(criteria));
     }
 }

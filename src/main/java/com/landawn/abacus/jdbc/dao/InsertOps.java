@@ -121,9 +121,10 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      *
      * @param entities the collection of entities to insert
      * @throws IllegalArgumentException if an element of {@code entities} is {@code null} (checked for every element before any row is written)
-     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
-     *         Spring transaction. A batch with multiple rows
-     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot
+     *         determine transaction ownership or join the required Spring transaction (which requires a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring).
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
      * @throws UncheckedSQLException if acquiring a required database connection outside Spring fails, or starting or completing an internally required
      *         transaction fails; on the Spring path, acquisition failures propagate as {@code CannotGetJdbcConnectionException}
@@ -151,9 +152,10 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      *         when the input contains more than one element.
      * @throws IllegalArgumentException if {@code batchSize} is not positive (checked even when {@code entities} is {@code null} or empty),
      *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
-     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
-     *         Spring transaction. A batch with multiple rows
-     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot
+     *         determine transaction ownership or join the required Spring transaction (which requires a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring).
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
      * @throws UncheckedSQLException if acquiring a required database connection outside Spring fails, or starting or completing an internally required
      *         transaction fails; on the Spring path, acquisition failures propagate as {@code CannotGetJdbcConnectionException}
@@ -181,9 +183,10 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      *         or one that is not a mapped column ({@code @Transient}, {@code @JoinedBy})
      *         (checked even when {@code entities} is null or empty),
      *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
-     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
-     *         Spring transaction. A batch with multiple rows
-     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot
+     *         determine transaction ownership or join the required Spring transaction (which requires a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring).
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
      * @throws UncheckedSQLException if acquiring a required database connection outside Spring fails, or starting or completing an internally required
      *         transaction fails; on the Spring path, acquisition failures propagate as {@code CannotGetJdbcConnectionException}
@@ -215,9 +218,10 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      *         or one that is not a mapped column ({@code @Transient}, {@code @JoinedBy}),
      *         or if {@code batchSize} is not positive (all checked even when {@code entities} is {@code null} or empty),
      *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
-     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
-     *         Spring transaction. A batch with multiple rows
-     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot
+     *         determine transaction ownership or join the required Spring transaction (which requires a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring).
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
      * @throws UncheckedSQLException if acquiring a required database connection outside Spring fails, or starting or completing an internally required
      *         transaction fails; on the Spring path, acquisition failures propagate as {@code CannotGetJdbcConnectionException}
@@ -246,9 +250,10 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      *                                  or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if this is a non-update DAO (such as a {@link NonUpdateDao}) and {@code namedInsertSql}
      *         is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities} is {@code null} or empty)
-     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
-     *         Spring transaction. A batch with multiple rows
-     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot
+     *         determine transaction ownership or join the required Spring transaction (which requires a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring).
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
      * @throws UncheckedSQLException if acquiring a required database connection outside Spring fails, or starting or completing an internally required
      *         transaction fails; on the Spring path, acquisition failures propagate as {@code CannotGetJdbcConnectionException}
@@ -283,9 +288,10 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      *                                  or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if this is a non-update DAO (such as a {@link NonUpdateDao}) and {@code namedInsertSql}
      *         is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities} is {@code null} or empty)
-     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
-     *         Spring transaction. A batch with multiple rows
-     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot
+     *         determine transaction ownership or join the required Spring transaction (which requires a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring).
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
      * @throws UncheckedSQLException if acquiring a required database connection outside Spring fails, or starting or completing an internally required
      *         transaction fails; on the Spring path, acquisition failures propagate as {@code CannotGetJdbcConnectionException}

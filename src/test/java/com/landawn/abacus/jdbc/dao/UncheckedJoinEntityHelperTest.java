@@ -825,6 +825,7 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
             doNothing().when(dao).loadJoinEntitiesIfAbsent(ArgumentMatchers.eq(entities), ArgumentMatchers.anyString());
 
             try (MockedStatic<DaoUtil> daoUtil = Mockito.mockStatic(DaoUtil.class)) {
+                daoUtil.when(() -> DaoUtil.distinctSnapshot(ArgumentMatchers.any())).thenCallRealMethod();
                 daoUtil.when(() -> DaoUtil.snapshotJoinOwners(entities)).thenCallRealMethod();
                 daoUtil.when(() -> DaoUtil.checkEntitiesNotNullAndGetFirst(ArgumentMatchers.any())).thenCallRealMethod();
                 dao.loadJoinEntitiesIfAbsent(entities, List.of("orders", "addresses"), Runnable::run);

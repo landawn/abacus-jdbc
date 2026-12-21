@@ -570,6 +570,33 @@ class MappedSelectTest {
             final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> MappedSelect.build(dsl, ITEM_BEAN, List.of("1", "OWNERCODE"),
                     sb -> sb.from("items"), sb -> new SP(ambiguous + sb.build().query(), ImmutableList.empty())));
             assertTrue(failure.getMessage().contains("Ambiguous MySQL SELECT projection"));
+
+            // An unterminated block comment in the wrong escape reading makes that tail unbalanced, not balanced.
+            final String noBackslashBlockComment = "WITH c AS (SELECT 'C:\\' AS path, ' ) SELECT 1 FROM items /* ' AS note) ";
+            final SP noBackslashResult = MappedSelect.build(dsl, ITEM_BEAN, List.of("1", "OWNERCODE"), sb -> sb.from("items"),
+                    sb -> new SP(noBackslashBlockComment + sb.build().query(), ImmutableList.empty()));
+            assertEquals(noBackslashBlockComment + "SELECT 1, " + mapped + " FROM items", noBackslashResult.query());
+
+            final String escapedBlockComment = "WITH c AS (SELECT 'it\\'s ) SELECT 1 FROM items ' AS note) ";
+            final SP escapedResult = MappedSelect.build(dsl, ITEM_BEAN, List.of("1", "OWNERCODE"), sb -> sb.from("items"),
+                    sb -> new SP(escapedBlockComment + sb.build().query() + " WHERE note = '/* note'", ImmutableList.empty()));
+            assertEquals(escapedBlockComment + "SELECT 1, " + mapped + " FROM items WHERE note = '/* note'", escapedResult.query());
+        }
+    }
+
+    @Test
+    void unspecifiedDialectRejectsCteSuffixDecoyAndRecoversOracleMysqlAndNestedCommentCtes() {
+        final String mapped = stripSelectFrom(MappedSelect.column(PSC, ITEM_BEAN, "OWNERCODE").from("items").build().query(), " FROM items");
+        final String suffixDecoy = "WITH c AS (SELECT 'path\\' ) SELECT foo[x] FROM items ' AS s) SELECT [x] FROM items";
+        final SP suffixResult = MappedSelect.build(PSC, ITEM_BEAN, List.of("[x]", "OWNERCODE"), sb -> sb.from("items"),
+                sb -> new SP(suffixDecoy, ImmutableList.empty()));
+        assertEquals("WITH c AS (SELECT 'path\\' ) SELECT foo[x] FROM items ' AS s) SELECT [x], " + mapped + " FROM items", suffixResult.query());
+
+        for (final String cteExpr : List.of("q'[it's )]'", "'it\\'s )'", "/* a /* ) */ */ 1")) {
+            final String prefix = "WITH c AS (SELECT " + cteExpr + " AS v) ";
+            final SP recovered = MappedSelect.build(PSC, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items"),
+                    sb -> new SP(prefix + sb.build().query(), ImmutableList.empty()));
+            assertEquals(prefix + "SELECT COUNT(*), " + mapped + " FROM items", recovered.query());
         }
     }
 

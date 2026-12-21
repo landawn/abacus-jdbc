@@ -1734,9 +1734,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *
      * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
-     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
-     * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
-     * {@link UncheckedDao}) translates one caused by an {@link SQLException} to {@link UncheckedSQLException}.</p>
+     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. However, when the database product is
+     * unspecified and dialect detection on {@code cond} opens a metadata connection before returning the stream, a direct
+     * connection or metadata failure throws {@link UncheckedSQLException} eagerly from this method. A Spring connection
+     * acquisition failure (whether eager or during consumption) propagates as {@code CannotGetJdbcConnectionException}
+     * from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao}) translates one caused by an
+     * {@link SQLException} to {@link UncheckedSQLException}.</p>
      *
      * @param cond the condition, which must include an outer {@code ORDER BY} for consistent pagination
      * @param pageSize the number of records per page, applied unless {@code cond} already has an outer {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause.
@@ -1747,10 +1750,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @return stream of Dataset pages
      * @throws IllegalArgumentException if {@code cond} or {@code paramSetter} is {@code null}, {@code pageSize} is not positive,
      *                                  or {@code cond} does not include an {@code orderBy} clause
+     * @throws UncheckedSQLException if eager dialect detection on {@code cond} opens a metadata connection and fails directly
+     *                               (or, on an unchecked DAO, with a SQL-caused Spring acquisition failure)
      */
     @Beta
     @LazyEvaluation
-    Stream<Dataset> paginate(final Condition cond, final int pageSize, final Jdbc.BiParametersSetter<? super PreparedQuery, Dataset> paramSetter)
+    Stream<Dataset> paginate(final Condition cond, final int pageSize, final Jdbc.BiParametersSetter<? super PreparedQuery, ? super Dataset> paramSetter)
             throws IllegalArgumentException;
 
     /**
@@ -1766,9 +1771,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *
      * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
-     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
-     * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
-     * {@link UncheckedDao}) translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
+     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. However, when the database product is
+     * unspecified and dialect detection on {@code cond} opens a metadata connection before returning the stream, a direct
+     * connection or metadata failure throws {@link UncheckedSQLException} eagerly from this method. A Spring connection
+     * acquisition failure (whether eager or during consumption) propagates as {@code CannotGetJdbcConnectionException}
+     * from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao}) translates one caused by an
+     * {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
      * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
      *
      * @param <R> the result type
@@ -1782,10 +1790,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @return stream of processed page results
      * @throws IllegalArgumentException if {@code cond}, {@code paramSetter}, or {@code resultExtractor} is {@code null}, {@code pageSize} is not positive,
      *                                  or {@code cond} does not include an {@code orderBy} clause
+     * @throws UncheckedSQLException if eager dialect detection on {@code cond} opens a metadata connection and fails directly
+     *                               (or, on an unchecked DAO, with a SQL-caused Spring acquisition failure)
      */
     @Beta
     @LazyEvaluation
-    <R> Stream<R> paginate(final Condition cond, final int pageSize, final Jdbc.BiParametersSetter<? super PreparedQuery, R> paramSetter,
+    <R> Stream<R> paginate(final Condition cond, final int pageSize, final Jdbc.BiParametersSetter<? super PreparedQuery, ? super R> paramSetter,
             final Jdbc.ResultExtractor<? extends R> resultExtractor) throws IllegalArgumentException;
 
     /**
@@ -1802,9 +1812,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *
      * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
-     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
-     * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
-     * {@link UncheckedDao}) translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
+     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. However, when the database product is
+     * unspecified and dialect detection on {@code cond} opens a metadata connection before returning the stream, a direct
+     * connection or metadata failure throws {@link UncheckedSQLException} eagerly from this method. A Spring connection
+     * acquisition failure (whether eager or during consumption) propagates as {@code CannotGetJdbcConnectionException}
+     * from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao}) translates one caused by an
+     * {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
      * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
      *
      * @param <R> the result type
@@ -1818,10 +1831,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @return stream of processed page results
      * @throws IllegalArgumentException if {@code cond}, {@code paramSetter}, or {@code resultExtractor} is {@code null}, {@code pageSize} is not positive,
      *                                  or {@code cond} does not include an {@code orderBy} clause
+     * @throws UncheckedSQLException if eager dialect detection on {@code cond} opens a metadata connection and fails directly
+     *                               (or, on an unchecked DAO, with a SQL-caused Spring acquisition failure)
      */
     @Beta
     @LazyEvaluation
-    <R> Stream<R> paginate(final Condition cond, final int pageSize, final Jdbc.BiParametersSetter<? super PreparedQuery, R> paramSetter,
+    <R> Stream<R> paginate(final Condition cond, final int pageSize, final Jdbc.BiParametersSetter<? super PreparedQuery, ? super R> paramSetter,
             final Jdbc.BiResultExtractor<? extends R> resultExtractor) throws IllegalArgumentException;
 
     /**
@@ -1834,9 +1849,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *
      * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
-     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
-     * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
-     * {@link UncheckedDao}) translates one caused by an {@link SQLException} to {@link UncheckedSQLException}.</p>
+     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. However, when the database product is
+     * unspecified and dialect detection on {@code cond} or {@code selectPropNames} opens a metadata connection before
+     * returning the stream, a direct connection or metadata failure throws {@link UncheckedSQLException} eagerly from
+     * this method. A Spring connection acquisition failure (whether eager or during consumption) propagates as
+     * {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao})
+     * translates one caused by an {@link SQLException} to {@link UncheckedSQLException}.</p>
      *
      * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
@@ -1850,11 +1868,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @throws IllegalArgumentException if {@code cond} or {@code paramSetter} is {@code null}, {@code pageSize} is not positive,
      *                                  or {@code cond} does not include an {@code orderBy} clause,
      *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if eager dialect detection on {@code cond} or {@code selectPropNames} opens a metadata
+     *                               connection and fails directly (or, on an unchecked DAO, with a SQL-caused Spring acquisition failure)
      */
     @Beta
     @LazyEvaluation
     Stream<Dataset> paginate(final Collection<String> selectPropNames, final Condition cond, final int pageSize,
-            final Jdbc.BiParametersSetter<? super PreparedQuery, Dataset> paramSetter) throws IllegalArgumentException;
+            final Jdbc.BiParametersSetter<? super PreparedQuery, ? super Dataset> paramSetter) throws IllegalArgumentException;
 
     /**
      * Returns a paginated Stream of selected properties with custom extraction.
@@ -1869,9 +1889,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *
      * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
-     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
-     * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
-     * {@link UncheckedDao}) translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
+     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. However, when the database product is
+     * unspecified and dialect detection on {@code cond} or {@code selectPropNames} opens a metadata connection before
+     * returning the stream, a direct connection or metadata failure throws {@link UncheckedSQLException} eagerly from
+     * this method. A Spring connection acquisition failure (whether eager or during consumption) propagates as
+     * {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao})
+     * translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
      * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
      *
      * @param <R> the result type
@@ -1888,11 +1911,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @throws IllegalArgumentException if {@code cond}, {@code paramSetter}, or {@code resultExtractor} is {@code null}, {@code pageSize} is not positive,
      *                                  or {@code cond} does not include an {@code orderBy} clause,
      *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if eager dialect detection on {@code cond} or {@code selectPropNames} opens a metadata
+     *                               connection and fails directly (or, on an unchecked DAO, with a SQL-caused Spring acquisition failure)
      */
     @Beta
     @LazyEvaluation
     <R> Stream<R> paginate(final Collection<String> selectPropNames, final Condition cond, final int pageSize,
-            final Jdbc.BiParametersSetter<? super PreparedQuery, R> paramSetter, final Jdbc.ResultExtractor<? extends R> resultExtractor)
+            final Jdbc.BiParametersSetter<? super PreparedQuery, ? super R> paramSetter, final Jdbc.ResultExtractor<? extends R> resultExtractor)
             throws IllegalArgumentException;
 
     /**
@@ -1908,9 +1933,12 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *
      * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
      * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
-     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. A Spring connection acquisition failure
-     * propagates as {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an
-     * {@link UncheckedDao}) translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
+     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. However, when the database product is
+     * unspecified and dialect detection on {@code cond} or {@code selectPropNames} opens a metadata connection before
+     * returning the stream, a direct connection or metadata failure throws {@link UncheckedSQLException} eagerly from
+     * this method. A Spring connection acquisition failure (whether eager or during consumption) propagates as
+     * {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao})
+     * translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
      * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
      *
      * @param <R> the result type
@@ -1927,11 +1955,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @throws IllegalArgumentException if {@code cond}, {@code paramSetter}, or {@code resultExtractor} is {@code null}, {@code pageSize} is not positive,
      *                                  or {@code cond} does not include an {@code orderBy} clause,
      *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
+     * @throws UncheckedSQLException if eager dialect detection on {@code cond} or {@code selectPropNames} opens a metadata
+     *                               connection and fails directly (or, on an unchecked DAO, with a SQL-caused Spring acquisition failure)
      */
     @Beta
     @LazyEvaluation
     <R> Stream<R> paginate(final Collection<String> selectPropNames, final Condition cond, final int pageSize,
-            final Jdbc.BiParametersSetter<? super PreparedQuery, R> paramSetter, final Jdbc.BiResultExtractor<? extends R> resultExtractor)
+            final Jdbc.BiParametersSetter<? super PreparedQuery, ? super R> paramSetter, final Jdbc.BiResultExtractor<? extends R> resultExtractor)
             throws IllegalArgumentException;
 
     /**

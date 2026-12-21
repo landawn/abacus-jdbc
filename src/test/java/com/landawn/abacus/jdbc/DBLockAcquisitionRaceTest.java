@@ -142,6 +142,107 @@ class DBLockAcquisitionRaceTest extends TestBase {
         }
     }
 
+    @Test
+    void tryLockDuringBlockingCloseReleasesUnregisteredRowWithoutWaitingForCloseDelete() throws Exception {
+        final JdbcDataSource database = new JdbcDataSource();
+        database.setURL("jdbc:h2:mem:close_race_" + System.nanoTime());
+        final CountDownLatch closeDeleteEntered = new CountDownLatch(1);
+        final CountDownLatch releaseCloseDelete = new CountDownLatch(1);
+        final CountDownLatch tryLockInsertReturned = new CountDownLatch(1);
+        final CountDownLatch allowTryLockToRegister = new CountDownLatch(1);
+        final AtomicReference<String> blockDeleteForTarget = new AtomicReference<>("a");
+        final ExecutorService pool = Executors.newFixedThreadPool(2);
+
+        final DataSource observed = mock(DataSource.class);
+        when(observed.getConnection()).thenAnswer(call -> {
+            final Connection raw = database.getConnection();
+            return Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[] { Connection.class }, (proxy, method, args) -> {
+                try {
+                    final Object result = method.invoke(raw, args);
+                    if (method.getName().equals("prepareStatement") && args != null && args.length > 0 && args[0] instanceof final String sql
+                            && sql.toUpperCase(java.util.Locale.ROOT).startsWith("DELETE FROM ACQUISITION_LOCKS WHERE TARGET = ? AND CODE = ?")) {
+                        final java.sql.PreparedStatement ps = (java.sql.PreparedStatement) result;
+                        final AtomicReference<String> targetRef = new AtomicReference<>();
+                        return Proxy.newProxyInstance(java.sql.PreparedStatement.class.getClassLoader(), new Class<?>[] { java.sql.PreparedStatement.class },
+                                (psProxy, psMethod, psArgs) -> {
+                                    if (psMethod.getName().equals("setString") && psArgs != null && psArgs.length == 2
+                                            && Integer.valueOf(1).equals(psArgs[0])) {
+                                        targetRef.set((String) psArgs[1]);
+                                    }
+                                    if (psMethod.getName().equals("executeUpdate") && blockDeleteForTarget.get().equals(targetRef.get())) {
+                                        closeDeleteEntered.countDown();
+                                        assertTrue(releaseCloseDelete.await(10, TimeUnit.SECONDS));
+                                    }
+                                    try {
+                                        return psMethod.invoke(ps, psArgs);
+                                    } catch (final InvocationTargetException e) {
+                                        throw e.getCause();
+                                    }
+                                });
+                    }
+                    if (method.getName().equals("prepareStatement") && args != null && args.length > 0 && args[0] instanceof final String sql
+                            && sql.toUpperCase(java.util.Locale.ROOT).startsWith("INSERT INTO ACQUISITION_LOCKS")) {
+                        final java.sql.PreparedStatement ps = (java.sql.PreparedStatement) result;
+                        final AtomicReference<String> targetRef = new AtomicReference<>();
+                        return Proxy.newProxyInstance(java.sql.PreparedStatement.class.getClassLoader(), new Class<?>[] { java.sql.PreparedStatement.class },
+                                (psProxy, psMethod, psArgs) -> {
+                                    if (psMethod.getName().equals("setString") && psArgs != null && psArgs.length == 2
+                                            && Integer.valueOf(2).equals(psArgs[0])) {
+                                        targetRef.set((String) psArgs[1]);
+                                    }
+                                    try {
+                                        final Object res = psMethod.invoke(ps, psArgs);
+                                        if (psMethod.getName().equals("executeUpdate") && "b".equals(targetRef.get())) {
+                                            tryLockInsertReturned.countDown();
+                                            assertTrue(allowTryLockToRegister.await(10, TimeUnit.SECONDS));
+                                        }
+                                        return res;
+                                    } catch (final InvocationTargetException e) {
+                                        throw e.getCause();
+                                    }
+                                });
+                    }
+                    return result;
+                } catch (final InvocationTargetException e) {
+                    throw e.getCause();
+                }
+            });
+        });
+
+        try (Connection observer = database.getConnection()) {
+            final DBLock lock = new DBLock(observed, "acquisition_locks");
+            final Field scheduled = DBLock.class.getDeclaredField("scheduledFuture");
+            scheduled.setAccessible(true);
+            ((ScheduledFuture<?>) scheduled.get(lock)).cancel(false);
+
+            assertNotNull(lock.tryLock("a", 0L));
+
+            // Start tryLock("b") and pause right after its INSERT succeeds, before registration.
+            final Future<String> tryLockB = pool.submit(() -> lock.tryLock("b", 0L));
+            assertTrue(tryLockInsertReturned.await(10, TimeUnit.SECONDS));
+
+            // Start close(), which marks isClosed=true and then blocks inside DELETE for "a".
+            final Future<?> closing = pool.submit(lock::close);
+            assertTrue(closeDeleteEntered.await(10, TimeUnit.SECONDS));
+
+            // Resume tryLock("b"): it must NOT stall behind close()'s DELETE for "a".
+            allowTryLockToRegister.countDown();
+            final ExecutionException ex = assertThrows(ExecutionException.class, () -> tryLockB.get(5, TimeUnit.SECONDS));
+            assertInstanceOf(IllegalStateException.class, ex.getCause());
+            assertFalse(closing.isDone(), "close() must still be blocked on deleting 'a' when tryLock('b') fails");
+            assertNull(JdbcUtil.prepareQuery(observer, "SELECT code FROM acquisition_locks WHERE target = 'b'").queryForString().orElse(null),
+                    "tryLock('b') must delete its unregistered row immediately");
+
+            releaseCloseDelete.countDown();
+            closing.get(10, TimeUnit.SECONDS);
+            assertNull(JdbcUtil.prepareQuery(observer, "SELECT code FROM acquisition_locks WHERE target = 'a'").queryForString().orElse(null));
+        } finally {
+            releaseCloseDelete.countDown();
+            allowTryLockToRegister.countDown();
+            pool.shutdownNow();
+        }
+    }
+
     private enum Pause {
         BEFORE_CONNECTION, AFTER_INSERT
     }

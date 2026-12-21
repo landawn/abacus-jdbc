@@ -76,10 +76,11 @@ import com.landawn.abacus.exception.UncheckedSQLException;
 @Tag("2025")
 public class DBLockTest extends TestBase {
 
-    @Test
-    public void testMalformedTableNameIsRejectedBeforeConnectionAcquisition() {
+    @ParameterizedTest
+    @ValueSource(strings = { "schema..locks", "\"locks\"", "select", "my-locks", "locks; DROP TABLE x" })
+    public void testMalformedTableNameIsRejectedBeforeConnectionAcquisition(final String tableName) {
         final DataSource unusedSource = mock(DataSource.class);
-        assertThrows(IllegalArgumentException.class, () -> new DBLock(unusedSource, "schema..locks"));
+        assertThrows(IllegalArgumentException.class, () -> new DBLock(unusedSource, tableName));
         org.mockito.Mockito.verifyNoInteractions(unusedSource);
     }
 
@@ -289,9 +290,12 @@ public class DBLockTest extends TestBase {
             }
         }, "dblock-close-race");
 
-        // Holding the same monitor used by close() lets the test deterministically pause a
-        // successful INSERT at the acquisition/close linearization point.
-        synchronized (fixture.lock) {
+        // Holding the dedicated registrationLock monitor used by tryLock() registration and close()
+        // lets the test deterministically pause a successful INSERT at the acquisition/close linearization point.
+        final Field registrationLockField = DBLock.class.getDeclaredField("registrationLock");
+        registrationLockField.setAccessible(true);
+        final Object registrationLock = registrationLockField.get(fixture.lock);
+        synchronized (registrationLock) {
             locker.start();
             assertTrue(insertCompleted.await(2, TimeUnit.SECONDS));
 
@@ -2237,6 +2241,69 @@ public class DBLockTest extends TestBase {
         assertTrue(boundedSurrogate.length() <= 64);
         final int dashIndex = boundedSurrogate.lastIndexOf('-');
         assertFalse(Character.isHighSurrogate(boundedSurrogate.charAt(dashIndex - 1)));
+    }
+
+    @Test
+    void removeExpiredLock_appenderError_keepsOriginalSqlFailure() throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final SQLException expiredFailure = new SQLException("expired delete failed");
+        final AssertionError diagnostic = new AssertionError("log");
+        when(fixture.preparedStatement.executeUpdate()).thenThrow(expiredFailure).thenReturn(1);
+
+        try (DBLock lock = fixture.lock) {
+            withLoggerThrowingErrorOn(DBLock.class, "Failed to remove expired DB lock", new AtomicInteger(), () -> diagnostic,
+                    () -> assertSame(diagnostic, assertThrows(AssertionError.class, () -> lock.tryLock("expired", 0))));
+        }
+        assertEquals(List.of(expiredFailure), List.of(diagnostic.getSuppressed()));
+    }
+
+    @Test
+    void tryLock_attemptDebugAppenderError_keepsOriginalSqlFailure() throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final SQLException insertFailure = new SQLException("insert failed");
+        final AssertionError diagnostic = new AssertionError("log");
+        when(fixture.preparedStatement.executeUpdate()).thenReturn(0).thenThrow(insertFailure);
+
+        try (DBLock lock = fixture.lock) {
+            withLoggerThrowingErrorOn(DBLock.class, "attempt=", new AtomicInteger(), () -> diagnostic,
+                    () -> assertSame(diagnostic, assertThrows(AssertionError.class, () -> lock.tryLock("retry", 0))));
+        }
+        assertEquals(List.of(insertFailure), List.of(diagnostic.getSuppressed()));
+    }
+
+    @Test
+    void tryLock_timeoutWarnAppenderError_keepsOriginalSqlFailure() throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final SQLException insertFailure = new SQLException("timeout insert failed");
+        final AssertionError diagnostic = new AssertionError("log");
+        when(fixture.preparedStatement.executeUpdate()).thenReturn(0).thenThrow(insertFailure);
+
+        try (DBLock lock = fixture.lock) {
+            withLoggerThrowingErrorOn(DBLock.class, "within timeout=", new AtomicInteger(), () -> diagnostic,
+                    () -> assertSame(diagnostic, assertThrows(AssertionError.class, () -> lock.tryLock("timeout", 0))));
+        }
+        assertEquals(List.of(insertFailure), List.of(diagnostic.getSuppressed()));
+    }
+
+    @Test
+    void tryLock_unregisteredCleanupAppenderError_keepsOriginalSqlFailure() throws Exception {
+        final long[] clock = { 10_000L, 10_000L, 10_000L, 50_000L };
+        final AtomicInteger clockIndex = new AtomicInteger();
+        final SQLException cleanupFailure = new SQLException("unregistered delete failed");
+        final AssertionError diagnostic = new AssertionError("log");
+
+        final LockFixture fixture = newLockFixture(() -> {
+            final int idx = clockIndex.getAndIncrement();
+            return idx < clock.length ? clock[idx] : clock[clock.length - 1];
+        });
+        // 1) expired-row delete, 2) insert succeeds, 3) release unregistered row fails
+        when(fixture.preparedStatement.executeUpdate()).thenReturn(0, 1).thenThrow(cleanupFailure);
+
+        try (DBLock lock = fixture.lock) {
+            withLoggerThrowingErrorOn(DBLock.class, "Failed to remove unregistered DB lock", new AtomicInteger(), () -> diagnostic,
+                    () -> assertSame(diagnostic, assertThrows(AssertionError.class, () -> lock.tryLock("expired-before-register", 5_000L, 0L))));
+        }
+        assertEquals(List.of(cleanupFailure), List.of(diagnostic.getSuppressed()));
     }
 
     /** A pool whose iteration sees the mappings as of its start, as a weakly consistent ConcurrentHashMap iteration can. */

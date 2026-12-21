@@ -35,10 +35,13 @@ import com.landawn.abacus.query.condition.Condition;
  * @param <T> the entity type managed by this DAO
  * @param <TD> the self-referencing DAO type
  * @see DaoBase
- * @see UncheckedReadOps
+ * @see UncheckedDao
+ * @see UncheckedReadOnlyDao
+ * @see UncheckedNonUpdateDao
  */
+@SuppressWarnings({ "RedundantThrows", "resource" })
 @Beta
-sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends DaoBase<T, TD>
+public sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> extends DaoBase<T, TD>
         permits UncheckedReadOps, UncheckedInsertOps, UncheckedUpdateOps, UncheckedDeleteOps {
 
     /**

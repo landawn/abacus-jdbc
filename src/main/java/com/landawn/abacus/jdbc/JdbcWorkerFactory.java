@@ -245,19 +245,24 @@ final class JdbcWorkerFactory implements ThreadFactory {
         private boolean enqueue(final Runnable task) {
             handoff.lock();
             try {
-                if (!super.offer(task)) {
-                    return false;
-                }
-                final var frame = ElasticThreadPoolExecutor.EXECUTE_FRAME.get();
-                if (frame != null && frame.pool == pool && frame.command == task && !frame.queued && !frame.rejected) {
-                    frame.queued = true;
-                    frame.pool.nonQueuedTasks.decrementAndGet();
-                }
-                workAvailable.signal();
-                return true;
+                return enqueueLocked(task);
             } finally {
                 handoff.unlock();
             }
+        }
+
+        // Called with handoff held so callers can check queue/active counts and enqueue atomically.
+        private boolean enqueueLocked(final Runnable task) {
+            if (!super.offer(task)) {
+                return false;
+            }
+            final var frame = ElasticThreadPoolExecutor.EXECUTE_FRAME.get();
+            if (frame != null && frame.pool == pool && frame.command == task && !frame.queued && !frame.rejected) {
+                frame.queued = true;
+                frame.pool.nonQueuedTasks.decrementAndGet();
+            }
+            workAvailable.signal();
+            return true;
         }
 
         // Direct queue insertions bypass execute(), but must still wake waiting consumers.
@@ -325,14 +330,18 @@ final class JdbcWorkerFactory implements ThreadFactory {
             if (executor == null) {
                 return enqueue(task);
             }
+            // Read pool bounds before acquiring handoff to preserve lock ordering (never call pool methods under handoff).
             final int currentPoolSize = executor.getPoolSize();
-            if (executor.submittedTaskCount() <= currentPoolSize) {
-                return enqueue(task);
-            }
-            if (currentPoolSize < executor.getMaximumPoolSize()) {
+            final int maxPoolSize = executor.getMaximumPoolSize();
+            handoff.lock();
+            try {
+                if (executor.nonQueuedTasks.get() + super.size() <= currentPoolSize || currentPoolSize >= maxPoolSize) {
+                    return enqueueLocked(task);
+                }
                 return false;
+            } finally {
+                handoff.unlock();
             }
-            return enqueue(task);
         }
     }
 
@@ -373,7 +382,8 @@ final class JdbcWorkerFactory implements ThreadFactory {
         private void resize(final int tasks) {
             final int wanted = Math.max(1, Math.min(maxThreadNum, tasks));
             final int core = getCorePoolSize();
-            if (wanted > core) {
+            if (wanted > core && !isShutdown()) {
+                // Never grow after shutdown: setCorePoolSize calls addWorker(null, true) when delayed tasks remain queued.
                 setMaximumPoolSize(wanted);
                 setCorePoolSize(wanted);
             } else if (wanted < core) {
@@ -523,9 +533,8 @@ final class JdbcWorkerFactory implements ThreadFactory {
                     released = true;
                     synchronized (resizeLock) {
                         liveTasks--;
-                        if (!isShutdown()) {
-                            resize(liveTasks);
-                        }
+                        // Shrinking is safe in SHUTDOWN state and restores pool bounds after a concurrent shutdown rollback.
+                        resize(liveTasks);
                     }
                 }
             }

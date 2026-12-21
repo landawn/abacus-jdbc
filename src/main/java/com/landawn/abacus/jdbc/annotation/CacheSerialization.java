@@ -27,7 +27,8 @@ import com.landawn.abacus.annotation.Beta;
  * {@code null}, {@code String}, boxed primitives ({@code Boolean}, {@code Byte}, {@code Short}, {@code Integer},
  * {@code Long}, {@code Float}, {@code Double}, {@code Character}), exact {@link java.math.BigInteger}, exact
  * {@link java.math.BigDecimal}, {@link java.util.UUID}, {@code Enum} constants, primitive optional wrappers
- * ({@code OptionalInt}/{@code OptionalLong}/{@code OptionalDouble} and their Abacus counterparts), empty
+ * ({@code java.util.OptionalInt}/{@code OptionalLong}/{@code OptionalDouble} and all Abacus primitive optional wrappers
+ * from {@code u.OptionalBoolean} through {@code u.OptionalDouble}), empty
  * {@code Optional}/{@code Nullable} wrappers, and present-{@code null} {@code Nullable} wrappers.
  * A {@link com.landawn.abacus.jdbc.Jdbc.OutParamResult} can also be shared when every value belongs to
  * this list. Its definitions and keys are immutable. The copying strategies isolate mutable output
@@ -59,8 +60,9 @@ public enum CacheSerialization {
      * back to the root. Their runtime types and backing-container equality policies are retained. Shared
      * references and cycles follow Kryo's copying rules. Sorted containers retain their comparator instance,
      * as Kryo's standard sorted-container serializers do; {@code BiMap} retains its map-factory instances.
-     * The JDK's {@code Collections.unmodifiable*} wrappers, {@code Collections.newSetFromMap} sets, and
-     * {@code subList}, {@code headMap}/{@code subMap}/{@code tailMap} and {@code descendingMap} views are
+     * The JDK's {@code Collections.unmodifiable*} wrappers, {@code Collections.newSetFromMap} sets,
+     * {@code ArrayList}/{@code AbstractList} {@code subList} views, and {@code TreeMap}
+     * {@code headMap}/{@code subMap}/{@code tailMap} and {@code descendingMap} views are
      * adapted the same way, so they are copied as views over their copied backing containers rather than
      * handed to Kryo's field serializer.</p>
      *

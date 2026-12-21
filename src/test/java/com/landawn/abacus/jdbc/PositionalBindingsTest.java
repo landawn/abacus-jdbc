@@ -3,10 +3,18 @@ package com.landawn.abacus.jdbc;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
@@ -88,5 +96,48 @@ class PositionalBindingsTest {
         for (final InputStream replay : inputs.getAllValues()) {
             assertArrayEquals(payload, replay.readAllBytes());
         }
+    }
+
+    @Test
+    void finish_isIdempotentAndReleasesDeferredBindings() throws SQLException {
+        final PositionalBindings bindings = new PositionalBindings(statement);
+        final InputStream input = new ByteArrayInputStream(new byte[] { 1, 2, 3 });
+        bindings.add(input);
+        bindings.add(42);
+        verifyNoInteractions(statement);
+
+        bindings.finish();
+        bindings.finish();
+
+        verify(statement, times(1)).setBinaryStream(eq(1), any(InputStream.class));
+        verify(statement, times(1)).setInt(2, 42);
+    }
+
+    @Test
+    void finishRow_resetsIndexAndClearsPendingEvenWhenFinishThrows() throws SQLException {
+        final SQLException failure = new SQLException("bind failed");
+        doThrow(failure).when(statement).setBinaryStream(anyInt(), any(InputStream.class));
+        final PositionalBindings bindings = new PositionalBindings(statement);
+        bindings.add(new ByteArrayInputStream(new byte[] { 7 }));
+        bindings.add("tail");
+        assertEquals(3, bindings.nextIndex());
+
+        assertSame(failure, assertThrows(SQLException.class, bindings::finishRow));
+        assertEquals(1, bindings.nextIndex());
+
+        bindings.add("next-row");
+        verify(statement).setString(1, "next-row");
+    }
+
+    @Test
+    void bufferInput_closedBareStatement_throwsClosedStatementExceptionDirectly() throws SQLException {
+        when(statement.isClosed()).thenReturn(true);
+        final PositionalBindings bindings = new PositionalBindings(statement);
+        final InputStream input = new ByteArrayInputStream(new byte[] { 9 });
+        bindings.add(input);
+        bindings.add(input);
+
+        final SQLException error = assertThrows(SQLException.class, bindings::finish);
+        assertEquals("Cannot buffer repeated parameters for a closed statement", error.getMessage());
     }
 }

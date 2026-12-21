@@ -165,8 +165,19 @@ class JoinInfoOwnerMatchingTest extends TestBase {
         assertEquals(new BigDecimal("1.000"), key.getLast());
 
         final Item replacement = new Item();
-        join("byPrice").setJoinPropEntities(List.of(owner), Map.of(new Object[] { "X", BigDecimal.ONE }, List.of(replacement)));
+        final Object[] arrayKey = { "X", new BigDecimal("1.000") };
+        join("byPrice").setJoinPropEntities(List.of(owner), Map.of(arrayKey, List.of(replacement)));
         assertSame(replacement, owner.getByPrice().getFirst());
+        assertEquals(new BigDecimal("1.000"), arrayKey[1]);
+
+        final Owner sbOwner = owner("X");
+        sbOwner.setAlias(new StringBuilder("abc"));
+        final Item sbItem = new Item();
+        final Object[] sbKey = { new StringBuilder("abc"), new BigDecimal("1.00") };
+        join("byAliasPrice").setJoinPropEntities(List.of(sbOwner), Map.of(sbKey, List.of(sbItem)));
+        assertSame(sbItem, sbOwner.getByAliasPrice().getFirst());
+        assertSame(StringBuilder.class, sbKey[0].getClass());
+        assertEquals(new BigDecimal("1.00"), sbKey[1]);
     }
 
     @Test
@@ -289,6 +300,8 @@ class JoinInfoOwnerMatchingTest extends TestBase {
         private StringBuilder alias;
         @JoinedBy("alias")
         private List<Item> byAlias;
+        @JoinedBy({ "alias", "price" })
+        private List<Item> byAliasPrice;
     }
 
     @Data

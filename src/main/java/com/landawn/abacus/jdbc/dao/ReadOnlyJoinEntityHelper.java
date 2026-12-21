@@ -15,6 +15,8 @@
  */
 package com.landawn.abacus.jdbc.dao;
 
+import com.landawn.abacus.annotation.Beta;
+
 /**
  * Read-only helper for join entity operations in DAOs.
  *
@@ -53,13 +55,17 @@ package com.landawn.abacus.jdbc.dao;
  * }</pre>
  *
  * @param <T> the entity type that this helper manages
- * @param <TD> the companion {@link ReadOnlyDao} self-type that owns this helper
+ * @param <TD> the companion {@link DaoBase} self-type that owns this helper
+ *             (such as {@link ReadOnlyDao}, {@link NonUpdateDao}, or {@link Dao})
  *
  * @see JoinEntityHelper
  * @see ReadOnlyCrudJoinEntityHelper
  * @see UncheckedReadOnlyJoinEntityHelper
  * @see ReadOnlyDao
+ * @see NonUpdateDao
+ * @see Dao
  * @see com.landawn.abacus.annotation.JoinedBy
  */
-public non-sealed interface ReadOnlyJoinEntityHelper<T, TD extends ReadOnlyDao<T, TD>> extends JoinEntityReadOps<T, TD> {
+@Beta
+public non-sealed interface ReadOnlyJoinEntityHelper<T, TD extends DaoBase<T, TD>> extends JoinEntityReadOps<T, TD> {
 }

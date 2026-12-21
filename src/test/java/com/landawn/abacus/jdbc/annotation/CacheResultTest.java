@@ -39,7 +39,7 @@ public class CacheResultTest extends TestBase {
 
     @Test
     public void testDefaultEnabled() throws Exception {
-        assertEquals(false, CacheResult.class.getMethod("enabled").getDefaultValue());
+        assertEquals(true, CacheResult.class.getMethod("enabled").getDefaultValue());
     }
 
     @Test

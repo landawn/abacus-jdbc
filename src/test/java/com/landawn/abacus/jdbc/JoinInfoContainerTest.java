@@ -171,6 +171,52 @@ class JoinInfoContainerTest extends TestBase {
         assertEquals(1, first.getChildren().size());
     }
 
+    public static class BoundedMap<K, V> extends java.util.LinkedHashMap<K, V> {
+        private static final long serialVersionUID = 1L;
+        private final int maxEntries;
+
+        public BoundedMap() {
+            this(Integer.MAX_VALUE);
+        }
+
+        public BoundedMap(final int maxEntries) {
+            this.maxEntries = maxEntries;
+        }
+
+        @Override
+        protected boolean removeEldestEntry(final Map.Entry<K, V> eldest) {
+            return size() > maxEntries;
+        }
+    }
+
+    @Data
+    @Table("custom_map_owner")
+    public static class CustomMapOwner {
+        @Id
+        private Long id;
+        @JoinedBy("id=ownerId")
+        private BoundedMap<Long, Child> bounded;
+        @JoinedBy("id=ownerId")
+        private jdbc.testsupport.RegisteredJoinMap<Long, Child> registered;
+    }
+
+    @Test
+    void setJoinMapUsesZeroArgFactoryForBoundedAndRegisteredMaps() {
+        com.landawn.abacus.util.Suppliers.registerForMap(jdbc.testsupport.RegisteredJoinMap.class, jdbc.testsupport.RegisteredJoinMap::create);
+        final CustomMapOwner owner = new CustomMapOwner();
+        owner.setId(1L);
+        final Child child = new Child();
+        child.setId(10L);
+        child.setOwnerId(1L);
+
+        new JoinInfo(CustomMapOwner.class, "custom_map_owner", "bounded", false).setJoinPropEntities(List.of(owner), Map.of(1L, List.of(child)));
+        owner.getBounded().put(2L, child);
+        assertEquals(2, owner.getBounded().size());
+
+        new JoinInfo(CustomMapOwner.class, "custom_map_owner", "registered", false).setJoinPropEntities(List.of(owner), Map.of(1L, List.of(child)));
+        assertEquals(Map.of(1L, child), owner.getRegistered());
+    }
+
     @Test
     void immutablePropertyDoesNotExposeAViewOfTheCallersMutableGroup() {
         final Owner first = owner(1);

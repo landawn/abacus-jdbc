@@ -135,6 +135,8 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     @Beta
     @NonDBOperation
     default PreparedQuery prepareQuery(final String sql, final boolean generateKeys) throws IllegalArgumentException, UncheckedSQLException, SQLException {
+        N.checkArgNotEmpty(sql, cs.sql);
+
         return JdbcUtil.prepareQuery(dataSource(), sql, generateKeys);
     }
 
@@ -153,6 +155,9 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     @NonDBOperation
     default PreparedQuery prepareQuery(final String sql, final int[] generatedKeyColumnIndexes)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
+        N.checkArgNotEmpty(sql, cs.sql);
+        N.checkArgNotEmpty(generatedKeyColumnIndexes, cs.generatedKeyColumnIndexes);
+
         return JdbcUtil.prepareQuery(dataSource(), sql, generatedKeyColumnIndexes);
     }
 
@@ -180,6 +185,9 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     @NonDBOperation
     default PreparedQuery prepareQuery(final String sql, final String[] generatedKeyColumnNames)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
+        N.checkArgNotEmpty(sql, cs.sql);
+        N.checkArgNotEmpty(generatedKeyColumnNames, cs.generatedKeyColumnNames);
+
         return JdbcUtil.prepareQuery(dataSource(), sql, generatedKeyColumnNames);
     }
 
@@ -222,6 +230,8 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     @NonDBOperation
     default NamedQuery prepareNamedQuery(final String namedSql, final boolean generateKeys)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
+        N.checkArgNotBlank(namedSql, cs.namedSql);
+
         return JdbcUtil.prepareNamedQuery(dataSource(), namedSql, generateKeys);
     }
 
@@ -243,6 +253,9 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     @NonDBOperation
     default NamedQuery prepareNamedQuery(final String namedSql, final int[] generatedKeyColumnIndexes)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
+        N.checkArgNotBlank(namedSql, cs.namedSql);
+        N.checkArgNotEmpty(generatedKeyColumnIndexes, cs.generatedKeyColumnIndexes);
+
         return JdbcUtil.prepareNamedQuery(dataSource(), namedSql, generatedKeyColumnIndexes);
     }
 
@@ -263,6 +276,9 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     @NonDBOperation
     default NamedQuery prepareNamedQuery(final String namedSql, final String[] generatedKeyColumnNames)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
+        N.checkArgNotBlank(namedSql, cs.namedSql);
+        N.checkArgNotEmpty(generatedKeyColumnNames, cs.generatedKeyColumnNames);
+
         return JdbcUtil.prepareNamedQuery(dataSource(), namedSql, generatedKeyColumnNames);
     }
 
@@ -282,6 +298,8 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     @NonDBOperation
     default NamedQuery prepareNamedQuery(final ParsedSql namedSql, final boolean generateKeys)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
+        N.checkArgNotNull(namedSql, cs.namedSql);
+
         return JdbcUtil.prepareNamedQuery(dataSource(), namedSql, generateKeys);
     }
 
@@ -301,6 +319,9 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     @NonDBOperation
     default NamedQuery prepareNamedQuery(final ParsedSql namedSql, final int[] generatedKeyColumnIndexes)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
+        N.checkArgNotNull(namedSql, cs.namedSql);
+        N.checkArgNotEmpty(generatedKeyColumnIndexes, cs.generatedKeyColumnIndexes);
+
         return JdbcUtil.prepareNamedQuery(dataSource(), namedSql, generatedKeyColumnIndexes);
     }
 
@@ -320,6 +341,9 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     @NonDBOperation
     default NamedQuery prepareNamedQuery(final ParsedSql namedSql, final String[] generatedKeyColumnNames)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
+        N.checkArgNotNull(namedSql, cs.namedSql);
+        N.checkArgNotEmpty(generatedKeyColumnNames, cs.generatedKeyColumnNames);
+
         return JdbcUtil.prepareNamedQuery(dataSource(), namedSql, generatedKeyColumnNames);
     }
 
@@ -340,7 +364,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     @NonDBOperation
     default NamedQuery prepareNamedQuery(final String namedSql, final Throwables.BiFunction<Connection, String, PreparedStatement, SQLException> stmtCreator)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        N.checkArgNotEmpty(namedSql, cs.namedSql);
+        N.checkArgNotBlank(namedSql, cs.namedSql);
         N.checkArgNotNull(stmtCreator, cs.stmtCreator);
 
         return JdbcUtil.prepareNamedQuery(dataSource(), namedSql, stmtCreator);
@@ -392,6 +416,8 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     @Beta
     @NonDBOperation
     default CallableQuery prepareCallableQuery(final String sql) throws IllegalArgumentException, UncheckedSQLException, SQLException {
+        N.checkArgNotEmpty(sql, cs.sql);
+
         return JdbcUtil.prepareCallableQuery(dataSource(), sql);
     }
 

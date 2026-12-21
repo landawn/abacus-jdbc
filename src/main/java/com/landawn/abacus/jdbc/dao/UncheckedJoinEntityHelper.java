@@ -17,6 +17,7 @@ package com.landawn.abacus.jdbc.dao;
 
 import java.sql.SQLException;
 
+import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.UncheckedSQLException;
 
 /**
@@ -54,6 +55,7 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  * @see JoinEntityHelper
  * @see com.landawn.abacus.annotation.JoinedBy
  */
+@Beta
 public non-sealed interface UncheckedJoinEntityHelper<T, TD extends UncheckedDao<T, TD>>
         extends UncheckedJoinEntityReadOps<T, TD>, UncheckedJoinEntityDeleteOps<T, TD>, JoinEntityHelper<T, TD> {
 }

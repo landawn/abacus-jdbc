@@ -48,12 +48,11 @@ class csTest extends TestBase {
                 "beforeInvokeAction", "closeHandler", "cmd", "columnGetter", "columnIndex", "columnName", "cond", "conn", "consumer", "consumerForAll", "count",
                 "daoInterface", "defaultColumnGetter", "downstream", "ds", "entity", "entityClass", "executor", "filter", "func", "generatedKeyColumnIndexes",
                 "generatedKeyColumnNames", "handler", "handlerClass", "id", "idExtractor", "isDefaultIdTester", "isolationLevel", "joinEntityPropName",
-                "keyExtractor", "matchPropNames", "mergeFunction", "multimapSupplier", "n", "namedInsertSql", "namedSql", "offset", "orElseAction",
-                "parameterNames", "parameters", "parametersSetter", "propNamesToInsert", "propNamesToRefresh", "propNamesToSave", "propNamesToUpdate",
-                "propsToUpdate", "qualifier", "registrar", "resultExtractor", "resultExtractor1", "resultExtractor2", "resultExtractor3", "rowConsumer",
-                "rowExtractor", "rowFilter", "rowMapper", "rowMapper1", "rowMapper2", "rowMapper3", "rs", "selectPropName", "sql", "sqlAction", "sqlAction1",
-                "sqlAction2", "sqlAction3", "stmt", "stmtCreator", "stmtSetter", "supplier", "targetClass", "targetType", "targetValueType", "type", "url",
-                "valueExtractor");
+                "keyExtractor", "matchPropNames", "mergeFunction", "multimapSupplier", "namedInsertSql", "namedSql", "offset", "orElseAction", "parameters",
+                "parametersSetter", "propNamesToInsert", "propNamesToRefresh", "propNamesToSave", "propNamesToUpdate", "qualifier", "registrar",
+                "resultExtractor", "resultExtractor1", "resultExtractor2", "resultExtractor3", "rowConsumer", "rowExtractor", "rowFilter", "rowMapper",
+                "rowMapper1", "rowMapper2", "rowMapper3", "rs", "sql", "sqlAction", "sqlAction1", "sqlAction2", "sqlAction3", "stmt", "stmtCreator",
+                "stmtSetter", "supplier", "targetClass", "targetType", "targetValueType", "type", "url", "valueExtractor");
         final Stream<String> declared = Arrays.stream(cs.class.getDeclaredFields())
                 .filter(field -> field.getType() == String.class && Modifier.isPublic(field.getModifiers()) && Modifier.isStatic(field.getModifiers())
                         && Modifier.isFinal(field.getModifiers()))

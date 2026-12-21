@@ -60,6 +60,7 @@ import com.landawn.abacus.query.condition.Condition;
  * @see CrudDao
  * @see com.landawn.abacus.query.Filters
  */
+@SuppressWarnings({ "RedundantThrows", "resource" })
 @Beta
 public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<T, ID, TD>> extends UncheckedCrudReadOps<T, ID, TD>,
         UncheckedCrudInsertOps<T, ID, TD>, UncheckedCrudUpdateOps<T, ID, TD>, UncheckedCrudDeleteOps<T, ID, TD>, UncheckedDao<T, TD>, CrudDao<T, ID, TD> {

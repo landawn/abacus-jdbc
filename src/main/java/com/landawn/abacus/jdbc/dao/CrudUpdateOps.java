@@ -176,8 +176,10 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null}
      *         or empty or the entity class has no updatable non-ID property
      * @throws IllegalArgumentException if an element of {@code entities} is {@code null} (checked for every element before any row is written)
-     * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
-     *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if a multi-element
+     *         operation cannot participate in a Spring transaction, for example because its manager lacks a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
      * @throws UncheckedSQLException if direct connection acquisition fails or a transaction cannot start or finish
      *         due to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
@@ -208,8 +210,10 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      *         or empty or the entity class has no updatable non-ID property
      * @throws IllegalArgumentException if {@code batchSize} is not positive (checked even when {@code entities} is {@code null} or empty),
      *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
-     * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
-     *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if a multi-element
+     *         operation cannot participate in a Spring transaction, for example because its manager lacks a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
      * @throws UncheckedSQLException if direct connection acquisition fails or a transaction cannot start or finish
      *         due to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
@@ -248,8 +252,10 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      *         raw SET expression (checked even when {@code entities} is {@code null} or empty),
      *         if an element of {@code entities} is {@code null} (checked for every element before any row is written), or,
      *         when {@code entities} has an element, if a raw SET expression contains a SQL comment
-     * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
-     *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if a multi-element
+     *         operation cannot participate in a Spring transaction, for example because its manager lacks a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
      * @throws UncheckedSQLException if direct connection acquisition fails or a transaction cannot start or finish
      *         due to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
@@ -293,8 +299,10 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
      *         (all checked even when {@code entities} is {@code null} or empty),
      *         if an element of {@code entities} is {@code null} (checked for every element before any row is written), or,
      *         when {@code entities} has an element, if a raw SET expression contains a SQL comment
-     * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
-     *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if a multi-element
+     *         operation cannot participate in a Spring transaction, for example because its manager lacks a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
      * @throws UncheckedSQLException if direct connection acquisition fails or a transaction cannot start or finish
      *         due to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.

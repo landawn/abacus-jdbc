@@ -67,8 +67,11 @@ import com.landawn.abacus.jdbc.Propagation;
  * <p>Transaction handling surrounds method execution inside the cache interceptor. A result served
  * from a DAO or thread-local cache bypasses execution and therefore does not start, suspend, or
  * validate a transaction context (the caches are not read inside a transaction on the DAO's data source, so this
- * concerns calls outside one). In particular, {@code MANDATORY}/{@code NEVER} checks do not run
- * on cache hits; avoid result caching when those checks must apply to every call.</p>
+ * concerns calls outside one). In particular, on calls outside a transaction, cache hits bypass
+ * {@code MANDATORY}'s active-transaction check (and the non-null {@code dataSource()} check for propagations
+ * other than {@code SUPPORTS}); avoid result caching when those checks must apply to every call. By contrast,
+ * {@code NEVER} still rejects calls inside an active transaction on the DAO's data source because caches are
+ * bypassed inside transactions.</p>
  *
  * <p>This annotation may only be placed on methods (not on the DAO type). To make every method
  * transactional, mix in a base interface or apply {@code @Transactional} to each method

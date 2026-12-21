@@ -59,21 +59,22 @@ import com.landawn.abacus.jdbc.annotation.NonDBOperation;
  * <p><b>Spring Connection Acquisition Failures:</b> Under Spring-managed data sources, connection
  * acquisition failures may throw Spring's {@code CannotGetJdbcConnectionException}. Checked
  * sequential join operations propagate it directly (except when a registered unchecked child DAO
- * executes a sequential join query on a checked parent, in which case an
+ * executes a sequential join read or delete on a checked parent, in which case an
  * {@link java.sql.SQLException}-caused acquisition failure is translated to
  * {@link com.landawn.abacus.exception.UncheckedSQLException}), whereas checked {@link Executor} and
  * {@code inParallel = true} overloads unwrap an {@link java.sql.SQLException}-caused
  * {@code CannotGetJdbcConnectionException} into its {@link java.sql.SQLException} cause (while
  * propagating one with a non-{@code SQLException} cause unconverted); however, {@link Executor} and
- * {@code inParallel = true} deletes inside an active transaction take the sequential fallback and
- * follow the sequential rules. Unchecked join read/delete operations translate
+ * {@code inParallel = true} deletes inside an active transaction, when transaction ownership cannot be
+ * determined, or when {@code dataSource()} returns {@code null} take the sequential calling-thread
+ * fallback without using the executor and follow the sequential rules. Unchecked join read/delete operations translate
  * {@link java.sql.SQLException}-caused acquisition failures into
  * {@link com.landawn.abacus.exception.UncheckedSQLException}, except when a registered checked child
  * DAO executes a sequential join read or delete, when opening a transaction for sequential
  * multi-property or multi-entity (including single-property) deletes, or when the cause is not an
  * {@link java.sql.SQLException} (in all of which cases {@code CannotGetJdbcConnectionException}
  * propagates directly, including for unchecked {@link Executor} and {@code inParallel = true} deletes
- * taking the in-transaction sequential fallback).</p>
+ * taking the sequential calling-thread fallback).</p>
  *
  * @param <T> the entity type managed by this DAO
  * @param <TD> the self-referencing DAO type

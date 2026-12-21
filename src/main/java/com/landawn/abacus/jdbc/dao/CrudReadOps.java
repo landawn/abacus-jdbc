@@ -803,41 +803,47 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
         // Before the early returns below: whether a bad name was reported depended on the contents of ids.
         DaoUtil.checkSelectPropNames(selection, cs.selectPropNames);
 
-        if (N.isEmpty(ids)) {
+        final List<? extends ID> idSnapshot = DaoUtil.snapshotArguments(ids);
+        if (N.isEmpty(idSnapshot)) {
             return new ArrayList<>();
         }
 
         final Class<T> entityClass = targetEntityClass();
         final List<String> idPropNameList = entityClass == null ? N.emptyList() : QueryUtil.idPropNames(entityClass);
         final BeanInfo entityInfo = entityClass == null ? null : ParserUtil.getBeanInfo(entityClass);
-        final DaoUtil.LookupIds idList = DaoUtil.distinctIds(ids, idPropNameList, entityInfo);
+        final DaoUtil.LookupIds idList = DaoUtil.distinctIds(idSnapshot, idPropNameList, entityInfo);
         final List<T> resultList = new ArrayList<>(idList.size());
 
         // A case-insensitive database can return one row for "abc" in one query and for "ABC" in another.
-        // Track the first batch for each returned ID only when all ID properties are available.
-        final PropInfo[] idProperties = idList.size() > batchSize && selectsIdProps(selection, idPropNameList, entityInfo)
-                ? DaoUtil.idProperties(idPropNameList, entityInfo)
-                : null;
-        final Map<Object, Object> firstBatchById = idProperties == null ? null : N.newHashMap(idList.size());
-        final boolean listOverride = idProperties != null && DaoUtil.hasApplicationListOverride(this);
-        final boolean trackHandles = idProperties != null && !listOverride && BatchProjection.mayReadHandles(entityInfo, selection);
+        // Observe every multi-batch read with entity IDs (even when the initial selection omits an ID, since
+        // a beforeInvoke handler or list override may still supply it), and also observe handle-bearing
+        // single-batch reads so DuplicateResultException frees owned handles before propagating.
+        final boolean multiBatch = idList.size() > batchSize;
+        final PropInfo[] idProperties = multiBatch && entityInfo != null && !idPropNameList.isEmpty() ? DaoUtil.idProperties(idPropNameList, entityInfo) : null;
+        final boolean mayHaveHandles = entityInfo != null && BatchProjection.mayReadHandles(entityInfo);
+        final boolean needsBatchRead = idProperties != null || mayHaveHandles;
+        final boolean listOverride = needsBatchRead && DaoUtil.hasApplicationListOverride(this);
+        final PropInfo[] projectionIds = idProperties != null ? idProperties : new PropInfo[0];
+        final boolean eagerProjection = listOverride || (entityInfo != null && BatchProjection.mayReadHandles(entityInfo, selection));
 
-        // Even a built-in list must reach the mapper when a discarded duplicate could own a JDBC
-        // handle. A cached locator may still belong to the cache or another caller.
+        // Even a built-in list must reach the mapper when a discarded duplicate or failed batch could own
+        // a JDBC handle. A cached locator may still belong to the cache or another caller.
         final class BatchRead implements AutoCloseable {
+            private final BatchProjection.Handles handles;
             private final Object observation;
             private Boolean includesIds;
             private BatchProjection projection;
 
-            BatchRead() {
+            BatchRead(final BatchProjection.Handles handles) {
+                this.handles = handles;
                 if (listOverride) {
                     observation = null;
-                    includesIds = true; // verified per entity below
-                    projection = new BatchProjection(CrudReadOps.this, entityInfo, idProperties);
+                    includesIds = idProperties != null; // verified per entity below
+                    projection = new BatchProjection(CrudReadOps.this, entityInfo, projectionIds, handles);
                 } else {
                     observation = DaoUtil.observeForwardedArgument(CrudReadOps.this, this::observe);
-                    if (trackHandles) {
-                        projection = new BatchProjection(CrudReadOps.this, entityInfo, idProperties);
+                    if (eagerProjection) {
+                        projection = new BatchProjection(CrudReadOps.this, entityInfo, projectionIds, handles);
                     }
                 }
             }
@@ -846,12 +852,17 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
             private void observe(final Object argument, final boolean afterInvoke) {
                 // Observe the snapshot actually used by the query, even if a handler restores the original
                 // selection later. Leave invalid replacements to the invoked method's argument validation.
-                includesIds = argument == null || (argument instanceof final Collection<?> names && allStringsOrNull(names)
-                        && selectsIdProps((Collection<String>) names, idPropNameList, entityInfo));
-                // A beforeInvoke handler can add a locator column to an otherwise cacheable selection.
-                final boolean capture = includesIds && (afterInvoke || BatchProjection.mayReadHandles(entityInfo, (Collection<String>) argument));
+                final Collection<String> effectiveSelection = argument instanceof final Collection<?> names && allStringsOrNull(names)
+                        ? (Collection<String>) names
+                        : null;
+                final boolean validSelection = argument == null || effectiveSelection != null;
+                includesIds = idProperties != null && validSelection && (argument == null || selectsIdProps(effectiveSelection, idPropNameList, entityInfo));
+                // Capture whenever handles may be read (including ID-less selections for failure cleanup),
+                // or when an afterInvoke handler may mutate returned rows on a comparable multi-batch read.
+                final boolean needHandles = validSelection && BatchProjection.mayReadHandles(entityInfo, effectiveSelection);
+                final boolean capture = needHandles || (includesIds && afterInvoke);
                 if (capture && projection == null) {
-                    projection = new BatchProjection(CrudReadOps.this, entityInfo, idProperties);
+                    projection = new BatchProjection(CrudReadOps.this, entityInfo, projectionIds, handles);
                 } else if (!capture && projection != null) {
                     projection.close();
                     projection = null;
@@ -859,6 +870,9 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
             }
 
             boolean canCompare(final List<String> selection) {
+                if (idProperties == null) {
+                    return false;
+                }
                 return includesIds != null ? includesIds : selectsIdProps(selection, idPropNameList, entityInfo);
             }
 
@@ -873,8 +887,10 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
             }
         }
 
+        @SuppressWarnings("unchecked")
+        final Map<Object, Object>[] firstBatchRef = new Map[1];
         try (var handles = new BatchProjection.Handles()) {
-            DaoUtil.readBatches(this, idList.size() > batchSize, () -> {
+            DaoUtil.readBatches(this, multiBatch, () -> {
                 for (int i = 0, end, size = idList.size(); i < size; i = end) {
                     end = i + Math.min(batchSize, size - i);
                     // A fresh mutable copy per batch: an override of list(...) may edit the selection it is given (as it may
@@ -882,9 +898,14 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
                     final List<String> batchSelection = selection == null ? null : new ArrayList<>(selection);
                     final Condition condition = idList.condition(i, end);
                     final List<T> entities;
-                    final BatchRead read = idProperties == null ? null : new BatchRead();
+                    final BatchRead read = !needsBatchRead ? null : new BatchRead(handles);
                     try (read) {
                         entities = list(batchSelection, condition);
+                    } catch (final Throwable failure) { // NOSONAR - an override may map rows directly before throwing
+                        if (read != null && read.projection != null) {
+                            read.projection.captureFailure();
+                        }
+                        throw failure;
                     }
 
                     handles.capture(read == null ? null : read.projection, entities);
@@ -896,6 +917,11 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
                     if (read == null || !read.canCompare(batchSelection)) {
                         resultList.addAll(entities);
                     } else if (!entities.isEmpty()) {
+                        Map<Object, Object> seen = firstBatchRef[0];
+                        if (seen == null) {
+                            seen = N.newHashMap(idList.size());
+                            firstBatchRef[0] = seen;
+                        }
                         // Keep different rows with the same ID within a batch. A token identifies the batch without
                         // retaining its rows or collecting a temporary list of keys for a second pass.
                         final Object batch = new Object();
@@ -903,7 +929,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
                         for (final T entity : entities) {
                             final Object rowId;
                             if (read.projection == null) {
-                                rowId = DaoUtil.matchKey(entity, idProperties);
+                                rowId = DaoUtil.rowIdKey(entity, idProperties);
                             } else {
                                 final Object[] mapped = read.projection.idOf(entity);
                                 if (mapped == null) {
@@ -912,7 +938,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
                                 }
                                 rowId = DaoUtil.mappedIdKey(mapped);
                             }
-                            final Object firstBatch = firstBatchById.putIfAbsent(rowId, batch);
+                            final Object firstBatch = seen.putIfAbsent(rowId, batch);
 
                             if (firstBatch == null || firstBatch == batch) {
                                 resultList.add(entity);
@@ -1059,14 +1085,15 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
             throws IllegalArgumentException, UncheckedSQLException, SQLException, ArithmeticException {
         N.checkArgPositive(batchSize, cs.batchSize);
 
-        if (N.isEmpty(ids)) {
+        final List<? extends ID> idSnapshot = DaoUtil.snapshotArguments(ids);
+        if (N.isEmpty(idSnapshot)) {
             return 0;
         }
 
         final Class<T> entityClass = targetEntityClass();
         final List<String> idPropNameList = entityClass == null ? N.emptyList() : QueryUtil.idPropNames(entityClass);
         final BeanInfo entityInfo = entityClass == null ? null : ParserUtil.getBeanInfo(entityClass);
-        final DaoUtil.LookupIds idList = DaoUtil.distinctIds(ids, idPropNameList, entityInfo);
+        final DaoUtil.LookupIds idList = DaoUtil.distinctIds(idSnapshot, idPropNameList, entityInfo);
 
         return DaoUtil.readBatches(this, idList.size() > batchSize, () -> {
             long result = 0;
@@ -1217,31 +1244,49 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
 
         final ID id = DaoUtil.extractId(entity, idPropNameList, entityInfo);
 
-        final T dbEntity;
+        // Track handles whenever the entity class has any handle-bearing property: a DAO override or handler
+        // may expand the effective projection beyond canonicalPropNames and fetch unmerged handles.
+        final boolean trackHandles = BatchProjection.mayReadHandles(entityInfo);
+        try (var handles = new BatchProjection.Handles()) {
+            final T dbEntity;
+            final BatchProjection projection = trackHandles ? new BatchProjection(this, entityInfo, new PropInfo[0], handles) : null;
 
-        if (idPropNameList.size() == 1) {
-            // WHY: single-entity refresh already holds the target entity, so selecting only
-            // canonicalPropNames avoids fetching unrequested ID columns.
-            dbEntity = getOrNull(id, canonicalPropNames);
-        } else {
-            // Composite IDs extracted here are Seid values, while the DAO may declare a bean or record
-            // ID type. Query the ID properties directly instead of passing a Seid to that type's getters.
-            // WHY: Filters.idToCond matched the id on the keys it contains, rendering a null component as IS NULL, which
-            // matched every row holding NULL in a nullable key column (several of them: DuplicateResultException) while
-            // getOrNull binds NULL and matches none. Matched on every declared id property now: a null component matches
-            // no row, so nothing is queried.
-            final Condition idCond = DaoUtil.entityIdToCondition((EntityId) id, idPropNameList, entityInfo);
+            try (projection) {
+                if (idPropNameList.size() == 1) {
+                    // WHY: single-entity refresh already holds the target entity, so selecting only
+                    // canonicalPropNames avoids fetching unrequested ID columns.
+                    // Pass a defensive copy so an override or handler cannot mutate canonicalPropNames.
+                    dbEntity = getOrNull(id, new LinkedHashSet<>(canonicalPropNames));
+                } else {
+                    // Composite IDs extracted here are Seid values, while the DAO may declare a bean or record
+                    // ID type. Query the ID properties directly instead of passing a Seid to that type's getters.
+                    // WHY: Filters.idToCond matched the id on the keys it contains, rendering a null component as IS NULL, which
+                    // matched every row holding NULL in a nullable key column (several of them: DuplicateResultException) while
+                    // getOrNull binds NULL and matches none. Matched on every declared id property now: a null component matches
+                    // no row, so nothing is queried.
+                    final Condition idCond = DaoUtil.entityIdToCondition((EntityId) id, idPropNameList, entityInfo);
 
-            dbEntity = idCond == null ? null : findOnlyOne(canonicalPropNames, idCond).orElseNull();
-        }
+                    dbEntity = idCond == null ? null : findOnlyOne(new LinkedHashSet<>(canonicalPropNames), idCond).orElseNull();
+                }
+            } catch (final Throwable failure) { // NOSONAR - include direct mapper calls in the failed refresh
+                if (projection != null) {
+                    projection.captureFailure();
+                }
+                throw failure;
+            }
 
-        if (dbEntity == null) {
-            return false;
-        } else {
-            // selectFirst: copy the database value even when it is null (the default merge keeps the stale target value).
-            Beans.mergeInto(dbEntity, entity, canonicalPropNames, Fn.selectFirst());
+            if (dbEntity == null) {
+                return false;
+            } else {
+                handles.capture(projection, List.of(dbEntity));
+                // selectFirst: copy the database value even when it is null (the default merge keeps the stale target value).
+                Beans.mergeInto(dbEntity, entity, canonicalPropNames, Fn.selectFirst());
+                // Always verify retained handles against the merged target: an override or handler may have populated
+                // an unrequested handle-bearing property that mergeInto excluded.
+                handles.deliver(List.of(entity), true);
 
-            return true;
+                return true;
+            }
         }
     }
 
@@ -1258,7 +1303,8 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * System.out.println(refreshedCount + " users refreshed");
      * }</pre>
      *
-     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}
+     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}. The collection is
+     *        copied once, before the DAO's entity class is resolved.
      * @return the number of entities (input elements) that were updated from a matching database row, or {@code 0} if {@code entities} is {@code null} or empty.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
      * @throws IllegalArgumentException if {@code entities} contains a {@code null} element
@@ -1290,7 +1336,8 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * System.out.println(refreshedCount + " users refreshed from database");
      * }</pre>
      *
-     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}
+     * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}. The collection is
+     *        copied once, before the DAO's entity class is resolved.
      * @param batchSize maximum number of distinct, matchable IDs per query, including follow-up queries
      * @return the number of entities (input elements) that were updated from a matching database row, or {@code 0} if {@code entities} is {@code null} or empty.
      *         Note: if multiple input entities share the same ID, all of them are refreshed and counted.
@@ -1308,17 +1355,18 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
             throws IllegalArgumentException, UncheckedSQLException, SQLException, DuplicateResultException, UnsupportedOperationException {
         N.checkArgPositive(batchSize, cs.batchSize);
 
-        if (N.isEmpty(entities)) {
+        final List<? extends T> entityList = DaoUtil.snapshotArguments(entities);
+        if (N.isEmpty(entityList)) {
             return 0;
         }
 
-        final T first = entities.iterator().next();
+        final T first = entityList.getFirst();
         N.checkArgNotNull(first, "The first element in the specified collection 'entities' cannot be null");
 
         final Class<?> cls = resolveEntityClass(first);
         final Collection<String> propNamesToRefresh = JdbcUtil.getSelectPropNames(cls);
 
-        return batchRefresh(entities, propNamesToRefresh, batchSize);
+        return batchRefresh(entityList, propNamesToRefresh, batchSize);
     }
 
     /**
@@ -1363,9 +1411,22 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
     // extracted composite Seid values to ID and calling batchGet, which causes heap pollution /
     // ClassCastException when a composite-ID DAO overrides batchGet expecting a bean or record ID type.
     private List<T> queryRefreshBatch(final List<RefreshGroup<T>> batch, final Collection<String> selectPropNames, final List<String> idPropNameList,
-            final BeanInfo entityInfo) throws SQLException {
+            final BeanInfo entityInfo, final BatchProjection.Handles handles, final boolean trackHandles) throws SQLException {
         final Condition cond = refreshBatchCondition(batch, idPropNameList, entityInfo);
-        final List<T> rows = list(selectPropNames, cond);
+        // Pass a fresh copy per query so a list override or handler cannot mutate selectPropNames or canonicalPropNames.
+        final List<String> querySelection = new ArrayList<>(selectPropNames);
+        final BatchProjection projection = trackHandles ? new BatchProjection(this, entityInfo, new PropInfo[0], handles) : null;
+        final List<T> rows;
+        try (projection) {
+            rows = list(querySelection, cond);
+        } catch (final Throwable failure) { // NOSONAR - include direct mapper calls in the failed batch
+            if (projection != null) {
+                projection.captureFailure();
+            }
+            throw failure;
+        }
+
+        handles.capture(projection, rows);
 
         if (N.size(rows) > batch.size()) {
             throw new DuplicateResultException("More records returned (" + rows.size() + ") than distinct IDs (" + batch.size() + ")");
@@ -1400,7 +1461,8 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * Comparing case-insensitively here would update unrelated entities on a case-sensitive column.
      */
     private void matchRefreshIds(final List<RefreshGroup<T>> ids, final Collection<String> selectPropNames, final List<String> idNames,
-            final BeanInfo entityInfo, final List<RefreshGroup<T>> pending, final Map<Object, T> rows) throws SQLException {
+            final BeanInfo entityInfo, final List<RefreshGroup<T>> pending, final Map<Object, T> rows, final BatchProjection.Handles handles,
+            final boolean trackHandles, final boolean trackProbeHandles) throws SQLException {
         final Map<Object, Integer> counts = N.newHashMap(ids.size());
         final Function<Object, Object> componentHint = pending == null ? DaoUtil::normalizedMatchCandidate
                 : DaoUtil.matchHintForBatch(rows.keySet(), idNames.size() > 1);
@@ -1431,7 +1493,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
             if (unresolved != null && exact == null && (verifyAll || matches == 0)) {
                 unresolved.add(entry);
             } else if (verifyAll || matches > 1 || (matches == 1 && exact == null)) {
-                entry.source = loadRefreshId(entry, selectPropNames, idNames, entityInfo);
+                entry.source = loadRefreshId(entry, selectPropNames, idNames, entityInfo, handles, trackHandles);
             } else {
                 entry.source = exact;
             }
@@ -1439,15 +1501,16 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
 
         if (verifyAll && N.notEmpty(unresolved)) {
             // If every ID is unresolved, the first query already established that the full group has a hit.
+            // Probe queries only need ID columns to test existence without transferring large payloads/LOBs.
             DaoUtil.verifyMissingKeys(unresolved,
-                    group -> group.size() == ids.size() || N.notEmpty(queryRefreshBatch(group, selectPropNames, idNames, entityInfo)),
-                    entry -> entry.source = loadRefreshId(entry, selectPropNames, idNames, entityInfo));
+                    group -> group.size() == ids.size() || N.notEmpty(queryRefreshBatch(group, idNames, idNames, entityInfo, handles, trackProbeHandles)),
+                    entry -> entry.source = loadRefreshId(entry, selectPropNames, idNames, entityInfo, handles, trackHandles));
         }
     }
 
-    private T loadRefreshId(final RefreshGroup<T> entry, final Collection<String> selectPropNames, final List<String> idPropNameList, final BeanInfo entityInfo)
-            throws SQLException {
-        final List<T> verified = queryRefreshBatch(List.of(entry), selectPropNames, idPropNameList, entityInfo);
+    private T loadRefreshId(final RefreshGroup<T> entry, final Collection<String> selectPropNames, final List<String> idPropNameList, final BeanInfo entityInfo,
+            final BatchProjection.Handles handles, final boolean trackHandles) throws SQLException {
+        final List<T> verified = queryRefreshBatch(List.of(entry), selectPropNames, idPropNameList, entityInfo, handles, trackHandles);
         return N.isEmpty(verified) ? null : verified.getFirst();
     }
 
@@ -1586,72 +1649,93 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
         final boolean checkMisses = checkAliases && N.anyMatch(idPropNameList, name -> DaoUtil.mayMatchOutsideHintFor(entityInfo.getPropInfo(name)));
         final List<RefreshGroup<T>> pending = checkMisses ? new ArrayList<>() : null;
 
+        // Track handles whenever the entity class has any handle-bearing property: a DAO list override or handler
+        // may expand the effective projection beyond selectPropNames or idPropNameList and fetch unmerged handles.
+        final boolean trackHandles = BatchProjection.mayReadHandles(entityInfo);
+        final boolean trackProbeHandles = trackHandles;
         final boolean multipleQueries = idsToLoad.size() > batchSize || (checkAliases && idsToLoad.size() > 1);
-        DaoUtil.readBatches(this, multipleQueries, () -> {
-            for (int i = 0, end, size = idsToLoad.size(); i < size; i = end) {
-                end = i + Math.min(batchSize, size - i);
-                final List<RefreshGroup<T>> batch = idsToLoad.subList(i, end);
-                final List<T> batchRows = queryRefreshBatch(batch, selectPropNames, idPropNameList, entityInfo);
+        try (var handles = new BatchProjection.Handles()) {
+            DaoUtil.readBatches(this, multipleQueries, () -> {
+                for (int i = 0, end, size = idsToLoad.size(); i < size; i = end) {
+                    end = i + Math.min(batchSize, size - i);
+                    final List<RefreshGroup<T>> batch = idsToLoad.subList(i, end);
+                    final List<T> batchRows = queryRefreshBatch(batch, selectPropNames, idPropNameList, entityInfo, handles, trackHandles);
 
-                if (batch.size() == 1) {
-                    // queryRefreshBatch already ruled out a second row. A single predicate identifies
-                    // the target under database collation. For exact types, still check a custom list's result.
-                    if (N.notEmpty(batchRows)) {
-                        final RefreshGroup<T> group = batch.getFirst();
-                        final T row = batchRows.getFirst();
-                        if (checkAliases || group.key.equals(DaoUtil.valueKey(idExtractorFunc.apply(row)))) {
-                            group.source = row;
+                    if (batch.size() == 1) {
+                        // queryRefreshBatch already ruled out a second row. A single predicate identifies
+                        // the target under database collation. For exact types, still check a custom list's result.
+                        if (N.notEmpty(batchRows)) {
+                            final RefreshGroup<T> group = batch.getFirst();
+                            final T row = batchRows.getFirst();
+                            if (checkAliases || group.key.equals(DaoUtil.valueKey(idExtractorFunc.apply(row)))) {
+                                group.source = row;
+                            }
+                        }
+                    } else if (N.notEmpty(batchRows)) {
+                        final Map<Object, T> rows = N.newHashMap(batchRows.size());
+                        for (final T row : batchRows) {
+                            final Object id = idExtractorFunc.apply(row);
+                            if (rows.putIfAbsent(DaoUtil.valueKey(id), row) != null) {
+                                throw new DuplicateResultException("More than one record found for id: " + id);
+                            }
+                        }
+
+                        if (checkAliases) {
+                            matchRefreshIds(batch, selectPropNames, idPropNameList, entityInfo, pending, rows, handles, trackHandles, trackProbeHandles);
+                        } else {
+                            for (final RefreshGroup<T> entry : batch) {
+                                entry.source = rows.get(entry.key);
+                            }
                         }
                     }
-                } else if (N.notEmpty(batchRows)) {
-                    final Map<Object, T> rows = N.newHashMap(batchRows.size());
-                    for (final T row : batchRows) {
-                        final Object id = idExtractorFunc.apply(row);
-                        if (rows.putIfAbsent(DaoUtil.valueKey(id), row) != null) {
-                            throw new DuplicateResultException("More than one record found for id: " + id);
-                        }
-                    }
 
-                    if (checkAliases) {
-                        matchRefreshIds(batch, selectPropNames, idPropNameList, entityInfo, pending, rows);
-                    } else {
-                        for (final RefreshGroup<T> entry : batch) {
-                            entry.source = rows.get(entry.key);
+                    // Combine misses from different batches, draining a full group as soon as possible.
+                    // The last batch can be empty, so flush the tail even when it returns no rows.
+                    if (pending != null) {
+                        while (pending.size() >= batchSize || (end == size && !pending.isEmpty())) {
+                            final List<RefreshGroup<T>> group = pending.subList(0, Math.min(pending.size(), batchSize));
+                            // Probe queries only need ID columns to test existence without transferring large payloads/LOBs.
+                            DaoUtil.verifyMissingKeys(group,
+                                    part -> N.notEmpty(queryRefreshBatch(part, idPropNameList, idPropNameList, entityInfo, handles, trackProbeHandles)),
+                                    entry -> entry.source = loadRefreshId(entry, selectPropNames, idPropNameList, entityInfo, handles, trackHandles));
+                            group.clear();
                         }
                     }
                 }
+                return null;
+            });
 
-                // Combine misses from different batches, draining a full group as soon as possible.
-                // The last batch can be empty, so flush the tail even when it returns no rows.
-                if (pending != null) {
-                    while (pending.size() >= batchSize || (end == size && !pending.isEmpty())) {
-                        final List<RefreshGroup<T>> group = pending.subList(0, Math.min(pending.size(), batchSize));
-                        DaoUtil.verifyMissingKeys(group, part -> N.notEmpty(queryRefreshBatch(part, selectPropNames, idPropNameList, entityInfo)),
-                                entry -> entry.source = loadRefreshId(entry, selectPropNames, idPropNameList, entityInfo));
-                        group.clear();
+            int refreshedCount = 0;
+            final List<T> refreshedTargets = trackHandles || trackProbeHandles ? new ArrayList<>(idsToLoad.size()) : null;
+            for (final RefreshGroup<T> group : idsToLoad) {
+                if (group.source == null) {
+                    continue;
+                }
+
+                Beans.mergeInto(group.source, group.firstTarget, canonicalPropNames, Fn.selectFirst());
+                refreshedCount++;
+                if (refreshedTargets != null) {
+                    refreshedTargets.add(group.firstTarget);
+                }
+                if (group.additionalTargets != null) {
+                    for (final T target : group.additionalTargets) {
+                        Beans.mergeInto(group.source, target, canonicalPropNames, Fn.selectFirst());
+                        if (refreshedTargets != null) {
+                            refreshedTargets.add(target);
+                        }
                     }
+                    refreshedCount += group.additionalTargets.size();
                 }
             }
-            return null;
-        });
 
-        int refreshedCount = 0;
-        for (final RefreshGroup<T> group : idsToLoad) {
-            if (group.source == null) {
-                continue;
+            if (refreshedTargets != null) {
+                // Always verify retained handles because additionalTargets can make refreshedTargets.size()
+                // match the captured row count even when verification/probe queries discarded rows.
+                handles.deliver(refreshedTargets, true);
             }
 
-            Beans.mergeInto(group.source, group.firstTarget, canonicalPropNames, Fn.selectFirst());
-            refreshedCount++;
-            if (group.additionalTargets != null) {
-                for (final T target : group.additionalTargets) {
-                    Beans.mergeInto(group.source, target, canonicalPropNames, Fn.selectFirst());
-                }
-                refreshedCount += group.additionalTargets.size();
-            }
+            return refreshedCount;
         }
-
-        return refreshedCount;
     }
 
 }

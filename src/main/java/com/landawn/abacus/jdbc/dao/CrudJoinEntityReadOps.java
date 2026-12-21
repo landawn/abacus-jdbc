@@ -826,11 +826,11 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
         // validation precedes any early return (as before the empty-ids return was added).
         final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, joinEntityClass);
 
+        final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);
+
         if (N.isEmpty(requestedIds)) {
             return new ArrayList<>();
         }
-
-        final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);
 
         // WHY: pin dynamically routed dataSource() across parent batchGet and join loads so all queries read the same database.
         return JoinTasks.callPinned(this, () -> {
@@ -899,11 +899,11 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
         // validation precedes any early return (as before the empty-ids return was added).
         final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, distinctJoinEntityClasses);
 
+        final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);
+
         if (N.isEmpty(requestedIds)) {
             return new ArrayList<>();
         }
-
-        final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);
 
         if (N.isEmpty(distinctJoinEntityClasses)) {
             return crudReadOps.batchGet(requestedIds, selectPropNames, batchSize);
@@ -973,11 +973,11 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
         // validation precedes any early return (as before the empty-ids return was added).
         final Collection<String> selectPropNames = includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceColumns) : sourceColumns;
 
+        final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);
+
         if (N.isEmpty(requestedIds)) {
             return new ArrayList<>();
         }
-
-        final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);
 
         if (!includeAllJoinEntities) {
             return crudReadOps.batchGet(requestedIds, selectPropNames, batchSize);

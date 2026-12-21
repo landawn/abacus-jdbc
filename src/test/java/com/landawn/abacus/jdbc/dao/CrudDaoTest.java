@@ -867,10 +867,10 @@ public class CrudDaoTest extends TestBase {
         entity.setName("X");
         List<IdAnnotatedEntity> entities = List.of(entity);
 
-        Mockito.doReturn(2).when(dao).batchRefresh(ArgumentMatchers.same(entities), ArgumentMatchers.any(Collection.class), ArgumentMatchers.eq(3));
+        Mockito.doReturn(2).when(dao).batchRefresh(ArgumentMatchers.eq(entities), ArgumentMatchers.any(Collection.class), ArgumentMatchers.eq(3));
 
         assertEquals(2, dao.batchRefresh(entities, 3));
-        Mockito.verify(dao).batchRefresh(ArgumentMatchers.same(entities), ArgumentMatchers.any(Collection.class), ArgumentMatchers.eq(3));
+        Mockito.verify(dao).batchRefresh(ArgumentMatchers.eq(entities), ArgumentMatchers.any(Collection.class), ArgumentMatchers.eq(3));
     }
 
     // batchRefresh(entities, propNamesToRefresh, batchSize) — non-empty entities, DB returns entities, copies and returns refreshed count (lines 1563-1588).
@@ -945,7 +945,9 @@ public class CrudDaoTest extends TestBase {
         assertEquals(expected, assertThrows(IllegalArgumentException.class, () -> dao.batchUpsert(withNullFirst, 2)).getMessage());
         assertEquals(expected, assertThrows(IllegalArgumentException.class, () -> dao.batchUpsert(withNullFirst, List.of("name"), 5)).getMessage());
         assertEquals(expected, assertThrows(IllegalArgumentException.class, () -> dao.batchUpsert(withNullFirst, 0)).getMessage());
-        assertEquals(expected, assertThrows(IllegalArgumentException.class, () -> dao.batchUpsert(withNullFirst, List.of(), 0)).getMessage());
+        // F027: BatchUpsert.execute validates matchPropNames and batchSize before copying/scanning entities.
+        assertEquals("'matchPropNames' cannot be null or empty",
+                assertThrows(IllegalArgumentException.class, () -> dao.batchUpsert(withNullFirst, List.of(), 0)).getMessage());
         assertEquals(expected, assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(withNullFirst, 5)).getMessage());
         assertEquals(expected, assertThrows(IllegalArgumentException.class, () -> dao.batchRefresh(withNullFirst, List.of("name"), 5)).getMessage());
 

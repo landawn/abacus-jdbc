@@ -800,7 +800,7 @@ class DaoImplProcedureTest extends JdbcUtilTestSupport {
         if ("procedure".equals(kind)) {
             verify(mockCallableStatement).setObject("item", first);
         } else {
-            verify(mockPreparedStatement).setObject(1, first);
+            verify(mockPreparedStatement).setArray(1, first);
         }
         verify(first, never()).free();
         verify(second, never()).free();

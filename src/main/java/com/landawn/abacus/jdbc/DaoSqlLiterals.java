@@ -113,16 +113,19 @@ final class DaoSqlLiterals {
         char unicodeEscape = 0;
         if (start >= 2 && sql.regionMatches(true, start - 2, "U&", 0, 2) && (start == 2 || !Character.isJavaIdentifierPart(sql.codePointBefore(start - 2)))) {
             unicodeEscape = '\\';
-            if (startsEscapeClause(sql, next, style)) {
+            if (startsEscapeClause(sql, next)) {
                 final int marker = nextToken(sql, next + UESCAPE.length(), column, style, lastCr);
-                if (marker + 2 < sql.length() && sql.charAt(marker) == '\'' && sql.charAt(marker + 2) == '\'') {
+                if (isValidUnicodeEscapeLiteral(sql, marker, style)) {
                     unicodeEscape = sql.charAt(marker + 1);
                     end = marker + 2;
                     // An explicit default escape can be omitted. A prefix on its argument is invalid.
                     rewrite |= unicodeEscape == '\\';
+                } else if (marker < sql.length() && sql.charAt(marker) == '\'') {
+                    // Leave malformed/doubled-quote or invalid-character UESCAPE literals for the database to reject.
+                    return null;
                 }
             }
-        } else if (style == SqlCommentStyle.HSQLDB && startsEscapeClause(sql, next, style)
+        } else if (style == SqlCommentStyle.HSQLDB && startsEscapeClause(sql, next)
                 && sql.startsWith("'", nextToken(sql, next + UESCAPE.length(), column, style, lastCr))) {
             // HSQLDB has no E strings, so the rewrite is a U& literal. A UESCAPE clause after any other
             // string is a syntax error, but it would apply to that U& literal and change its value.
@@ -152,15 +155,12 @@ final class DaoSqlLiterals {
         return new StringChain(prefixStart, start, closing, last, end, escaped, unicodeEscape, style, lastCr, alias);
     }
 
-    private static boolean startsEscapeClause(final String sql, final int start, final SqlCommentStyle style) {
+    private static boolean startsEscapeClause(final String sql, final int start) {
         if (!sql.regionMatches(true, start, UESCAPE, 0, UESCAPE.length())) {
             return false;
         }
-        if (style != SqlCommentStyle.H2) {
-            return true;
-        }
-        // H2 folds only ASCII letters in keywords and consumes identifier parts (including
-        // some control characters) before skipping whitespace. Leave other tokens intact.
+        // SQL keywords fold only ASCII letters (so U+017F 'ſ' must not match 'S') and cannot run into
+        // another identifier part. Leave non-ASCII or glued tokens intact across all dialects.
         final int end = start + UESCAPE.length();
         for (int i = start; i < end; i++) {
             if (sql.charAt(i) >= 128) {
@@ -170,12 +170,25 @@ final class DaoSqlLiterals {
         return end < sql.length() && !Character.isJavaIdentifierPart(sql.codePointAt(end));
     }
 
+    // Validates a standalone single-character SQL UESCAPE literal, rejecting doubled apostrophes ('''', '\''', '#''b')
+    // and disallowed escape characters (quotes, '+', whitespace, hex digits, or surrogates).
+    private static boolean isValidUnicodeEscapeLiteral(final String sql, final int marker, final SqlCommentStyle style) {
+        if (marker + 2 >= sql.length() || sql.charAt(marker) != '\'' || sql.charAt(marker + 2) != '\''
+                || (marker + 3 < sql.length() && sql.charAt(marker + 3) == '\'')) {
+            return false;
+        }
+        final char ch = sql.charAt(marker + 1);
+        return ch != '\'' && ch != '"' && ch != '+' && !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))
+                && !Character.isSurrogate(ch) && !isSqlWhitespace(ch, style);
+    }
+
     // Only normalize an alias if the whole column is a literal followed by one unquoted
     // identifier, optionally introduced by AS. Let the database fold the identifier's case.
     private static String bareAlias(final String sql, final int prefixStart, final int next, final SqlCommentStyle style, final boolean acceptsEscapeClause) {
         // HSQLDB accepts separators such as NEL around AS that the builder can read as part of the alias.
-        final boolean explicit = style == SqlCommentStyle.HSQLDB && sql.regionMatches(true, next, "AS", 0, 2) && next + 2 < sql.length()
-                && isSqlWhitespace(sql.charAt(next + 2), style);
+        // Match ASCII AS explicitly so Unicode case folding cannot turn a\u017F into AS.
+        final boolean explicit = style == SqlCommentStyle.HSQLDB && next + 2 < sql.length() && (sql.charAt(next) == 'a' || sql.charAt(next) == 'A')
+                && (sql.charAt(next + 1) == 's' || sql.charAt(next + 1) == 'S') && isSqlWhitespace(sql.charAt(next + 2), style);
         final int start = explicit ? nextToken(sql, next + 2, true, style, -1) : next;
         if (start == sql.length() || (!Character.isLetter(sql.codePointAt(start)) && sql.charAt(start) != '_')) {
             return null;
@@ -344,12 +357,14 @@ final class DaoSqlLiterals {
             // PostgreSQL decodes Unicode escapes after joining the segments, like H2 and HSQLDB.
             unicodeEscape = '\\';
             final int next = nextToken(sql, last + 1, column, style, -1);
-            if (startsEscapeClause(sql, next, style)) {
+            if (startsEscapeClause(sql, next)) {
                 final int marker = nextToken(sql, next + UESCAPE.length(), column, style, -1);
-                if (marker + 2 < sql.length() && sql.charAt(marker) == '\'' && sql.charAt(marker + 2) == '\'') {
+                if (isValidUnicodeEscapeLiteral(sql, marker, style)) {
                     unicodeEscape = sql.charAt(marker + 1);
                     end = marker + 2;
                     rewrite |= unicodeEscape == '\\';
+                } else if (marker < sql.length() && sql.charAt(marker) == '\'') {
+                    return null;
                 }
             }
         }
@@ -586,7 +601,11 @@ final class DaoSqlLiterals {
             // Keep single-quoted aliases distinct from string values, including in a subquery.
             // A leading marker in brackets can be parsed as a subscript parameter.
             final String name = sql.substring(start + 1, closing).replace("''", "'");
-            if (name.indexOf(']') < 0 && !name.startsWith(":") && !name.startsWith("?")) {
+            // ParsedSql skips leading whitespace inside brackets before checking for ':' or '?'.
+            final String stripped = name.stripLeading();
+            if (name.indexOf(']') < 0 && !stripped.startsWith(":") && !stripped.startsWith("?")) {
+                // Keep a token boundary before '[' so an adjacent alias cannot become a glued array subscript.
+                separatePrefix(result, sql, start);
                 result.append('[').append(name).append(']');
             } else {
                 result.append(sql, start, closing + 1);

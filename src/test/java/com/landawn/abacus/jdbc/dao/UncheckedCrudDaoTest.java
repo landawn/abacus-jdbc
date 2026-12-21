@@ -63,7 +63,9 @@ public class UncheckedCrudDaoTest extends TestBase {
         final String expected = "The first element in the specified collection 'entities' cannot be null";
 
         assertEquals(expected, assertThrows(IllegalArgumentException.class, () -> dao.batchUpsert(entities, 0)).getMessage());
-        assertEquals(expected, assertThrows(IllegalArgumentException.class, () -> dao.batchUpsert(entities, List.of(), 0)).getMessage());
+        // F027: BatchUpsert.execute validates matchPropNames and batchSize before copying/scanning entities.
+        assertEquals("'matchPropNames' cannot be null or empty",
+                assertThrows(IllegalArgumentException.class, () -> dao.batchUpsert(entities, List.of(), 0)).getMessage());
 
         final List<IdAnnotatedEntity> withNullLater = Arrays.asList(new IdAnnotatedEntity(), null);
         assertThrows(IllegalArgumentException.class, () -> dao.batchUpsert(withNullLater, 2));
@@ -681,10 +683,10 @@ public class UncheckedCrudDaoTest extends TestBase {
         IdAnnotatedUncheckedCrudDao dao = Mockito.mock(IdAnnotatedUncheckedCrudDao.class, Mockito.CALLS_REAL_METHODS);
         List<IdAnnotatedEntity> entities = List.of(new IdAnnotatedEntity());
 
-        Mockito.doReturn(1).when(dao).batchRefresh(ArgumentMatchers.same(entities), ArgumentMatchers.anyCollection(), ArgumentMatchers.eq(5));
+        Mockito.doReturn(1).when(dao).batchRefresh(ArgumentMatchers.eq(entities), ArgumentMatchers.anyCollection(), ArgumentMatchers.eq(5));
 
         assertEquals(1, dao.batchRefresh(entities, 5));
-        verify(dao).batchRefresh(ArgumentMatchers.same(entities), ArgumentMatchers.anyCollection(), ArgumentMatchers.eq(5));
+        verify(dao).batchRefresh(ArgumentMatchers.eq(entities), ArgumentMatchers.anyCollection(), ArgumentMatchers.eq(5));
     }
 
     // batchRefresh(entities, propNamesToRefresh, batchSize) — dbEntities empty

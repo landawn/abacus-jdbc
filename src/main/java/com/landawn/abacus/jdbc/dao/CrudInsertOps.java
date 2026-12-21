@@ -38,8 +38,9 @@ import com.landawn.abacus.jdbc.annotation.NonDBOperation;
  * <p><b>Composite IDs:</b> some drivers (e.g. MySQL, SQL Server) return only the auto-generated column of a composite
  * key, under a label such as {@code GENERATED_KEY} that names no property. That value is assigned only to the ID
  * property declared as database-generated ({@code @ReadOnlyId}, {@code @Id} with {@code @ReadOnly}, or JPA
- * {@code @GeneratedValue}); without exactly one such declaration it is not assigned (a warning is logged). Register
- * a custom extractor with {@code JdbcUtil.setIdExtractorForDao} for other layouts.</p>
+ * {@code @GeneratedValue}); without exactly one such declaration it is not assigned (a warning is logged). Override
+ * {@link #idExtractor()} (or register a custom extractor with {@code JdbcUtil.setIdExtractorForDao} for
+ * {@link CrudDao} and {@link UncheckedCrudDao}) for other layouts.</p>
  *
  * <p>A {@code batchInsert} with more than one entity uses a single transaction across all batches.
  * The DAO writes database-generated IDs back after its transaction scope commits. A single entity
@@ -254,10 +255,11 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      * @throws IllegalArgumentException if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled
      *         and an entity's ID is not set, but {@link #generateId()} has not been overridden
-     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
-     *         Spring transaction. A multi-row batch or a singleton whose generator leaves the ID unset
-     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
-     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     * @throws IllegalStateException if a transaction scope is required (more than one element, or a singleton whose
+     *         generator leaves the ID unset) and the DAO's {@code dataSource()} returns {@code null} (rejected before
+     *         any statement runs), or if the DAO cannot determine transaction ownership or join the required
+     *         Spring transaction (which requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when
+     *         participating in Spring). See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
      * @throws UncheckedSQLException if direct connection acquisition or transaction management fails due
      *         to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an INSERT statement, or reading its generated keys fails
@@ -295,10 +297,11 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled
      *         and an entity's ID is not set, but {@link #generateId()} has not been overridden
-     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
-     *         Spring transaction. A multi-row batch or a singleton whose generator leaves the ID unset
-     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
-     *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
+     * @throws IllegalStateException if a transaction scope is required (more than one element, or a singleton whose
+     *         generator leaves the ID unset) and the DAO's {@code dataSource()} returns {@code null} (rejected before
+     *         any statement runs), or if the DAO cannot determine transaction ownership or join the required
+     *         Spring transaction (which requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when
+     *         participating in Spring). See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
      * @throws UncheckedSQLException if direct connection acquisition or transaction management fails due
      *         to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an INSERT statement, or reading its generated keys fails
@@ -334,9 +337,10 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *         (checked for every element before any row is written)
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled,
      *         {@code propNamesToInsert} includes an ID property and an entity's ID is not set, but {@link #generateId()} has not been overridden
-     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
-     *         Spring transaction. A batch with multiple rows
-     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot
+     *         determine transaction ownership or join the required Spring transaction (which requires a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring).
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
      * @throws UncheckedSQLException if direct connection acquisition or transaction management fails due
      *         to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
@@ -377,9 +381,10 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertIfIdNotSet()} is enabled,
      *         {@code propNamesToInsert} includes an ID property and an entity's ID is not set, but {@link #generateId()} has not been overridden
-     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
-     *         Spring transaction. A batch with multiple rows
-     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot
+     *         determine transaction ownership or join the required Spring transaction (which requires a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring).
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
      * @throws UncheckedSQLException if direct connection acquisition or transaction management fails due
      *         to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
@@ -419,9 +424,10 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *         enabled and an entity's ID is not set, but {@link #generateId()} has not been overridden; or if this is a non-update DAO (such as a
      *         {@link NonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities}
      *         is {@code null} or empty)
-     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
-     *         Spring transaction. A batch with multiple rows
-     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot
+     *         determine transaction ownership or join the required Spring transaction (which requires a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring).
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
      * @throws UncheckedSQLException if direct connection acquisition or transaction management fails due
      *         to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.
@@ -467,9 +473,10 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *         enabled and an entity's ID is not set, but {@link #generateId()} has not been overridden; or if this is a non-update DAO (such as a
      *         {@link NonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities}
      *         is {@code null} or empty)
-     * @throws IllegalStateException if the DAO cannot determine transaction ownership or join the required
-     *         Spring transaction. A batch with multiple rows
-     *         requires a {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot
+     *         determine transaction ownership or join the required Spring transaction (which requires a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker} when participating in Spring).
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}.
      * @throws UncheckedSQLException if direct connection acquisition or transaction management fails due
      *         to a SQL error. Spring acquisition failures propagate as {@code CannotGetJdbcConnectionException}.

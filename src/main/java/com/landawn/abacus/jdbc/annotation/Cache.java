@@ -61,9 +61,10 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * {@link #capacity()}, {@link #evictDelayMillis()} and {@link #impl()} are then ignored, although
  * negative values still fail DAO initialization.</p>
  *
- * <p>When applied to such a DAO interface, methods annotated with {@link CacheResult} and
- * {@code enabled = true} (or eligible methods when {@code @CacheResult(enabled = true)} is applied
- * at the type level) will have their results cached according to the specified configuration. The cache key is automatically derived from the
+ * <p>When applied to such a DAO interface, methods annotated with {@link CacheResult} (whose
+ * {@code enabled} attribute defaults to {@code true}) or eligible methods when {@code @CacheResult} is
+ * applied at the type level (unless opted out with {@code @CacheResult(enabled = false)}) will have their
+ * results cached according to the specified configuration. The cache key is automatically derived from the
  * fully-qualified method name, the DAO's table name, the identity of the DAO proxy and of the
  * {@code DataSource} returned for that invocation, and the serialized method arguments.</p>
  *
@@ -72,14 +73,14 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * @Cache(capacity = 1000, evictDelayMillis = 60000) // Run eviction sweep every 60 seconds
  * public interface CountryDao extends NonUpdateCrudDao<Country, String, CountryDao> {
  *     // Results will be cached when annotated with @CacheResult
- *     @CacheResult(enabled = true)
+ *     @CacheResult
  *     @Query("SELECT * FROM countries WHERE continent = :continent")
  *     List<Country> findByContinent(@Bind("continent") String continent) throws SQLException;
  * }
  *
  * // Using custom cache implementation
  * @Cache(capacity = 500, evictDelayMillis = 30000, impl = MyCustomDaoCache.class)
- * @CacheResult(enabled = true)
+ * @CacheResult
  * public interface ConfigDao extends ReadOnlyDao<Config, ConfigDao> {
  *     // Query results cached with custom implementation
  * }

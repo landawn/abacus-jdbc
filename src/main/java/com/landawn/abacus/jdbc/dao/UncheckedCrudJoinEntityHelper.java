@@ -15,6 +15,7 @@
  */
 package com.landawn.abacus.jdbc.dao;
 
+import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.UncheckedSQLException;
 
 /**
@@ -33,6 +34,7 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  * @see CrudJoinEntityHelper
  * @see com.landawn.abacus.annotation.JoinedBy
  */
+@Beta
 public non-sealed interface UncheckedCrudJoinEntityHelper<T, ID, TD extends UncheckedCrudDao<T, ID, TD>>
         extends UncheckedCrudJoinEntityReadOps<T, ID, TD>, UncheckedJoinEntityHelper<T, TD>, CrudJoinEntityHelper<T, ID, TD> {
 }

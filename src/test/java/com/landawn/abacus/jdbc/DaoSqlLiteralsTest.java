@@ -16,6 +16,7 @@ import com.landawn.abacus.TestBase;
 import com.landawn.abacus.jdbc.DaoSqlLiterals.LiteralContext;
 import com.landawn.abacus.jdbc.DaoSqlLiterals.StringChain;
 import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.SqlCommentStyle;
+import com.landawn.abacus.query.ParsedSql;
 
 /** Direct tests of the literal rewrites that keep dialect-specific strings intact for the builder and named parser. */
 class DaoSqlLiteralsTest extends TestBase {
@@ -253,5 +254,56 @@ class DaoSqlLiteralsTest extends TestBase {
         for (final String following : new String[] { " || 'y'", " ESCAPE'!'", " NOT'y'", " AS y", "" }) {
             assertFalse(DaoSqlLiterals.precedesString("$$x$$" + following, 5, SqlCommentStyle.NESTED_BLOCKS, -1), following);
         }
+    }
+
+    @Test
+    void unicodeEscapeRejectsDoubledApostrophesAndInvalidCharacters() {
+        for (final String sql : new String[] { "x = U&'a\\' UESCAPE '''' AND b = :b", "x = U&'a' UESCAPE '\\'''", "x = U&'a\\' UESCAPE '\\'''",
+                "x = U&'a\\' UESCAPE '#''b'", "x = U&'a\\' UESCAPE ' '", "x = U&'a\\' UESCAPE '+'", "x = U&'a\\' UESCAPE '\"'", "x = U&'a\\' UESCAPE 'a'" }) {
+            assertNull(chain(sql, SqlCommentStyle.H2), "H2: " + sql);
+            assertNull(chain(sql, SqlCommentStyle.HSQLDB), "HSQLDB: " + sql);
+            assertNull(postgres(sql, SqlCommentStyle.NESTED_BLOCKS, false), "PG: " + sql);
+        }
+    }
+
+    @Test
+    void unicodeLongSIsNotMisclassifiedAsUescapeOrAs() {
+        final String invalidUescape = "x = U&'a\\' UE\u017FCAPE '!'";
+        final String invalidDefaultUescape = "x = U&'a\\' UE\u017FCAPE '\\'";
+        assertEquals("x = U&'a\\' UE\u017FCAPE '!'", chain(invalidUescape, SqlCommentStyle.HSQLDB));
+        assertEquals("x = U&'a\\' UE\u017FCAPE '\\'", chain(invalidDefaultUescape, SqlCommentStyle.HSQLDB));
+        assertEquals("x = U&'a\\' UE\u017FCAPE '!'", postgres(invalidUescape, SqlCommentStyle.NESTED_BLOCKS, false));
+        assertEquals("x = U&'a\\' UE\u017FCAPE '\\'", postgres(invalidDefaultUescape, SqlCommentStyle.NESTED_BLOCKS, false));
+
+        // HSQLDB bareAlias must not fold a\u017F to AS (leaving the trailing tokens untouched instead of "AS b").
+        final String invalidAlias = "'a\\' a\u017F b";
+        final StringChain invalidAliasChain = DaoSqlLiterals.stringChain(invalidAlias, 0, true, SqlCommentStyle.HSQLDB, -1);
+        assertNotNull(invalidAliasChain);
+        assertNull(invalidAliasChain.alias());
+        assertEquals("u&'a\\\\' a\u017F b", render(invalidAliasChain, invalidAlias, LiteralContext.COLUMN));
+        final String validAlias = "'a\\' a\u017F ";
+        final StringChain aliasChain = DaoSqlLiterals.stringChain(validAlias, 0, true, SqlCommentStyle.HSQLDB, -1);
+        assertNotNull(aliasChain);
+        assertEquals("u&'a\\\\' AS a\u017F", render(aliasChain, validAlias, LiteralContext.COLUMN));
+    }
+
+    @Test
+    void sqliteQuotedAliasesAvoidParameterSubscriptsAndGluedBrackets() {
+        for (final String sql : new String[] { "SELECT id AS ' :x\\'", "SELECT id AS ' ?\\'", "SELECT id'a:x\\'" }) {
+            final int start = sql.indexOf('\'');
+            final int closing = sql.lastIndexOf('\'');
+            final DaoSqlLiterals.Sqlite sqlite = new DaoSqlLiterals.Sqlite(false);
+            final StringBuilder out = new StringBuilder(sql.substring(0, start));
+            sqlite.appendTo(out, sql, start, closing, start - 1, start);
+            final String rewritten = out.toString();
+            assertEquals(0, ParsedSql.parse(rewritten).parameterCount(), rewritten);
+        }
+
+        final String glued = "SELECT id'a:x\\'";
+        final int start = glued.indexOf('\'');
+        final DaoSqlLiterals.Sqlite sqlite = new DaoSqlLiterals.Sqlite(false);
+        final StringBuilder out = new StringBuilder(glued.substring(0, start));
+        sqlite.appendTo(out, glued, start, glued.lastIndexOf('\''), start - 1, start);
+        assertEquals("SELECT id [a:x\\]", out.toString());
     }
 }

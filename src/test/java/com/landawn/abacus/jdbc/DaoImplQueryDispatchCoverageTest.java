@@ -189,7 +189,8 @@ class DaoImplQueryDispatchCoverageTest extends TestBase {
                 Dispatch.error("listOutWild", QueryOperation.list, true, false, false, unsupported, "not supported"),
                 Dispatch.error("rowsWithKey", QueryOperation.list, false, true, false, "id", List.of(), Map.of(), unsupported, "not supported"),
                 Dispatch.error("rowsBadOp", QueryOperation.update, false, true, false, unsupported, "not supported"),
-                Dispatch.error("rowsFilterBadOp", QueryOperation.queryAll, false, true, true, unsupported, "RowFilter"),
+                Dispatch.error("rowsFilterBadOp", QueryOperation.queryAll, false, true, true, unsupported, "not supported by queryOperation: queryAll"),
+                Dispatch.error("rowsFilterDatasetBadOp", QueryOperation.query, false, true, true, unsupported, "RowFilter"),
                 Dispatch.call("rowsFilter", QueryOperation.list, false, true, true, "list"),
                 Dispatch.call("rows", QueryOperation.list, false, true, false, "list"),
                 Dispatch.call("listValuedRow", QueryOperation.DEFAULT, false, true, false, "findFirst"),
@@ -361,6 +362,8 @@ class DaoImplQueryDispatchCoverageTest extends TestBase {
         List<String> rowsBadOp(Jdbc.RowMapper<String> mapper);
 
         List<String> rowsFilterBadOp(Jdbc.RowFilter filter, Jdbc.RowMapper<String> mapper);
+
+        Dataset rowsFilterDatasetBadOp(Jdbc.RowFilter filter, Jdbc.RowMapper<String> mapper);
 
         List<String> rowsFilter(Jdbc.RowFilter filter, Jdbc.RowMapper<String> mapper);
 

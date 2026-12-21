@@ -41,6 +41,7 @@ import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -154,7 +155,17 @@ public final class DaoUtil {
 
     // An excluded field can still have a getter and even a physical column. A default SELECT
     // omits it, so it cannot supply the stored value for a refresh or an upsert match.
-    static PropInfo mappedProperty(final BeanInfo bean, final String name) {
+    /**
+     * Resolves {@code name} against {@code bean} and verifies that the property maps to a column
+     * included in the default SELECT projection (excluding {@code @Transient} and {@code @JoinedBy} properties).
+     *
+     * @param bean the entity bean metadata
+     * @param name the property or column name to resolve
+     * @return the resolved {@link PropInfo}, or {@code null} if {@code name} does not match a property of {@code bean}
+     * @throws IllegalArgumentException if {@code name} matches a transient or non-mapped property, or is blank/commented
+     */
+    @Internal
+    public static PropInfo mappedProperty(final BeanInfo bean, final String name) {
         final PropInfo property = selectedProperty(bean, name);
         if (property != null && (property.isTransient || !MAPPED_COLUMNS.get(bean.clazz).contains(property.name))) {
             throw new IllegalArgumentException("Property '" + name + "' is not a mapped column of " + bean.clazz.getName());
@@ -302,12 +313,12 @@ public final class DaoUtil {
      * the proxy for the helper. The nested parent SELECT still goes through the proxy and must
      * not hand out a cached object that the helper will populate in place.
      *
-     * @param dao the DAO performing the SELECT
-     * @return whether the current join helper is reading its parent through this DAO
+     * @param dao the DAO performing the SELECT, or {@code null}
+     * @return whether the current join helper is reading its parent through this DAO ({@code false} if {@code dao} is {@code null})
      */
     @Internal
     public static boolean isReadingJoinParent(final DaoBase<?, ?> dao) {
-        return JoinTasks.isReadingParent(dao);
+        return dao != null && JoinTasks.isReadingParent(dao);
     }
 
     private record JoinDeleteObserver(DaoBase<?, ?> dao, Throwables.TriConsumer<Collection<String>, Integer, DataSource, SQLException> observer,
@@ -329,11 +340,16 @@ public final class DaoUtil {
      * @param observer receives the selected names, row count (null on failure), and resolved data source on the submitting thread
      * @param operation the invocation to observe
      * @return the result of the invocation
+     * @throws IllegalArgumentException if {@code dao}, {@code observer}, or {@code operation} is {@code null}
      * @throws E if the invocation fails
      */
     @Internal
     public static <T, E extends Throwable> T withJoinDeleteObserver(final DaoBase<?, ?> dao,
             final Throwables.TriConsumer<Collection<String>, Integer, DataSource, SQLException> observer, final Throwables.Supplier<T, E> operation) throws E {
+        N.checkArgNotNull(dao, cs.dao);
+        N.checkArgNotNull(observer, "observer");
+        N.checkArgNotNull(operation, cs.operation);
+
         final JoinDeleteObserver previous = JOIN_DELETE_OBSERVER.get();
         JOIN_DELETE_OBSERVER.set(new JoinDeleteObserver(dao, observer, previous));
         try {
@@ -627,13 +643,14 @@ public final class DaoUtil {
     }
 
     static Condition typedAllEqual(final Object entity, final Collection<String> matchPropNames, final Class<?> targetEntityClass,
-            final Collection<String> resolvedPropNames) throws IllegalArgumentException {
+            final Set<String> resolvedPropNames) throws IllegalArgumentException {
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotEmpty(matchPropNames, cs.matchPropNames);
 
         final Class<?> cls = targetEntityClass != null ? targetEntityClass : entity.getClass();
         final BeanInfo entityInfo = ParserUtil.getBeanInfo(cls);
         final List<Condition> conditions = new ArrayList<>(matchPropNames.size());
+        final Set<String> seen = resolvedPropNames != null ? resolvedPropNames : (matchPropNames.size() > 1 ? HashSet.newHashSet(matchPropNames.size()) : null);
 
         for (final String propName : matchPropNames) {
             final PropInfo propInfo = mappedProperty(entityInfo, propName);
@@ -642,9 +659,8 @@ public final class DaoUtil {
             // qualified column, so the lookup failed in the database ("Column ADDRESS.STREET not found").
             N.checkArgument(propInfo != null, "No property found with name: %s in class: %s", propName, ClassUtil.getCanonicalClassName(cls));
 
-            // Public upserts supply a set of canonical names. A second spelling of a match
-            // column must not re-read a computed getter or bind a stream a second time.
-            if (resolvedPropNames != null && !resolvedPropNames.add(propInfo.name)) {
+            // A second spelling of a match column must not re-read a computed getter or bind a stream a second time.
+            if (seen != null && !seen.add(propInfo.name)) {
                 continue;
             }
 
@@ -915,8 +931,14 @@ public final class DaoUtil {
         if (property == null) {
             return true;
         }
-
-        return !bindsDistinctIntegers(property) && mayHaveKeyAliases(property.clazz);
+        if (bindsDistinctIntegers(property)) {
+            return false;
+        }
+        // A custom @Type on a scalar class can bind text, rounded values, or normalized encodings.
+        if (property.dbType != N.typeOf(property.clazz)) {
+            return true;
+        }
+        return mayHaveKeyAliases(property.clazz);
     }
 
     /**
@@ -928,7 +950,16 @@ public final class DaoUtil {
      */
     @Internal
     public static boolean mayMatchOutsideHintFor(final PropInfo property) {
-        return property == null || (!bindsDistinctIntegers(property) && mayMatchOutsideHint(property.clazz));
+        if (property == null) {
+            return true;
+        }
+        if (bindsDistinctIntegers(property)) {
+            return false;
+        }
+        if (property.dbType != N.typeOf(property.clazz)) {
+            return true;
+        }
+        return mayMatchOutsideHint(property.clazz);
     }
 
     static boolean mayHaveKeyAliases(final BeanInfo bean, final List<String> properties) {
@@ -1058,7 +1089,9 @@ public final class DaoUtil {
             if (value instanceof final Character ch) {
                 include(ch.charValue());
             } else {
-                final String text = value instanceof final Enum<?> constant ? constant.name() : value instanceof final String str ? str : null;
+                final CharSequence text = value instanceof final Enum<?> constant ? constant.name()
+                        : value instanceof final String str ? str
+                                : value instanceof StringBuilder || value instanceof StringBuffer ? (CharSequence) value : null;
                 if (text != null) {
                     for (int i = 0; i < text.length(); i++) {
                         include(text.charAt(i));
@@ -1201,6 +1234,27 @@ public final class DaoUtil {
             values[i] = properties[i].getPropValue(entity);
         }
         return new IdValuesKey(values, properties);
+    }
+
+    /**
+     * Returns an equality-only row ID key matching {@link #mappedIdKey(Object[])} for cross-batch
+     * deduplication in {@code batchGet}, regardless of whether a batch ran with or without {@code BatchProjection}.
+     */
+    static Object rowIdKey(final Object entity, final PropInfo[] properties) {
+        if (properties.length == 1) {
+            final Object component = keyComponent(properties[0].getPropValue(entity));
+            if (component != null && component.getClass().isArray()) {
+                final Object[] wrapped = new Object[] { component };
+                return new IdValuesKey(wrapped, null, wrapped);
+            }
+            return component;
+        }
+
+        final Object[] values = new Object[properties.length];
+        for (int i = 0; i < properties.length; i++) {
+            values[i] = keyComponent(properties[i].getPropValue(entity));
+        }
+        return new IdValuesKey(values, null, values);
     }
 
     // All rows in this lookup use the same entity mapping. Reuse the mapper's captured components
@@ -1362,7 +1416,9 @@ public final class DaoUtil {
                 || declaringClass.equals(CrudJoinEntityReadOps.class) || declaringClass.equals(UncheckedJoinEntityReadOps.class)
                 || declaringClass.equals(UncheckedJoinEntityDeleteOps.class) || declaringClass.equals(UncheckedCrudJoinEntityReadOps.class)
                 || declaringClass.equals(JoinEntityHelper.class) || declaringClass.equals(UncheckedJoinEntityHelper.class)
-                || declaringClass.equals(CrudJoinEntityHelper.class) || declaringClass.equals(UncheckedCrudJoinEntityHelper.class);
+                || declaringClass.equals(CrudJoinEntityHelper.class) || declaringClass.equals(UncheckedCrudJoinEntityHelper.class)
+                || declaringClass.equals(ReadOnlyJoinEntityHelper.class) || declaringClass.equals(UncheckedReadOnlyJoinEntityHelper.class)
+                || declaringClass.equals(ReadOnlyCrudJoinEntityHelper.class) || declaringClass.equals(UncheckedReadOnlyCrudJoinEntityHelper.class);
     }
 
     /**
@@ -1382,7 +1438,7 @@ public final class DaoUtil {
      * @throws UncheckedSQLException if {@code dao} is an unchecked CRUD DAO (such as {@link UncheckedCrudDao}) and its overriding ID generator throws {@link UncheckedSQLException}.
      * @throws SQLException if the DAO's overriding ID generator fails while accessing the database.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked", "deprecation" })
+    @SuppressWarnings({ "rawtypes", "deprecation" })
     public static Object generateId(final DaoBase dao) throws IllegalArgumentException, ClassCastException, UnsupportedOperationException, SQLException {
         N.checkArgNotNull(dao, cs.dao);
 
@@ -1758,7 +1814,7 @@ public final class DaoUtil {
             } else {
                 final Class<?> cls = id.getClass();
                 if (cls != lastBeanClass) {
-                    N.checkArgument(!(id instanceof Map) && !(id instanceof EntityId) && (Beans.isBeanClass(cls) || Beans.isRecordClass(cls)),
+                    N.checkArgument(!(id instanceof Map) && !(id instanceof EntityId) && Beans.isBeanClass(cls),
                             "All non-null elements of 'ids' must be beans or records, but found: %s", cls);
                     // As in getOrNull, an ID bean supplies its own binding types. The entity may expose the stored
                     // representation (e.g. int) while the ID declares an enum with an ordinal mapping.
@@ -1816,8 +1872,8 @@ public final class DaoUtil {
     }
 
     /**
-     * Checks the {@code joinSelectPropNames} of a join load as {@link #checkSelectPropNames(Collection, String)} does: a
-     * {@code null} or empty collection (select all) is accepted, a {@code null}, empty or blank element is not.
+     * Checks the {@code joinSelectPropNames} of a join load: a {@code null} or empty collection (select all) is accepted,
+     * while a {@code null}, empty or blank element is rejected.
      *
      * <p>WHY: such a name was rejected only by the SQL builder, once a join query was built, so a load with nothing to load
      * (no entities, or a {@code loadJoinEntitiesIfAbsent} whose property is already set on every entity) accepted it, and
@@ -1903,10 +1959,17 @@ public final class DaoUtil {
      */
     @SuppressWarnings("deprecation")
     static void checkMissingJoinKeys(final JoinEntityBase<?, ?> dao, final Collection<String> joinEntityPropNames, final Collection<?> entities) {
+        final Class<?> daoInterface = dao.targetDaoInterface();
         final Class<?> entityClass = dao.targetEntityClass();
-        final Map<String, JoinInfo> joins = getEntityJoinInfo(dao.targetDaoInterface(), entityClass, dao.targetTableName());
+        final String tableName = dao.targetTableName();
 
         // A DAO that delegates individual loads can have neither join metadata nor a declared entity class.
+        if (daoInterface == null || entityClass == null || tableName == null) {
+            return;
+        }
+
+        final Map<String, JoinInfo> joins = getEntityJoinInfo(daoInterface, entityClass, tableName);
+
         if (joins.isEmpty()) {
             return;
         }
@@ -1943,12 +2006,14 @@ public final class DaoUtil {
     @SuppressWarnings("deprecation")
     static boolean checkMissingJoinKeysAndCollectAbsent(final JoinEntityBase<?, ?> dao, final Collection<String> joinEntityPropNames, final Object entity,
             final List<String> absentPropNames) {
+        final Class<?> daoInterface = dao.targetDaoInterface();
         final Class<?> entityClass = dao.targetEntityClass();
-        if (entityClass == null) {
+        final String tableName = dao.targetTableName();
+        if (daoInterface == null || entityClass == null || tableName == null) {
             return false;
         }
 
-        final Map<String, JoinInfo> joins = getEntityJoinInfo(dao.targetDaoInterface(), entityClass, dao.targetTableName());
+        final Map<String, JoinInfo> joins = getEntityJoinInfo(daoInterface, entityClass, tableName);
         final BeanInfo entityInfo = ParserUtil.getBeanInfo(entityClass);
 
         // WHY: validate missing join keys and collect absent property names in one pass instead of
@@ -1988,12 +2053,14 @@ public final class DaoUtil {
     @SuppressWarnings("deprecation")
     static boolean checkMissingJoinKeysAndCollectAbsent(final JoinEntityBase<?, ?> dao, final Collection<String> joinEntityPropNames,
             final Collection<?> entities, final List<String> absentPropNames) {
+        final Class<?> daoInterface = dao.targetDaoInterface();
         final Class<?> entityClass = dao.targetEntityClass();
-        if (entityClass == null) {
+        final String tableName = dao.targetTableName();
+        if (daoInterface == null || entityClass == null || tableName == null) {
             return false;
         }
 
-        final Map<String, JoinInfo> joins = getEntityJoinInfo(dao.targetDaoInterface(), entityClass, dao.targetTableName());
+        final Map<String, JoinInfo> joins = getEntityJoinInfo(daoInterface, entityClass, tableName);
         final BeanInfo entityInfo = ParserUtil.getBeanInfo(entityClass);
 
         // WHY: validate missing join keys and collect absent property names in a single O(K * N) scan
@@ -2192,6 +2259,86 @@ public final class DaoUtil {
         }
     }
 
+    // Immutable, already-deduplicated snapshot so repeated snapshotJoinEntityPropNames calls
+    // (such as inParallel -> Executor delegation) are O(1) with zero allocation.
+    private static final Class<?> IMMUTABLE_SET_12 = Set.of(1).getClass();
+    private static final Class<?> IMMUTABLE_SET_N = Set.of(1, 2, 3).getClass();
+
+    private static final class DistinctSet<E> extends java.util.AbstractSet<E> {
+        private final Object[] elements;
+        private final Set<E> lookup;
+
+        @SuppressWarnings("unchecked")
+        DistinctSet(final Collection<E> unique) {
+            elements = unique.toArray();
+            // Keep small sets array-only; larger sets keep a private HashSet for O(1) contains().
+            // Use HashSet rather than Set.copyOf so null elements survive to documented argument validation.
+            lookup = elements.length > 8 && unique instanceof Set<?> set ? new HashSet<>((Set<E>) set) : null;
+        }
+
+        @Override
+        public Iterator<E> iterator() {
+            return new Iterator<>() {
+                private int index;
+
+                @Override
+                public boolean hasNext() {
+                    return index < elements.length;
+                }
+
+                @Override
+                @SuppressWarnings("unchecked")
+                public E next() {
+                    if (index >= elements.length) {
+                        throw new java.util.NoSuchElementException();
+                    }
+                    return (E) elements[index++];
+                }
+            };
+        }
+
+        @Override
+        public boolean contains(final Object o) {
+            if (lookup != null) {
+                return lookup.contains(o);
+            }
+            return super.contains(o);
+        }
+
+        @Override
+        public int size() {
+            return elements.length;
+        }
+    }
+
+    static <E> Collection<E> distinctSnapshot(final Collection<E> values) {
+        if (N.isEmpty(values)) {
+            return List.of();
+        }
+        final Class<?> cls = values.getClass();
+        if (values instanceof DistinctSet<E> || cls == IMMUTABLE_SET_12 || cls == IMMUTABLE_SET_N) {
+            return values;
+        }
+        // Limit the shortcut to known value-based sets. An identity set can contain equal names.
+        if (cls == HashSet.class || cls == LinkedHashSet.class) {
+            return new DistinctSet<>(values);
+        }
+        if (values.size() > 1) {
+            final Set<E> unique = LinkedHashSet.newLinkedHashSet(values.size());
+            unique.addAll(values);
+            return new DistinctSet<>(unique);
+        }
+        // A live singleton can shrink to zero or acquire duplicates while copied. Use the captured
+        // size for dispatch, without casting a raw element before the other arguments are checked.
+        final List<E> copy = snapshotArguments(values);
+        if (copy.size() <= 1) {
+            return copy;
+        }
+        final Set<E> unique = LinkedHashSet.newLinkedHashSet(copy.size());
+        unique.addAll(copy);
+        return new DistinctSet<>(unique);
+    }
+
     /**
      * Captures DAO collection arguments before a routing, validation, cache or executor callback.
      * The snapshot preserves encounter order, duplicate values, and any null elements so that
@@ -2300,6 +2447,80 @@ public final class DaoUtil {
         }
     }
 
+    private static final ClassValue<Boolean> APPLICATION_LIST_OVERRIDE = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(final Class<?> type) {
+            return resolveApplicationListOverride(type);
+        }
+    };
+
+    private static boolean resolveApplicationListOverride(final Class<?> type) {
+        final Set<Class<?>> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        final ArrayDeque<Class<?>> queue = new ArrayDeque<>();
+        if (type.isInterface()) {
+            queue.add(type);
+        } else {
+            Collections.addAll(queue, type.getInterfaces());
+        }
+        Method winner = null;
+        while (!queue.isEmpty()) {
+            final Class<?> iface = queue.poll();
+            if (!visited.add(iface)) {
+                continue;
+            }
+            Collections.addAll(queue, iface.getInterfaces());
+            final Method candidate;
+            try {
+                candidate = iface.getDeclaredMethod("list", Collection.class, Condition.class);
+            } catch (final NoSuchMethodException ignored) {
+                continue;
+            }
+            if (candidate.isSynthetic() || candidate.isBridge()) {
+                continue;
+            }
+            if (winner == null || isMoreSpecificListOverride(candidate, winner)) {
+                winner = candidate;
+            }
+        }
+        return winner != null && (winner.isDefault() || winner.isAnnotationPresent(Query.class));
+    }
+
+    private static boolean isMoreSpecificListOverride(final Method candidate, final Method existing) {
+        final Class<?> candidateDecl = candidate.getDeclaringClass();
+        final Class<?> existingDecl = existing.getDeclaringClass();
+        if (candidateDecl != existingDecl) {
+            if (existingDecl.isAssignableFrom(candidateDecl)) {
+                return true;
+            }
+            if (candidateDecl.isAssignableFrom(existingDecl)) {
+                return false;
+            }
+        }
+        if (candidate.isDefault() != existing.isDefault()) {
+            return candidate.isDefault();
+        }
+        final Class<?> candidateRet = candidate.getReturnType();
+        final Class<?> existingRet = existing.getReturnType();
+        if (candidateRet != existingRet) {
+            if (existingRet.isAssignableFrom(candidateRet)) {
+                return true;
+            }
+            if (candidateRet.isAssignableFrom(existingRet)) {
+                return false;
+            }
+        }
+        final boolean candidateHasQuery = candidate.isAnnotationPresent(Query.class);
+        final boolean existingHasQuery = existing.isAnnotationPresent(Query.class);
+        if (candidateHasQuery != existingHasQuery) {
+            return candidateHasQuery;
+        }
+        final boolean candidateBuiltIn = isDaoOperationDeclaringClass(candidateDecl) || isCrudDaoOperationDeclaringClass(candidateDecl)
+                || isJoinEntityHelperDeclaringClass(candidateDecl);
+        final boolean existingBuiltIn = isDaoOperationDeclaringClass(existingDecl) || isCrudDaoOperationDeclaringClass(existingDecl)
+                || isJoinEntityHelperDeclaringClass(existingDecl);
+        return candidateBuiltIn && !existingBuiltIn;
+    }
+
     /**
      * Returns whether the DAO interface overrides the two-argument {@code list(Collection, Condition)} method.
      * A default implementation or an explicit {@code @Query} can select different columns from the ones requested.
@@ -2310,17 +2531,7 @@ public final class DaoUtil {
      */
     @Internal
     public static boolean hasApplicationListOverride(final Object dao) {
-        for (final Class<?> iface : dao.getClass().getInterfaces()) {
-            try {
-                final Method list = iface.getMethod("list", Collection.class, Condition.class);
-                if (list.isDefault() || list.isAnnotationPresent(Query.class)) {
-                    return true;
-                }
-            } catch (final NoSuchMethodException ignored) {
-                // This interface does not expose the two-argument list operation.
-            }
-        }
-        return false;
+        return APPLICATION_LIST_OVERRIDE.get(dao.getClass());
     }
 
     /**

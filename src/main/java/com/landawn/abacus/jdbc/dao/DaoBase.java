@@ -158,7 +158,7 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * {@link com.landawn.abacus.jdbc.annotation.Transactional @Transactional} whose propagation is not
      * {@link com.landawn.abacus.jdbc.Propagation#SUPPORTS SUPPORTS}, before its body runs. Other calls that do not open a
      * transaction are not affected by this check; a singleton {@code batchInsert} can still open one when ID generation
-     * leaves the entity's ID unset (see {@link CrudInsertOps#batchInsert(Collection)}).</p>
+     * leaves the entity's ID unset (see {@link CrudDao#batchInsert(Collection)} and {@link NonUpdateCrudDao#batchInsert(Collection)}).</p>
      *
      * @return the data source configured for this DAO
      */
@@ -245,6 +245,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
     @Beta
     @NonDBOperation
     default PreparedQuery prepareQuery(final String sql) throws IllegalArgumentException, UnsupportedOperationException, UncheckedSQLException, SQLException {
+        N.checkArgNotEmpty(sql, cs.sql);
+
         return JdbcUtil.prepareQuery(dataSource(), sql);
     }
 
@@ -327,6 +329,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
     @NonDBOperation
     default PreparedQuery prepareQueryForLargeResult(final String sql)
             throws IllegalArgumentException, UnsupportedOperationException, UncheckedSQLException, SQLException {
+        N.checkArgNotEmpty(sql, cs.sql);
+
         return JdbcUtil.prepareQueryForLargeResult(dataSource(), sql);
     }
 
@@ -402,6 +406,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
     @NonDBOperation
     default NamedQuery prepareNamedQuery(final String namedSql)
             throws IllegalArgumentException, UnsupportedOperationException, UncheckedSQLException, SQLException {
+        N.checkArgNotBlank(namedSql, cs.namedSql);
+
         return JdbcUtil.prepareNamedQuery(dataSource(), namedSql);
     }
 
@@ -423,6 +429,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
     @NonDBOperation
     default NamedQuery prepareNamedQuery(final ParsedSql namedSql)
             throws IllegalArgumentException, UnsupportedOperationException, UncheckedSQLException, SQLException {
+        N.checkArgNotNull(namedSql, cs.namedSql);
+
         return JdbcUtil.prepareNamedQuery(dataSource(), namedSql);
     }
 
@@ -488,6 +496,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
     @NonDBOperation
     default NamedQuery prepareNamedQueryForLargeResult(final String namedSql)
             throws IllegalArgumentException, UnsupportedOperationException, UncheckedSQLException, SQLException {
+        N.checkArgNotBlank(namedSql, cs.namedSql);
+
         return JdbcUtil.prepareNamedQueryForLargeResult(dataSource(), namedSql);
     }
 
@@ -510,6 +520,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
     @NonDBOperation
     default NamedQuery prepareNamedQueryForLargeResult(final ParsedSql namedSql)
             throws IllegalArgumentException, UnsupportedOperationException, UncheckedSQLException, SQLException {
+        N.checkArgNotNull(namedSql, cs.namedSql);
+
         return JdbcUtil.prepareNamedQueryForLargeResult(dataSource(), namedSql);
     }
 

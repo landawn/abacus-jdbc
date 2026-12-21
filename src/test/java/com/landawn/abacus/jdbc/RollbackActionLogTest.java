@@ -1560,4 +1560,37 @@ class RollbackActionLogTest extends TestBase {
         assertNull(refs[1]);
         assertNull(refs[2]);
     }
+
+    @Test
+    void completeNestedRollbackRemovesCompletedMarkAndInnerMarksImmediately() {
+        final RollbackActionLog log = new RollbackActionLog();
+        final List<String> ran = new ArrayList<>();
+        final Object enclosingScope = new Object();
+        final Object nestedScope = new Object();
+        final Object innerSavepoint = new Object();
+
+        // Case 1: completed nested mark with actions and inner mark after it; enclosing mark stays intact.
+        log.add(() -> ran.add("before-enclosing"));
+        log.mark(enclosingScope);
+        log.add(() -> ran.add("before-nested"));
+        log.mark(nestedScope);
+        log.add(() -> ran.add("nested-1"));
+        log.mark(innerSavepoint);
+        log.add(() -> ran.add("nested-2"));
+        assertEquals(3, log.markCount());
+
+        log.completeNestedRollback(nestedScope, e -> fail(e));
+        assertEquals(List.of("nested-2", "nested-1"), ran);
+        assertEquals(1, log.markCount(), "only enclosing mark should remain");
+
+        // Case 2: completed mark sitting at the tail with no entries after it drops markCount to 0 immediately.
+        log.completeNestedRollback(enclosingScope, e -> fail(e));
+        assertEquals(List.of("nested-2", "nested-1", "before-nested"), ran);
+        assertEquals(0, log.markCount(), "last completed mark must be removed even with no suffix");
+        assertEquals(1, log.size(), "pre-savepoint action must be preserved");
+
+        ran.clear();
+        log.runNewestFirst(e -> fail(e));
+        assertEquals(List.of("before-enclosing"), ran);
+    }
 }

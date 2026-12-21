@@ -107,7 +107,7 @@ class UncheckedCrudDaoSqlFailureTest {
     void batchRefresh_defaultSelection_forwardsBatchSizeAndPreservesCheckedDelegateFailure() {
         final Crud dao = mock(Crud.class, CALLS_REAL_METHODS);
         final List<Row> rows = List.of(row);
-        doAnswer(failDelegate).when(dao).batchRefresh(same(rows), anyCollection(), eq(3));
+        doAnswer(failDelegate).when(dao).batchRefresh(eq(rows), anyCollection(), eq(3));
 
         assertSame(failure, assertThrows(UncheckedSQLException.class, () -> dao.batchRefresh(rows, 3)).getCause());
     }

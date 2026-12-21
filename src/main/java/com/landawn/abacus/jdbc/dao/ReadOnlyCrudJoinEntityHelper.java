@@ -15,6 +15,8 @@
  */
 package com.landawn.abacus.jdbc.dao;
 
+import com.landawn.abacus.annotation.Beta;
+
 /**
  * Read-only helper for join entity operations in CRUD DAOs.
  * This interface combines {@link ReadOnlyJoinEntityHelper} with id-based join-loading reads
@@ -50,14 +52,18 @@ package com.landawn.abacus.jdbc.dao;
  *
  * @param <T> the entity type that this helper manages
  * @param <ID> the ID type of the entity
- * @param <TD> the companion {@link ReadOnlyCrudDao} self-type that owns this helper
+ * @param <TD> the companion {@link DaoBase} self-type that owns this helper
+ *             (must also implement {@code ReadOnlyCrudDao}, {@code NonUpdateCrudDao}, or {@code CrudDao})
  *
  * @see ReadOnlyJoinEntityHelper
  * @see CrudJoinEntityHelper
  * @see UncheckedReadOnlyCrudJoinEntityHelper
  * @see ReadOnlyCrudDao
+ * @see NonUpdateCrudDao
+ * @see CrudDao
  */
-public non-sealed interface ReadOnlyCrudJoinEntityHelper<T, ID, TD extends ReadOnlyCrudDao<T, ID, TD>>
+@Beta
+public non-sealed interface ReadOnlyCrudJoinEntityHelper<T, ID, TD extends DaoBase<T, TD>>
         extends ReadOnlyJoinEntityHelper<T, TD>, CrudJoinEntityReadOps<T, ID, TD> {
 
 }

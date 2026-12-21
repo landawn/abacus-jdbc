@@ -116,6 +116,42 @@ class DaoImplOptionalInsertIdTest extends DaoImplAnnotatedQueryTestSupport {
         assertEquals(u.Optional.empty(), dao.addItemIfSelected(new Item(18L, "skipped")));
     }
 
+    @Test
+    void plainAndPrimitiveIdReturn_zeroUpdateCountReturnsDefaultAndLeavesEntityIdUnchanged() throws SQLException {
+        final ItemDao dao = create(ItemDao.class);
+        final ResultSet noKeys = noKeys();
+        final ResultSet noKeys2 = noKeys();
+        final ResultSet phantomKeys = noKeys();
+        when(phantomKeys.next()).thenReturn(true);
+        when(phantomKeys.getLong(1)).thenReturn(18L);
+        final ResultSet phantomKeys2 = noKeys();
+        when(phantomKeys2.next()).thenReturn(true);
+        when(phantomKeys2.getLong(1)).thenReturn(18L);
+        final ResultSet phantomKeys3 = noKeys();
+        when(phantomKeys3.next()).thenReturn(true);
+        when(phantomKeys3.getLong(1)).thenReturn(18L);
+        when(statement.getGeneratedKeys()).thenReturn(noKeys, noKeys2, phantomKeys, phantomKeys2, phantomKeys3);
+        when(statement.executeUpdate()).thenReturn(0);
+
+        final Item noKeyBoxed = new Item(18L, "skipped");
+        assertEquals(null, dao.addItemReturningId(noKeyBoxed));
+        assertEquals(18L, noKeyBoxed.getId());
+
+        final Item noKeyPrimitive = new Item(18L, "skipped");
+        assertEquals(0L, dao.addItemReturningPrimitiveId(noKeyPrimitive));
+        assertEquals(18L, noKeyPrimitive.getId());
+
+        final Item phantomBoxed = new Item(99L, "skipped");
+        assertEquals(null, dao.addItemReturningId(phantomBoxed));
+        assertEquals(99L, phantomBoxed.getId());
+
+        final Item phantomPrimitive = new Item(99L, "skipped");
+        assertEquals(0L, dao.addItemReturningPrimitiveId(phantomPrimitive));
+        assertEquals(99L, phantomPrimitive.getId());
+
+        assertEquals(u.Optional.empty(), dao.addScalarReturningOptionalId("skipped"));
+    }
+
     /** The reviewer's scenario on a real driver: INSERT ... SELECT ... WHERE 1 = 0 inserts nothing. */
     @Tag("integration")
     @Test
@@ -149,6 +185,12 @@ class DaoImplOptionalInsertIdTest extends DaoImplAnnotatedQueryTestSupport {
 
         @Query("INSERT INTO item (id, name) VALUES (:id, :name)")
         Long addItemReturningId(Item item) throws SQLException;
+
+        @Query("INSERT INTO item (id, name) VALUES (:id, :name)")
+        long addItemReturningPrimitiveId(Item item) throws SQLException;
+
+        @Query("INSERT INTO item (name) VALUES (:name)")
+        u.Optional<Long> addScalarReturningOptionalId(@com.landawn.abacus.jdbc.annotation.Bind("name") String name) throws SQLException;
 
         @Query("INSERT INTO item (id, name) SELECT :id, :name FROM DUAL WHERE 1 = 0")
         u.Optional<Long> addItemIfSelected(Item item) throws SQLException;

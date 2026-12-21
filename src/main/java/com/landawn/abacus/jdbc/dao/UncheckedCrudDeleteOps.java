@@ -71,8 +71,10 @@ sealed interface UncheckedCrudDeleteOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         contribute 0); 0, without executing any statement, if {@code entities} is {@code null} or empty
      * @throws IllegalArgumentException if an element of {@code entities} is {@code null} (checked for every element before any statement runs or a
      *         transaction scope begins)
-     * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
-     *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if a multi-element
+     *         operation cannot participate in a Spring transaction, for example because its manager lacks a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
      * @throws UncheckedSQLException if a SQL error occurs during connection acquisition, statement execution or transaction
      *         completion. Spring acquisition failures when opening a multi-element transaction propagate as
@@ -97,8 +99,10 @@ sealed interface UncheckedCrudDeleteOps<T, ID, TD extends UncheckedDaoBase<T, TD
      * @throws IllegalArgumentException if {@code batchSize} is not positive (checked even when {@code entities} is {@code null} or empty),
      *         or if an element of {@code entities} is {@code null} (checked for every element before any statement runs or a
      *         transaction scope begins)
-     * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
-     *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if a multi-element
+     *         operation cannot participate in a Spring transaction, for example because its manager lacks a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
      * @throws UncheckedSQLException if a SQL error occurs during connection acquisition, statement execution or transaction
      *         completion. Spring acquisition failures when opening a multi-element transaction propagate as
@@ -120,8 +124,10 @@ sealed interface UncheckedCrudDeleteOps<T, ID, TD extends UncheckedDaoBase<T, TD
      * @throws IllegalArgumentException if an element of {@code ids} is {@code null} and the entity uses a composite ID (checked for every element
      *         before any statement runs or a transaction scope begins; a {@code null} single-property ID is bound as
      *         {@code id = NULL} and deletes no row)
-     * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
-     *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if a multi-element
+     *         operation cannot participate in a Spring transaction, for example because its manager lacks a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
      * @throws UncheckedSQLException if a SQL error occurs during connection acquisition, statement execution or transaction
      *         completion. Spring acquisition failures when opening a multi-element transaction propagate as
@@ -148,8 +154,10 @@ sealed interface UncheckedCrudDeleteOps<T, ID, TD extends UncheckedDaoBase<T, TD
      *         or if an element of {@code ids} is {@code null} and the entity uses a composite ID (checked for every element
      *         before any statement runs or a transaction scope begins; a {@code null} single-property ID is bound as
      *         {@code id = NULL} and deletes no row)
-     * @throws IllegalStateException if a multi-element operation cannot participate in a Spring transaction,
-     *         for example because its manager lacks a {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
+     * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
+     *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if a multi-element
+     *         operation cannot participate in a Spring transaction, for example because its manager lacks a
+     *         {@link com.landawn.abacus.jdbc.SpringTransactionTracker}.
      *         See {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} for the participation requirements.
      * @throws UncheckedSQLException if a SQL error occurs during connection acquisition, statement execution or transaction
      *         completion. Spring acquisition failures when opening a multi-element transaction propagate as

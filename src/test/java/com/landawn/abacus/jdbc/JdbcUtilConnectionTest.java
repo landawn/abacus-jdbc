@@ -88,12 +88,12 @@ class JdbcUtilConnectionTest extends JdbcUtilTestSupport {
         // Sanity: legitimate PostgreSQL URL still resolves to the PostgreSQL driver.
         assertResolvesToVendorDriver(m, "jdbc:postgresql://host:5432/anything", "postgresql", "org.postgresql.Driver");
 
-        assertResolvesToVendorDriver(m, "jdbc:oracle:thin:@localhost:1521:db", "oracle", "oracle.jdbc.driver.OracleDriver");
+        assertResolvesToVendorDriver(m, "jdbc:oracle:thin:@localhost:1521:db", "oracle", "oracle.jdbc.OracleDriver");
     }
 
     @ParameterizedTest
     @CsvSource({ "mysql, com.mysql.cj.jdbc.Driver", "mariadb, org.mariadb.jdbc.Driver", "postgresql, org.postgresql.Driver",
-            "hsqldb, org.hsqldb.jdbc.JDBCDriver", "h2, org.h2.Driver", "oracle, oracle.jdbc.driver.OracleDriver",
+            "hsqldb, org.hsqldb.jdbc.JDBCDriver", "h2, org.h2.Driver", "oracle, oracle.jdbc.OracleDriver",
             "sqlserver, com.microsoft.sqlserver.jdbc.SQLServerDriver", "db2, com.ibm.db2.jcc.DB2Driver" })
     void createConnection_resolvesTheVendorAndPreservesTheOriginalUrl(final String vendor, final String driverName) throws SQLException {
         final String url = "jdbc:" + vendor.toUpperCase(java.util.Locale.ROOT) + ":test";

@@ -187,7 +187,7 @@ abstract class DaoConditions {
         } else if (cond instanceof final SubQuery query) {
             return subQuery(query);
         } else if (cond instanceof final ComposableCell cell) {
-            return composable(cell);
+            return adaptCell(cell, cell.condition());
         } else if (cond instanceof final Cell cell) {
             return clause(cell);
         } else if (cond instanceof final Criteria criteria) {
@@ -622,21 +622,6 @@ abstract class DaoConditions {
         return query.entityClass() == null ? new SubQuery(table, names, inner) : new SubQuery(query.entityClass(), names, inner);
     }
 
-    private Condition composable(final ComposableCell cell) {
-        final Condition inner = adapt(cell.condition());
-        if (inner == cell.condition()) {
-            return cell;
-        }
-        return switch (cell.operator()) {
-            case EXISTS -> Filters.exists((SubQuery) inner);
-            case NOT_EXISTS -> Filters.notExists((SubQuery) inner);
-            case ALL -> Filters.all((SubQuery) inner);
-            case ANY -> Filters.any((SubQuery) inner);
-            case SOME -> Filters.some((SubQuery) inner);
-            default -> cell;
-        };
-    }
-
     private Condition clause(final Cell cell) {
         // LIMIT has its own grammar and is checked separately by the DAO.
         if (cell.operator() == Operator.LIMIT) {
@@ -648,11 +633,22 @@ abstract class DaoConditions {
             final List<String> columns = mapChanges(using.columnNames(), DaoConditions::column);
             return columns == null ? using : new Using(columns);
         }
-        final Condition inner = adapt(cell.condition());
-        if (inner == cell.condition()) {
+        return adaptCell(cell, cell.condition());
+    }
+
+    // ALL, ANY and SOME extend Cell or ComposableCell depending on the abacus-query version.
+    // Both paths must rebuild the quantifier when its nested subquery changes.
+    private Condition adaptCell(final Condition cell, final Condition operand) {
+        final Condition inner = adapt(operand);
+        if (inner == operand) {
             return cell;
         }
         return switch (cell.operator()) {
+            case EXISTS -> Filters.exists((SubQuery) inner);
+            case NOT_EXISTS -> Filters.notExists((SubQuery) inner);
+            case ALL -> Filters.all((SubQuery) inner);
+            case ANY -> Filters.any((SubQuery) inner);
+            case SOME -> Filters.some((SubQuery) inner);
             case HAVING -> Filters.having(inner);
             case GROUP_BY -> Filters.groupBy(inner);
             case ORDER_BY -> Filters.orderBy(inner);
@@ -712,18 +708,14 @@ abstract class DaoConditions {
     // Captures an application ALL, ANY or SOME through one read of its operator and subquery, as the
     // builder would. A value with mismatched accessors is left for the constructor to reject.
     private static Object capturedQuantifier(final Object value) {
-        if (!(value instanceof final ComposableCell cell) || isBuiltIn(cell) || !(cell instanceof All || cell instanceof Any || cell instanceof Some)) {
+        if (!(value instanceof final Condition condition) || isBuiltIn(condition)) {
             return value;
         }
-        final Operator operator = cell.operator();
-        if (!(cell.condition() instanceof final SubQuery query)) {
-            return value;
-        }
-        if (cell instanceof All && operator == Operator.ALL) {
+        if (condition instanceof final All all && all.operator() == Operator.ALL && all.condition() instanceof final SubQuery query) {
             return Filters.all(query);
-        } else if (cell instanceof Any && operator == Operator.ANY) {
+        } else if (condition instanceof final Any any && any.operator() == Operator.ANY && any.condition() instanceof final SubQuery query) {
             return Filters.any(query);
-        } else if (cell instanceof Some && operator == Operator.SOME) {
+        } else if (condition instanceof final Some some && some.operator() == Operator.SOME && some.condition() instanceof final SubQuery query) {
             return Filters.some(query);
         }
         return value;
@@ -736,7 +728,9 @@ abstract class DaoConditions {
         if (!isBuiltIn(clause)) {
             final Operator operator = clause.operator();
             if (operator == Operator.HAVING && clause instanceof Having) {
-                return Filters.having(snapshots.of(clause.condition(), operator));
+                final Condition operand = clause.condition();
+                // Return the clause untouched when null so Criteria validation rejects it with IllegalArgumentException.
+                return operand == null ? clause : Filters.having(snapshots.of(operand, operator));
             } else if (operator == Operator.GROUP_BY && clause instanceof GroupBy) {
                 return Filters.groupBy(AbstractCondition.snapshotSortOperand(clause, operator, null));
             } else if (operator == Operator.ORDER_BY && clause instanceof OrderBy) {
@@ -752,9 +746,19 @@ abstract class DaoConditions {
                 return clause;
             }
             return clause instanceof Where ? Filters.where(snapshot) : Filters.having(snapshot);
-        } else if ((clause instanceof GroupBy || clause instanceof OrderBy) && operand != null && !isBuiltIn(operand)) {
-            final Condition snapshot = AbstractCondition.snapshotSortOperand(clause, clause.operator(), null);
-            return clause instanceof GroupBy ? Filters.groupBy(snapshot) : Filters.orderBy(snapshot);
+        } else if ((clause instanceof GroupBy || clause instanceof OrderBy) && operand != null) {
+            if (operand instanceof SqlExpression) {
+                if (!isBuiltIn(operand)) {
+                    final Condition snapshot = AbstractCondition.snapshotSortOperand(clause, clause.operator(), null);
+                    return clause instanceof GroupBy ? Filters.groupBy(snapshot) : Filters.orderBy(snapshot);
+                }
+            } else {
+                // Built-in Junction/Not wrappers can still contain custom operands that Criteria re-validates.
+                final Condition snapshot = snapshots.of(operand, clause.operator());
+                if (snapshot != operand) {
+                    return clause instanceof GroupBy ? Filters.groupBy(snapshot) : Filters.orderBy(snapshot);
+                }
+            }
         }
         return clause;
     }

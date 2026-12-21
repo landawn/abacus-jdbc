@@ -81,12 +81,17 @@ class DaoImplProcedureSysTimePositionalInputTest extends JdbcUtilTestSupport {
     @Test
     void aSystemTimeMarkerBeforeAnotherMarkerIsRejectedForVariableSizeInputsAndBatches() {
         for (final Class<? extends Dao<?, ?>> type : List.of(LeadingNowListDao.class, LeadingNowArrayDao.class, MiddleSysTimeListDao.class,
-                LeadingNowBatchDao.class, MiddleSysDateBatchDao.class, LeadingNowBoundBatchDao.class)) {
+                LeadingNowBatchDao.class, MiddleSysDateBatchDao.class)) {
             final UnsupportedOperationException failure = assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(type, mockDataSource),
                     type.getSimpleName());
             assertTrue(failure.getMessage().contains("system-time"), failure.getMessage());
             assertTrue(failure.getMessage().contains("run"), failure.getMessage());
         }
+
+        // @Bind is now rejected uniformly on all batch methods (consistent with @BindList).
+        final UnsupportedOperationException boundBatchFailure = assertThrows(UnsupportedOperationException.class,
+                () -> JdbcUtil.createDao(LeadingNowBoundBatchDao.class, mockDataSource), LeadingNowBoundBatchDao.class.getSimpleName());
+        assertTrue(boundBatchFailure.getMessage().contains("@Bind is not supported on batch method"), boundBatchFailure.getMessage());
     }
 
     @Test
@@ -354,7 +359,7 @@ class DaoImplProcedureSysTimePositionalInputTest extends JdbcUtilTestSupport {
         int run(List<List<String>> rows) throws SQLException;
     }
 
-    // Batch rows are bound by position whatever their @Bind name.
+    // @Bind is rejected on batch methods regardless of SQL marker style.
     interface LeadingNowBoundBatchDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, LeadingNowBoundBatchDao> {
         @Query(value = "{call p(:now, :a)}", procedure = true, batch = true, op = QueryOperation.update, injectCurrentTimeParameters = true)
         int run(@com.landawn.abacus.jdbc.annotation.Bind("a") List<String> rows) throws SQLException;

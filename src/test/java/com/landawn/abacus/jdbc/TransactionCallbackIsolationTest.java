@@ -522,6 +522,91 @@ class TransactionCallbackIsolationTest {
     }
 
     @Test
+    void aProxyWithItsOwnHolderIsolatesInfrastructureProxyAlias() throws SQLException {
+        final DataSource target = mock(DataSource.class);
+        final DataSource proxy = new TransactionAwareDataSourceProxy(target);
+        final DataSource alias = (DataSource) Proxy.newProxyInstance(InfrastructureProxy.class.getClassLoader(),
+                new Class<?>[] { DataSource.class, InfrastructureProxy.class }, (p, method, args) -> {
+                    if (method.getName().equals("getWrappedObject")) {
+                        return proxy;
+                    }
+                    if (method.getName().equals("getConnection")) {
+                        throw new AssertionError("dataSourceOutsideSpringTransaction must unwrap alias -> proxy -> target");
+                    }
+                    return method.invoke(proxy, args);
+                });
+        final Connection own = mock(Connection.class);
+        final Connection other = mock(Connection.class);
+        when(own.getAutoCommit()).thenReturn(true);
+        when(other.getAutoCommit()).thenReturn(true);
+        when(target.getConnection()).thenReturn(other);
+
+        final ConnectionHolder holder = new ConnectionHolder(own);
+        TransactionSynchronizationManager.bindResource(proxy, holder);
+        try (var local = JdbcUtil.beginTransaction(proxy)) {
+            assertSame(own, local.connection());
+            assertFalse(JdbcUtil.isSpringTransactionalUsed(alias), "alias resolving to proxy's direct holder must not reuse local's connection via Spring");
+            try (var independent = JdbcUtil.beginTransaction(alias)) {
+                assertSame(other, independent.connection());
+                independent.commit();
+            }
+            local.rollbackIfNotCommitted();
+        } finally {
+            TransactionSynchronizationManager.unbindResource(proxy);
+        }
+        verify(own).rollback();
+        verify(own, never()).close();
+        verify(other).commit();
+        verify(other).close();
+    }
+
+    @Test
+    void aProxyWithItsOwnHolderIsolatesEqualWrapperAlias() throws SQLException {
+        final DataSource target = mock(DataSource.class);
+        final Connection own = mock(Connection.class);
+        final Connection other = mock(Connection.class);
+        when(own.getAutoCommit()).thenReturn(true);
+        when(other.getAutoCommit()).thenReturn(true);
+        when(target.getConnection()).thenReturn(other);
+
+        final class EqualProxy extends TransactionAwareDataSourceProxy {
+            EqualProxy(final DataSource delegate) {
+                super(delegate);
+            }
+
+            @Override
+            public boolean equals(final Object obj) {
+                return obj instanceof EqualProxy;
+            }
+
+            @Override
+            public int hashCode() {
+                return 42;
+            }
+        }
+        final DataSource proxy = new EqualProxy(target);
+        final DataSource alias = new EqualProxy(target);
+
+        final ConnectionHolder holder = new ConnectionHolder(own);
+        TransactionSynchronizationManager.bindResource(proxy, holder);
+        try (var local = JdbcUtil.beginTransaction(proxy)) {
+            assertSame(own, local.connection());
+            assertFalse(JdbcUtil.isSpringTransactionalUsed(alias), "equal wrapper resolving to proxy's direct holder must not share local's connection");
+            try (var independent = JdbcUtil.beginTransaction(alias)) {
+                assertSame(other, independent.connection());
+                independent.commit();
+            }
+            local.rollbackIfNotCommitted();
+        } finally {
+            TransactionSynchronizationManager.unbindResource(proxy);
+        }
+        verify(own).rollback();
+        verify(own, never()).close();
+        verify(other).commit();
+        verify(other).close();
+    }
+
+    @Test
     void localSynchronizedTransactionKeepsSpringEnabledForAnotherDataSource() {
         final JdbcDataSource first = new JdbcDataSource();
         first.setURL("jdbc:h2:mem:local_" + System.nanoTime());

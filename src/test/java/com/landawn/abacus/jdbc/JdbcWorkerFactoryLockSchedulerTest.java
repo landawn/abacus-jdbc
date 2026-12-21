@@ -200,6 +200,26 @@ class JdbcWorkerFactoryLockSchedulerTest extends TestBase {
         }
     }
 
+    @Test
+    void postShutdownSubmissionDoesNotGrowPoolOrSpawnExtraWorker() throws Exception {
+        final ScheduledThreadPoolExecutor pool = JdbcWorkerFactory.newLockSchedulerPool(4);
+        try {
+            final ScheduledFuture<?> existing = pool.schedule(() -> 1, 1, TimeUnit.DAYS);
+            pool.shutdown();
+            assertEquals(1, pool.getCorePoolSize());
+            assertEquals(1, pool.getMaximumPoolSize());
+            assertEquals(1, pool.getPoolSize());
+
+            assertThrows(RejectedExecutionException.class, () -> pool.schedule(() -> 2, 1, TimeUnit.DAYS));
+            assertEquals(1, pool.getCorePoolSize());
+            assertEquals(1, pool.getMaximumPoolSize());
+            assertEquals(1, pool.getPoolSize());
+            existing.cancel(false);
+        } finally {
+            shutdown(pool);
+        }
+    }
+
     private static void awaitQuietly(final CountDownLatch latch) {
         try {
             latch.await(60, TimeUnit.SECONDS);

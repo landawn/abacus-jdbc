@@ -41,10 +41,11 @@
  *
  * <p>{@link com.landawn.abacus.jdbc.dao.JoinEntityHelper} and
  * {@link com.landawn.abacus.jdbc.dao.CrudJoinEntityHelper} provide operations for entity
- * associations described by join metadata; read-only DAOs use
+ * associations described by join metadata; read-only, non-update, and full DAOs can instead use
  * {@link com.landawn.abacus.jdbc.dao.ReadOnlyJoinEntityHelper} and
- * {@link com.landawn.abacus.jdbc.dao.ReadOnlyCrudJoinEntityHelper}, which omit the join-entity
- * delete operations. Applications normally define a self-typed
+ * {@link com.landawn.abacus.jdbc.dao.ReadOnlyCrudJoinEntityHelper} (and their
+ * {@code Unchecked*} counterparts, rooted at {@link com.landawn.abacus.jdbc.dao.UncheckedDaoBase}),
+ * which omit the join-entity delete operations. Applications normally define a self-typed
  * interface extending one of these DAO contracts and create its implementation with
  * {@link com.landawn.abacus.jdbc.JdbcUtil#createDao(Class, javax.sql.DataSource)}. Custom
  * SQL methods can be declared with {@link com.landawn.abacus.jdbc.annotation.Query}.</p>

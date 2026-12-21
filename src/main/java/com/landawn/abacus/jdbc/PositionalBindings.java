@@ -153,16 +153,22 @@ final class PositionalBindings {
 
     /** Binds the deferred part of the row, buffering only inputs that occur more than once. */
     void finish() throws SQLException {
-        if (pending != null) {
-            pending.bind();
+        final AbstractQuery.PendingBindings<Integer> deferred = pending;
+        if (deferred != null) {
+            // Clear before binding so repeat finish() calls are idempotent and deferred inputs are not retained.
+            pending = null;
+            deferred.bind();
         }
     }
 
     /** Finish a batch row and release its deferred stream bindings before starting again at position one. */
     void finishRow() throws SQLException {
-        finish();
-        pending = null;
-        next = 1;
+        try {
+            finish();
+        } finally {
+            pending = null;
+            next = 1;
+        }
     }
 
     private Supplier<?> bufferInput(final Object source) throws SQLException {
@@ -171,10 +177,9 @@ final class PositionalBindings {
         }
 
         // With a bare statement the caller owns all cleanup, even if the read fails.
+        boolean closed = false;
         try {
-            if (statement.isClosed()) {
-                throw new SQLException("Cannot buffer repeated parameters for a closed statement");
-            }
+            closed = statement.isClosed();
         } catch (final SQLException e) {
             // Older drivers can bind streams without reporting statement state.
             if (!JdbcFailures.isFeatureNotSupported(e)) {
@@ -182,6 +187,10 @@ final class PositionalBindings {
             }
         } catch (final UnsupportedOperationException | AbstractMethodError ignored) {
             // The driver predates Statement.isClosed().
+        }
+        // Throw outside the try/catch so this exception is not routed through isFeatureNotSupported().
+        if (closed) {
+            throw new SQLException("Cannot buffer repeated parameters for a closed statement");
         }
 
         return JdbcUtil.bufferForRepeatedBinding(source, Long.MAX_VALUE);

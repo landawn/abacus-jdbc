@@ -17,6 +17,7 @@ package com.landawn.abacus.jdbc.dao;
 
 import java.sql.SQLException;
 
+import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.UncheckedSQLException;
 
 /**
@@ -50,13 +51,16 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  * }</pre>
  *
  * @param <T> the entity type that this helper manages
- * @param <TD> the DAO type that hosts this helper, bound to {@link UncheckedReadOnlyDao}
+ * @param <TD> the DAO type that hosts this helper, bound to {@link UncheckedDaoBase}
+ *             (such as {@link UncheckedReadOnlyDao}, {@link UncheckedNonUpdateDao}, or {@link UncheckedDao})
  *
  * @see ReadOnlyJoinEntityHelper
  * @see UncheckedJoinEntityHelper
  * @see UncheckedReadOnlyCrudJoinEntityHelper
+ * @see UncheckedDaoBase
  * @see UncheckedSQLException
  */
-public non-sealed interface UncheckedReadOnlyJoinEntityHelper<T, TD extends UncheckedReadOnlyDao<T, TD>>
+@Beta
+public non-sealed interface UncheckedReadOnlyJoinEntityHelper<T, TD extends UncheckedDaoBase<T, TD>>
         extends UncheckedJoinEntityReadOps<T, TD>, ReadOnlyJoinEntityHelper<T, TD> {
 }

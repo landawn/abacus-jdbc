@@ -397,12 +397,18 @@ class DataTransferImportTest extends DataTransferUtilTestSupport {
         final Connection unusedConnection = mock(Connection.class);
         final PreparedStatement unusedStatement = mock(PreparedStatement.class);
 
+        // Scalar/null/range arguments are validated before resolving dataset column names (F133).
+        assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.importData(dataset, List.of("missing"), null, unusedConnection, "INSERT INTO users VALUES (?)", 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(dataset, List.of("missing"), null, unusedStatement, 0, 0));
         assertTrue(assertThrows(IllegalArgumentException.class,
-                () -> DataTransferUtil.importData(dataset, List.of("missing"), null, unusedConnection, "INSERT INTO users VALUES (?)", 0, 0)).getMessage()
+                () -> DataTransferUtil.importData(dataset, List.of("missing"), row -> true, unusedConnection, "INSERT INTO users VALUES (?)", 1, 0))
+                        .getMessage()
                         .contains("missing"));
-        assertTrue(assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(dataset, List.of("missing"), null, unusedStatement, 0, 0))
-                .getMessage()
-                .contains("missing"));
+        assertTrue(
+                assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(dataset, List.of("missing"), row -> true, unusedStatement, 1, 0))
+                        .getMessage()
+                        .contains("missing"));
         verifyNoInteractions(unusedConnection, unusedStatement);
     }
 

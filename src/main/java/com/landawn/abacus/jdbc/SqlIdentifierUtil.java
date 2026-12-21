@@ -243,11 +243,12 @@ final class SqlIdentifierUtil {
      * @param identifier the decoded (undelimited) identifier text
      * @param quote the quote string to wrap with
      * @return the delimited identifier
-     * @throws IllegalArgumentException if {@code identifier} is {@code null}, or {@code quote} is {@code null} or empty.
+     * @throws IllegalArgumentException if {@code identifier} is {@code null}, or {@code quote} is {@code null} or blank.
      */
     static String quoteIdentifier(final String identifier, final String quote) throws IllegalArgumentException {
         N.checkArgNotNull(identifier, cs.identifier);
-        N.checkArgNotEmpty(quote, cs.quote);
+        // Reject blank quote strings such as JDBC's " " sentinel indicating no quoting support.
+        N.checkArgNotBlank(quote, cs.quote);
 
         // Escape any embedded quote character by doubling it, then wrap, so identifiers containing
         // the active quote char produce valid SQL instead of unbalanced/injectable output.
@@ -260,7 +261,7 @@ final class SqlIdentifierUtil {
      * that are not common SQL keywords or bare expressions can be emitted. The caller must separately check stored letter case.
      *
      * @param identifier the exact, decoded identifier
-     * @param quote the driver's delimiter, or {@code null} if quoting is unsupported
+     * @param quote the driver's delimiter, or {@code null} (or blank) if quoting is unsupported
      * @return the identifier rendered for SQL
      * @throws IllegalArgumentException if the name is {@code null} or blank, or cannot be rendered under the quoting policy
      *         (while quoting is disabled: not a simple name, or a common keyword or bare expression)
@@ -270,7 +271,7 @@ final class SqlIdentifierUtil {
         if (!isIdentifierQuotingEnabled()) {
             return checkUnquotedIdentifier(identifier);
         }
-        if (quote != null) {
+        if (!Strings.isBlank(quote)) {
             return quoteIdentifier(identifier, quote);
         }
         if (!isUnquotedIdentifier(identifier)) {
@@ -283,7 +284,7 @@ final class SqlIdentifierUtil {
      * Renders an exact metadata name, rejecting a spelling that would resolve differently without delimiters.
      *
      * @param identifier the exact metadata name
-     * @param quote the driver's delimiter, or {@code null} if quoting is unsupported
+     * @param quote the driver's delimiter, or {@code null} (or blank) if quoting is unsupported
      * @param unquotedIdentifierCase positive for upper-case storage, negative for lower-case storage, zero for no folding
      * @return the SQL identifier
      * @throws IllegalArgumentException if the name is {@code null} or blank, or cannot be rendered under the current quoting
@@ -297,7 +298,7 @@ final class SqlIdentifierUtil {
             }
             return checkUnquotedIdentifier(identifier);
         }
-        if (quote != null) {
+        if (!Strings.isBlank(quote)) {
             return quoteIdentifier(identifier, quote);
         }
         // WHY: Even when quoting is enabled by policy, a driver with quote == null renders the identifier unquoted,
@@ -335,19 +336,6 @@ final class SqlIdentifierUtil {
         }
 
         return true;
-    }
-
-    /**
-     * Tests whether an identifier opens a delimited identifier once the outer text that the identifier parser skips
-     * (see {@code stripAsParsed}: also leading control characters such as U+0001, not only blanks) is removed.
-     *
-     * @param identifier the raw, caller-supplied identifier text; may be {@code null}
-     * @return {@code true} if the remaining text starts with {@code "}, {@code `} or {@code [}
-     */
-    static boolean startsWithIdentifierDelimiter(final String identifier) {
-        final String trimmed = stripAsParsed(identifier);
-
-        return !trimmed.isEmpty() && closingDelimiter(trimmed.charAt(0)) != 0;
     }
 
     /**
@@ -409,16 +397,20 @@ final class SqlIdentifierUtil {
      * <p>Unescaping matters because callers re-quote the result: without it, {@code "a""b"} would
      * decode to the body {@code a""b} and re-quote to {@code "a""""b"}.</p>
      *
-     * <p>Only whitespace is stripped. Unlike {@link #isDelimitedIdentifier(String)}, a leading control character such as
-     * U+0001 is kept, so such text is returned unchanged rather than decoded.</p>
+     * <p>Strips the same outer characters as {@link #isDelimitedIdentifier(String)} (including leading/trailing
+     * control characters such as U+0001) so callers pairing the two helpers agree on delimited inputs.</p>
      *
      * @param identifier the raw, caller-supplied identifier text
-     * @return the decoded identifier if {@code identifier}, stripped of surrounding blanks, is one well-formed delimited
-     *         identifier; otherwise {@code identifier} only stripped of surrounding blanks (for example {@code "a"."b"} or
-     *         {@code [a]b]}); an empty string for {@code null}
+     * @return the decoded identifier if {@code identifier}, stripped of outer blanks/control characters, is one well-formed
+     *         delimited identifier; otherwise {@code identifier} stripped of those outer characters (for example {@code "a"."b"}
+     *         or {@code [a]b]}); an empty string for {@code null}
      */
     static String stripIdentifierDelimiters(final String identifier) {
-        final String trimmed = Strings.stripToEmpty(identifier);
+        return stripIdentifierDelimiters(identifier, true);
+    }
+
+    private static String stripIdentifierDelimiters(final String identifier, final boolean stripControlChars) {
+        final String trimmed = stripControlChars ? stripAsParsed(identifier) : Strings.stripToEmpty(identifier);
         final int len = trimmed.length();
 
         if (len < 2) {
@@ -483,6 +475,16 @@ final class SqlIdentifierUtil {
             return N.contains(exact, false) && foldUnquotedParts(unquotedIdentifierCase(metadata));
         }
 
+        /**
+         * Folds any undelimited parts to {@code storageCase} and marks every part exact.
+         *
+         * <p>Unlike {@link #foldUnquotedParts(DatabaseMetaData)}, this overload returns {@code storageCase != 0}
+         * even when every part was already exact, because callers that compare two parsed names (such as
+         * {@code DaoImpl}) use the return value to record whether the driver applies case folding.</p>
+         *
+         * @param storageCase positive for upper-case storage, negative for lower-case storage, zero for preserved/unknown case
+         * @return {@code true} if {@code storageCase != 0}, otherwise {@code false} (leaving parts and flags unchanged)
+         */
         boolean foldUnquotedParts(final int storageCase) {
             if (storageCase == 0) {
                 return false;
@@ -579,7 +581,8 @@ final class SqlIdentifierUtil {
     }
 
     private static String decodeIdentifierPart(final String text, final String qualifiedName, final String argName) {
-        final String part = stripIdentifierDelimiters(text);
+        // Inner components of a qualified name (e.g. a.\u0001[b]) keep control characters so they remain non-delimited.
+        final String part = stripIdentifierDelimiters(text, false);
         if (Strings.isEmpty(part)) {
             throw new IllegalArgumentException("Invalid " + argName + ": " + qualifiedName);
         }
@@ -654,7 +657,7 @@ final class SqlIdentifierUtil {
         // case (as the metadata-aware renderStoredIdentifier(identifier, quote, unquotedIdentifierCase) callers require),
         // which these methods cannot know: they get no identifier-case metadata.
         if (parts.length == 1) {
-            return explicitlyDelimitedParts[0] || !isUnquotedIdentifier(parts[0]) ? renderStoredIdentifier(parts[0], quote) : parts[0];
+            return renderTableOrColumnPart(parts[0], explicitlyDelimitedParts[0], quote);
         }
 
         final StringBuilder sb = new StringBuilder(tableName.length() + parts.length * 2);
@@ -664,10 +667,21 @@ final class SqlIdentifierUtil {
                 sb.append('.');
             }
 
-            sb.append(explicitlyDelimitedParts[i] || !isUnquotedIdentifier(parts[i]) ? renderStoredIdentifier(parts[i], quote) : parts[i]);
+            sb.append(renderTableOrColumnPart(parts[i], explicitlyDelimitedParts[i], quote));
         }
 
         return sb.toString();
+    }
+
+    private static String renderTableOrColumnPart(final String part, final boolean explicitlyDelimited, final String quote) {
+        if (explicitlyDelimited) {
+            // Never drop explicit delimiters when quoting is unsupported; unquoted rendering could case-fold to another object.
+            if (Strings.isBlank(quote)) {
+                throw new IllegalArgumentException("Database does not support quoting identifier: " + part);
+            }
+            return renderStoredIdentifier(part, quote);
+        }
+        return !isUnquotedIdentifier(part) ? renderStoredIdentifier(part, quote) : part;
     }
 
     /**
@@ -712,7 +726,7 @@ final class SqlIdentifierUtil {
         // Parse every input, not just explicitly delimited names: this strips insignificant outer
         // whitespace consistently and prevents an unquoted qualified name from being silently
         // reinterpreted as one literal column containing a dot. See the keyword letter-case caveat in renderTableNameWithQuote.
-        return !name.exact()[0] && isUnquotedIdentifier(parts[0]) ? parts[0] : renderStoredIdentifier(parts[0], quote);
+        return renderTableOrColumnPart(parts[0], name.exact()[0], quote);
     }
 
     /**
@@ -743,7 +757,7 @@ final class SqlIdentifierUtil {
      * @param opening the character to test
      * @return {@code "}, {@code `}, {@code ]}, or {@code 0}
      */
-    static char closingDelimiter(final char opening) {
+    private static char closingDelimiter(final char opening) {
         return switch (opening) {
             case '"', '`' -> opening;
             case '[' -> ']';

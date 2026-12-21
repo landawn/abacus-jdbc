@@ -180,6 +180,11 @@ public final class SpringApplicationContext implements ApplicationContextAware, 
         appContext = registeredContexts.isEmpty() ? null : registeredContexts.getLast().context; // NOSONAR
     }
 
+    /** Fast-path check used internally to skip Spring lookup plumbing when no ApplicationContext is registered. */
+    boolean hasApplicationContext() {
+        return appContext != null;
+    }
+
     /**
      * Constructs a new {@code SpringApplicationContext}.
      *

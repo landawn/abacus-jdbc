@@ -25,7 +25,7 @@ import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.jdbc.JdbcUtil;
 
 /**
- * Caches results of eligible DAO reads. Set {@code enabled = true} to opt in.
+ * Caches results of eligible DAO reads. Caching is enabled by default; set {@code enabled = false} to opt out.
  * This {@link com.landawn.abacus.annotation.Beta} API can change between releases.
  *
  * <h2>Choosing which reads to cache</h2>
@@ -236,11 +236,12 @@ import com.landawn.abacus.jdbc.JdbcUtil;
 public @interface CacheResult {
 
     /**
-     * Enables caching when set to {@code true}.
+     * Enables caching when set to {@code true} (the default).
      *
-     * <p>The default is {@code false}; set this element explicitly when the annotation should
-     * activate cache result handling. At the method level, {@code enabled = false} can also opt
-     * a method back out of a type-level {@code @CacheResult(enabled = true)} declaration for the
+     * <p>The default is {@code true}, matching {@link RefreshCache#enabled()}, {@link SqlLogEnabled#value()},
+     * and {@link FetchColumnByEntityClass#value()}. A bare {@code @CacheResult} or an attribute-only
+     * override such as {@code @CacheResult(maxLiveTimeMillis = 60_000)} enables caching. At the method level,
+     * {@code enabled = false} opts a method back out of a type-level {@code @CacheResult} declaration for the
      * DAO-level cache; it does <em>not</em> opt a query-named method out of an active thread-local
      * cache scope opened by {@code JdbcUtil.openDaoCacheScope()}.</p>
      *
@@ -251,9 +252,9 @@ public @interface CacheResult {
      * User findById(@Bind("id") Long id) throws SQLException;
      * }</pre>
      *
-     * @return {@code true} to enable caching, {@code false} (default) to leave it disabled
+     * @return {@code true} (default) to enable caching, {@code false} to disable it
      */
-    boolean enabled() default false;
+    boolean enabled() default true;
 
     /**
      * Specifies the maximum lifetime in milliseconds for a DAO cache entry.
@@ -384,8 +385,8 @@ public @interface CacheResult {
      * <p>The default of this annotation is {@link CacheSerialization#NONE}. Unannotated methods (and
      * methods with {@code @CacheResult(enabled = false)}) used with the thread-local DAO cache select
      * Kryo when its parser is available and JSON otherwise, whereas an enabled
-     * {@code @CacheResult(enabled = true)} with the default {@link CacheSerialization#NONE} also skips
-     * deep copying inside a thread-local cache scope.</p>
+     * {@code @CacheResult} (whose {@code enabled} defaults to {@code true}) with the default
+     * {@link CacheSerialization#NONE} also skips deep copying inside a thread-local cache scope.</p>
      *
      * <p>JSON copying preserves comparator instances for supported standard and library sorted containers
      * reached through array, collection, map and optional/nullable container paths, while copying their contents.

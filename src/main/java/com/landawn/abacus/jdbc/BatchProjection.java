@@ -50,6 +50,8 @@ import com.landawn.abacus.type.SQLXMLType;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Triple;
+import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple2;
 
 /**
@@ -61,6 +63,7 @@ import com.landawn.abacus.util.Tuple.Tuple2;
 public final class BatchProjection implements AutoCloseable {
     private static final ThreadLocal<BatchProjection> CURRENT = new ThreadLocal<>();
     private static final Object CYCLIC = new Object();
+    private static final int[] HANDLE_ONLY = new int[0];
 
     private final long ownerThreadId = Thread.currentThread().threadId();
     private BatchProjection previous = CURRENT.get();
@@ -68,6 +71,9 @@ public final class BatchProjection implements AutoCloseable {
     private final DaoBase<?, ?> dao;
     private final BeanInfo bean;
     private final PropInfo[] ids;
+    private final Handles handles;
+    private ReadScope activeRead;
+    private List<Handle> directRows;
     // A nested read may stream many unrelated rows of the same type. Keep only weak identities so
     // those rows can be collected while the override runs. A copied list still holds its rows alive.
     private final WeakIdentityConcurrentMap<Object[]> byRow = new WeakIdentityConcurrentMap<>();
@@ -84,9 +90,23 @@ public final class BatchProjection implements AutoCloseable {
      * @param ids the entity's ID properties in declaration order
      */
     public BatchProjection(final DaoBase<?, ?> dao, final BeanInfo bean, final PropInfo[] ids) {
+        this(dao, bean, ids, null);
+    }
+
+    /**
+     * Starts tracking on this thread with an attached handle collector so failed queries inside this
+     * projection release only their own undelivered handles without retaining unrelated reads.
+     *
+     * @param dao the DAO invoking the list method
+     * @param bean the target entity metadata
+     * @param ids the entity's ID properties in declaration order
+     * @param handles the enclosing batch handle collector, or {@code null} when not collecting failed handles
+     */
+    public BatchProjection(final DaoBase<?, ?> dao, final BeanInfo bean, final PropInfo[] ids, final Handles handles) {
         this.dao = dao;
         this.bean = bean;
         this.ids = ids;
+        this.handles = handles;
         CURRENT.set(this);
     }
 
@@ -137,7 +157,8 @@ public final class BatchProjection implements AutoCloseable {
                 return true;
             }
         }
-        if (!(item instanceof Collection<?> || item instanceof Map<?, ?> || item instanceof Object[] || item instanceof Tuple2<?, ?>)) {
+        if (!(item instanceof Collection<?> || item instanceof Map<?, ?> || item instanceof Object[] || item instanceof Tuple<?>
+                || item instanceof Triple<?, ?, ?> || item instanceof Map.Entry<?, ?>)) {
             return item instanceof Iterable<?>; // An opaque iterable cannot be inspected safely.
         }
         if (seen.put(item, Boolean.TRUE) != null) {
@@ -148,6 +169,21 @@ public final class BatchProjection implements AutoCloseable {
         }
         if (item instanceof final Tuple2<?, ?> pair) {
             return containsRows(pair._1, seen, depth + 1) || containsRows(pair._2, seen, depth + 1);
+        }
+        if (item instanceof final Tuple<?> tuple) {
+            for (final Object element : tuple.toArray()) {
+                if (containsRows(element, seen, depth + 1)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (item instanceof final Triple<?, ?, ?> triple) {
+            return containsRows(triple.left(), seen, depth + 1) || containsRows(triple.middle(), seen, depth + 1)
+                    || containsRows(triple.right(), seen, depth + 1);
+        }
+        if (item instanceof final Map.Entry<?, ?> entry) {
+            return containsRows(entry.getKey(), seen, depth + 1) || containsRows(entry.getValue(), seen, depth + 1);
         }
         if (item instanceof final Map<?, ?> map) {
             for (final Map.Entry<?, ?> entry : map.entrySet()) {
@@ -186,7 +222,7 @@ public final class BatchProjection implements AutoCloseable {
      */
     public static boolean mayReadHandles(final BeanInfo bean) {
         for (final PropInfo property : bean.propInfoList) {
-            if (canHoldHandle(Jdbc.holderElementType(property.type).javaType())) {
+            if (mayReadHandle(property)) {
                 return true;
             }
         }
@@ -210,9 +246,29 @@ public final class BatchProjection implements AutoCloseable {
             if (property == null) {
                 return mayReadHandles(bean);
             }
-            if (canHoldHandle(Jdbc.holderElementType(property.type).javaType())) {
+            if (mayReadHandle(property)) {
                 return true;
             }
+        }
+        return false;
+    }
+
+    private static boolean mayReadHandle(final PropInfo property) {
+        if (property.dbType == null) {
+            return false;
+        }
+        final Type<?> dbTarget = Jdbc.holderElementType(property.dbType);
+        if (!canHoldHandle(dbTarget.javaType())) {
+            return false;
+        }
+        final Type<?> destType = Jdbc.holderElementType(property.type);
+        final Class<?> dest = destType.javaType();
+        if (canHoldHandleOrStream(dest)) {
+            return true;
+        }
+        if (Collection.class.isAssignableFrom(dest) || Object[].class.isAssignableFrom(dest)) {
+            final Type<?> element = destType.elementType();
+            return element == null || canHoldHandleOrStream(Jdbc.holderElementType(element).javaType());
         }
         return false;
     }
@@ -221,6 +277,11 @@ public final class BatchProjection implements AutoCloseable {
         // ObjectType uses getObject for ResultSet's parent interfaces as well as Object.
         return type.isAssignableFrom(ResultSet.class) || ResultSet.class.isAssignableFrom(type) || Blob.class.isAssignableFrom(type)
                 || Clob.class.isAssignableFrom(type) || java.sql.Array.class.isAssignableFrom(type) || SQLXML.class.isAssignableFrom(type);
+    }
+
+    private static boolean canHoldHandleOrStream(final Class<?> type) {
+        return canHoldHandle(type) || type.isAssignableFrom(java.io.Reader.class) || java.io.Reader.class.isAssignableFrom(type)
+                || type.isAssignableFrom(java.io.InputStream.class) || java.io.InputStream.class.isAssignableFrom(type);
     }
 
     private record Handle(PropInfo property, Object value, boolean owned, Handle next) {
@@ -256,6 +317,7 @@ public final class BatchProjection implements AutoCloseable {
         private JdbcUtil.ResultCleanup cleanup;
         private Set<PropInfo> properties;
         private int rowCount;
+        private boolean forceVerify;
 
         /** Starts an empty collection of pending handles. */
         public Handles() {
@@ -273,27 +335,40 @@ public final class BatchProjection implements AutoCloseable {
             if (projection == null || projection.handlesByRow == null) {
                 return;
             }
+            // The override returned normally. Only the actual returned rows belong to the batch.
+            projection.directRows = null;
             for (final Object row : rows) {
-                for (Handle handle = projection.handlesByRow.get(row); handle != null; handle = handle.next) {
-                    if (cleanup == null) {
-                        cleanup = new JdbcUtil.ResultCleanup(null);
-                        properties = Collections.newSetFromMap(new IdentityHashMap<>());
-                    }
-                    if (handle.owned) {
-                        cleanup.discard(handle.value);
-                        if (properties.isEmpty()) {
-                            // A setter or handler may move a locator to a different property, including
-                            // a null or unselected column. Resolve the possible destinations once.
-                            for (final PropInfo candidate : projection.bean.propInfoList) {
-                                if (canRetainHandle(candidate)) {
-                                    properties.add(candidate);
-                                }
+                recordHandleChain(projection, projection.handlesByRow.get(row));
+            }
+        }
+
+        void captureFailed(final BatchProjection projection, final List<Handle> failed) {
+            forceVerify = true;
+            for (final Handle chain : failed) {
+                recordHandleChain(projection, chain);
+            }
+        }
+
+        private void recordHandleChain(final BatchProjection projection, final Handle chain) {
+            for (Handle handle = chain; handle != null; handle = handle.next) {
+                if (cleanup == null) {
+                    cleanup = new JdbcUtil.ResultCleanup(null);
+                    properties = Collections.newSetFromMap(new IdentityHashMap<>());
+                }
+                if (handle.owned) {
+                    cleanup.discard(handle.value);
+                    if (properties.isEmpty()) {
+                        // A setter or handler may move a locator to a different property, including
+                        // a null or unselected column. Resolve the possible destinations once.
+                        for (final PropInfo candidate : projection.bean.propInfoList) {
+                            if (canRetainHandle(candidate)) {
+                                properties.add(candidate);
                             }
                         }
-                        properties.add(handle.property);
-                    } else {
-                        cleanup.borrowHandle(handle.value);
                     }
+                    properties.add(handle.property);
+                } else {
+                    cleanup.borrowHandle(handle.value);
                 }
             }
         }
@@ -301,11 +376,10 @@ public final class BatchProjection implements AutoCloseable {
         private static boolean canRetainHandle(final PropInfo property) {
             final Class<?> type = property.clazz;
             if (Collection.class.isAssignableFrom(type) || Object[].class.isAssignableFrom(type)) {
-                final var element = property.type.elementType();
-                return element == null || canHoldHandle(element.javaType());
+                final Type<?> element = property.type.elementType();
+                return element == null || Jdbc.isHolderClass(element.javaType()) || canHoldHandleOrStream(Jdbc.holderElementType(element).javaType());
             }
-            return canHoldHandle(type) || Jdbc.isHolderClass(type) || java.io.Reader.class.isAssignableFrom(type)
-                    || java.io.InputStream.class.isAssignableFrom(type);
+            return canHoldHandleOrStream(type) || Jdbc.isHolderClass(type);
         }
 
         /**
@@ -314,9 +388,21 @@ public final class BatchProjection implements AutoCloseable {
          * @param rows rows being delivered to the caller
          */
         public void deliver(final List<?> rows) {
+            deliver(rows, false);
+        }
+
+        /**
+         * Releases only handles absent from the final result, including any replacement entities.
+         * When {@code forceCheck} is {@code true}, inspects {@code rows} even if {@code rows.size()}
+         * equals the captured row count (used when duplicate targets can share one source row).
+         *
+         * @param rows rows being delivered to the caller
+         * @param forceCheck whether to bypass the {@code rowCount == rows.size()} fast path
+         */
+        public void deliver(final List<?> rows, final boolean forceCheck) {
             final JdbcUtil.ResultCleanup pending = cleanup;
             cleanup = null;
-            if (pending == null || rowCount == rows.size() || properties.isEmpty()) {
+            if (pending == null || (!forceCheck && !forceVerify && rowCount == rows.size()) || properties.isEmpty()) {
                 return;
             }
             // Inspect possible direct destinations without traversing unrelated bean properties.
@@ -329,11 +415,11 @@ public final class BatchProjection implements AutoCloseable {
                             // Protect pending identities only, never take ownership of other elements.
                             if (value instanceof final Collection<?> items) {
                                 for (final Object item : items) {
-                                    pending.retainIfDiscarded(item);
+                                    pending.retainIfDiscarded(Jdbc.unwrapHolders(item));
                                 }
                             } else if (value instanceof final Object[] items) {
                                 for (final Object item : items) {
-                                    pending.retainIfDiscarded(item);
+                                    pending.retainIfDiscarded(Jdbc.unwrapHolders(item));
                                 }
                             } else {
                                 pending.retainIfDiscarded(value);
@@ -399,22 +485,37 @@ public final class BatchProjection implements AutoCloseable {
     }
 
     private int[] resolve(final PropInfo[] properties, final String[] nestedPaths) {
-        final int[] indexes = new int[properties.length];
-        Arrays.fill(indexes, -1);
-        for (int id = 0; id < ids.length; id++) {
-            boolean found = false;
-            for (int i = 0; i < properties.length; i++) {
-                // A self-join can use the very same PropInfo for a nested object's ID.
-                if (properties[i] == ids[id] && (nestedPaths == null || nestedPaths[i] == null)) {
-                    indexes[i] = id;
-                    found = true;
+        if (ids.length > 0) {
+            final int[] indexes = new int[properties.length];
+            Arrays.fill(indexes, -1);
+            boolean complete = true;
+            for (int id = 0; id < ids.length; id++) {
+                boolean found = false;
+                for (int i = 0; i < properties.length; i++) {
+                    // A self-join can use the very same PropInfo for a nested object's ID.
+                    if (properties[i] == ids[id] && (nestedPaths == null || nestedPaths[i] == null)) {
+                        indexes[i] = id;
+                        found = true;
+                    }
+                }
+                if (!found) {
+                    complete = false;
+                    break;
                 }
             }
-            if (!found) {
-                return null;
+            if (complete) {
+                return indexes;
             }
         }
-        return indexes;
+        // Keep tracking owned handles on ID-less projections so failed or aborted batches do not leak them.
+        for (int i = 0; i < properties.length; i++) {
+            final PropInfo property = properties[i];
+            if (property != null && (nestedPaths == null || nestedPaths[i] == null)
+                    && (mayReadHandle(property) || canHoldHandleOrStream(Jdbc.holderElementType(property.type).javaType()))) {
+                return HANDLE_ONLY;
+            }
+        }
+        return null;
     }
 
     private boolean rawJson(final int index) {
@@ -507,6 +608,90 @@ public final class BatchProjection implements AutoCloseable {
         }
     }
 
+    /**
+     * Registers rows mapped directly by a DAO override that failed before returning them.
+     * Independent queries and collectors manage their own delivery boundaries.
+     */
+    public void captureFailure() {
+        if (directRows != null) {
+            handles.captureFailed(this, directRows);
+            directRows = null;
+        }
+    }
+
+    // Each projection owns its read stack. A nested refresh can start a collector while the
+    // enclosing projection still has a query open on this thread.
+    static ReadScope beginRead(final ResultSet rs) {
+        final BatchProjection owner = CURRENT.get();
+        if (owner == null) {
+            return null;
+        }
+        final ReadScope read = new ReadScope(owner, rs);
+        owner.activeRead = read;
+        return read;
+    }
+
+    // A collector on the query's cursor must wait for cursor and statement close. A collector
+    // on a different cursor delivers its rows independently, even inside a custom extractor.
+    static ReadScope beginCollection(final ResultSet rs) {
+        final BatchProjection owner = CURRENT.get();
+        return owner == null || (owner.activeRead != null && owner.activeRead.cursor == rs) ? null : beginRead(rs);
+    }
+
+    static final class ReadScope {
+        private final BatchProjection owner;
+        private final ReadScope previous;
+        private final ResultSet cursor;
+        private List<Handle> handles;
+        private boolean closed;
+
+        ReadScope(final BatchProjection owner, final ResultSet cursor) {
+            this.owner = owner;
+            previous = owner.activeRead;
+            this.cursor = cursor;
+        }
+
+        void record(final Handle chain) {
+            if (handles == null) {
+                handles = new ArrayList<>(4);
+            }
+            handles.add(chain);
+        }
+
+        void finish(final Throwable failure) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            owner.activeRead = previous;
+            final List<Handle> recorded = handles;
+            handles = null;
+            if (failure == null || recorded == null) {
+                return;
+            }
+            if (owner.handles != null) {
+                owner.handles.captureFailed(owner, recorded);
+            } else {
+                final JdbcUtil.ResultCleanup cleanup = new JdbcUtil.ResultCleanup(failure);
+                for (final Handle chain : recorded) {
+                    for (Handle h = chain; h != null; h = h.next) {
+                        if (!h.owned) {
+                            cleanup.borrowHandle(h.value);
+                        }
+                    }
+                }
+                for (final Handle chain : recorded) {
+                    for (Handle h = chain; h != null; h = h.next) {
+                        if (h.owned) {
+                            cleanup.releaseHandle(h.value);
+                        }
+                    }
+                }
+                cleanup.rethrowIfChanged(failure);
+            }
+        }
+    }
+
     static final class Row {
         private final BatchProjection scope;
         private final int[] positions;
@@ -518,7 +703,7 @@ public final class BatchProjection implements AutoCloseable {
             this.scope = scope;
             positions = scope.positions;
             properties = scope.lastProperties;
-            values = new Object[scope.ids.length];
+            values = positions == HANDLE_ONLY ? null : new Object[scope.ids.length];
         }
 
         Object read(final int column, final Object value) {
@@ -529,11 +714,33 @@ public final class BatchProjection implements AutoCloseable {
             handles = new Handle(property, value, owned, handles);
         }
 
+        void untrack(final Object value) {
+            if (handles != null && handles.value == value) {
+                handles = handles.next;
+            }
+        }
+
+        void abort() {
+            if (handles != null) {
+                if (scope.activeRead != null) {
+                    scope.activeRead.record(handles);
+                } else if (scope.handles != null) {
+                    // A direct mapper can fail before any row is available to capture, even
+                    // when the override catches that exception and successfully retries.
+                    scope.handles.captureFailed(scope, List.of(handles));
+                }
+                handles = null;
+            }
+        }
+
         Object read(final int column, final Object value, final Jdbc.ColumnGetter<?> getter) {
             final PropInfo mapped = properties[column];
             final Object handle = mapped != null && Jdbc.isHolderClass(mapped.clazz) ? Jdbc.unwrapHolders(value) : value;
             if (JdbcUtil.isResultHandle(handle) && mapped != null && mapped.clazz.isInstance(value)) {
                 handle(mapped, handle, ownsHandle(mapped, getter, handle));
+            }
+            if (positions == HANDLE_ONLY) {
+                return value;
             }
             final int index = positions[column];
             if (index < 0) {
@@ -571,10 +778,11 @@ public final class BatchProjection implements AutoCloseable {
 
         void finish(final Object row) {
             // A list override can delegate to another batchGet. Its caller can return the same
-            // instances, but must never pick up a key from a different, equal-looking instance.
+            // instances, but must never pick up a key from a different, equal-looking instance
+            // or from an inner scope whose ID layout differs from the outer scope's.
             for (BatchProjection current = scope; current != null; current = current.previous) {
                 if (current.bean == scope.bean) {
-                    if (values != null) {
+                    if (values != null && (current == scope || Arrays.equals(current.ids, scope.ids))) {
                         current.byRow.put(row, values);
                     }
                     if (handles != null) {
@@ -583,6 +791,18 @@ public final class BatchProjection implements AutoCloseable {
                         }
                         current.handlesByRow.put(row, handles);
                     }
+                }
+            }
+            if (handles != null) {
+                if (scope.activeRead != null) {
+                    scope.activeRead.record(handles);
+                } else if (scope.handles != null && scope == CURRENT.get()) {
+                    // There is no query around a bare BiRowMapper.apply call. Keep its handles
+                    // only until this override returns or fails, never on an enclosing projection.
+                    if (scope.directRows == null) {
+                        scope.directRows = new ArrayList<>(4);
+                    }
+                    scope.directRows.add(handles);
                 }
             }
         }

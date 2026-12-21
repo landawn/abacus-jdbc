@@ -427,10 +427,6 @@ public final class cs { // NOSONAR
      */
     public static final String multimapSupplier = "multimapSupplier";
     /**
-     * Parameter name for numeric values, typically representing count, limit, or size.
-     */
-    public static final String n = "n";
-    /**
      * Parameter name for named insert SQL statements.
      */
     public static final String namedInsertSql = "namedInsertSql";
@@ -474,10 +470,6 @@ public final class cs { // NOSONAR
      * Parameter name for the name of a named/callable-statement parameter.
      */
     public static final String parameterName = "parameterName";
-    /**
-     * Parameter name for collections of parameter names used in named SQL queries.
-     */
-    public static final String parameterNames = "parameterNames";
     /**
      * Parameter name for the subset of named parameters selected to be bound from an entity.
      */
@@ -534,10 +526,6 @@ public final class cs { // NOSONAR
      * Parameter name for collections of property names to include in update operations.
      */
     public static final String propNamesToUpdate = "propNamesToUpdate";
-    /**
-     * Parameter name for property values to update, typically a map from property name to its new value, used by update operations to provide partial updates.
-     */
-    public static final String propsToUpdate = "propsToUpdate";
     /**
      * Parameter name for qualifier strings used as a unique key to identify or categorize a registered object.
      */
@@ -626,10 +614,6 @@ public final class cs { // NOSONAR
      * Parameter name for the DDL schema/script used to create a table.
      */
     public static final String schema = "schema";
-    /**
-     * Parameter name for a single property name to select in a query.
-     */
-    public static final String selectPropName = "selectPropName";
     /**
      * Parameter name for the property names to select.
      */

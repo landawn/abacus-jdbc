@@ -213,6 +213,7 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
                 // A caller-runs executor can mix inline work with background tasks. Only the submitting
                 // thread ever reads or writes the flag. Defer restoration so later waits can finish.
                 if (Thread.currentThread().threadId() == callerId && DaoUtil.isLocalInterruption(ex)) {
+                    Thread.interrupted(); // Defer restoration to finish() so awaiting earlier background tasks does not observe a spurious interrupt.
                     callerInterrupted = true;
                 }
 
@@ -339,7 +340,7 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
     }
 
     static boolean isReadingParent(final DaoBase<?, ?> dao) {
-        return READING_PARENT.get() == dao;
+        return dao != null && READING_PARENT.get() == dao;
     }
 
     /**
@@ -436,6 +437,10 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
                 futures.add(taskSubmitter.apply(name));
             }
         } catch (final Throwable submitFailure) { // An executor may also throw an undeclared checked exception.
+            final boolean localSubmitInterruption = DaoUtil.isLocalInterruption(submitFailure);
+            if (localSubmitInterruption) {
+                Thread.interrupted(); // Clear before draining futures so earlier waits do not manufacture a suppressed interrupt.
+            }
             InterruptedException waitInterruption = null;
             Throwable failure = submitFailure;
             // Avoid capturing ? super String in Eclipse's instanceof check for cancelled join tasks.
@@ -477,7 +482,7 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
             }
 
             final InterruptedException reportedWait = joins != null ? joins.takeUnreportedWaitInterruption() : waitInterruption;
-            if (reportedWait != null || (joins != null && joins.waitInterruption != null) || DaoUtil.isLocalInterruption(submitFailure)) {
+            if (reportedWait != null || (joins != null && joins.waitInterruption != null) || localSubmitInterruption) {
                 Thread.currentThread().interrupt();
             }
 

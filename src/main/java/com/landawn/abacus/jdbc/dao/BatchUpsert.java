@@ -138,11 +138,13 @@ final class BatchUpsert<T> {
 
         @Override
         public T set(final int index, final T element) {
+            Objects.checkIndex(index, elements.size());
             return writable().set(index, element);
         }
 
         @Override
         public void add(final int index, final T element) {
+            Objects.checkIndex(index, elements.size() + 1);
             writable().add(index, element);
             modCount++;
         }
@@ -154,6 +156,11 @@ final class BatchUpsert<T> {
 
         @Override
         public boolean addAll(final int index, final Collection<? extends T> c) {
+            Objects.checkIndex(index, elements.size() + 1);
+            Objects.requireNonNull(c);
+            if (c.isEmpty()) {
+                return false;
+            }
             if (writable().addAll(index, c)) {
                 modCount++;
                 return true;
@@ -163,6 +170,7 @@ final class BatchUpsert<T> {
 
         @Override
         public T remove(final int index) {
+            Objects.checkIndex(index, elements.size());
             final T removed = writable().remove(index);
             modCount++;
             return removed;
@@ -170,9 +178,9 @@ final class BatchUpsert<T> {
 
         @Override
         protected void removeRange(final int fromIndex, final int toIndex) {
+            Objects.checkFromToIndex(fromIndex, toIndex, elements.size());
             // Clearing an empty view is not a structural change to the parent list.
             if (fromIndex == toIndex) {
-                Objects.checkFromToIndex(fromIndex, toIndex, size());
                 return;
             }
             writable().subList(fromIndex, toIndex).clear();
@@ -181,17 +189,28 @@ final class BatchUpsert<T> {
 
         @Override
         public boolean removeAll(final Collection<?> c) {
+            Objects.requireNonNull(c);
+            if (c.isEmpty() || elements.isEmpty()) {
+                return false;
+            }
             return removeIf(c::contains);
         }
 
         @Override
         public boolean retainAll(final Collection<?> c) {
             Objects.requireNonNull(c);
+            if (elements.isEmpty()) {
+                return false;
+            }
             return removeIf(element -> !c.contains(element));
         }
 
         @Override
         public boolean removeIf(final Predicate<? super T> filter) {
+            Objects.requireNonNull(filter);
+            if (elements.isEmpty()) {
+                return false;
+            }
             if (writable().removeIf(filter)) {
                 modCount++;
                 return true;
@@ -218,6 +237,10 @@ final class BatchUpsert<T> {
     @SuppressWarnings("deprecation")
     static <T> List<T> execute(final CrudDao<T, ?, ?> dao, final Collection<? extends T> entities, final Collection<String> matchPropNames, final int batchSize)
             throws SQLException {
+        // Validate matchPropNames and batchSize before copying/scanning entities so invalid arguments fail fast in O(matchPropNames).
+        final List<String> names = DaoUtil.snapshotMatchPropNames(matchPropNames);
+        N.checkArgPositive(batchSize, cs.batchSize);
+
         // A Collection need not iterate in the same order twice. Pairing keys from one iteration with the
         // payloads from another can update the wrong row, even before generated IDs change a filtered view.
         final List<T> input;
@@ -242,15 +265,22 @@ final class BatchUpsert<T> {
             shared = false;
             first = copied.isEmpty() ? null : copied.getFirst();
         }
-        final List<String> names = DaoUtil.snapshotMatchPropNames(matchPropNames);
-        N.checkArgPositive(batchSize, cs.batchSize);
 
         final Class<T> target = dao.targetEntityClass();
-        if (target == null && first == null) {
-            // A custom implementation can omit the entity class. With no input, only the spelling can be checked.
-            for (final String name : names) {
-                if (Strings.isBlank(name)) {
-                    throw new IllegalArgumentException("'matchPropNames' cannot contain a null, empty or blank property name: " + names);
+        if (input.isEmpty()) {
+            if (target == null) {
+                // A custom implementation can omit the entity class. With no input, only the spelling can be checked.
+                for (final String name : names) {
+                    if (Strings.isBlank(name)) {
+                        throw new IllegalArgumentException("'matchPropNames' cannot contain a null, empty or blank property name: " + names);
+                    }
+                }
+            } else {
+                final BeanInfo entityInfo = ParserUtil.getBeanInfo(target);
+                for (final String name : names) {
+                    if (DaoUtil.mappedProperty(entityInfo, name) == null) {
+                        throw new IllegalArgumentException("No property found with name: '" + name + "' in class: " + target.getName());
+                    }
                 }
             }
 
@@ -258,7 +288,7 @@ final class BatchUpsert<T> {
         }
 
         final BatchUpsert<T> operation = new BatchUpsert<>(dao, batchSize, target != null ? target : first.getClass(), names);
-        return input.isEmpty() ? new ArrayList<>() : DaoUtil.executeUpsert(dao, input.size() > 1, () -> operation.write(input, operation.match(input), shared));
+        return DaoUtil.executeUpsert(dao, input.size() > 1, () -> operation.write(input, operation.match(input), shared));
     }
 
     // Count actual stored rows before verification adds alternate lookup keys for the same row.
@@ -271,11 +301,15 @@ final class BatchUpsert<T> {
         final T entity;
         int lastBatch;
         boolean soleResult;
+        boolean ambiguousBatch;
 
         LoadedRow(final T entity, final int lastBatch) {
             this.entity = entity;
             this.lastBatch = lastBatch;
         }
+    }
+
+    private record LoadResult(int storedRows, boolean anyOversizedBatch) {
     }
 
     private Matches<T> match(final List<T> input) throws SQLException {
@@ -294,7 +328,8 @@ final class BatchUpsert<T> {
         // An extra result spelling can be an alias for a requested key, or a separate row
         // matching the same predicate. Resolve these before issuing any writes.
         final Set<Object> remaining = new HashSet<>();
-        final int storedRows = loadRows(distinct, index, remaining);
+        final LoadResult loaded = loadRows(distinct, index, remaining);
+        final int storedRows = loaded.storedRows;
         if (storedRows == 0) {
             return new Matches<>(List.of(), 0);
         }
@@ -306,7 +341,7 @@ final class BatchUpsert<T> {
             // A scalar null already had an IS NULL lookup and cannot have another spelling.
             distinct.removeIf(key -> key == null || index.get(key) != pending);
         }
-        verifyMatches(allMatched ? List.of() : distinct, index, remaining, storedRows);
+        verifyMatches(allMatched ? List.of() : distinct, index, remaining, storedRows, loaded.anyOversizedBatch);
 
         final List<T> paired = new ArrayList<>(input.size());
         for (final Object key : keys) {
@@ -315,13 +350,17 @@ final class BatchUpsert<T> {
         return new Matches<>(paired, storedRows);
     }
 
-    private int loadRows(final List<Object> keys, final Map<Object, LoadedRow<T>> index, final Set<Object> remaining) throws SQLException {
+    private LoadResult loadRows(final List<Object> keys, final Map<Object, LoadedRow<T>> index, final Set<Object> remaining) throws SQLException {
         final Function<T, Object> rowId = keys.size() > batchSize && !idNames.isEmpty() ? DaoUtil.createIdExtractor(idNames, entityInfo) : null;
         int count = 0;
+        boolean anyOversizedBatch = false;
         for (int from = 0, end; from < keys.size(); from = end) {
             end = from + Math.min(batchSize, keys.size() - from);
             final List<Object> batch = keys.subList(from, end);
             final List<T> rows = dao.list(lookupCondition(batch));
+            // By pigeonhole principle, unique match keys can never return more rows than queried keys.
+            final boolean oversized = rows.size() > batch.size();
+            anyOversizedBatch |= oversized;
             if (rows.isEmpty() && keys.size() > batchSize) {
                 // These predicates had no hits, so they cannot hide aliases of hits in other
                 // batches. Only this working list changes, never the input or its ordered keys.
@@ -336,6 +375,7 @@ final class BatchUpsert<T> {
                     }
                     final LoadedRow<T> loaded = new LoadedRow<>(row, from);
                     loaded.soleResult = rows.size() == 1;
+                    loaded.ambiguousBatch = oversized;
                     index.put(key, loaded);
                     count++;
                 } else {
@@ -346,10 +386,11 @@ final class BatchUpsert<T> {
                     }
                     previous.lastBatch = from;
                     previous.soleResult |= rows.size() == 1;
+                    previous.ambiguousBatch |= oversized;
                 }
             }
         }
-        return count;
+        return new LoadResult(count, anyOversizedBatch);
     }
 
     private static <T> boolean sameRow(final T first, final T second, final Function<T, Object> rowId) {
@@ -378,8 +419,8 @@ final class BatchUpsert<T> {
     }
 
     /** Confirms ambiguous database comparisons before any inserts or updates. */
-    private void verifyMatches(final List<Object> missing, final Map<Object, LoadedRow<T>> index, final Set<Object> remaining, final int storedRows)
-            throws SQLException {
+    private void verifyMatches(final List<Object> missing, final Map<Object, LoadedRow<T>> index, final Set<Object> remaining, final int storedRows,
+            final boolean anyOversizedBatch) throws SQLException {
         if (missing.isEmpty() && !remaining.isEmpty()) {
             throw ambiguousMatch();
         }
@@ -392,7 +433,7 @@ final class BatchUpsert<T> {
             return;
         }
 
-        if (missing.isEmpty() && (storedRows == 1 || !DaoUtil.mayHaveKeyAliases(entityInfo, matchNames))) {
+        if (missing.isEmpty() && !anyOversizedBatch && (storedRows == 1 || !DaoUtil.mayHaveKeyAliases(entityInfo, matchNames))) {
             return;
         }
 
@@ -409,8 +450,10 @@ final class BatchUpsert<T> {
             // For a nullable ID, UPDATE will use the match columns themselves. Even two exact
             // spellings with different hints under a custom collation can then update both rows.
             // A lookup returning this row alone already established uniqueness under SQL equality.
+            // Oversized batches must also be verified even when hints did not collide.
             final LoadedRow<T> row = entry.getValue();
-            if (!likelyMatches.add(DaoUtil.normalizedMatchKey(key, matchNames, hint)) || (storedRows > 1 && !row.soleResult && hasNullId(row.entity))) {
+            if (!likelyMatches.add(DaoUtil.normalizedMatchKey(key, matchNames, hint)) || row.ambiguousBatch
+                    || (storedRows > 1 && !row.soleResult && hasNullId(row.entity))) {
                 dao.findOnlyOne(matchCondition(key, parts));
             }
         }
@@ -518,19 +561,17 @@ final class BatchUpsert<T> {
                 inserts.add(input.get(i));
             }
         }
-        // An overridden batchInsert may resize its argument. Count matches before handing the list
-        // off, or the changed size could disable duplicate suppression for the updates below.
         final int updateCount = paired.size() - inserts.size();
-        if (!inserts.isEmpty()) {
-            dao.batchInsert(inserts, batchSize);
-        }
 
+        // Merge matched rows before invoking batchInsert so an immutable target or unmatched subclass
+        // property fails fast without executing inserts, firing triggers, or burning sequence values.
         // Aliases share the same loaded instance. Merge every input in order, but queue each instance
         // once so database triggers see one final update. Mutable beans can change their hash code on
         // every merge. Only repeated matches need the extra identity table.
         final IdentityHashMap<T, Boolean> queued = updateCount > matches.storedRows ? new IdentityHashMap<>(matches.storedRows) : null;
         final List<T> updates = new ArrayList<>(Math.min(updateCount, matches.storedRows));
         final List<T> nullableIds = new ArrayList<>();
+        Class<?> ignoredClass = null;
         Set<String> ignored = null;
 
         for (int i = 0; i < paired.size(); i++) {
@@ -540,13 +581,18 @@ final class BatchUpsert<T> {
                 continue;
             }
 
-            if (ignored == null) {
-                ignored = DaoUtil.mergeIgnoredPropNames(row.getClass(), idNames, matchNames);
+            if (row.getClass() != ignoredClass) {
+                ignoredClass = row.getClass();
+                ignored = DaoUtil.mergeIgnoredPropNames(ignoredClass, idNames, matchNames);
             }
             Beans.mergeInto(input.get(i), row, false, ignored);
             if (queued == null || queued.put(row, Boolean.TRUE) == null) {
                 (hasNullId(row) ? nullableIds : updates).add(row);
             }
+        }
+
+        if (!inserts.isEmpty()) {
+            dao.batchInsert(inserts, batchSize);
         }
 
         // Several inputs can merge into one row. Capture the distinct update count before
@@ -560,9 +606,14 @@ final class BatchUpsert<T> {
             // Nullable IDs need not uniquely identify a row. Match by the original columns and keep the ID out of SET.
             final Collection<String> columns = JdbcUtil.getUpdatePropNames(entityInfo.clazz, new HashSet<>(idNames));
             if (!columns.isEmpty()) {
+                final Condition[] parts = new Condition[matchProperties.length];
                 for (final T row : nullableIds) {
+                    for (int i = 0; i < matchProperties.length; i++) {
+                        final PropInfo property = matchProperties[i];
+                        parts[i] = DaoUtil.typedEqual(property.name, property.getPropValue(row), property);
+                    }
                     // A concurrent write can change uniqueness between the lookup and the update.
-                    if (dao.update(row, columns, DaoUtil.typedAllEqual(row, matchNames, entityInfo.clazz)) > 1) {
+                    if (dao.update(row, columns, Filters.and(parts)) > 1) {
                         throw new DuplicateResultException("More than one record updated for match properties " + matchNames);
                     }
                 }

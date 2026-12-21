@@ -120,8 +120,10 @@ public @interface PrefixFieldMapping {
 
     /**
      * Associates each column prefix with a property name, for example
-     * {@code "bill=billing, ship=shipping"}. A missing {@code =} separator causes DAO initialization
-     * to fail with {@code IllegalArgumentException}.
+     * {@code "bill=billing, ship=shipping"}. A missing {@code =} separator, a non-empty blank or comma-only
+     * value (producing no entries), an empty or dotted prefix (containing {@code .}), or a duplicate prefix
+     * causes DAO initialization to fail with {@code IllegalArgumentException}. Only the empty string ({@code ""})
+     * represents no mapping.
      *
      * <p>The annotation and the SQL alias specify different parts of a property path.</p>
      * <ul>

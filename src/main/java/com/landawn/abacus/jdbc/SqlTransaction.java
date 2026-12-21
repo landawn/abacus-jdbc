@@ -965,9 +965,10 @@ public final class SqlTransaction implements AutoCloseable {
      * completes the transaction and releases the connection to Spring, which commits the work when its transaction
      * completes; a rollback-only one marks the Spring transaction rollback-only and throws {@link RollbackOnlyException}, or the
      * failure of the mark (the status is then {@link Status#FAILED_ROLLBACK}; see {@link #rollbackIfNotCommitted()}). If the
-     * Spring transaction has completed already (the scope was left open past it), or runs its {@code afterCommit} or
-     * {@code afterCompletion} callbacks (the scope was left open into them), the commit throws {@link IllegalStateException}
-     * because Spring decided the outcome of the work without it. A nested scope exits without committing, leaving
+     * Spring transaction has completed already (the scope was left open past it), or has started deciding its outcome (from
+     * the owning transaction manager's {@code beforeCommit}/{@code beforeRollback} execution listener notifications through
+     * its {@code afterCommit}/{@code afterCompletion} callbacks), the commit throws {@link IllegalStateException}
+     * because Spring is deciding or has decided the outcome of the work without it. A nested scope exits without committing, leaving
      * cleanup to the enclosing scope. An outermost commit in this state sets {@link Status#FAILED_COMMIT}
      * (see row 27 of the completion scenarios).</p>
      *
@@ -1338,9 +1339,10 @@ public final class SqlTransaction implements AutoCloseable {
          * The outermost commit did not complete. For a transaction of this library's own, the status is transient, never
          * reported once {@link SqlTransaction#commit()} has returned or thrown: a failed database commit is rolled back
          * automatically, ending {@link #ROLLED_BACK} or {@link #FAILED_ROLLBACK}. For a transaction that participates in a
-         * Spring-managed transaction, it is final: the Spring transaction had completed (or begun to complete, in its
-         * completion callbacks) before the outermost commit, and decided the outcome of the work without it, so nothing is
-         * rolled back.
+         * Spring-managed transaction, it is final: the Spring transaction had completed (or begun to complete, starting at
+         * its owning transaction manager's {@code beforeCommit}/{@code beforeRollback} execution listener notifications and
+         * through its completion callbacks) before the outermost commit, and decided the outcome of the work without it, so
+         * nothing is rolled back.
          */
         FAILED_COMMIT,
 
@@ -1378,10 +1380,44 @@ public final class SqlTransaction implements AutoCloseable {
         // depending on a mutable or user-defined DataSource.equals/hashCode on every JDBC operation.
         private final ThreadLocal<IdentityHashMap<javax.sql.DataSource, TransactionContext>> registrations = new ThreadLocal<>();
 
+        // Tracks chains temporarily removed by callOutsideTransaction so SYNCHRONIZATION_NEVER
+        // nested savepoint lifecycle events still reach suspended open participants on this thread.
+        private final ThreadLocal<ArrayList<TransactionContext>> suspendedChains = new ThreadLocal<>();
+
         /** Returns the head of this thread's transaction chain registered for {@code ds}, or {@code null} if none is. */
         TransactionContext current(final javax.sql.DataSource ds) {
             final IdentityHashMap<javax.sql.DataSource, TransactionContext> contexts = registrations.get();
             return contexts == null ? null : contexts.get(ds);
+        }
+
+        void pushSuspended(final TransactionContext head) {
+            if (head == null) {
+                return;
+            }
+            ArrayList<TransactionContext> stack = suspendedChains.get();
+            if (stack == null) {
+                stack = new ArrayList<>(2);
+                suspendedChains.set(stack);
+            }
+            stack.add(head);
+        }
+
+        void popSuspended(final TransactionContext head) {
+            if (head == null) {
+                return;
+            }
+            final ArrayList<TransactionContext> stack = suspendedChains.get();
+            if (stack != null) {
+                for (int i = stack.size() - 1; i >= 0; i--) {
+                    if (stack.get(i) == head) {
+                        stack.remove(i);
+                        break;
+                    }
+                }
+                if (stack.isEmpty()) {
+                    suspendedChains.remove();
+                }
+            }
         }
 
         // Spring can resolve distinct keys to one synchronized connection. Two local registrations
@@ -1392,29 +1428,47 @@ public final class SqlTransaction implements AutoCloseable {
                 return false;
             }
 
-            Object bound = null;
+            boolean resolved = false;
+            Object directBound = null;
+            Object unwrappedBound = null;
             for (final TransactionContext head : contexts.values()) {
-                final Object held = head.localSpringResourceOfOtherSource(ds);
-                if (held != null) {
-                    if (bound == null) {
-                        bound = JdbcUtil.boundSpringResource(ds);
-                        if (bound == null) {
-                            return false;
-                        }
+                if (!head.hasLocalSpringBindingForOtherSource(ds)) {
+                    continue;
+                }
+                if (!resolved) {
+                    // Check both the direct Spring key (catches InfrastructureProxy / equal wrappers bound to a
+                    // proxy's own holder) and the unwrapped target key (catches TransactionAwareDataSourceProxy chains).
+                    directBound = getDirectSpringResource(ds);
+                    unwrappedBound = JdbcUtil.boundSpringResource(ds);
+                    if (directBound == null && unwrappedBound == null) {
+                        return false;
                     }
-                    if (bound == held) {
-                        return true;
-                    }
+                    resolved = true;
+                }
+                if (head.sharesLocalSpringResource(ds, directBound, unwrappedBound)) {
+                    return true;
                 }
             }
             return false;
         }
 
+        private static Object getDirectSpringResource(final javax.sql.DataSource ds) {
+            if (!JdbcUtil.isInSpring) {
+                return null;
+            }
+
+            try {
+                return org.springframework.transaction.support.TransactionSynchronizationManager.getResource(ds);
+            } catch (final LinkageError e) {
+                return null;
+            }
+        }
+
         /**
          * Applies {@code action} to the rollback log of every transaction registered on this thread that participates in
-         * {@code owner}'s Spring-managed transaction, also one shadowed by a newer transaction. Every log is visited; the
-         * first failure of {@code action} is then rethrown with the later ones suppressed (a {@link VirtualMachineError}
-         * takes precedence).
+         * {@code owner}'s Spring-managed transaction, also one shadowed by a newer transaction or temporarily suspended by
+         * {@code callOutsideTransaction}. Every log is visited; the first failure of {@code action} is then rethrown with
+         * the later ones suppressed (a {@link VirtualMachineError} takes precedence).
          *
          * @param owner the Spring transaction owner, compared by identity
          * @param createIfAbsent whether to create the log of a participant that has none yet
@@ -1422,15 +1476,24 @@ public final class SqlTransaction implements AutoCloseable {
          */
         void forEachParticipantLog(final SpringTransactionOwners.Owner owner, final boolean createIfAbsent, final Consumer<RollbackActionLog> action) {
             final IdentityHashMap<javax.sql.DataSource, TransactionContext> contexts = registrations.get();
-            if (contexts == null) {
+            final ArrayList<TransactionContext> suspended = suspendedChains.get();
+            if (contexts == null && suspended == null) {
                 return;
             }
 
             // Restoring an ID can open or close another transaction on this thread. Capture
             // the participating logs before any application code can change the registry.
-            final ArrayList<RollbackActionLog> logs = new ArrayList<>(contexts.size());
-            for (final TransactionContext head : contexts.values()) {
-                head.collectParticipantLogs(owner, createIfAbsent, logs);
+            final int capacity = (contexts == null ? 0 : contexts.size()) + (suspended == null ? 0 : suspended.size());
+            final ArrayList<RollbackActionLog> logs = new ArrayList<>(capacity);
+            if (contexts != null) {
+                for (final TransactionContext head : contexts.values()) {
+                    head.collectParticipantLogs(owner, createIfAbsent, logs);
+                }
+            }
+            if (suspended != null) {
+                for (final TransactionContext head : suspended) {
+                    head.collectParticipantLogs(owner, createIfAbsent, logs);
+                }
             }
 
             // Each participant has its own rollback log. A failed warning while restoring one

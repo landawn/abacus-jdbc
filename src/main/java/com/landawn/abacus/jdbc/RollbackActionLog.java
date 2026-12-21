@@ -254,7 +254,7 @@ final class RollbackActionLog {
                 // database savepoint rollback has actually succeeded. Manual (unscoped) savepoints have no
                 // afterRollback callback and still run here (retaining the mark for repeated rollbacks).
                 if (!mark.isBoundToNestedScope()) {
-                    detachAndRunAfter(i, failureHandler);
+                    detachAndRunAfter(i, false, failureHandler);
                 }
 
                 return true;
@@ -267,7 +267,7 @@ final class RollbackActionLog {
     /**
      * Completes a {@code PROPAGATION_NESTED} savepoint rollback after Spring confirms the database savepoint rollback
      * succeeded, detaching and running all actions registered after the savepoint mark (including any registered by
-     * lower-precedence {@code savepointRollback} synchronizations before JDBC rolled back the savepoint) and discarding
+     * lower-precedence {@code savepointRollback} synchronizations before JDBC rolled back the savepoint) and removing
      * the mark. Without a mark for {@code scope} (or with a {@code null} one), nothing runs.
      *
      * @param scope the nested transaction execution status whose savepoint rolled back
@@ -283,19 +283,25 @@ final class RollbackActionLog {
                 // Spring has already released this savepoint. A setter can re-enter the log, so it
                 // must see the enclosing boundary even while the rolled-back IDs are being restored.
                 mark.discard();
-                detachAndRunAfter(i, failureHandler);
+                detachAndRunAfter(i, true, failureHandler);
 
                 return;
             }
         }
     }
 
-    private void detachAndRunAfter(final int markIndex, final Consumer<? super Throwable> failureHandler) {
-        if (markIndex + 1 == entries.size()) {
+    private void detachAndRunAfter(final int markIndex, final boolean removeMark, final Consumer<? super Throwable> failureHandler) {
+        final int size = entries.size();
+        final int firstAction = markIndex + 1;
+        if (firstAction == size) {
+            if (removeMark) {
+                entries.remove(markIndex);
+                marks--;
+            }
             return;
         }
 
-        final List<Entry> since = entries.subList(markIndex + 1, entries.size());
+        final List<Entry> since = entries.subList(firstAction, size);
         // Detach the suffix before invoking callbacks, which may append actions or roll back again.
         // Copy and count marks in one pass, avoiding the intermediate array of a sublist copy.
         final ArrayList<Entry> toRun = new ArrayList<>(since.size());
@@ -307,7 +313,14 @@ final class RollbackActionLog {
             }
         }
 
-        since.clear();
+        if (removeMark) {
+            // PROPAGATION_NESTED marks are permanently discarded; clearing [markIndex, size) drops the mark
+            // in O(1) so marks returns to 0 immediately for TransactionContext's fast drain path.
+            marks--;
+            entries.subList(markIndex, size).clear();
+        } else {
+            since.clear();
+        }
         run(toRun, failureHandler);
     }
 

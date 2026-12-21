@@ -253,7 +253,7 @@ public final class JoinInfo {
      *   <li>Ensures the property is annotated with {@code @JoinedBy}</li>
      *   <li>Validates that the property is not annotated with {@code @Column} (join properties should not be persisted directly)</li>
      *   <li>Checks that the referenced type is a valid entity class</li>
-     *   <li>Validates nonempty join column pairs, rejects missing sides or repeated {@code =} separators, and checks type compatibility</li>
+     *   <li>Validates nonempty join column pairs, rejects missing sides or repeated {@code =} separators, verifies referenced and junction join keys are mapped columns, and checks type compatibility</li>
      *   <li>For many-to-many joins, verifies the intermediate entity class exists and is properly configured; it is
      *       resolved in the entity's package through the entity class's own class loader</li>
      * </ul>
@@ -401,6 +401,7 @@ public final class JoinInfo {
                         + "' in class: " + ClassUtil.getCanonicalClassName(entityClass) + ". No referenced property found with name: '" + right[1]
                         + "' in referenced class: " + ClassUtil.getCanonicalClassName(referencedEntityClass));
             }
+            validateMappedJoinColumn(referencedEntityClass, referencedPropInfos[0], "Referenced property", joinByVal);
 
             final int dotIndexInLeft1 = left[1].indexOf('.');
 
@@ -453,6 +454,8 @@ public final class JoinInfo {
                         + "' in class: " + ClassUtil.getCanonicalClassName(entityClass) + ". No property found with name: '" + right[0]
                         + "' in middle entity class: " + ClassUtil.getCanonicalClassName(middleEntityClass));
             }
+            validateMappedJoinColumn(middleEntityClass, leftMiddlePropInfo, "Middle entity property", joinByVal);
+            validateMappedJoinColumn(middleEntityClass, rightMiddlePropInfo, "Middle entity property", joinByVal);
 
             if (!ClassUtil.wrap(srcPropInfos[0].clazz).equals(ClassUtil.wrap(leftMiddlePropInfo.clazz))
                     || !ClassUtil.wrap(referencedPropInfos[0].clazz).equals(ClassUtil.wrap(rightMiddlePropInfo.clazz))) {
@@ -517,33 +520,55 @@ public final class JoinInfo {
                 final String middleCondPropNameRaw = nextNonBlankToken(middleSelectWords, indexOfKeyword(middleSelectWords, "WHERE"));
                 final int middleFromIndex = clauseOffset(middleSelectSql, "FROM");
                 final int middleWhereIndex = clauseOffset(middleSelectSql, "WHERE");
-                N.checkState(middleSelectPropNameRaw != null && middleCondPropNameRaw != null && middleFromIndex >= 0 && middleWhereIndex > middleFromIndex,
+                N.checkState(
+                        middleSelectPropNameRaw != null && middleCondPropNameRaw != null && middleFromIndex >= 0 && middleWhereIndex >= middleFromIndex + 6,
                         "Cannot locate SELECT/FROM/WHERE in middle SELECT SQL: %s", middleSelectSql);
                 final String middleTableReference = middleSelectSql.substring(middleFromIndex + 6, middleWhereIndex).trim();
+                N.checkState(!middleTableReference.isEmpty(), "Cannot locate FROM table in middle SELECT SQL: %s", middleSelectSql);
                 final String middleTableQualifier = N.defaultIfNull(qualifierOf(middleCondPropNameRaw), lastIdentifier(middleTableReference));
                 final String middleSelectPropName = qualify(middleTableQualifier, middleSelectPropNameRaw);
                 final String middleCondPropName = qualify(middleTableQualifier, middleCondPropNameRaw);
 
                 final int fromIndex = clauseOffset(leftSelectSql, "FROM");
-                N.checkState(fromIndex >= 0 && whereIndex > fromIndex, "Cannot locate FROM in left SELECT SQL: %s", leftSelectSql);
+                N.checkState(fromIndex >= 0 && whereIndex >= fromIndex + 6, "Cannot locate FROM in left SELECT SQL: %s", leftSelectSql);
                 final List<String> leftSelectLastWords = templateTokens(wherePart);
                 // Keyword-anchored like the middle-SELECT extraction above (fixed offsets break when AS aliases shift token positions).
                 final String leftCondPropNameRaw = nextNonBlankToken(leftSelectLastWords, indexOfKeyword(leftSelectLastWords, "WHERE"));
                 N.checkState(leftCondPropNameRaw != null, "Cannot locate WHERE in left SELECT SQL: %s", leftSelectSql);
                 final String leftTableReference = leftSelectSql.substring(fromIndex + 6, whereIndex).trim();
-                final String leftTableQualifier = N.defaultIfNull(qualifierOf(leftCondPropNameRaw), lastIdentifier(leftTableReference));
-                final String leftCondPropName = qualify(leftTableQualifier, leftCondPropNameRaw);
+                N.checkState(!leftTableReference.isEmpty(), "Cannot locate FROM table in left SELECT SQL: %s", leftSelectSql);
+                final String leftQualifierFromCond = qualifierOf(leftCondPropNameRaw);
+                final String leftTableQualifier = N.defaultIfNull(leftQualifierFromCond, lastIdentifier(leftTableReference));
 
                 // A single-owner IN subquery ignores repeated junction links. Never apply DISTINCT to
                 // the outer projection, as different items can have the same selected values.
                 final String links = leftTableQualifier.toLowerCase(Locale.ROOT).contains("join_links") ? "join_pairs" : "join_links";
+                final Collection<String> defaultSelectPropNames = JdbcUtil.getSelectPropNames(referencedEntityClass);
+                String batchLeftAlias = leftTableQualifier;
+                String leftSelectSqlForBatch;
+                try {
+                    // Always qualify the referenced entity's columns in case their names overlap the junction keys.
+                    leftSelectSqlForBatch = dsl.select(defaultSelectPropNames).from(referencedEntityClass, batchLeftAlias).build().query();
+                } catch (final IllegalArgumentException e) {
+                    // Unaliased entities whose table name is a reserved SQL word (e.g. user, order, group) or starts
+                    // with a digit cannot be passed back as an explicit alias to from(Class, String). Fall back to a
+                    // non-colliding synthetic alias for batch SELECT/JOIN rendering only.
+                    if (leftQualifierFromCond != null || e.getMessage() == null || !e.getMessage().startsWith("Table alias for '")) {
+                        throw e;
+                    }
+                    batchLeftAlias = syntheticTargetAlias(middleTableQualifier, leftTableQualifier, links);
+                    leftSelectSqlForBatch = dsl.select(defaultSelectPropNames).from(referencedEntityClass, batchLeftAlias).build().query();
+                }
+                final boolean usedSyntheticAlias = !batchLeftAlias.equals(leftTableQualifier);
+                final String batchFromReference = usedSyntheticAlias ? leftTableReference + " " + batchLeftAlias : leftTableReference;
+                final String leftCondPropName = qualify(usedSyntheticAlias ? batchLeftAlias : leftTableQualifier, leftCondPropNameRaw);
                 final String pairColumns = middleCondPropName.equals(middleSelectPropName) ? middleCondPropName
                         : middleCondPropName + ", " + middleSelectPropName;
                 final String filteredPairs = pairColumns + " FROM " + middleTableReference + " WHERE " + middleCondPropName + " IN (";
                 final String ownerColumn = middleCondPropName.substring(middleTableQualifier.length());
                 final String linkOwner = links + ownerColumn;
                 final String linkTarget = links + middleSelectPropName.substring(middleTableQualifier.length());
-                final String joinPairs = " FROM " + leftTableReference + " INNER JOIN (SELECT DISTINCT ";
+                final String joinPairs = " FROM " + batchFromReference + " INNER JOIN (SELECT DISTINCT ";
                 final String pairCondition = ")) " + links + " ON " + leftCondPropName + " = " + linkTarget;
                 final String batchJoin;
                 final String batchJoinOn;
@@ -559,7 +584,7 @@ public final class JoinInfo {
                     final String matches = links + "_keys";
                     final String targetAlias = ownerColumn.toLowerCase(Locale.ROOT).contains("target_key") ? "item_key" : "target_key";
                     batchJoin = ", " + matches + ownerColumn + joinPairs + linkOwner + ", " + leftCondPropName + " AS " + targetAlias + " FROM "
-                            + leftTableReference + " INNER JOIN (SELECT " + filteredPairs;
+                            + batchFromReference + " INNER JOIN (SELECT " + filteredPairs;
                     batchJoinOn = pairCondition + ") " + matches + " ON " + leftCondPropName + " = " + matches + "." + targetAlias;
                 } else {
                     // With an exact non-aliasable target key (e.g. integer, UUID, LocalDate),
@@ -568,16 +593,12 @@ public final class JoinInfo {
                     batchJoinOn = pairCondition;
                 }
 
-                final Collection<String> defaultSelectPropNames = JdbcUtil.getSelectPropNames(referencedEntityClass);
-
-                // Always qualify the referenced entity's columns in case their names overlap the junction keys.
-                final String leftSelectSqlForBatch = dsl.select(defaultSelectPropNames).from(referencedEntityClass, leftTableQualifier).build().query();
-
                 final int fromIndexInBatch = clauseOffset(leftSelectSqlForBatch, "FROM");
                 N.checkState(fromIndexInBatch >= 0, "SQL query does not contain ' FROM ' clause: %s", leftSelectSqlForBatch);
                 final int fromLength = leftSelectSqlForBatch.length() - fromIndexInBatch;
 
                 final String batchSelectAllLeftSql = leftSelectSqlForBatch.substring(0, fromIndexInBatch) + batchJoin;
+                final String selectedLeftAlias = batchLeftAlias;
 
                 final BiFunction<Collection<String>, Integer, String> batchSqlBuilder = (selectPropNames, batchSize) -> {
                     N.checkArgNotNull(batchSize, cs.batchSize);
@@ -587,7 +608,7 @@ public final class JoinInfo {
                     if (N.isEmpty(selectPropNames)) {
                         prefix = batchSelectAllLeftSql;
                     } else {
-                        final String query = partialSelect(dsl, selectPropNames, leftTableQualifier, SqlBuilder::build);
+                        final String query = partialSelect(dsl, selectPropNames, selectedLeftAlias, SqlBuilder::build);
                         prefix = query.substring(0, query.length() - fromLength) + batchJoin;
                     }
 
@@ -644,6 +665,7 @@ public final class JoinInfo {
                             + (columnPair.length == 1 ? columnPair[0] : columnPair[1]) + "' in referenced class: "
                             + ClassUtil.getCanonicalClassName(referencedEntityClass));
                 }
+                validateMappedJoinColumn(referencedEntityClass, referencedPropInfos[i], "Referenced property", joinByVal);
 
                 if (!ClassUtil.wrap(srcPropInfos[i].clazz).equals(ClassUtil.wrap(referencedPropInfos[i].clazz))) {
                     throw new IllegalArgumentException("Invalid JoinedBy value: " + joinByVal + " for annotation @JoinedBy on property '" + joinPropInfo.name
@@ -712,20 +734,43 @@ public final class JoinInfo {
                     }
                 };
 
-                final int selectWhereIdx = clauseOffset(selectSql, "WHERE");
-                final int deleteWhereIdx = clauseOffset(deleteSql, "WHERE");
-                N.checkState(selectWhereIdx >= 0 && deleteWhereIdx >= 0, "SQL query does not contain ' WHERE ' clause: %s / %s", selectSql, deleteSql);
-                final String selectSingleCond = "(" + selectSql.substring(selectWhereIdx + 7) + ")";
-                final String deleteSingleCond = "(" + deleteSql.substring(deleteWhereIdx + 7) + ")";
+                final String[] selectInTemplate;
+                final String[] deleteInTemplate;
+                final String selectSingleCond;
+                final String selectSuffix;
+                final String deleteSingleCond;
+                final String deleteSuffix;
+                final String selectBaseSql;
+                final String deleteBaseSql;
 
-                final String selectBaseSql = selectSql.substring(0, selectWhereIdx);
-
-                // A single-key IN list differs between chunks only in its placeholder count. Render the default
-                // SELECT and the DELETE once here and repeat the placeholder, rather than rebuilding them per chunk.
-                final String[] selectInTemplate = referencedPropInfos.length == 1 ? aroundPlaceholder(keyIn(dsl.selectFrom(referencedEntityClass), 1).query())
-                        : null;
-                final String[] deleteInTemplate = referencedPropInfos.length == 1 ? aroundPlaceholder(keyIn(dsl.deleteFrom(referencedEntityClass), 1).query())
-                        : null;
+                if (referencedPropInfos.length == 1) {
+                    // A single-key IN list differs between chunks only in its placeholder count. Render the default
+                    // SELECT and the DELETE once here and repeat the placeholder, rather than rebuilding them per chunk.
+                    selectInTemplate = aroundPlaceholder(keyIn(dsl.selectFrom(referencedEntityClass), 1).query());
+                    deleteInTemplate = aroundPlaceholder(keyIn(dsl.deleteFrom(referencedEntityClass), 1).query());
+                    selectSingleCond = null;
+                    selectSuffix = null;
+                    deleteSingleCond = null;
+                    deleteSuffix = null;
+                    selectBaseSql = null;
+                    deleteBaseSql = null;
+                } else {
+                    final int selectWhereIdx = clauseOffset(selectSql, "WHERE");
+                    final int deleteWhereIdx = clauseOffset(deleteSql, "WHERE");
+                    N.checkState(
+                            selectWhereIdx >= 0 && selectWhereIdx + 7 <= selectSql.length() && deleteWhereIdx >= 0 && deleteWhereIdx + 7 <= deleteSql.length(),
+                            "SQL query does not contain ' WHERE ' clause: %s / %s", selectSql, deleteSql);
+                    final String[] selectParts = splitPredicateAndSuffix(selectSql, selectWhereIdx + 7, srcPropInfos.length);
+                    final String[] deleteParts = splitPredicateAndSuffix(deleteSql, deleteWhereIdx + 7, srcPropInfos.length);
+                    selectSingleCond = selectParts[0];
+                    selectSuffix = selectParts[1];
+                    deleteSingleCond = deleteParts[0];
+                    deleteSuffix = deleteParts[1];
+                    selectBaseSql = selectSql.substring(0, selectWhereIdx);
+                    deleteBaseSql = deleteSql.substring(0, deleteWhereIdx);
+                    selectInTemplate = null;
+                    deleteInTemplate = null;
+                }
 
                 final BiFunction<Collection<String>, Integer, String> batchSelectSqlBuilder = (selectPropNames, batchSize) -> {
                     N.checkArgNotNull(batchSize, cs.batchSize);
@@ -738,14 +783,13 @@ public final class JoinInfo {
                         return sqlBuilder.apply(selectPropNames);
                     } else if (referencedPropInfos.length > 1) {
                         final String prefix = N.isEmpty(selectPropNames) ? selectBaseSql : partialSelect(dsl, selectPropNames, null, SqlBuilder::build);
-                        return Strings.repeat(selectSingleCond, batchSize, " OR ", prefix + " WHERE (", ")");
+                        return Strings.repeat(selectSingleCond, batchSize, " OR ", prefix + " WHERE (", ")" + selectSuffix);
                     }
 
                     return N.isEmpty(selectPropNames) ? Strings.repeat("?", batchSize, ", ", selectInTemplate[0], selectInTemplate[1])
                             : partialSelect(dsl, selectPropNames, null, sb -> keyIn(sb, batchSize));
                 };
 
-                final String deleteBaseSql = deleteSql.substring(0, deleteWhereIdx);
                 final IntFunction<String> batchDeleteSqlBuilder = batchSize -> {
                     N.checkArgPositive(batchSize, cs.batchSize);
 
@@ -754,7 +798,7 @@ public final class JoinInfo {
                     } else if (referencedPropInfos.length == 1) {
                         return Strings.repeat("?", batchSize, ", ", deleteInTemplate[0], deleteInTemplate[1]);
                     } else {
-                        return Strings.repeat(deleteSingleCond, batchSize, " OR ", deleteBaseSql + " WHERE (", ")");
+                        return Strings.repeat(deleteSingleCond, batchSize, " OR ", deleteBaseSql + " WHERE (", ")" + deleteSuffix);
                     }
                 };
 
@@ -856,7 +900,7 @@ public final class JoinInfo {
             final List<?> rows = loadAtMostTwoRows(query);
             setJoinMap(entity, rows.size() == 1 ? srcEntityKeyExtractor.apply(entity) : null, rows);
         } else {
-            joinPropInfo.setPropValue(entity, query.findFirst(referencedEntityClass).orElseNull());
+            joinPropInfo.setPropValue(entity, query.setFetchSizeHint(1).findFirstOrNull(referencedEntityClass));
         }
     }
 
@@ -901,7 +945,7 @@ public final class JoinInfo {
             throw new IllegalArgumentException("Multiple join entities found for map property: " + joinPropInfo.name);
         }
 
-        final Map<Object, Object> map = N.newMap(joinPropInfo.clazz.asSubclass(Map.class), 1);
+        final Map<Object, Object> map = N.newMap(joinPropInfo.clazz.asSubclass(Map.class));
         if (!rows.isEmpty()) {
             map.put(joinKey, rows.getFirst());
         }
@@ -1041,7 +1085,7 @@ public final class JoinInfo {
             } else if (joinPropInfo.type.isMap()) {
                 groups.put(key, loadAtMostTwoRows(single));
             } else {
-                final Object first = single.findFirst(referencedEntityClass).orElseNull();
+                final Object first = single.setFetchSizeHint(1).findFirstOrNull(referencedEntityClass);
                 if (first != null) {
                     groups.put(key, List.of(first));
                 }
@@ -1568,6 +1612,9 @@ public final class JoinInfo {
             components = tuple.toArray();
         } else if (joinKey instanceof final List<?> keys) {
             components = keys.toArray();
+        } else if (joinKey instanceof final Object[] keys) {
+            // Clone so normalizing BigDecimal/mutable components never mutates the caller's array.
+            components = keys.clone();
         } else {
             return Wrapper.of(joinKey);
         }
@@ -1670,6 +1717,22 @@ public final class JoinInfo {
 
         for (final Object entity : entities) {
             checkJoinKeys(entity);
+        }
+    }
+
+    // Stores only column property names so entity classes and their loaders remain collectible.
+    private static final ClassValue<Set<String>> mappedColumnNames = new ClassValue<>() {
+        @Override
+        protected Set<String> computeValue(final Class<?> type) {
+            return Set.copyOf(JdbcUtil.getSelectPropNames(type));
+        }
+    };
+
+    private void validateMappedJoinColumn(final Class<?> targetClass, final PropInfo propInfo, final String role, final String joinByVal) {
+        if (propInfo.isTransient || propInfo.isAnnotationPresent(JoinedBy.class) || !mappedColumnNames.get(targetClass).contains(propInfo.name)) {
+            throw new IllegalArgumentException("Invalid JoinedBy value: " + joinByVal + " for annotation @JoinedBy on property '" + joinPropInfo.name
+                    + "' in class: " + ClassUtil.getCanonicalClassName(entityClass) + ". " + role + " '" + propInfo.name + "' in class: "
+                    + ClassUtil.getCanonicalClassName(targetClass) + " is not a mapped column");
         }
     }
 
@@ -1990,7 +2053,71 @@ public final class JoinInfo {
 
     /** Appends the single referenced key's {@code IN} list with {@code batchSize} placeholders and builds the statement. */
     private SP keyIn(final SqlBuilder sb, final int batchSize) {
-        return sb.append(Filters.expr(referencedPropInfos[0].name)).append(Strings.repeat("?", batchSize, ", ", " IN (", ")")).build();
+        // Use structured Filters.in rather than Filters.expr so property names matching SQL keywords (e.g. offset, limit, on)
+        // or containing non-ASCII/'$' characters resolve directly to their mapped column name.
+        final SP single = sb.where(Filters.in(referencedPropInfos[0].name, List.of(1))).build();
+        if (batchSize == 1) {
+            return single;
+        }
+        final String[] parts = aroundPlaceholder(single.query());
+        return new SP(Strings.repeat("?", batchSize, ", ", parts[0], parts[1]), single.parameters());
+    }
+
+    // Splits a composite direct WHERE clause after the placeholderCount-th '?' token and its closing ')' group
+    // delimiters so trailing dialect clauses (such as RETURNING ...) are appended once rather than per OR branch.
+    private static String[] splitPredicateAndSuffix(final String sql, final int predicateStart, final int placeholderCount) {
+        final SqlParser.TokenCursor cursor = SqlParser.cursor(sql.replace('\\', '_'));
+        int remaining = placeholderCount;
+        int depth = 0;
+        int end = -1;
+        while (cursor.next()) {
+            final int start = cursor.startIndex();
+            if (start < predicateStart) {
+                continue;
+            }
+            final int tokenEnd = cursor.endIndex();
+            final char first = sql.charAt(start);
+            final boolean singleChar = tokenEnd - start == 1;
+            if (singleChar && first == '(') {
+                depth++;
+            } else if (singleChar && first == ')') {
+                if (depth > 0) {
+                    depth--;
+                }
+                if (remaining == 0) {
+                    end = tokenEnd;
+                    if (depth == 0) {
+                        return new String[] { "(" + sql.substring(predicateStart, end) + ")", sql.substring(end) };
+                    }
+                }
+            } else if (remaining > 0) {
+                if (singleChar && first == '?' && --remaining == 0) {
+                    end = tokenEnd;
+                    if (depth == 0) {
+                        return new String[] { "(" + sql.substring(predicateStart, end) + ")", sql.substring(end) };
+                    }
+                }
+            } else if (!Strings.isBlank(sql.substring(start, tokenEnd))) {
+                break;
+            }
+        }
+        final int split = end >= 0 ? end : sql.length();
+        return new String[] { "(" + sql.substring(predicateStart, split) + ")", sql.substring(split) };
+    }
+
+    private static String syntheticTargetAlias(final String middleTableQualifier, final String leftTableQualifier, final String links) {
+        final String matches = links + "_keys";
+        for (int suffix = 0;; suffix++) {
+            final String candidate = suffix == 0 ? "join_target" : "join_target_" + suffix;
+            if (!containsIgnoreCase(middleTableQualifier, candidate) && !containsIgnoreCase(leftTableQualifier, candidate)
+                    && !containsIgnoreCase(links, candidate) && !containsIgnoreCase(matches, candidate)) {
+                return candidate;
+            }
+        }
+    }
+
+    private static boolean containsIgnoreCase(final String text, final String token) {
+        return text.toLowerCase(Locale.ROOT).contains(token);
     }
 
     // Splits a template rendered with a one-element IN list around its placeholder. The first placeholder
@@ -2158,7 +2285,7 @@ public final class JoinInfo {
      */
     private static Collection<String> withMissingProps(final ParserUtil.BeanInfo beanInfo, final Collection<String> selectPropNames,
             final PropInfo[] targetProps) {
-        Collection<String> result = null;
+        List<String> result = null;
 
         for (final PropInfo targetProp : targetProps) {
             // WHY: add only the keys no selected name covers. Adding every canonical key name whenever one was missing
@@ -2166,10 +2293,13 @@ public final class JoinInfo {
             // another alias, because the set de-duplicates spellings, not columns.
             if (!containsProp(beanInfo, selectPropNames, targetProp)) {
                 if (result == null) {
-                    result = N.newLinkedHashSet(targetProps.length + selectPropNames.size());
+                    result = new ArrayList<>(targetProps.length + selectPropNames.size());
                 }
 
-                result.add(targetProp.name);
+                // Use a List rather than a Set so caller-supplied duplicates in selectPropNames are preserved verbatim.
+                if (!result.contains(targetProp.name)) {
+                    result.add(targetProp.name);
+                }
             }
         }
 

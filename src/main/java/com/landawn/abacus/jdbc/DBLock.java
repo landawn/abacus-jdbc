@@ -220,6 +220,10 @@ public final class DBLock implements AutoCloseable {
     // Wake all retrying callers on close, even those waiting out a very long retry interval.
     private final CountDownLatch closed = new CountDownLatch(1);
 
+    // Dedicated monitor for the fast in-memory handoff between isClosed and targetCodePool so tryLock()
+    // never stalls behind close()'s blocking scheduler cancellation or JDBC DELETE I/O.
+    private final Object registrationLock = new Object();
+
     /**
      * SQL statement that deletes the expired or stale lock row of a target (a row whose
      * {@code expiry_time} has passed or that has not been refreshed within {@link #MAX_IDLE_TIME}).
@@ -294,7 +298,17 @@ public final class DBLock implements AutoCloseable {
         N.checkArgNotNull(ds, cs.ds);
         N.checkArgNotBlank(tableName, cs.tableName);
         N.checkArgNotNull(leaseTimeMillis, cs.leaseTimeMillis);
-        JdbcUtil.splitQualifiedSqlIdentifier(tableName, cs.tableName);
+        // Validate quoting policy before borrowing a connection so quote-requiring or explicitly
+        // delimited table names fail fast with IllegalArgumentException even when the DataSource is unavailable.
+        final SqlIdentifierUtil.QualifiedName parsedName = SqlIdentifierUtil.parseQualifiedName(tableName, cs.tableName);
+        if (!SqlIdentifierUtil.isIdentifierQuotingEnabled()) {
+            final String[] parts = parsedName.parts();
+            final boolean[] exact = parsedName.exact();
+            for (int i = 0; i < parts.length; i++) {
+                SqlIdentifierUtil.checkExplicitDelimiters(parts[i], exact[i]);
+                SqlIdentifierUtil.renderStoredIdentifier(parts[i], null);
+            }
+        }
 
         this.ds = ds;
         this.leaseTimeMillis = leaseTimeMillis;
@@ -810,20 +824,20 @@ public final class DBLock implements AutoCloseable {
                     throw JdbcFailures.rethrow(failure);
                 }
                 JdbcFailures.restoreInterruptIfInterrupted(e);
-                JdbcUtil.logSafely(() -> logger.debug(e, "Failed to acquire DB lock(target={}, attempt={})", target, attempt));
+                logFailure(e, () -> logger.debug(e, "Failed to acquire DB lock(target={}, attempt={})", target, attempt));
                 lastException = e;
             }
 
             if (insertedAt != null) {
                 // Keep our closed-instance exception outside the retry catch: an IllegalStateException
                 // from a driver or connection pool is an acquisition failure and must still be retried.
-                // Synchronizing with close() keeps registration in targetCodePool atomic with isClosed,
-                // while keeping JDBC cleanup and logging outside the monitor.
+                // Synchronizing with close() on registrationLock keeps registration in targetCodePool atomic
+                // with isClosed without waiting for close()'s JDBC DELETE I/O, while keeping cleanup/logging outside.
                 final boolean superseded;
                 final boolean registered;
                 final LockInfo registration = new LockInfo(code, liveTime, insertedAt.getTime());
 
-                synchronized (this) {
+                synchronized (registrationLock) {
                     // A newer owner may already have unlocked by now. Its absence from targetCodePool
                     // does not make the older code valid again. Only the latest pending code can win.
                     superseded = !pendingCodes.remove(target, code);
@@ -856,7 +870,7 @@ public final class DBLock implements AutoCloseable {
                         releaseLock(target, code);
                     } catch (final Exception cleanupFailure) {
                         JdbcFailures.restoreInterruptIfInterrupted(cleanupFailure);
-                        JdbcUtil.logSafely(() -> logger.warn(cleanupFailure, "Failed to remove unregistered DB lock(target={})", target));
+                        logFailure(cleanupFailure, () -> logger.warn(cleanupFailure, "Failed to remove unregistered DB lock(target={})", target));
                     }
                 }
             }
@@ -891,7 +905,7 @@ public final class DBLock implements AutoCloseable {
         if (failure == null) {
             JdbcUtil.logSafely(() -> logger.debug("DB lock was not acquired(target={}) within timeout={} after attempts={}", target, timeout, attemptCount));
         } else {
-            JdbcUtil.logSafely(
+            logFailure(failure,
                     () -> logger.warn(failure, "Failed to acquire DB lock(target={}) within timeout={} after attempts={}", target, timeout, attemptCount));
         }
 
@@ -1038,7 +1052,7 @@ public final class DBLock implements AutoCloseable {
             // trying the INSERT on a fresh connection.
             closeLockResources(null, conn, e);
             JdbcFailures.restoreInterruptIfInterrupted(e);
-            JdbcUtil.logSafely(() -> logger.warn(e, "Failed to remove expired DB lock(target={})", target));
+            logFailure(e, () -> logger.warn(e, "Failed to remove expired DB lock(target={})", target));
             return null;
         } catch (final Throwable e) { // NOSONAR
             closeLockResources(null, conn, e);
@@ -1203,12 +1217,18 @@ public final class DBLock implements AutoCloseable {
      */
     @Override
     public synchronized void close() {
-        if (isClosed) {
+        final boolean alreadyClosed;
+        synchronized (registrationLock) {
+            alreadyClosed = isClosed;
+            if (!alreadyClosed) {
+                isClosed = true;
+            }
+        }
+        if (alreadyClosed) {
             JdbcUtil.logSafely(() -> logger.debug("DBLock is already closed"));
             return;
         }
 
-        isClosed = true;
         closed.countDown();
 
         // Once the closed flag is visible a second close cannot retry cleanup. Defer diagnostic
@@ -1328,6 +1348,14 @@ public final class DBLock implements AutoCloseable {
     private int releaseLock(final String target, final String code) throws SQLException {
         try (LockStatement release = new LockStatement(LockOperation.RELEASE)) {
             return release.execute(target, code, null);
+        }
+    }
+
+    // Ensures an escaping non-LinkageError appender Error retains the unlogged SQL/cleanup failure as suppressed.
+    private static void logFailure(final Throwable failure, final Runnable diagnostic) {
+        final Throwable logError = logCleanupFailure(failure, diagnostic);
+        if (logError != null) {
+            throw JdbcFailures.rethrow(logError);
         }
     }
 

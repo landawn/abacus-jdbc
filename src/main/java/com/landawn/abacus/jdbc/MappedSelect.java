@@ -168,11 +168,10 @@ final class MappedSelect {
         final SqlDialect.ProductInfo productInfo = dsl.sqlDialect() == null ? null : dsl.sqlDialect().productInfo();
         final SqlScanDialect scanDialect = SqlScanDialect.of(productInfo);
         int offset = findOuterFromOffset(sql, fromClause, scanDialect);
-        if (productInfo == null && (hasDialectSpecificQuotes(firstName) || offset < 0 && mayHaveSqliteSuffix(sql))
-                && !endsWithFirstColumn(sql, offset, firstName)) {
+        if (productInfo == null && (offset < 0 || (hasDialectSpecificQuotes(firstName) && !endsWithFirstColumn(sql, offset, firstName)))) {
             // The default scanner cannot tell if E'path\' ends here, q'[...]' is an Oracle
-            // literal or [...] is an array. Verify the entire column, including any mappings,
-            // without re-evaluating the predicate or opening a connection to inspect metadata.
+            // literal, /* a /* b */ */ is nested or [...] is an array. Verify the entire column,
+            // including any mappings, without re-evaluating the predicate or opening a connection to inspect metadata.
             final String first = from.apply(column(dsl, firstName, canonicalNames[0])).build().query();
             offset = resolveUnconfiguredProjection(sql, fromClause, first, offset);
         }
@@ -220,13 +219,17 @@ final class MappedSelect {
 
     /**
      * Whether the text before {@code offset} is the first column exactly as written, or followed by the quoted label the
-     * default builders add when they render a raw expression differently ({@code expr AS "expr"}). The label must also be the
-     * first occurrence of that text, so an identical projection earlier in the statement still requires a full check.
+     * default builders add when they render a raw expression differently ({@code expr AS "expr"}). The text or label must
+     * also be the unique occurrence in the statement, so an identical projection earlier or later still requires a full check.
      */
     private static boolean endsWithFirstColumn(final String sql, final int offset, final String firstName) {
         if (offset <= 0) {
             return false;
-        } else if (sql.startsWith(firstName, offset - firstName.length())) {
+        }
+        final int start = offset - firstName.length();
+        // Enforce the same whitespace boundary as followsProjection and uniqueness so suffixes or CTE decoys cannot skip verification.
+        if (!firstName.isEmpty() && start > 0 && Character.isWhitespace(sql.charAt(start - 1)) && sql.startsWith(firstName, start)
+                && sql.indexOf(firstName) == start && sql.indexOf(firstName, start + 1) < 0) {
             return true;
         }
 
@@ -250,7 +253,7 @@ final class MappedSelect {
         final String quoteText = String.valueOf(quote);
         final String alias = " AS " + quote + label.replace(quoteText, quoteText + quoteText) + quote;
         final int start = offset - alias.length();
-        return start > 0 && sql.startsWith(alias, start) && sql.indexOf(alias) == start;
+        return start > 0 && sql.startsWith(alias, start) && sql.indexOf(alias) == start && sql.indexOf(alias, start + 1) < 0;
     }
 
     // The builders strip Unicode spaces such as U+3000 from a label, not only whitespace.
@@ -278,11 +281,6 @@ final class MappedSelect {
     private static boolean hasDialectSpecificQuotes(final String expression) {
         return expression.indexOf('$') >= 0 || expression.indexOf('[') >= 0 || expression.contains("\\'") || expression.contains("\\\"")
                 || expression.contains("q'") || expression.contains("Q'");
-    }
-
-    private static boolean mayHaveSqliteSuffix(final String sql) {
-        // A parameter in a leading CTE can hide the outer SELECT even with an ordinary first column.
-        return sql.indexOf('(') >= 0 && (sql.indexOf('$') >= 0 || sql.indexOf(':') >= 0 || sql.indexOf('@') >= 0 || sql.indexOf('#') >= 0);
     }
 
     private static int resolveUnconfiguredProjection(final String sql, final String fromClause, final String first, final int scanned) {
@@ -319,7 +317,11 @@ final class MappedSelect {
                     return false;
                 }
             } else {
-                final int after = skipComment(sql, i, len, SqlCommentStyle.MYSQL, -1);
+                // Call skipSqlComment directly so an unterminated /* comment (< 0) marks this tail unbalanced.
+                final int after = JdbcCodeGenerationUtil.skipSqlComment(sql, i, SqlCommentStyle.MYSQL, -1);
+                if (after < 0) {
+                    return false;
+                }
                 if (after > i) {
                     i = after;
                     continue;
@@ -458,7 +460,7 @@ final class MappedSelect {
                 previousTokenStart = i;
                 previousTokenEnd = ++i;
             } else if (ch == '[' && (brackets == Brackets.ARRAYS || arrayDepth > 0 || (brackets == Brackets.AUTO && JdbcCodeGenerationUtil
-                    .startsArrayExpression(sql, i, previousTokenStart, previousTokenEnd, commentStyle, false, lastHsqlCarriageReturn)))) {
+                    .startsArrayExpression(sql, i, previousTokenStart, previousTokenEnd, commentStyle, false, lastHsqlCarriageReturn, dollarQuoteMode)))) {
                 // Only an unspecified dialect needs the heuristic. A standalone array can start
                 // the projection and its literals must follow the same escape rules as the outer SQL.
                 arrayDepth++;

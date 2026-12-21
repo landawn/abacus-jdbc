@@ -493,8 +493,10 @@ class DaoCacheSnapshotTest {
         times.clear();
         map.clear();
         final Object[] copy = assertInstanceOf(Object[].class, dao.getJson("nested"));
-        final Set<?> sortedTimes = assertInstanceOf(java.util.SortedSet.class, copy[0]);
-        final Map<?, ?> sortedMap = assertInstanceOf(java.util.SortedMap.class, copy[1]);
+        final Set<?> sortedTimes = assertInstanceOf(ConcurrentSkipListSet.class, copy[0]);
+        final Map<?, ?> sortedMap = assertInstanceOf(ConcurrentSkipListMap.class, copy[1]);
+        assertSame(Comparator.reverseOrder(), ((ConcurrentSkipListSet<?>) sortedTimes).comparator());
+        assertSame(Comparator.reverseOrder(), ((ConcurrentSkipListMap<?, ?>) sortedMap).comparator());
         assertEquals(List.of(timestamp(), new Timestamp(1)), new ArrayList<>(sortedTimes));
         assertEquals(List.of(2, 1), new ArrayList<>(sortedMap.keySet()));
         assertEquals(timestamp(), sortedMap.get(2));

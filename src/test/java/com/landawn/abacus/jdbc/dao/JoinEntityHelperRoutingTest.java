@@ -631,23 +631,21 @@ class JoinEntityHelperRoutingTest {
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
-    void deleteWithoutAnInitialRoute_resolvesAgainForTheSequentialTransaction(final boolean batch) throws SQLException {
-        final Connection connection = mock(Connection.class);
-        when(source.getConnection()).thenReturn(connection);
-        when(connection.getAutoCommit()).thenReturn(true);
+    void deleteWithoutAnInitialRoute_failsWithoutResolvingDataSourceTwice(final boolean batch) throws SQLException {
+        // F044: multi-property executor deletes resolve dataSource() once; if it is null, fail fast without
+        // re-querying dataSource() or running any delete/executor work.
         doReturn(null, source).when(dao).dataSource();
         if (batch) {
-            doReturn(1).when(dao).deleteJoinEntities(parents, "created");
-            doReturn(2).when(dao).deleteJoinEntities(parents, "assigned");
-            assertEquals(3, dao.deleteJoinEntities(parents, names, executor));
+            assertThrows(IllegalStateException.class, () -> dao.deleteJoinEntities(parents, names, executor));
+            verify(dao, never()).deleteJoinEntities(parents, "created");
+            verify(dao, never()).deleteJoinEntities(parents, "assigned");
         } else {
-            doReturn(3).when(dao).deleteJoinEntities(parent, "created");
-            doReturn(4).when(dao).deleteJoinEntities(parent, "assigned");
-            assertEquals(7, dao.deleteJoinEntities(parent, names, executor));
+            assertThrows(IllegalStateException.class, () -> dao.deleteJoinEntities(parent, names, executor));
+            verify(dao, never()).deleteJoinEntities(parent, "created");
+            verify(dao, never()).deleteJoinEntities(parent, "assigned");
         }
+        verify(dao).dataSource();
         verifyNoInteractions(executor);
-        verify(connection).commit();
-        verify(connection).close();
         assertNull(DaoUtil.pinnedDataSource(dao));
     }
 

@@ -39,7 +39,8 @@ import com.landawn.abacus.util.RegExUtil;
  * entries from both sources, as described by {@link #value()}. On any other {@code default} method the
  * annotation is not used: at most one {@code value} entry and at most one {@code id} entry are ignored and the
  * body runs unchanged, while more than one {@code value} entry, or more than one {@code id} entry, fails DAO
- * initialization with {@code UnsupportedOperationException}.</p>
+ * initialization with {@code UnsupportedOperationException} (checked before blank-entry filtering and {@code id}
+ * resolution).</p>
  *
  * <p>For abstract methods on a {@link com.landawn.abacus.jdbc.dao.ReadOnlyDao ReadOnlyDao}, the SQL must
  * be a {@code SELECT}. A {@link com.landawn.abacus.jdbc.dao.NonUpdateDao NonUpdateDao} also accepts
@@ -59,9 +60,13 @@ import com.landawn.abacus.util.RegExUtil;
  * example, an {@code Optional<Integer>}) fails the call with {@code NullPointerException}. Declare
  * {@link com.landawn.abacus.util.u.Nullable Nullable} to receive such a value.</p>
  *
- * <p>An INSERT method whose sole statement argument (each element of the batch for {@link #batch()}) may be the
- * DAO entity, judged from the parameter's declared type, uses the generated-key path regardless of {@link #op()}
- * and, when inserting into the DAO's own table, returns and writes back the entity's id. An entity used as parameters
+ * <p>Every non-procedure INSERT method uses the generated-key path regardless of {@link #op()} (consistent with
+ * {@link QueryOperation#update}); query-only {@link QueryOperation} values ({@code exists}, {@code findFirst},
+ * {@code findOnlyOne}, {@code list}, {@code query}, {@code stream}, {@code queryForSingle}, and
+ * {@code queryForUnique}) are rejected on non-procedure INSERT statements with {@code UnsupportedOperationException}.
+ * An INSERT method whose sole statement argument (each element of the batch for {@link #batch()}) may be the
+ * DAO entity, judged from the parameter's declared type,
+ * writes back and returns the entity's id when inserting into the DAO's own table. An entity used as parameters
  * for another destination retains its original ID; that destination's key is converted to the declared return type.
  * Such a non-batch INSERT method may return {@code void}, {@code Void}, the DAO ID type (or a
  * supertype capable of holding that ID), or {@link com.landawn.abacus.util.u.Optional Optional&lt;ID&gt;}; a
@@ -103,12 +108,20 @@ import com.landawn.abacus.util.RegExUtil;
  * {@code UnsupportedOperationException}.</p>
  *
  * <p>A query method may return {@code void} (or {@code Void}) when it runs only for its side effect, for example
- * {@code SELECT ... FOR UPDATE}: the statement is executed, its rows are read to the end and discarded (with
- * {@code findOnlyOne}/{@code queryForUnique} semantics, more than one row still fails with
- * {@code DuplicateResultException}). Lazy results are supported only through the Abacus
+ * {@code SELECT ... FOR UPDATE}: the statement is executed and its rows are discarded. Non-unique void queries read
+ * all rows to the end; queries with {@code findOnlyOne}/{@code queryForUnique} semantics stop as soon as a second
+ * row is observed and throw {@code DuplicateResultException}. Lazy results are supported only through the Abacus
  * {@link com.landawn.abacus.util.stream.Stream}; a {@code java.util.stream} stream, an {@code Iterator}, a
  * {@code Seq}, an open query (e.g. {@code PreparedQuery}) or another Abacus stream type (e.g. {@code IntStream})
- * as the return type fails DAO initialization with {@code UnsupportedOperationException}.</p>
+ * as the return type fails DAO initialization with {@code UnsupportedOperationException}. Likewise,
+ * {@code java.util.Optional}, {@code OptionalInt}, {@code OptionalLong}, and {@code OptionalDouble} are rejected
+ * with {@code UnsupportedOperationException}; use {@code com.landawn.abacus.util.u.Optional*} or {@code Nullable}
+ * instead.</p>
+ *
+ * <p>On a checked {@code Dao} interface, every non-{@code Stream} abstract {@code @Query} method must declare
+ * either {@code throws SQLException} or {@code throws UncheckedSQLException}. Declaring both on any method, or
+ * declaring either on a {@code Stream}-returning method, fails DAO initialization with
+ * {@code UnsupportedOperationException}.</p>
  *
  * <p>Use {@link Bind} for named values and {@link BindList} for variable-length lists in positional SQL.
  * Declare stored-procedure outputs with {@link OutParameter} or {@link OutParameters}. Each query argument
@@ -162,7 +175,7 @@ import com.landawn.abacus.util.RegExUtil;
  *     long countActiveUsers() throws SQLException;
  *
  *     // Streaming a large result set with a fetch-size hint
- *     // (Stream-returning methods must NOT declare 'throws SQLException')
+ *     // (Stream-returning methods must NOT declare 'throws SQLException' or 'throws UncheckedSQLException')
  *     @Query(value = "SELECT * FROM users ORDER BY id", fetchSize = 1000)
  *     com.landawn.abacus.util.stream.Stream<User> streamAllUsers();
  *
@@ -203,12 +216,14 @@ public @interface Query {
      * This can contain any valid SQL, including SELECT, INSERT, UPDATE, DELETE, or stored procedure calls.
      *
      * <p>An ordinary abstract DAO method must specify exactly one entry; supplying more than one entry
-     * (across {@code value} and {@link #id()}) fails DAO initialization &mdash; with
-     * {@link IllegalArgumentException} when both {@code value} and {@link #id()} are supplied, or with
-     * {@code UnsupportedOperationException} when multiple entries are declared on an abstract method.
+     * (in {@code value} or {@link #id()}) fails DAO initialization with {@code UnsupportedOperationException}
+     * (checked before blank-entry filtering and {@code id} resolution), while supplying one entry in both
+     * {@code value} and {@link #id()} fails with {@link IllegalArgumentException}.
      * When the annotated method is a {@code default} method whose last parameter is a {@code String[]}, all
-     * entries from {@code value} and {@link #id()} are collected, dereferenced through the SQL mapper if
-     * applicable, and passed to that {@code String[]} parameter at runtime. The caller must leave that
+     * non-blank entries from {@code value} and all entries from {@link #id()} are collected, dereferenced through
+     * the SQL mapper if applicable, and passed to that {@code String[]} parameter at runtime. Blank {@code value}
+     * entries are dropped; if no entries remain, the argument check and injection are skipped and caller-supplied
+     * {@code String[]} values pass through. Otherwise, the caller must leave that
      * parameter empty; passing any SQL in it fails the call with {@code IllegalArgumentException}. Inline
      * SQL is passed as written (only trimmed and without a trailing {@code ;}, as described below), but SQL resolved
      * from an id is passed in its parameterized form, with named parameters already replaced by {@code ?} markers, so the
@@ -284,7 +299,9 @@ public @interface Query {
      * <p>A single {@code value} entry that contains no whitespace and equals an id defined through
      * {@link SqlSource}, a {@link SqlScript} field, or the SQL mapper supplied when the DAO is created is treated
      * as that id: the referenced SQL, and any mapper attributes of that id (timeout, fetch size, batch size), are
-     * used instead of the literal text.</p>
+     * used instead of the literal text. On a {@code default} method ending in {@code String[]}, every
+     * {@code value} entry matching a mapper id is dereferenced to SQL text, while mapper attributes are not
+     * applied.</p>
      *
      * <p>Note: On an abstract method exactly one of {@code value} or {@link #id()} must be non-empty; specifying both
      * or neither causes initialization to fail with an {@code IllegalArgumentException}. The only exception is
@@ -307,12 +324,14 @@ public @interface Query {
      * {@code IllegalArgumentException}.
      *
      * <p>An ordinary abstract DAO method must specify exactly one entry; supplying more than one entry
-     * (across {@link #value()} and {@code id}) fails DAO initialization &mdash; with
-     * {@link IllegalArgumentException} when both {@link #value()} and {@code id} are supplied, or with
-     * {@code UnsupportedOperationException} when multiple entries are declared on an abstract method.
+     * (in {@link #value()} or {@code id}) fails DAO initialization with {@code UnsupportedOperationException}
+     * (checked before blank-entry filtering and {@code id} resolution), while supplying one entry in both
+     * {@link #value()} and {@code id} fails with {@link IllegalArgumentException}.
      * When the annotated method is a {@code default} method whose last parameter is a {@code String[]}, all
-     * entries from {@link #value()} and {@code id} are collected, dereferenced through the SQL mapper if
-     * applicable, and passed to that {@code String[]} parameter at runtime. The caller must leave that
+     * non-blank entries from {@link #value()} and all entries from {@code id} are collected, dereferenced through
+     * the SQL mapper if applicable, and passed to that {@code String[]} parameter at runtime. Blank {@code value}
+     * entries are dropped; if no entries remain, the argument check and injection are skipped and caller-supplied
+     * {@code String[]} values pass through. Otherwise, the caller must leave that
      * parameter empty; passing any SQL in it fails the call with {@code IllegalArgumentException}. SQL
      * resolved from an id is passed in its parameterized form ({@code ?} markers in place of named
      * parameters), so the body must bind it positionally.</p>
@@ -396,7 +415,8 @@ public @interface Query {
      *       or the bare value and its type's default value when no row exists; throws {@code DuplicateResultException} if more than one row is found</li>
      *   <li>{@link QueryOperation#update} - Executes a non-INSERT data-modification statement and returns its row count;
      *       declaring it (or {@code largeUpdate}) on a plain read-only SELECT fails DAO initialization with
-     *       {@code UnsupportedOperationException}</li>
+     *       {@code UnsupportedOperationException}. On a non-procedure INSERT, the statement still uses the generated-key
+     *       path rather than returning the affected row count</li>
      *   <li>{@link QueryOperation#largeUpdate} - For updates affecting potentially more than {@code Integer.MAX_VALUE} rows</li>
      * </ul>
      *
@@ -463,7 +483,7 @@ public @interface Query {
      * system-time markers ({@code :now}, {@code :sysTime}, {@code :sysDate}) of named procedure SQL must follow every
      * position filled this way (or bind the IN values with {@code @Bind}); a system-time marker among those positions
      * causes DAO initialization to throw {@link UnsupportedOperationException}. When the number of those positions is
-     * only known per call (a single {@code Collection} or array argument without {@link #collectionAsSingleParameter()},
+     * only known per call (a single {@code Collection} or reference array argument without {@link #collectionAsSingleParameter()},
      * or the rows of a variable-width {@link #batch()} call, which are always bound by position), only other
      * system-time markers and registered OUT parameters may follow the first system-time marker.
      * {@code collectionAsSingleParameter} binds only one fixed position, so another input marker may follow a clock
@@ -721,8 +741,8 @@ public @interface Query {
      *       with {@code UnsupportedOperationException}</li>
      *   <li>For batch methods, each element of the batch collection is bound as one value, even when the
      *       element is itself a collection or array: at parameter 1 with positional SQL or on a stored-procedure
-     *       call, and by the name of the only named parameter (as above; an {@code @Bind} on the batch collection
-     *       is not used) with named SQL, so the injected system-time parameters are still set for every row.
+     *       call, and by the name of the only named parameter (as above; {@code @Bind} is rejected on batch
+     *       methods) with named SQL, so the injected system-time parameters are still set for every row.
      *       Procedure batches also pass the original element to its registered JDBC type. Keep each element
      *       stable during execution. Only the outer collection is copied in this mode</li>
      *   <li>This option does not call {@code Connection.createArrayOf}; to bind a database-native array,
@@ -759,6 +779,8 @@ public @interface Query {
      * and no statement arguments. Automatically supplied time values count as bindings when enabled.
      * An unannotated bean, record, map or entity ID supplies its values during binding.</p>
      *
+     * <p><strong>Note:</strong> This feature is marked as {@link Beta} and may change in future versions.</p>
+     *
      * <p>Basic examples:</p>
      * <pre>{@code
      * // Finding records with dynamic conditions containing named parameters
@@ -792,7 +814,7 @@ public @interface Query {
      *   <li>Reducing boilerplate code for time-related queries</li>
      * </ul>
      *
-     * <p><strong>Note:</strong> This feature is marked as {@code @Beta} and may change in future versions.</p>
+     * <p><strong>Note:</strong> This feature is marked as {@link Beta} and may change in future versions.</p>
      *
      * <p>Basic examples:</p>
      * <pre>{@code

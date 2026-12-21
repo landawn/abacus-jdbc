@@ -29,6 +29,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.RowId;
 import java.sql.SQLException;
+import java.sql.SQLType;
 import java.sql.SQLWarning;
 import java.sql.SQLXML;
 import java.sql.Statement;
@@ -143,10 +144,15 @@ final class ResultSetProxy implements ResultSet {
      */
     private final ResultSet delegate;
 
+    // Sentinels for generic/polymorphic columns whose metadata has already been inspected so subsequent
+    // java.sql.Date or oracle.sql.DATE rows skip repeated ResultSetMetaData.getColumnClassName() calls.
+    private static final ColumnGetter<Object> GENERIC_NON_TIMESTAMP = (rs, columnIndex) -> rs.getObject(columnIndex);
+    private static final ColumnGetter<Object> GENERIC_TIMESTAMP = (rs, columnIndex) -> rs.getObject(columnIndex);
+
     /**
      * Whether {@link #close()} reads the remaining rows and leaves the delegate open; see {@link #wrap(ResultSet, boolean)}.
      */
-    private boolean readToEndOnClose;
+    private final boolean readToEndOnClose;
 
     // Only tracked for forward-only streaming results. JDBC allows next() to fail after the first false.
     private boolean reachedEnd;
@@ -182,7 +188,14 @@ final class ResultSetProxy implements ResultSet {
      * @throws IllegalArgumentException if {@code delegate} is {@code null}
      */
     ResultSetProxy(ResultSet delegate) throws IllegalArgumentException {
+        this(delegate, false, null);
+    }
+
+    private ResultSetProxy(final ResultSet delegate, final boolean readToEndOnClose, final Throwables.Runnable<SQLException> closeHandler)
+            throws IllegalArgumentException {
         this.delegate = N.checkArgNotNull(delegate, cs.delegate);
+        this.readToEndOnClose = readToEndOnClose;
+        this.closeHandler = closeHandler;
     }
 
     /**
@@ -197,13 +210,7 @@ final class ResultSetProxy implements ResultSet {
      *         close handler), otherwise a new ResultSetProxy wrapping it; {@code null} if rs is {@code null}
      */
     static ResultSetProxy wrap(ResultSet rs) {
-        if (rs == null) {
-            return null;
-        }
-        if (rs instanceof ResultSetProxy existing && !existing.readToEndOnClose && existing.closeHandler == null) {
-            return existing;
-        }
-        return new ResultSetProxy(rs);
+        return wrap(rs, false);
     }
 
     /**
@@ -231,9 +238,7 @@ final class ResultSetProxy implements ResultSet {
         if (rs instanceof ResultSetProxy existing && existing.readToEndOnClose == readToEndOnClose && existing.closeHandler == null) {
             return existing;
         }
-        final ResultSetProxy result = new ResultSetProxy(rs);
-        result.readToEndOnClose = readToEndOnClose;
-        return result;
+        return new ResultSetProxy(rs, readToEndOnClose, null);
     }
 
     /**
@@ -262,10 +267,7 @@ final class ResultSetProxy implements ResultSet {
         if (closeHandler == null) {
             return wrap(rs, readToEndOnClose);
         }
-        final ResultSetProxy result = new ResultSetProxy(rs);
-        result.readToEndOnClose = readToEndOnClose;
-        result.closeHandler = closeHandler;
-        return result;
+        return new ResultSetProxy(rs, readToEndOnClose, closeHandler);
     }
 
     /**
@@ -284,8 +286,7 @@ final class ResultSetProxy implements ResultSet {
         // Check rs here: the constructor would name it "delegate" in the exception message.
         N.checkArgNotNull(rs, cs.rs);
         N.checkArgNotNull(closeHandler, cs.closeHandler);
-        final ResultSetProxy result = new ResultSetProxy(rs);
-        result.readToEndOnClose = true;
+        final ResultSetProxy result = new ResultSetProxy(rs, true, null);
         result.closeHandler = () -> closeHandler.accept(result);
         return result;
     }
@@ -384,8 +385,13 @@ final class ResultSetProxy implements ResultSet {
     void drainStreamingRows() throws SQLException {
         // Older drivers can stream results without implementing isClosed(). They still need to be drained.
         if (!reachedEnd && !JdbcUtil.isResultSetClosed(delegate)) {
-            while (delegate.next()) {
-                // Discard unread rows without materializing their column values.
+            if (delegate instanceof final ResultSetProxy inner) {
+                // Respect and propagate reachedEnd across nested proxies so an exhausted driver cursor is never advanced twice.
+                inner.drainStreamingRows();
+            } else {
+                while (delegate.next()) {
+                    // Discard unread rows without materializing their column values.
+                }
             }
             reachedEnd = true;
         }
@@ -1002,10 +1008,15 @@ final class ResultSetProxy implements ResultSet {
                 // can be cached, so every read goes to the driver. A Blob/Clob is still materialized (and freed), as the
                 // label form and the cached strategy do: the same column must not be a byte[] by label and an unfreed
                 // driver LOB by index. Oracle date/timestamp values are converted without caching a getter.
-                return convertWithoutMetadata(JdbcUtil.getColumnValue(delegate, columnIndex, false), columnIndex);
+                return readWithoutMetadata(columnIndex);
             }
 
             final int columnCount = metadata.getColumnCount();
+            if (columnCount < 0 || columnCount == Integer.MAX_VALUE) {
+                // Defective or legacy drivers may report negative or overflow column counts; skip index-array caching
+                // so neither new ColumnGetter<?>[columnCount + 1] nor N.newHashMap(columnGetters.length - 1) fails.
+                return columnIndex <= 0 ? delegate.getObject(columnIndex) : readValue(columnIndex, null, metadata, null);
+            }
             if (closeCalled) {
                 // A close handler can leave the cursor usable. Preserve the driver's read and conversion
                 // behavior without rebuilding caches that may never get another close() to clear them.
@@ -1070,7 +1081,7 @@ final class ResultSetProxy implements ResultSet {
                 return readValue(index, null, null, null);
             }
             if (columnGettersByLabel == null) {
-                columnGettersByLabel = columnGetters != null ? N.newHashMap(columnGetters.length - 1) : new HashMap<>();
+                columnGettersByLabel = columnGetters != null && columnGetters.length > 1 ? N.newHashMap(columnGetters.length - 1) : new HashMap<>();
             }
             label = new LabelGetter(index);
             columnGettersByLabel.put(columnLabel, label);
@@ -1087,68 +1098,91 @@ final class ResultSetProxy implements ResultSet {
 
     private Object readValue(final int columnIndex, final LabelGetter label, final ResultSetMetaData knownMetadata, final ColumnGetter<?> cachedGetter)
             throws SQLException {
-        // GET_OBJECT means the column can change type. Calling that getter directly on the delegate
-        // would bypass our metadata cache and return a raw Oracle DATE when metadata is unavailable.
-        if (cachedGetter != null && cachedGetter != ColumnGetter.GET_OBJECT) {
+        // GET_OBJECT and GENERIC_* mean the column can change type. Calling getObject directly on the delegate
+        // preserves our metadata cache and Oracle/LOB handling across subsequent rows.
+        if (cachedGetter != null && cachedGetter != ColumnGetter.GET_OBJECT && cachedGetter != GENERIC_NON_TIMESTAMP && cachedGetter != GENERIC_TIMESTAMP) {
             return cachedGetter.get(delegate, columnIndex);
         }
 
-        // Materialize and release a LOB before any further metadata access. A failed metadata lookup
-        // after getObject() used to leave the driver handle unfreed, even though LOBs need no metadata.
-        Object value = JdbcUtil.getColumnValue(delegate, columnIndex, false);
+        // Read directly from delegate so simple types are checked once and materialized LOBs skip Oracle/Date checks.
+        Object value = delegate.getObject(columnIndex);
 
         if (value == null) {
             return null; // Wait for a non-null value before selecting a getter.
         }
 
         ColumnGetter<?> getter = ColumnGetter.GET_OBJECT;
+        boolean updateCache = cachedGetter == null;
 
         if (!(value instanceof String || value instanceof Number || value instanceof Timestamp || value instanceof Boolean)) {
-            final String className = value.getClass().getName();
-            final boolean oracleTimestamp = "oracle.sql.TIMESTAMP".equals(className);
-            final boolean zonedTimestamp = "oracle.sql.TIMESTAMPTZ".equals(className) || "oracle.sql.TIMESTAMPLTZ".equals(className);
-            final boolean oracleDate = className.startsWith("oracle.sql.DATE");
+            // Materialize and release a LOB before any further metadata access. A failed metadata lookup
+            // after getObject() used to leave the driver handle unfreed, even though LOBs need no metadata.
+            if (value instanceof final Blob blob) {
+                value = JdbcUtil.materializeBlob(blob);
+            } else if (value instanceof final Clob clob) {
+                value = JdbcUtil.materializeClob(clob);
+            } else {
+                final String className = value.getClass().getName();
+                final boolean oracleTimestamp = "oracle.sql.TIMESTAMP".equals(className);
+                final boolean zonedTimestamp = "oracle.sql.TIMESTAMPTZ".equals(className) || "oracle.sql.TIMESTAMPLTZ".equals(className);
+                final boolean oracleDate = className.startsWith("oracle.sql.DATE");
 
-            if (oracleTimestamp || zonedTimestamp || oracleDate || value instanceof Date) {
-                if (cachedGetter != null && (oracleTimestamp || zonedTimestamp)) {
-                    // A generic column needs no further getter selection to convert an Oracle timestamp.
-                    return convertWithoutMetadata(value, columnIndex);
-                }
-
-                // The index lookup may already have metadata that a closed wrapper cannot retain.
-                final ResultSetMetaData metadata = knownMetadata != null ? knownMetadata : cachedMetaData();
-
-                if (metadata == null) {
-                    // Match the index fallback. A date in one row cannot establish the type of all later rows.
-                    return convertWithoutMetadata(value, columnIndex);
-                }
-
-                final String declaredType = JdbcUtil.declaredColumnClassName(metadata, columnIndex);
-                // Only specialize a known temporal column. Both java.sql.Date and Timestamp are java.util.Date,
-                // so caching getDate() for that superclass can discard the time and nanos of a later Timestamp.
-                final boolean timestampColumn = "java.sql.Timestamp".equals(declaredType) || "oracle.sql.TIMESTAMP".equals(declaredType);
-
-                if (oracleTimestamp || zonedTimestamp) {
-                    value = oracleTimestampValue(value, columnIndex);
-                    if (timestampColumn || "oracle.sql.TIMESTAMPTZ".equals(declaredType) || "oracle.sql.TIMESTAMPLTZ".equals(declaredType)) {
-                        getter = ColumnGetter.GET_TIMESTAMP;
+                if (oracleTimestamp || zonedTimestamp || oracleDate || value instanceof Date) {
+                    if (cachedGetter != null && (oracleTimestamp || zonedTimestamp)) {
+                        // A generic column needs no further getter selection to convert an Oracle timestamp.
+                        return oracleTimestampValue(value, columnIndex);
                     }
-                } else if (timestampColumn) {
-                    value = delegate.getTimestamp(columnIndex);
-                    getter = ColumnGetter.GET_TIMESTAMP;
-                } else {
-                    if (oracleDate) {
-                        value = delegate.getDate(columnIndex);
+                    if (cachedGetter == GENERIC_NON_TIMESTAMP) {
+                        return oracleDate ? delegate.getDate(columnIndex) : value;
+                    }
+                    if (cachedGetter == GENERIC_TIMESTAMP) {
+                        return delegate.getTimestamp(columnIndex);
                     }
 
-                    if ("java.sql.Date".equals(declaredType) || "oracle.sql.DATE".equals(declaredType)) {
-                        getter = ColumnGetter.GET_DATE;
+                    // The index lookup may already have metadata that a closed wrapper cannot retain.
+                    final ResultSetMetaData metadata = knownMetadata != null ? knownMetadata : cachedMetaData();
+
+                    if (metadata == null) {
+                        // Match the index fallback. A date in one row cannot establish the type of all later rows.
+                        return (oracleTimestamp || zonedTimestamp) ? oracleTimestampValue(value, columnIndex)
+                                : (oracleDate ? delegate.getTimestamp(columnIndex) : value);
+                    }
+
+                    final String declaredType = JdbcUtil.declaredColumnClassName(metadata, columnIndex);
+                    // Only specialize a known temporal column. Both java.sql.Date and Timestamp are java.util.Date,
+                    // so caching getDate() for that superclass can discard the time and nanos of a later Timestamp.
+                    final boolean timestampColumn = JdbcUtil.isTimestampColumnClassName(declaredType);
+
+                    if (oracleTimestamp || zonedTimestamp) {
+                        value = oracleTimestampValue(value, columnIndex);
+                        getter = timestampColumn ? ColumnGetter.GET_TIMESTAMP : GENERIC_NON_TIMESTAMP;
+                    } else if (timestampColumn) {
+                        value = delegate.getTimestamp(columnIndex);
+                        if (cachedGetter == null) {
+                            getter = ColumnGetter.GET_TIMESTAMP;
+                        } else {
+                            // Keep earlier non-date rows working by recording a generic timestamp sentinel.
+                            getter = GENERIC_TIMESTAMP;
+                            updateCache = true;
+                        }
+                    } else {
+                        if (oracleDate) {
+                            value = delegate.getDate(columnIndex);
+                        }
+
+                        if (cachedGetter == null) {
+                            getter = ("java.sql.Date".equals(declaredType) || "oracle.sql.DATE".equals(declaredType)) ? ColumnGetter.GET_DATE
+                                    : GENERIC_NON_TIMESTAMP;
+                        } else {
+                            getter = GENERIC_NON_TIMESTAMP;
+                            updateCache = true;
+                        }
                     }
                 }
             }
         }
 
-        if (cachedGetter == null) {
+        if (updateCache) {
             if (label != null) {
                 label.getter = getter;
             }
@@ -1164,9 +1198,17 @@ final class ResultSetProxy implements ResultSet {
     // WHY: without metadata the raw oracle.sql.TIMESTAMP/TIMESTAMPTZ/TIMESTAMPLTZ was returned, while 4.10.0 converted
     // it to a Timestamp by label. Those conversions need no metadata, so they still apply; only the getter is not cached.
     // An Oracle DATE carries a time of day (Oracle reports such a column as java.sql.Timestamp), so it is read as one.
-    private Object convertWithoutMetadata(final Object value, final int columnIndex) throws SQLException {
+    private Object readWithoutMetadata(final int columnIndex) throws SQLException {
+        final Object value = delegate.getObject(columnIndex);
+
         if (value == null || value instanceof String || value instanceof Number || value instanceof Timestamp || value instanceof Boolean) {
             return value;
+        }
+        if (value instanceof final Blob blob) {
+            return JdbcUtil.materializeBlob(blob);
+        }
+        if (value instanceof final Clob clob) {
+            return JdbcUtil.materializeClob(clob);
         }
 
         final String className = value.getClass().getName();
@@ -1844,7 +1886,7 @@ final class ResultSetProxy implements ResultSet {
      *         result set; the result set concurrency is {@code CONCUR_READ_ONLY} or this method is called on a closed result set
      */
     @Override
-    public void updateObject(int columnIndex, Object x, java.sql.SQLType targetSqlType, int scaleOrLength) throws SQLException {
+    public void updateObject(int columnIndex, Object x, SQLType targetSqlType, int scaleOrLength) throws SQLException {
         delegate.updateObject(columnIndex, x, targetSqlType, scaleOrLength);
     }
 
@@ -1860,7 +1902,7 @@ final class ResultSetProxy implements ResultSet {
      *         result set; the result set concurrency is {@code CONCUR_READ_ONLY} or this method is called on a closed result set
      */
     @Override
-    public void updateObject(int columnIndex, Object x, java.sql.SQLType targetSqlType) throws SQLException {
+    public void updateObject(int columnIndex, Object x, SQLType targetSqlType) throws SQLException {
         delegate.updateObject(columnIndex, x, targetSqlType);
     }
 
@@ -2150,7 +2192,7 @@ final class ResultSetProxy implements ResultSet {
      *         result set; the result set concurrency is {@code CONCUR_READ_ONLY} or this method is called on a closed result set
      */
     @Override
-    public void updateObject(String columnLabel, Object x, java.sql.SQLType targetSqlType, int scaleOrLength) throws SQLException {
+    public void updateObject(String columnLabel, Object x, SQLType targetSqlType, int scaleOrLength) throws SQLException {
         delegate.updateObject(columnLabel, x, targetSqlType, scaleOrLength);
     }
 
@@ -2166,7 +2208,7 @@ final class ResultSetProxy implements ResultSet {
      *         result set; the result set concurrency is {@code CONCUR_READ_ONLY} or this method is called on a closed result set
      */
     @Override
-    public void updateObject(String columnLabel, Object x, java.sql.SQLType targetSqlType) throws SQLException {
+    public void updateObject(String columnLabel, Object x, SQLType targetSqlType) throws SQLException {
         delegate.updateObject(columnLabel, x, targetSqlType);
     }
 
@@ -3068,8 +3110,8 @@ final class ResultSetProxy implements ResultSet {
      * Delegates to the underlying {@link ResultSet}.
      *
      * @param columnIndex the first column is 1, the second is 2, ...
-     * @param inputStream an object that contains the data to set the parameter value to
-     * @param length the number of bytes in the parameter data
+     * @param inputStream an object that contains the data to set the column value to
+     * @param length the number of bytes in the column data
      * @throws SQLException if the {@code columnIndex} is not valid; if the driver fails while executing {@code updateBlob} on the wrapped result
      *         set; the result set concurrency is {@code CONCUR_READ_ONLY} or this method is called on a closed result set
      */
@@ -3084,8 +3126,8 @@ final class ResultSetProxy implements ResultSet {
      * Delegates to the underlying {@link ResultSet}.
      *
      * @param columnLabel the label for the column specified with the SQL AS clause. If the SQL AS clause was not specified, then the label is the name of the column
-     * @param inputStream an object that contains the data to set the parameter value to
-     * @param length the number of bytes in the parameter data
+     * @param inputStream an object that contains the data to set the column value to
+     * @param length the number of bytes in the column data
      * @throws SQLException if the {@code columnLabel} is not valid; if the driver fails while executing {@code updateBlob} on the wrapped result
      *         set; the result set concurrency is {@code CONCUR_READ_ONLY} or this method is called on a closed result set
      */
@@ -3100,8 +3142,8 @@ final class ResultSetProxy implements ResultSet {
      * Delegates to the underlying {@link ResultSet}.
      *
      * @param columnIndex the first column is 1, the second is 2, ...
-     * @param reader an object that contains the data to set the parameter value to
-     * @param length the number of characters in the parameter data
+     * @param reader an object that contains the data to set the column value to
+     * @param length the number of characters in the column data
      * @throws SQLException if the {@code columnIndex} is not valid; if the driver fails while executing {@code updateClob} on the wrapped result
      *         set; the result set concurrency is {@code CONCUR_READ_ONLY} or this method is called on a closed result set
      */
@@ -3116,8 +3158,8 @@ final class ResultSetProxy implements ResultSet {
      * Delegates to the underlying {@link ResultSet}.
      *
      * @param columnLabel the label for the column specified with the SQL AS clause. If the SQL AS clause was not specified, then the label is the name of the column
-     * @param reader an object that contains the data to set the parameter value to
-     * @param length the number of characters in the parameter data
+     * @param reader an object that contains the data to set the column value to
+     * @param length the number of characters in the column data
      * @throws SQLException if the {@code columnLabel} is not valid; if the driver fails while executing {@code updateClob} on the wrapped result
      *         set; the result set concurrency is {@code CONCUR_READ_ONLY} or this method is called on a closed result set
      */
@@ -3132,8 +3174,8 @@ final class ResultSetProxy implements ResultSet {
      * Delegates to the underlying {@link ResultSet}.
      *
      * @param columnIndex the first column is 1, the second is 2, ...
-     * @param reader an object that contains the data to set the parameter value to
-     * @param length the number of characters in the parameter data
+     * @param reader an object that contains the data to set the column value to
+     * @param length the number of characters in the column data
      * @throws SQLException if the {@code columnIndex} is not valid; if the driver does not support national character sets; if the driver fails
      *         while executing {@code updateNClob} on the wrapped result set; the result set concurrency is {@code CONCUR_READ_ONLY} or this
      *         method is called on a closed result set
@@ -3149,8 +3191,8 @@ final class ResultSetProxy implements ResultSet {
      * Delegates to the underlying {@link ResultSet}.
      *
      * @param columnLabel the label for the column specified with the SQL AS clause. If the SQL AS clause was not specified, then the label is the name of the column
-     * @param reader an object that contains the data to set the parameter value to
-     * @param length the number of characters in the parameter data
+     * @param reader an object that contains the data to set the column value to
+     * @param length the number of characters in the column data
      * @throws SQLException if the {@code columnLabel} is not valid; if the driver does not support national character sets; if the driver fails
      *         while executing {@code updateNClob} on the wrapped result set; the result set concurrency is {@code CONCUR_READ_ONLY} or this
      *         method is called on a closed result set
@@ -3283,7 +3325,7 @@ final class ResultSetProxy implements ResultSet {
      * {@link #updateRow} or {@link #insertRow} is called. Delegates to the underlying {@link ResultSet}.
      *
      * @param columnIndex the first column is 1, the second is 2, ...
-     * @param inputStream an object that contains the data to set the parameter value to
+     * @param inputStream an object that contains the data to set the column value to
      * @throws SQLException if the {@code columnIndex} is not valid; if the driver fails while executing {@code updateBlob} on the wrapped result
      *         set; the result set concurrency is {@code CONCUR_READ_ONLY} or this method is called on a closed result set
      */
@@ -3297,7 +3339,7 @@ final class ResultSetProxy implements ResultSet {
      * {@link #updateRow} or {@link #insertRow} is called. Delegates to the underlying {@link ResultSet}.
      *
      * @param columnLabel the label for the column specified with the SQL AS clause. If the SQL AS clause was not specified, then the label is the name of the column
-     * @param inputStream an object that contains the data to set the parameter value to
+     * @param inputStream an object that contains the data to set the column value to
      * @throws SQLException if the {@code columnLabel} is not valid; if the driver fails while executing {@code updateBlob} on the wrapped result
      *         set; the result set concurrency is {@code CONCUR_READ_ONLY} or this method is called on a closed result set
      */
@@ -3311,7 +3353,7 @@ final class ResultSetProxy implements ResultSet {
      * {@link #updateRow} or {@link #insertRow} is called. Delegates to the underlying {@link ResultSet}.
      *
      * @param columnIndex the first column is 1, the second is 2, ...
-     * @param reader an object that contains the data to set the parameter value to
+     * @param reader an object that contains the data to set the column value to
      * @throws SQLException if the {@code columnIndex} is not valid; if the driver fails while executing {@code updateClob} on the wrapped result
      *         set; the result set concurrency is {@code CONCUR_READ_ONLY} or this method is called on a closed result set
      */
@@ -3325,7 +3367,7 @@ final class ResultSetProxy implements ResultSet {
      * {@link #updateRow} or {@link #insertRow} is called. Delegates to the underlying {@link ResultSet}.
      *
      * @param columnLabel the label for the column specified with the SQL AS clause. If the SQL AS clause was not specified, then the label is the name of the column
-     * @param reader an object that contains the data to set the parameter value to
+     * @param reader an object that contains the data to set the column value to
      * @throws SQLException if the {@code columnLabel} is not valid; if the driver fails while executing {@code updateClob} on the wrapped result
      *         set; the result set concurrency is {@code CONCUR_READ_ONLY} or this method is called on a closed result set
      */
@@ -3340,7 +3382,7 @@ final class ResultSetProxy implements ResultSet {
      * Delegates to the underlying {@link ResultSet}.
      *
      * @param columnIndex the first column is 1, the second is 2, ...
-     * @param reader an object that contains the data to set the parameter value to
+     * @param reader an object that contains the data to set the column value to
      * @throws SQLException if the {@code columnIndex} is not valid; if the driver does not support national character sets; if the driver fails
      *         while executing {@code updateNClob} on the wrapped result set; the result set concurrency is {@code CONCUR_READ_ONLY} or this
      *         method is called on a closed result set
@@ -3356,7 +3398,7 @@ final class ResultSetProxy implements ResultSet {
      * Delegates to the underlying {@link ResultSet}.
      *
      * @param columnLabel the label for the column specified with the SQL AS clause. If the SQL AS clause was not specified, then the label is the name of the column
-     * @param reader an object that contains the data to set the parameter value to
+     * @param reader an object that contains the data to set the column value to
      * @throws SQLException if the {@code columnLabel} is not valid; if the driver does not support national character sets; if the driver fails
      *         while executing {@code updateNClob} on the wrapped result set; the result set concurrency is {@code CONCUR_READ_ONLY} or this
      *         method is called on a closed result set

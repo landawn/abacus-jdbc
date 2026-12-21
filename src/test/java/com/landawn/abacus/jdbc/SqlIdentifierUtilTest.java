@@ -177,13 +177,6 @@ public class SqlIdentifierUtilTest extends TestBase {
 
     @Test
     public void testDelimiterPredicates() {
-        assertTrue(SqlIdentifierUtil.startsWithIdentifierDelimiter("  \"a\""));
-        assertTrue(SqlIdentifierUtil.startsWithIdentifierDelimiter("`a`"));
-        assertTrue(SqlIdentifierUtil.startsWithIdentifierDelimiter("[a]"));
-        assertFalse(SqlIdentifierUtil.startsWithIdentifierDelimiter("a"));
-        assertFalse(SqlIdentifierUtil.startsWithIdentifierDelimiter(null));
-        assertFalse(SqlIdentifierUtil.startsWithIdentifierDelimiter("   "));
-
         assertTrue(SqlIdentifierUtil.isDelimitedIdentifier(" \"a\" "));
         assertTrue(SqlIdentifierUtil.isDelimitedIdentifier("`a`"));
         assertTrue(SqlIdentifierUtil.isDelimitedIdentifier("[a]"));
@@ -237,6 +230,9 @@ public class SqlIdentifierUtilTest extends TestBase {
         assertArrayEquals(new String[] { "cat..]log", "STRASSE", "a\"b" }, name.parts());
         assertArrayEquals(new boolean[] { true, true, true }, name.exact());
         assertFalse(name.foldUnquotedParts(metadata));
+        assertFalse(name.foldUnquotedParts(0));
+        // The int overload documents returning storageCase != 0 even when every part is already exact.
+        assertTrue(name.foldUnquotedParts(1));
         verify(metadata).storesUpperCaseIdentifiers();
         assertArrayEquals(new String[] { "cat..]log", "straße", "a\"b" }, other.parts());
         assertArrayEquals(new boolean[] { true, false, true }, other.exact());
@@ -325,7 +321,6 @@ public class SqlIdentifierUtilTest extends TestBase {
         // and then decodes the delimited part; the delimiter scan must see the same delimiter instead of the control character.
         assertArrayEquals(new boolean[] { true }, SqlIdentifierUtil.explicitlyDelimitedIdentifierParts("\u0001[MyTable]", 1));
         assertArrayEquals(new boolean[] { true, false }, SqlIdentifierUtil.explicitlyDelimitedIdentifierParts("\u0001  \"S\".t", 2));
-        assertTrue(SqlIdentifierUtil.startsWithIdentifierDelimiter("\u0001\"Col\""));
 
         for (final String table : java.util.List.of("\u0001[MyTable]", "\u0001\"MyTable\"", "\u0001`MyTable`", "\u0001\"S\".t")) {
             final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderTableName(table, null));
@@ -390,14 +385,25 @@ public class SqlIdentifierUtilTest extends TestBase {
             final IllegalArgumentException lowerFailure = assertThrows(IllegalArgumentException.class,
                     () -> SqlIdentifierUtil.renderStoredIdentifier("MixedCase", null, -1));
             assertTrue(lowerFailure.getMessage().contains("Database does not support quoting identifier"), lowerFailure.getMessage());
+
+            // Blank quote strings (such as JDBC's " " sentinel) are treated as unsupported quoting.
+            assertEquals("COLUMN_NAME", SqlIdentifierUtil.renderStoredIdentifier("COLUMN_NAME", " ", 1));
+            assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderStoredIdentifier("MixedCase", " ", 1));
+
+            // Explicit delimiters must never be silently dropped when quoting is unsupported (null or blank quote).
+            for (final String noQuote : java.util.Arrays.asList(null, " ")) {
+                assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderTableNameWithQuote("\"MixedCase\"", noQuote));
+                assertThrows(IllegalArgumentException.class, () -> SqlIdentifierUtil.renderColumnNameWithQuote("\"MixedCase\"", noQuote));
+            }
         }
     }
 
     @Test
-    public void isDelimitedIdentifierUsesSameControlCharStrippingAsStartsWithDelimiter() {
-        final String controlPrefixed = "\u0001\"owner_id\"\u0002";
-        assertTrue(SqlIdentifierUtil.startsWithIdentifierDelimiter(controlPrefixed));
+    public void isDelimitedIdentifierAndStripIdentifierDelimitersAgreeOnControlCharacters() {
+        final String controlPrefixed = "\u0001\"my_col\"\u0002";
         assertTrue(SqlIdentifierUtil.isDelimitedIdentifier(controlPrefixed));
+        assertEquals("my_col", SqlIdentifierUtil.stripIdentifierDelimiters(controlPrefixed));
+        assertArrayEquals(new boolean[] { false, false }, SqlIdentifierUtil.parseQualifiedName("a.\u0001[b]", "tableName").exact());
     }
 
     @ParameterizedTest(name = "identifier={0}, quote={1}, invalid parameter={2}")
@@ -431,6 +437,7 @@ public class SqlIdentifierUtilTest extends TestBase {
     }
 
     private static java.util.stream.Stream<Arguments> invalidQuoteArguments() {
-        return java.util.stream.Stream.of(Arguments.of(null, "\"", "identifier"), Arguments.of("name", null, "quote"), Arguments.of("name", "", "quote"));
+        return java.util.stream.Stream.of(Arguments.of(null, "\"", "identifier"), Arguments.of("name", null, "quote"), Arguments.of("name", "", "quote"),
+                Arguments.of("name", " ", "quote"), Arguments.of("name", "\t", "quote"));
     }
 }

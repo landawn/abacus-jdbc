@@ -68,7 +68,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  * @see ReadOps
  * @see UncheckedDao
  */
-@SuppressWarnings({ "RedundantThrows", "resource" })
+@SuppressWarnings("RedundantThrows")
 @Beta
 sealed interface UncheckedReadOps<T, TD extends UncheckedDaoBase<T, TD>> extends ReadOps<T, TD>, UncheckedDaoBase<T, TD>
         permits UncheckedCrudReadOps, UncheckedReadOnlyDao, UncheckedDao, UncheckedNonUpdateDao {

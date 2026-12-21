@@ -25,9 +25,13 @@ import com.landawn.abacus.jdbc.JdbcUtil;
 
 /**
  * Toggles whether SQL statements are logged for a DAO method (or all matching methods on a DAO
- * type). When enabled, SQL text is logged at DEBUG level when a statement is prepared through the
- * DAO proxy, truncated to {@link #maxSqlLogLength()} characters, provided the global SQL-logging switch
+ * type). When enabled, SQL text is logged at DEBUG level for statements prepared via {@link JdbcUtil}
+ * (including through the DAO proxy, direct {@link JdbcUtil} calls in {@code default} methods, and nested
+ * DAO calls without their own {@code @SqlLogEnabled}) on the current thread during the invocation,
+ * truncated to {@link #maxSqlLogLength()} characters, provided the global SQL-logging switch
  * (on unless {@link JdbcUtil#disableSqlLogGlobally()} was called) and the logger's DEBUG level are enabled.
+ * Statements executed on other threads (for example, via an {@link java.util.concurrent.Executor}) do not
+ * inherit the thread-local setting.
  *
  * <p>The DAO proxy reads this annotation at proxy-build time ({@code DaoImpl}). A method-level
  * {@code @SqlLogEnabled} wins over any type-level one entirely: elements it omits take their defaults,

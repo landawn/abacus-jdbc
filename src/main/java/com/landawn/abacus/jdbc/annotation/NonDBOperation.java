@@ -30,11 +30,12 @@ import java.lang.annotation.Target;
  * <p>Methods annotated with {@code @NonDBOperation} will have the following behaviors disabled:</p>
  * <ul>
  *   <li>No {@link Handler @Handler} interceptors will be applied</li>
- *   <li>No DAO-scoped SQL logging ({@link SqlLogEnabled @SqlLogEnabled}) or whole-method performance logging
- *       ({@link PerfLog @PerfLog}) is added</li>
+ *   <li>No DAO-scoped SQL logging ({@link SqlLogEnabled @SqlLogEnabled}), SQL/whole-method performance logging
+ *       ({@link PerfLog @PerfLog}), or DAO debug invocation logging is added</li>
  *   <li>No {@link Transactional @Transactional} annotations will be processed</li>
- *   <li>No result-cache lookup ({@link CacheResult @CacheResult}) or invalidation
- *       ({@link RefreshCache @RefreshCache}) will be performed</li>
+ *   <li>No result-cache lookup or invalidation ({@link CacheResult @CacheResult},
+ *       {@link RefreshCache @RefreshCache}, or an active thread-local cache scope from
+ *       {@code JdbcUtil.openDaoCacheScope()}) will be performed</li>
  * </ul>
  *
  * <p><strong>Validation at DAO initialization:</strong> directly declaring method-level

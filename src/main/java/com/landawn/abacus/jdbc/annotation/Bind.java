@@ -41,7 +41,9 @@ import java.lang.annotation.Target;
  * automatically from a single <b>unannotated</b> bean parameter (see below). If an intermediate value on
  * such a path is {@code null}, the parameter is bound to SQL {@code NULL}; a token that does not resolve to
  * a property path of the bean fails the call with {@code IllegalArgumentException} when the parameters
- * are bound. A binding name absent from static named SQL fails DAO creation with
+ * are bound, except for the reserved system-time tokens ({@code :now}, {@code :sysTime}, {@code :sysDate}),
+ * which are exempt from missing-property validation during bean binding and remain unbound if
+ * {@link Query#injectCurrentTimeParameters()} is {@code false}. A binding name absent from static named SQL fails DAO creation with
  * {@code IllegalArgumentException} unless {@link Query#fragmentsContainNamedParameters()} is enabled
  * and the method accepts SQL fragments. In that case, a regular query with explicit bindings checks
  * the names against the expanded SQL before acquiring a connection. Batch rows and stored procedures
@@ -139,7 +141,7 @@ public @interface Bind {
      * if compiled parameter names are unavailable, DAO creation fails with
      * {@code UnsupportedOperationException}. A whitespace-only {@code value} (for example {@code " "})
      * does not fall back to the parameter name and is always rejected at DAO creation with
-     * {@code UnsupportedOperationException} (except for the batch case below). A resolved name absent
+     * {@code UnsupportedOperationException}. A resolved name absent
      * from static named SQL fails with {@code IllegalArgumentException}. Positional queries other than
      * stored procedures reject any {@code @Bind} with {@code UnsupportedOperationException}.</p>
      *
@@ -150,14 +152,17 @@ public @interface Bind {
      * <p><b>Stored procedures.</b> Give every input a distinct, nonblank resolved name (explicit or
      * derived from the Java parameter name via {@code -parameters}) or omit {@code @Bind}
      * from all inputs. Mixing the two forms fails DAO creation with {@code UnsupportedOperationException}.
-     * With {@code ?} placeholders the JDBC driver resolves the names. With {@code :name} markers, each
-     * binding must match a marker in the SQL. A marker can be left unbound for an {@code OUT} parameter
+     * With {@code ?} placeholders, or with {@code :name} markers when
+     * {@link Query#fragmentsContainNamedParameters()} is enabled on a method with SQL fragments, the JDBC
+     * driver resolves the names. With static {@code :name} markers, each binding must match a marker in the
+     * SQL. A marker can be left unbound for an {@code OUT} parameter
      * registered through {@link OutParameter @OutParameter}.</p>
      *
-     * <p><b>Batch methods:</b> the elements of the {@code Collection} parameter of a
-     * {@link Query#batch() batch} method supply the statement parameters, so an {@code @Bind} on it is not
-     * used for binding. It is still checked against the static SQL of a named query and still rejected on a
-     * non-procedure positional query, but the binding-setup checks above do not run.</p>
+     * <p><b>Batch methods.</b> The elements of the {@code Collection} parameter of a
+     * {@link Query#batch() batch} method supply the statement parameters, so {@code @Bind} is not
+     * supported on any parameter of a batch method (including the {@code Collection} rows parameter or an
+     * optional {@code int batchSize} parameter) and fails DAO creation with
+     * {@code UnsupportedOperationException}.</p>
      *
      * @return the named-parameter token to bind to (without the leading colon); empty means use the
      *         method parameter name (requires {@code -parameters})

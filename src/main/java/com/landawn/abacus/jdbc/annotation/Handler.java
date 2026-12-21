@@ -156,8 +156,12 @@ public @interface Handler {
      * DAO with {@link IllegalArgumentException}. If neither the implementation nor a selected
      * field exposes the proxy type, an incompatible callback can still fail at invocation time. Use a common
      * supertype such as {@code DaoBase<?, ?>} or {@code Object} for a handler shared by multiple DAO types.
-     * It is resolved through {@code Jdbc.HandlerFactory} at DAO initialization time and shared by
-     * declarations referencing the same class. If no instance is already registered, the class
+     * It is resolved through {@code Jdbc.HandlerFactory.getOrCreate(Class)} at DAO initialization time, which
+     * checks its registry and, when Spring is available, the Spring application context (by handler class and
+     * canonical class name) before instantiating via the no-argument constructor. Registered or framework-created
+     * instances are shared by declarations referencing the same class, while Spring-resolved beans retain their
+     * configured Spring scope (for example, prototype beans are not shared). If no instance is already registered
+     * or provided by Spring, the class
      * must be concrete and have a usable no-argument constructor; invalid construction requirements
      * fail with {@code IllegalArgumentException}, while constructor or reflective-access failures
      * can propagate other runtime exceptions.
@@ -176,10 +180,16 @@ public @interface Handler {
      * {@code afterInvoke()} throws a {@code VirtualMachineError}, which propagates with the primary failure
      * suppressed. Rethrowing that same primary failure from a handler does not add it to a suppression chain.</p>
      *
-     * <p>If an {@code afterInvoke()} failure prevents the caller from receiving a JDBC query or an
-     * {@code AutoCloseable} lazy result (a JDK or Abacus stream, {@code Seq} or iterator), the proxy
-     * closes that result. The same rules apply through {@code Optional} and {@code Nullable} wrappers.
-     * A resource supplied as a method argument
+     * <p>If an {@code afterInvoke()} failure prevents the caller from receiving a JDBC query, an
+     * {@code AutoCloseable} lazy result (a JDK or Abacus stream, {@code Seq} or iterator), or a live JDBC
+     * result handle ({@link java.sql.ResultSet}, {@link java.sql.Blob}, {@link java.sql.Clob},
+     * {@link java.sql.Array}, or {@link java.sql.SQLXML} &mdash; freed via {@code free()} where applicable),
+     * whether returned directly, inside {@code Optional}/{@code Nullable} wrappers, inside generated query rows
+     * ({@code Dataset}, {@code Collection}, {@code Map}, {@code Object[]}), or inside
+     * {@link com.landawn.abacus.jdbc.Jdbc.OutParamResult} procedure outputs (standalone or as the last tuple
+     * element), the proxy releases that result. The proxy captures DAO-created handles before calling
+     * {@code afterInvoke()} so handler mutations cannot leak them or release handler-supplied replacements.
+     * Any resource or handle supplied as a query-bound input argument (including inside bean or map arguments)
      * remains under the caller's control.</p>
      *
      * <p>Example handler implementation:</p>

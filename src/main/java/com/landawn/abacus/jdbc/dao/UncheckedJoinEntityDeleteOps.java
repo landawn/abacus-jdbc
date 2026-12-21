@@ -23,6 +23,8 @@ import java.util.concurrent.RejectedExecutionException;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.jdbc.cs;
+import com.landawn.abacus.util.N;
 
 /**
  * Delete-side view of {@link UncheckedJoinEntityHelper}: the join-entity <i>delete</i> operations
@@ -36,8 +38,9 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  *
  * <p><b>&#9888; Warning:</b> Outside a transaction, parallel delete operations run on the executor, each delete on a
  * connection of its own and committed on its own, and may continue after another task fails: partial database deletion is
- * therefore possible unless the application supplies stronger coordination. Inside a transaction on the DAO's data source,
- * they delete as the sequential overloads do, on the calling thread, in the transaction, stopping at the first failure.
+ * therefore possible unless the application supplies stronger coordination. Inside a transaction on the DAO's data source
+ * (or when transaction ownership cannot be determined or {@code dataSource()} returns {@code null}),
+ * they delete as the sequential overloads do, on the calling thread without using the executor, stopping at the first failure.
  * A join property name listed more than once in a collection is deleted once. Deletes retain the
  * validated names and owners even if a routing or executor callback changes the supplied collections.
  * An empty property selection at the time of the copy returns zero after argument validation
@@ -53,8 +56,8 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  * an {@link SQLException} into {@link UncheckedSQLException}, but a checked DAO doesn't. Nor is it translated when a
  * sequential operation opens a transaction, which it does to delete the join entities of more than one join property, or
  * of more than one entity, together. When running tasks asynchronously outside an active transaction, the {@link Executor}
- * overloads translate SQL-caused Spring connection-acquisition failures regardless of which DAO runs their tasks (non-SQL
- * causes and the in-transaction sequential fallback follow the sequential rules).</p>
+ * and {@code inParallel = true} overloads translate SQL-caused Spring connection-acquisition failures regardless of which DAO runs their tasks (non-SQL
+ * causes and the sequential calling-thread fallback follow the sequential rules).</p>
  *
  * @param <T> the entity type that this helper manages
  * @param <TD> the self-referencing {@link UncheckedDao} interface type that owns this helper
@@ -296,6 +299,7 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
     default int deleteJoinEntities(final T entity, final Collection<String> joinEntityPropNames, final boolean inParallel) throws IllegalArgumentException,
             IllegalStateException, RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException, ArithmeticException {
         if (inParallel) {
+            N.checkArgNotNull(entity, cs.entity);
             return deleteJoinEntities(entity, JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
         } else {
             return deleteJoinEntities(entity, joinEntityPropNames);
@@ -310,8 +314,9 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
      *
      * @param entity the entity for which to delete join entities
      * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned
-     * @param executor the executor to use for parallel deletion; not used inside a transaction on the DAO's data source, where the
-     *         joins are deleted on the calling thread, in the transaction
+     * @param executor the executor to use for parallel deletion; not used inside a transaction on the DAO's data source,
+     *         when transaction ownership cannot be determined, or when {@code dataSource()} returns {@code null}, where the
+     *         joins are deleted sequentially on the calling thread
      * @return the total number of deleted records, or 0 if {@code joinEntityPropNames} is {@code null} or empty
      * @throws IllegalArgumentException if {@code entity} or {@code executor} is {@code null}, or if any property name in
      *         {@code joinEntityPropNames} is {@code null}, empty, does not exist, or is not annotated with {@code @JoinedBy},
@@ -446,8 +451,9 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
      * @param entities the collection of entities for which to delete join entities. If {@code null} or empty, 0 is returned once
      *         {@code joinEntityPropNames} is checked
      * @param joinEntityPropNames the property names of the join entities to delete. If {@code null} or empty, 0 is returned after argument validation
-     * @param executor the executor to use for parallel deletion; not used inside a transaction on the DAO's data source, where the
-     *         joins are deleted on the calling thread, in the transaction
+     * @param executor the executor to use for parallel deletion; not used inside a transaction on the DAO's data source,
+     *         when transaction ownership cannot be determined, or when {@code dataSource()} returns {@code null}, where the
+     *         joins are deleted sequentially on the calling thread
      * @return the total number of deleted records, or 0 if {@code entities} or {@code joinEntityPropNames} is {@code null} or empty
      * @throws IllegalArgumentException if {@code executor} is {@code null}, or if any property name in
      *         {@code joinEntityPropNames} is {@code null}, empty, does not exist, or is not annotated with {@code @JoinedBy},
@@ -559,6 +565,7 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
     default int deleteAllJoinEntities(final T entity, final boolean inParallel) throws IllegalArgumentException, IllegalStateException,
             RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException, ArithmeticException {
         if (inParallel) {
+            N.checkArgNotNull(entity, cs.entity);
             return deleteAllJoinEntities(entity, executor());
         } else {
             return deleteAllJoinEntities(entity);
@@ -572,8 +579,9 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
      * overload does (stopping at the first failure).
      *
      * @param entity the entity for which to delete all join entities
-     * @param executor the executor to use for parallel deletion; not used inside a transaction on the DAO's data source, where the
-     *         joins are deleted on the calling thread, in the transaction
+     * @param executor the executor to use for parallel deletion; not used inside a transaction on the DAO's data source,
+     *         when transaction ownership cannot be determined, or when {@code dataSource()} returns {@code null}, where the
+     *         joins are deleted sequentially on the calling thread
      * @return the total number of deleted records, or 0 if the entity class has no {@code @JoinedBy} property
      * @throws IllegalArgumentException if {@code entity} or {@code executor} is {@code null},
      *         or a join being deleted has a disallowed null/default key
@@ -702,8 +710,9 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
      * overload does (stopping at the first failure).
      *
      * @param entities the collection of entities for which to delete all join entities. If {@code null} or empty, 0 is returned
-     * @param executor the executor to use for parallel deletion; not used inside a transaction on the DAO's data source, where the
-     *         joins are deleted on the calling thread, in the transaction
+     * @param executor the executor to use for parallel deletion; not used inside a transaction on the DAO's data source,
+     *         when transaction ownership cannot be determined, or when {@code dataSource()} returns {@code null}, where the
+     *         joins are deleted sequentially on the calling thread
      * @return the total number of deleted records, or 0 if {@code entities} is {@code null} or empty or the entity class
      *         has no {@code @JoinedBy} property
      * @throws IllegalArgumentException if {@code executor} is {@code null},

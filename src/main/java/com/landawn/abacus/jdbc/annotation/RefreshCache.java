@@ -72,8 +72,9 @@ import com.landawn.abacus.annotation.Beta;
  * method name starts with that entry (case-insensitive), or when the entry matches the full method name
  * as a regular expression. The filter is ignored entirely for method-level usage. The default value
  * already covers the common write-method names emitted by the Abacus DAO base interfaces. Type-level
- * {@code @RefreshCache} skips custom read-only {@link Query @Query} methods even when their names match
- * the filter (for example {@code executeLookup} or {@code updateCount}). When several
+ * {@code @RefreshCache} skips custom read-only {@link Query @Query} methods and built-in
+ * {@code CrudReadOps}/{@code UncheckedCrudReadOps} {@code refresh}/{@code batchRefresh} methods even when their names match
+ * the filter (for example {@code executeLookup}, {@code updateCount}, or {@code batchRefresh}). When several
  * interfaces of the DAO (the DAO interface itself first, then its super-interfaces) declare a type-level
  * {@code @RefreshCache}, a method uses the first one whose filter matches its name, as for
  * {@link CacheResult @CacheResult} and {@link PerfLog @PerfLog}; if that one is disabled, the method does not
@@ -99,7 +100,7 @@ import com.landawn.abacus.annotation.Beta;
  * @RefreshCache                                   // type-level: defaults cover insert/save/...
  * public interface ProductDao extends NonUpdateCrudDao<Product, Long, ProductDao> {
  *
- *     @CacheResult(enabled = true, maxLiveTimeMillis = 600_000)
+ *     @CacheResult(maxLiveTimeMillis = 600_000)
  *     @Query("SELECT * FROM product WHERE id = :id")
  *     Product findById(@Bind("id") Long id) throws SQLException;
  *
@@ -141,7 +142,7 @@ public @interface RefreshCache {
      * <pre>{@code
      * @RefreshCache
      * public interface UserDao extends NonUpdateCrudDao<User, Long, UserDao> {
-     *     @CacheResult(enabled = true)   // at least one @CacheResult is required alongside @RefreshCache
+     *     @CacheResult   // at least one @CacheResult is required alongside @RefreshCache
      *     @Query("SELECT * FROM users WHERE id = :id")
      *     User findById(@Bind("id") Long id) throws SQLException;
      *
@@ -166,9 +167,9 @@ public @interface RefreshCache {
      * method-level usage.</p>
      *
      * @return array of filter patterns for method names that should trigger cache refresh;
-     *         the default targets common write methods such as {@code update}, {@code delete},
-     *         {@code insert}, {@code save}, {@code add}, {@code remove}, {@code upsert},
-     *         {@code execute} and their {@code batch*} variants
+     *         the default targets common write methods ({@code update}, {@code delete}, {@code insert},
+     *         {@code save}, {@code add}, {@code remove}, {@code upsert}, their {@code batch*} variants,
+     *         and {@code execute})
      */
     String[] filter() default { "update", "delete", "insert", "save", "add", "remove", "upsert", "batchUpdate", "batchDelete", "batchInsert", "batchSave",
             "batchAdd", "batchRemove", "batchUpsert", "execute" };

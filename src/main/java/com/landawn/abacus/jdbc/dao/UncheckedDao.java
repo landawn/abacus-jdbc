@@ -63,6 +63,7 @@ import com.landawn.abacus.util.Throwables;
  * @see com.landawn.abacus.jdbc.dao.Dao
  * @see com.landawn.abacus.query.Filters
  */
+@SuppressWarnings({ "RedundantThrows", "resource" })
 @Beta
 public non-sealed interface UncheckedDao<T, TD extends UncheckedDao<T, TD>>
         extends UncheckedReadOps<T, TD>, UncheckedInsertOps<T, TD>, UncheckedUpdateOps<T, TD>, UncheckedDeleteOps<T, TD>, Dao<T, TD> {

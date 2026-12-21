@@ -842,7 +842,7 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
         });
         assertEquals(List.of("nested-2", "nested-1"), ran2);
         assertTrue(mark2.isObsolete());
-        assertEquals(1, log2.markCount(), "inner mark must be decremented when suffix detaches");
+        assertEquals(0, log2.markCount(), "completed nested mark and inner marks must be removed when suffix detaches");
     }
 
     // -------------------------------------------------------------------------

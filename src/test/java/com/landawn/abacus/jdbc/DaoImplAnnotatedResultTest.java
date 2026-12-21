@@ -147,7 +147,7 @@ class DaoImplAnnotatedResultTest extends DaoImplAnnotatedQueryTestSupport {
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
-    void voidSelect_consumesEveryRowEvenWhenTheUniqueContractRejectsTheResult(final boolean unique) throws SQLException {
+    void voidSelect_stopsAfterTwoRowsWhenUniqueAndDrainsOtherwise(final boolean unique) throws SQLException {
         final ResultDao dao = create(ResultDao.class);
         when(statement.execute()).thenReturn(true);
         when(rows.next()).thenReturn(true, true, true, false);
@@ -156,7 +156,7 @@ class DaoImplAnnotatedResultTest extends DaoImplAnnotatedQueryTestSupport {
         } else {
             dao.lockAll(7);
         }
-        verify(rows, times(4)).next();
+        verify(rows, times(unique ? 2 : 4)).next();
         verify(rows).close();
         verify(statement).close();
         verify(connection).close();
