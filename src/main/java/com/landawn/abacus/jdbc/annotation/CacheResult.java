@@ -36,10 +36,9 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  *
  * <p>Only {@code NonUpdateDao} and {@code ReadOnlyDao} subtypes and their {@code Unchecked} variants
  * support DAO caches. Use {@link Cache} to configure the shared pool and {@link RefreshCache} to
- * invalidate reads affected by a write. Writes never use a cached result: type-level
- * {@code @CacheResult} skips write methods and built-in {@code CrudReadOps}/{@code UncheckedCrudReadOps} {@code refresh}/{@code batchRefresh},
- * whereas an explicit method-level {@code @CacheResult(enabled = true)} on a write method or on built-in
- * {@code CrudReadOps}/{@code UncheckedCrudReadOps} {@code refresh}/{@code batchRefresh} fails DAO creation with {@link UnsupportedOperationException}.
+ * invalidate reads affected by a write. Write methods and the built-in {@code refresh}/{@code batchRefresh}
+ * methods of {@code CrudReadOps} and {@code UncheckedCrudReadOps} never use a cached result: type-level
+ * {@code @CacheResult} skips them, and an enabled method-level one fails DAO creation.
  * For a custom {@link Query}, the execution operation determines whether the method writes. A SELECT
  * named {@code executeLookup} or {@code updateCount} can still be cached. An enabled {@link RefreshCache}
  * takes precedence when both policies match a method. The method executes on every call and its result
@@ -50,12 +49,13 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * {@link #serialization()} strategy appropriate to the result's mutability. The default shares the
  * same instance with every caller.</p>
  *
- * <p>A multi-batch {@code batchGet} may need the original mapped IDs and JDBC handles to match rows and
+ * <p>A {@code batchGet} may need the original mapped IDs and JDBC handles to match rows and
  * release discarded duplicates. During capture, reads on that DAO and delegated reads targeting or
  * returning the same entity class bypass both caches. This includes rows declared through a supertype,
  * an optional, map keys or values, either element of a {@code Tuple2} or nested procedure result sets.
  * For {@code Object} results the DAO checks the values for matching rows. The completed
- * {@code batchGet} result follows its own cache policy.</p>
+ * {@code batchGet} result follows its own cache policy unless the mapper read JDBC handles or LOB
+ * streams. Both caches skip such batches to prevent copying or sharing a live resource.</p>
  *
  * <p>Built-in reads that request join entities bypass both caches, including the nested lookup of
  * the parent. The helper populates the parent in place, and a write to a related table can change
@@ -153,13 +153,23 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * fetched outside the transaction before the outer commit may then remain cached until expiration.</p>
  *
  * <h2>Validation at DAO creation</h2>
- * <p>An unsupported DAO rejects any type-level {@code @CacheResult}, even when disabled.
- * Enabling caching on a method of such a DAO, declaring explicit method-level
- * {@code @CacheResult(enabled = true)} on a write method or built-in {@code CrudReadOps}/{@code UncheckedCrudReadOps} {@code refresh}/{@code batchRefresh},
- * or enabling caching for a return type of {@code void}, {@code Void},
- * {@link com.landawn.abacus.jdbc.AbstractQuery}, {@code Iterator}, {@code Seq},
- * {@link java.util.stream.BaseStream} or an Abacus stream fails with {@link UnsupportedOperationException}.
- * If a broader return type or a value holder hides a live result, the caller receives that result and
+ * <p>The following fail with {@link UnsupportedOperationException}:</p>
+ * <ul>
+ *   <li>any type-level {@code @CacheResult} on an unsupported DAO, even when disabled, or an enabled
+ *       method-level one there;</li>
+ *   <li>an enabled method-level {@code @CacheResult} on a write method or on built-in
+ *       {@code refresh}/{@code batchRefresh};</li>
+ *   <li>caching enabled for a return type of {@code void}, {@code Void},
+ *       {@link com.landawn.abacus.jdbc.AbstractQuery}, {@code Iterator}, {@code Seq},
+ *       {@link java.util.stream.BaseStream} or an Abacus stream;</li>
+ *   <li>invalid limits on a method with caching in effect: a negative time limit, or sizes violating
+ *       {@code 0 <= minSize() <= maxSize()}. The built-in {@link com.landawn.abacus.jdbc.Jdbc.DefaultDaoCache}
+ *       also requires positive {@link #maxLiveTimeMillis()} and {@link #maxIdleTimeMillis()}. Limits on disabled
+ *       methods are ignored.</li>
+ * </ul>
+ *
+ * <h2>Results that are never cached</h2>
+ * <p>If a broader return type or a value holder hides a live result, the caller receives that result and
  * both caches skip it. Both caches also skip input streams, readers and JDBC handles (connections,
  * statements, result sets, large objects, SQL references, arrays and SQL XML), including inside optionals
  * and procedure outputs returned alone or as the final tuple element. A live handle in a cursor
@@ -172,35 +182,29 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * fails, the proxy releases the undelivered JDBC handles it can recover from the row, excluding
  * any handles the caller supplied as inputs.</p>
  *
- * <p>The built-in {@link com.landawn.abacus.jdbc.Jdbc.DefaultDaoCache} requires positive
- * {@link #maxLiveTimeMillis()} and {@link #maxIdleTimeMillis()}. Other implementations can accept zero.
- * All caches require non-negative time limits and {@code 0 <= minSize() <= maxSize()}. Invalid limits
- * on an effectively enabled method cause {@link UnsupportedOperationException} during DAO creation.
- * Limits on disabled methods are ignored.</p>
- *
- * <p><b>Usage Examples:</b></p>
+ * <h2>Examples, expiration and cache scopes</h2>
  * <pre>{@code
  * public interface UserDao extends NonUpdateCrudDao<User, Long, UserDao> {
- *     // Cache individual user lookups for 30 minutes
- *     @CacheResult(enabled = true, maxLiveTimeMillis = 1800000, maxIdleTimeMillis = 600000)
+ *     // Cache individual user lookups for 30 minutes, or until idle for 10 minutes
+ *     @CacheResult(maxLiveTimeMillis = 1800000, maxIdleTimeMillis = 600000)
  *     @Query("SELECT * FROM users WHERE id = :id")
  *     User findById(@Bind("id") Long id) throws SQLException;
  *
  *     // Cache list results with size restrictions
- *     @CacheResult(enabled = true, maxLiveTimeMillis = 300000, minSize = 1, maxSize = 100)
+ *     @CacheResult(maxLiveTimeMillis = 300000, minSize = 1, maxSize = 100)
  *     @Query("SELECT * FROM users WHERE status = :status")
  *     List<User> findByStatus(@Bind("status") String status) throws SQLException;
  *
- *     // Use Kryo serialization for complex objects
- *     @CacheResult(enabled = true, maxLiveTimeMillis = 3600000, serialization = CacheSerialization.KRYO)
+ *     // Give every caller its own copy of a mutable result
+ *     @CacheResult(maxLiveTimeMillis = 3600000, serialization = CacheSerialization.KRYO)
  *     @Query("SELECT * FROM user_profiles WHERE user_id = :userId")
  *     UserProfile getProfile(@Bind("userId") Long userId) throws SQLException;
  * }
  *
  * // Apply caching to all matching methods at type level
- * @CacheResult(enabled = true, maxLiveTimeMillis = 600000, filter = {"find.*", "get.*"})
+ * @CacheResult(maxLiveTimeMillis = 600000, filter = {"find.*", "get.*"})
  * public interface ProductDao extends NonUpdateCrudDao<Product, Long, ProductDao> {
- *     // All find* and get* methods will be cached
+ *     // Eligible find* and get* methods will be cached
  * }
  * }</pre>
  *
@@ -238,9 +242,8 @@ public @interface CacheResult {
     /**
      * Enables caching when set to {@code true} (the default).
      *
-     * <p>The default is {@code true}, matching {@link RefreshCache#enabled()}, {@link SqlLogEnabled#value()},
-     * and {@link FetchColumnByEntityClass#value()}. A bare {@code @CacheResult} or an attribute-only
-     * override such as {@code @CacheResult(maxLiveTimeMillis = 60_000)} enables caching. At the method level,
+     * <p>A bare {@code @CacheResult}, or one that only sets other attributes such as
+     * {@code @CacheResult(maxLiveTimeMillis = 60_000)}, therefore enables caching. At the method level,
      * {@code enabled = false} opts a method back out of a type-level {@code @CacheResult} declaration for the
      * DAO-level cache; it does <em>not</em> opt a query-named method out of an active thread-local
      * cache scope opened by {@code JdbcUtil.openDaoCacheScope()}.</p>
@@ -264,18 +267,10 @@ public @interface CacheResult {
      * {@link com.landawn.abacus.jdbc.Jdbc.DefaultDaoCache} requires a positive value at DAO creation.
      * A custom cache can define its own meaning for {@code 0}.</p>
      *
-     * <p>Common time duration values:</p>
-     * <ul>
-     *   <li>5 minutes: {@code 300000}</li>
-     *   <li>30 minutes: {@code 1800000}</li>
-     *   <li>1 hour: {@code 3600000}</li>
-     *   <li>24 hours: {@code 86400000}</li>
-     * </ul>
-     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Cache for 15 minutes
-     * @CacheResult(enabled = true, maxLiveTimeMillis = 900000)
+     * // Cache for at most 15 minutes
+     * @CacheResult(maxLiveTimeMillis = 900000)
      * @Query("SELECT * FROM configurations WHERE key = :key")
      * Config getConfig(@Bind("key") String key) throws SQLException;
      * }</pre>
@@ -297,7 +292,7 @@ public @interface CacheResult {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Expire if not accessed for 10 minutes
-     * @CacheResult(enabled = true, maxLiveTimeMillis = 3600000, maxIdleTimeMillis = 600000)
+     * @CacheResult(maxLiveTimeMillis = 3600000, maxIdleTimeMillis = 600000)
      * @Query("SELECT * FROM user_sessions WHERE token = :token")
      * UserSession getSession(@Bind("token") String token) throws SQLException;
      * }</pre>
@@ -321,7 +316,7 @@ public @interface CacheResult {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Only cache if result has at least 10 items
-     * @CacheResult(enabled = true, minSize = 10)
+     * @CacheResult(minSize = 10)
      * @Query("SELECT * FROM products WHERE category = :category")
      * List<Product> findByCategory(@Bind("category") String category) throws SQLException;
      * }</pre>
@@ -332,11 +327,8 @@ public @interface CacheResult {
 
     /**
      * Specifies the maximum result size for the DAO-level cache.
-     * Results with more elements than this value will not be cached.
-     * The size bound applies to {@code Collection} and object-array results (their element count),
-     * {@code Map} results (their entry count) and {@code Dataset} results (their row count); any other
-     * single-valued result, including a primitive array such as a {@code byte[]} column value, is cached
-     * regardless of {@code maxSize}.
+     * Results with more elements than this value will not be cached. The size is measured, and other
+     * results are exempt, as described by {@link #minSize()}.
      *
      * <p>This caps the number of elements per cached result. Memory usage still depends on the
      * size of the elements and the number of entries.</p>
@@ -344,7 +336,7 @@ public @interface CacheResult {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Don't cache if result has more than 1000 items
-     * @CacheResult(enabled = true, maxSize = 1000)
+     * @CacheResult(maxSize = 1000)
      * @Query("SELECT * FROM orders WHERE date >= :startDate")
      * List<Order> findOrdersSince(@Bind("startDate") Date date) throws SQLException;
      * }</pre>
@@ -354,73 +346,39 @@ public @interface CacheResult {
     int maxSize() default Integer.MAX_VALUE;
 
     /**
-     * Specifies the serialization strategy for cache storage and retrieval.
-     * This determines how objects are copied when stored in or retrieved from cache.
+     * Specifies how results are copied when stored in or retrieved from a cache.
      *
-     * <p>Available options:</p>
      * <ul>
-     *   <li>{@link CacheSerialization#NONE} (default) - No serialization, stores direct references</li>
-     *   <li>{@link CacheSerialization#KRYO} - Uses Kryo to deep-copy result graphs</li>
-     *   <li>{@link CacheSerialization#JSON} - Uses JSON round trips to create copies</li>
+     *   <li>{@link CacheSerialization#NONE} (default) - Stores and returns the same instance, so a caller that
+     *       modifies a mutable result also modifies the cached one.</li>
+     *   <li>{@link CacheSerialization#KRYO} - Deep-copies result graphs, including shared references and cycles.
+     *       Requires Kryo: if it is unavailable, DAO creation succeeds and an invocation that needs a copy fails
+     *       with {@code UnsupportedOperationException}.</li>
+     *   <li>{@link CacheSerialization#JSON} - Copies through JSON. Shared object identity and cycles are not
+     *       preserved, and some values lose their exact Java type or precision.</li>
      * </ul>
      *
-     * <p>With {@link CacheSerialization#KRYO} or {@link CacheSerialization#JSON}, copying is bypassed only for values
-     * on an explicit deeply-immutable allowlist: {@code null}, {@code String}, boxed primitives, exact
-     * {@link java.math.BigInteger}, exact {@link java.math.BigDecimal}, {@link java.util.UUID}, {@code Enum} constants,
-     * primitive optional wrappers, empty {@code Optional}/{@code Nullable} wrappers, and present-{@code null}
-     * {@code Nullable} wrappers. A {@link com.landawn.abacus.jdbc.Jdbc.OutParamResult} containing only
-     * these immutable values can also be shared. Its definitions and index or name keys are immutable.
-     * All other values—including types implementing {@link com.landawn.abacus.util.Immutable}
-     * (such as {@code ImmutableList}, {@code ImmutableEntry}, or user-defined {@code Immutable} types), which may hold
-     * mutable elements or state—are copied through the selected serializer, except that {@link CacheSerialization#JSON}
-     * additionally shares {@code java.time} values and top-level {@code Optional}/{@code Nullable} wrappers holding an
-     * allowlisted value as-is. Selecting
-     * {@link CacheSerialization#KRYO} requires an available Kryo parser whenever copying is needed; this is
-     * not checked at DAO creation, so missing dependencies or parser initialization failures surface at
-     * invocation time with {@code UnsupportedOperationException}, whose message quotes the failure and states
-     * whether Kryo, one of its dependencies, or its initialization is at fault. Copying the supported immutable wrappers
-     * also requires Kryo's Unsafe support and permission for its memory-access operations under the JVM's
-     * runtime policy. See {@link CacheSerialization#KRYO} for the supported copying contracts.</p>
+     * <p>{@link CacheSerialization} describes the copying rules and limitations of each strategy, and the immutable
+     * values that are shared instead of copied.</p>
      *
-     * <p>The default of this annotation is {@link CacheSerialization#NONE}. Unannotated methods (and
-     * methods with {@code @CacheResult(enabled = false)}) used with the thread-local DAO cache select
-     * Kryo when its parser is available and JSON otherwise, whereas an enabled
-     * {@code @CacheResult} (whose {@code enabled} defaults to {@code true}) with the default
-     * {@link CacheSerialization#NONE} also skips deep copying inside a thread-local cache scope.</p>
-     *
-     * <p>JSON copying preserves comparator instances for supported standard and library sorted containers
-     * reached through array, collection, map and optional/nullable container paths, while copying their contents.
-     * Custom concrete sorted classes reached by this comparator-preserving copy retain their constructor-created
-     * comparator and state; the copied contents are checked for changes in size, comparison keys and order.
-     * Plain {@code ImmutableSet}, {@code ImmutableMap} and {@code ImmutableBiMap} copies keep the source's
-     * iteration order, and a {@code null} map key in such a container tree stays a {@code null} key.
-     * See {@link CacheSerialization#JSON} for the container types and values that require special copying.
-     * A {@code java.sql.Timestamp}, {@code Calendar} or {@code java.time} value is
-     * copied exactly (nanos, zone and offset included) as the result, as an optional/nullable's value and anywhere
-     * in such a container tree. A top-level collection or map whose non-public class the parser cannot construct
-     * (for example that of {@code List.of(...)}) is rebuilt as the default container of its kind when the method's
-     * return type accepts it, and an {@code EnumSet} or {@code EnumMap}, as the result, as an optional/nullable's
-     * value or anywhere in a container, is copied as an {@code EnumSet} or {@code EnumMap} (see
-     * {@link CacheSerialization#JSON}).
-     * JSON does not preserve shared object identity
-     * or cycles. Shared comparator state and bean-property copying retain the limitations described in
-     * {@link CacheSerialization#JSON}.</p>
+     * <p>The strategy also applies inside a thread-local cache scope. There, unannotated methods and methods with
+     * {@code @CacheResult(enabled = false)} use Kryo when its parser is available and JSON otherwise.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Use Kryo for deep copying complex objects
-     * @CacheResult(enabled = true, serialization = CacheSerialization.KRYO)
+     * @CacheResult(serialization = CacheSerialization.KRYO)
      * @Query("SELECT * FROM user_profiles WHERE user_id = :userId")
      * UserProfile getComplexProfile(@Bind("userId") Long userId) throws SQLException;
      *
      * // Use JSON copying for cache isolation
-     * @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+     * @CacheResult(serialization = CacheSerialization.JSON)
      * @Query("SELECT * FROM audit_logs WHERE id = :id")
      * AuditLog getAuditLog(@Bind("id") Long id) throws SQLException;
      * }</pre>
      *
-     * @return the serialization strategy
-     * @see <a href="https://github.com/EsotericSoftware/kryo">Kryo Serialization</a>
+     * @return the serialization strategy; defaults to {@link CacheSerialization#NONE}
+     * @see CacheSerialization
      */
     CacheSerialization serialization() default CacheSerialization.NONE;
 
@@ -431,7 +389,7 @@ public @interface CacheResult {
      * nested forwarding method, for example:
      *
      * <pre>{@code
-     * @CacheResult(enabled = true, serialization = CacheSerialization.JSON, cacheNestedResults = false)
+     * @CacheResult(serialization = CacheSerialization.JSON, cacheNestedResults = false)
      * public interface UserDao extends ReadOnlyCrudDao<User, Long, UserDao> {
      * }
      * }</pre>
@@ -452,18 +410,15 @@ public @interface CacheResult {
      * Only methods whose names match at least one of these patterns will be cached.
      *
      * <p>Each entry matches when the method name starts with that entry (case-insensitive), or when the
-     * entry matches the full method name as a regular expression. Multiple patterns are combined with OR logic.</p>
+     * entry matches the full method name as a (case-sensitive) regular expression. This filter is ignored
+     * for method-level usage.</p>
      *
-     * <p>This filter is ignored when the annotation is applied at the method level.</p>
-     *
-     * <p>When the annotation is applied at the type level, methods whose names contain
-     * {@code "page"} or {@code "paginate"} (case-insensitive) are always skipped from caching,
-     * regardless of this filter.</p>
+     * <p>Type-level caching always skips methods whose names contain
+     * {@code "page"} or {@code "paginate"} (case-insensitive), regardless of this filter.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * @CacheResult(enabled = true,
-     *              maxLiveTimeMillis = 600000,
+     * @CacheResult(maxLiveTimeMillis = 600000,
      *              filter = {"find.*", "get.*", "load.*", "fetch.*"})
      * public interface UserDao extends NonUpdateCrudDao<User, Long, UserDao> {
      *     // Matched by the filter - results are cached:

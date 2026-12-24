@@ -49,6 +49,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -128,6 +129,32 @@ import lombok.experimental.Accessors;
  * {@link UncheckedSQLException}. A driver that reports zero columns has supplied
  * metadata and the usual column validation applies.</p>
  *
+ * <p><b>Source that would not be valid:</b> every {@code generateEntityClass(...)} and
+ * {@code generateEntityClassByQuery(...)} overload throws {@link IllegalArgumentException} when the configuration or the
+ * column metadata cannot produce valid Java source, in particular when:</p>
+ * <ul>
+ * <li>the class name or a field name is not a valid Java name, or collides with another generated, declared or imported
+ * name;</li>
+ * <li>the label of a column (its name, if the label is {@code null} or empty) is {@code null} or blank, or has leading or
+ * trailing whitespace while the abacus or JPA ({@code javax}/{@code jakarta.persistence}) {@code @Column} annotation, which
+ * rejects such a name, is emitted;</li>
+ * <li>a configured annotation class is unusable, or a field is both read-only and non-updatable;</li>
+ * <li>{@code customFieldMappings} or {@code fieldTypeAnnotationArguments} contains a {@code null} element, or an annotation
+ * argument has a {@code null} or blank target name or a {@code null} value;</li>
+ * <li>the type of a {@code customFieldMappings} entry applied to a generated column is not accessible from
+ * {@code packageName};</li>
+ * <li>{@code className} obscures the package of a qualified type or annotation name, such as a class {@code com} with a
+ * field of type {@code com.acme.Money} (the additional class body is checked as a best effort, see
+ * {@code EntityCodeConfig.className}), or a type the additional class body declares at its top level does so for a
+ * generated field or annotation (a field type that {@code fieldTypeConverter} returns can still name a type nested in such a
+ * type, such as {@code address.Kind});</li>
+ * <li>the additional class body declares a type named {@code java} at its top level or, as far as the generator recognizes
+ * it, a malformed field; or a field makes Lombok generate code that does not compile, such as {@code getClass()} for a
+ * field {@code Class} (a best effort, see {@code EntityCodeConfig.fieldNameConverter} and
+ * {@code EntityCodeConfig.additionalClassBodySource});</li>
+ * <li>{@code srcDir} is non-empty but blank.</li>
+ * </ul>
+ *
  * <p><b>Exceptions thrown by the {@code generate*Sql(...)} family:</b> in addition to the
  * {@link UncheckedSQLException} these methods may throw on a database-access error, every {@code generateSelectSql} /
  * {@code generateInsertSql} / {@code generateNamedInsertSql} / {@code generateUpdateSql} /
@@ -161,22 +188,20 @@ public final class JdbcCodeGenerationUtil {
     private static final Logger logger = LoggerFactory.getLogger(JdbcCodeGenerationUtil.class);
 
     /**
-     * Reserved/default inner-type name {@code "s"}. This constant is currently NOT consumed by this generator;
-     * it is retained as a default name for potential future use. Only {@link #X} is actually emitted.
+     * The inner-type name {@code "s"}, the same as {@link CodeGenerationUtil#S}. This generator does not use it: it emits
+     * only {@link #X}.
      */
     public static final String S = "s";
 
     /**
-     * Reserved/default inner-type name {@code "sf"}. This constant is currently NOT consumed by this generator;
-     * it is retained as a default name for potential future use. Only {@link #X} is actually emitted.
+     * The inner-type name {@code "sf"}, the same as {@link CodeGenerationUtil#SF}. This generator does not use it: it emits
+     * only {@link #X}.
      */
     public static final String SF = "sf";
 
     /**
-     * Default name of the inner interface that holds field(property) name constants inside a generated entity class.
-     * This is the only one of {@link #S}/{@link #SF}/{@code X} actually emitted by the generator: it produces a
-     * {@code public interface x} that declares a {@code String} constant for each field, providing compile-time-safe
-     * field-name references. It is generated only when {@code EntityCodeConfig.generatePropNameTable} is enabled.
+     * Name of the inner interface of a generated entity class that declares a {@code String} constant for each field
+     * (property) name. It is generated only when {@code EntityCodeConfig.generatePropNameTable} is enabled.
      */
     public static final String X = "x";
 
@@ -344,12 +369,10 @@ public final class JdbcCodeGenerationUtil {
      * @param ds the data source to connect to the database
      * @param tableName the name of the table for which to generate the entity class
      * @return the generated entity class as a string containing the complete Java source code
-     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, {@code tableName} is {@code null}, blank, or malformed, or the derived class or
-     *         field names are invalid or collide.
-     *         Identifier quoting is disabled: explicitly delimited, non-simple or common reserved table-name parts are rejected.
-     *         Also thrown when the column metadata can't produce valid source: a column's label (or, when the label
-     *         is {@code null} or empty, its name) is {@code null} or blank, or a
-     *         column name has leading or trailing whitespace (rejected by the emitted {@code @Column} annotation).
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, {@code tableName} is
+     *         {@code null}, blank or malformed, or has a part that is explicitly delimited, not a simple identifier or a common
+     *         reserved name, or the derived names or the column metadata cannot produce valid Java source (see the class
+     *         description)
      * @throws UncheckedSQLException if opening the connection, reading database, column or primary-key metadata, querying the table, or closing
      *         JDBC resources fails
      */
@@ -375,22 +398,10 @@ public final class JdbcCodeGenerationUtil {
      * @param tableName the name of the table for which to generate the entity class
      * @param config the configuration for customizing the generated entity class. If {@code null}, default configuration is used
      * @return the generated entity class as a string containing the complete Java source code
-     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, or if {@code tableName} is {@code null}, blank, or malformed, or the
-     *         configuration cannot produce valid Java source (for example, names collide, an annotation is unusable, or a field is both read-only and
-     *         non-updatable), {@code config.customFieldMappings} contains a {@code null} element, {@code config.fieldTypeAnnotationArguments}
-     *         contains a {@code null} element, a {@code null} or blank target name or a {@code null} annotation argument, or {@code config.srcDir}
-     *         is non-empty but blank.
-     *         Identifier quoting is disabled: explicitly delimited, non-simple or common reserved table-name parts are rejected.
-     *         Also thrown when the column metadata can't produce valid source: a column's label (or, when the label
-     *         is {@code null} or empty, its name) is {@code null} or blank; a
-     *         column name has leading or trailing whitespace while the abacus or JPA ({@code javax}/{@code jakarta.persistence})
-     *         {@code @Column} annotation is emitted; the type of a {@code config.customFieldMappings} entry applied to a generated
-     *         column is not accessible from {@code config.packageName} (also when it is in the unnamed package and
-     *         {@code config.packageName} is set); or {@code config.className} obscures the package of a
-     *         qualified type or annotation name the generator emits or finds in a field of {@code config.additionalClassBodySource}
-     *         (for example class {@code com} with a field of type {@code com.acme.Money}, or with a built-in annotation emitted qualified,
-     *         such as {@code @com.landawn.abacus.annotation.ReadOnly}; the additional class body is checked as a best effort, see
-     *         {@code EntityCodeConfig.className}).
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, {@code tableName} is
+     *         {@code null}, blank or malformed, or has a part that is explicitly delimited, not a simple identifier or a common
+     *         reserved name, or {@code config} or the column metadata cannot produce valid Java source (see the class
+     *         description)
      * @throws UncheckedSQLException if opening the connection, reading database, column or primary-key metadata, querying the table, or closing
      *         JDBC resources fails
      * @throws UncheckedIOException if {@code config.srcDir} is set and writing the generated source file fails
@@ -420,12 +431,9 @@ public final class JdbcCodeGenerationUtil {
      * @param conn the database connection to use
      * @param tableName the name of the table for which to generate the entity class
      * @return the generated entity class as a string containing the complete Java source code
-     * @throws IllegalArgumentException if {@code conn} is {@code null}, {@code tableName} is {@code null}, blank, or malformed, or the derived class
-     *         or field names are invalid or collide.
-     *         Identifier quoting is disabled: explicitly delimited, non-simple or common reserved table-name parts are rejected.
-     *         Also thrown when the column metadata can't produce valid source: a column's label (or, when the label
-     *         is {@code null} or empty, its name) is {@code null} or blank, or a
-     *         column name has leading or trailing whitespace (rejected by the emitted {@code @Column} annotation).
+     * @throws IllegalArgumentException if {@code conn} is {@code null}, {@code tableName} is {@code null}, blank or malformed, or has
+     *         a part that is explicitly delimited, not a simple identifier or a common reserved name, or the derived names or the
+     *         column metadata cannot produce valid Java source (see the class description)
      * @throws UncheckedSQLException if reading database, column or primary-key metadata, querying the table, or closing the query's JDBC resources
      *         fails
      */
@@ -449,22 +457,9 @@ public final class JdbcCodeGenerationUtil {
      * @param tableName the name of the table for which to generate the entity class
      * @param config the configuration for customizing the generated entity class. If {@code null}, default configuration is used
      * @return the generated entity class as a string containing the complete Java source code
-     * @throws IllegalArgumentException if {@code conn} is {@code null}, or if {@code tableName} is {@code null}, blank, or malformed, or the
-     *         configuration cannot produce valid Java source (for example, names collide, an annotation is unusable, or a field is both read-only and
-     *         non-updatable), {@code config.customFieldMappings} contains a {@code null} element, {@code config.fieldTypeAnnotationArguments}
-     *         contains a {@code null} element, a {@code null} or blank target name or a {@code null} annotation argument, or {@code config.srcDir}
-     *         is non-empty but blank.
-     *         Identifier quoting is disabled: explicitly delimited, non-simple or common reserved table-name parts are rejected.
-     *         Also thrown when the column metadata can't produce valid source: a column's label (or, when the label
-     *         is {@code null} or empty, its name) is {@code null} or blank; a
-     *         column name has leading or trailing whitespace while the abacus or JPA ({@code javax}/{@code jakarta.persistence})
-     *         {@code @Column} annotation is emitted; the type of a {@code config.customFieldMappings} entry applied to a generated
-     *         column is not accessible from {@code config.packageName} (also when it is in the unnamed package and
-     *         {@code config.packageName} is set); or {@code config.className} obscures the package of a
-     *         qualified type or annotation name the generator emits or finds in a field of {@code config.additionalClassBodySource}
-     *         (for example class {@code com} with a field of type {@code com.acme.Money}, or with a built-in annotation emitted qualified,
-     *         such as {@code @com.landawn.abacus.annotation.ReadOnly}; the additional class body is checked as a best effort, see
-     *         {@code EntityCodeConfig.className}).
+     * @throws IllegalArgumentException if {@code conn} is {@code null}, {@code tableName} is {@code null}, blank or malformed, or has
+     *         a part that is explicitly delimited, not a simple identifier or a common reserved name, or {@code config} or the
+     *         column metadata cannot produce valid Java source (see the class description)
      * @throws UncheckedSQLException if reading database, column or primary-key metadata, querying the table, or closing the query's JDBC resources
      *         fails
      * @throws UncheckedIOException if {@code config.srcDir} is set and writing the generated source file fails
@@ -498,11 +493,9 @@ public final class JdbcCodeGenerationUtil {
      *         driver reports the type of every column before execution; otherwise the query is executed to obtain metadata, requesting at most
      *         one row when the driver supports {@code setMaxRows}. A predicate such as {@code WHERE 1 = 0} avoids fetching rows on that fallback path
      * @return the generated entity class as a string containing the complete Java source code
-     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, {@code entityName} is {@code null}, blank or only whitespace and control characters, {@code query} is {@code null} or
-     *         blank, or if a generated class or field name is not a valid Java identifier or collides with another generated or imported name.
-     *         Also thrown when the column metadata can't produce valid source: a column's label (or, when the label
-     *         is {@code null} or empty, its name) is {@code null} or blank, or a
-     *         column name has leading or trailing whitespace (rejected by the emitted {@code @Column} annotation).
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, {@code entityName} is
+     *         {@code null}, blank or only whitespace and control characters, {@code query} is {@code null} or blank, or the derived
+     *         names or the column metadata cannot produce valid Java source (see the class description)
      * @throws UncheckedSQLException if opening the connection, querying rows or metadata, or closing JDBC resources fails
      */
     public static String generateEntityClassByQuery(final DataSource ds, final String entityName, final String query)
@@ -535,21 +528,9 @@ public final class JdbcCodeGenerationUtil {
      *         one row when the driver supports {@code setMaxRows}. A predicate such as {@code WHERE 1 = 0} avoids fetching rows on that fallback path
      * @param config the configuration for customizing the generated entity class. If {@code null}, default configuration is used
      * @return the generated entity class as a string containing the complete Java source code
-     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, {@code entityName} is {@code null}, blank or only whitespace and control characters, {@code query} is {@code null} or
-     *         blank, or if the configuration cannot produce valid Java source (for example, generated names are invalid or collide, an annotation is
-     *         unusable, or a field is both read-only and non-updatable), {@code config.customFieldMappings} contains a {@code null} element,
-     *         {@code config.fieldTypeAnnotationArguments} contains a {@code null} element, a {@code null} or blank target name or a {@code null}
-     *         annotation argument, or {@code config.srcDir} is non-empty but blank.
-     *         Also thrown when the column metadata can't produce valid source: a column's label (or, when the label
-     *         is {@code null} or empty, its name) is {@code null} or blank; a
-     *         column name has leading or trailing whitespace while the abacus or JPA ({@code javax}/{@code jakarta.persistence})
-     *         {@code @Column} annotation is emitted; the type of a {@code config.customFieldMappings} entry applied to a generated
-     *         column is not accessible from {@code config.packageName} (also when it is in the unnamed package and
-     *         {@code config.packageName} is set); or {@code config.className} obscures the package of a
-     *         qualified type or annotation name the generator emits or finds in a field of {@code config.additionalClassBodySource}
-     *         (for example class {@code com} with a field of type {@code com.acme.Money}, or with a built-in annotation emitted qualified,
-     *         such as {@code @com.landawn.abacus.annotation.ReadOnly}; the additional class body is checked as a best effort, see
-     *         {@code EntityCodeConfig.className}).
+     * @throws IllegalArgumentException if {@code ds} is {@code null} or returns a {@code null} connection, {@code entityName} is
+     *         {@code null}, blank or only whitespace and control characters, {@code query} is {@code null} or blank, or
+     *         {@code config} or the column metadata cannot produce valid Java source (see the class description)
      * @throws UncheckedSQLException if opening the connection, querying rows or metadata, or closing JDBC resources fails
      * @throws UncheckedIOException if {@code config.srcDir} is set and writing the generated source file fails
      */
@@ -581,11 +562,9 @@ public final class JdbcCodeGenerationUtil {
      *         driver reports the type of every column before execution; otherwise the query is executed to obtain metadata, requesting at most
      *         one row when the driver supports {@code setMaxRows}. A predicate such as {@code WHERE 1 = 0} avoids fetching rows on that fallback path
      * @return the generated entity class as a string containing the complete Java source code
-     * @throws IllegalArgumentException if {@code conn} is {@code null}, {@code entityName} is {@code null}, blank or only whitespace and control characters, {@code query} is {@code null} or
-     *         blank, or if a generated class or field name is not a valid Java identifier or collides with another generated or imported name.
-     *         Also thrown when the column metadata can't produce valid source: a column's label (or, when the label
-     *         is {@code null} or empty, its name) is {@code null} or blank, or a
-     *         column name has leading or trailing whitespace (rejected by the emitted {@code @Column} annotation).
+     * @throws IllegalArgumentException if {@code conn} is {@code null}, {@code entityName} is {@code null}, blank or only whitespace
+     *         and control characters, {@code query} is {@code null} or blank, or the derived names or the column metadata cannot
+     *         produce valid Java source (see the class description)
      * @throws UncheckedSQLException if querying rows or metadata, or closing the query's JDBC resources fails
      */
     public static String generateEntityClassByQuery(final Connection conn, final String entityName, final String query)
@@ -620,21 +599,9 @@ public final class JdbcCodeGenerationUtil {
      *         one row when the driver supports {@code setMaxRows}. A predicate such as {@code WHERE 1 = 0} avoids fetching rows on that fallback path
      * @param config the configuration for customizing the generated entity class. If {@code null}, default configuration is used
      * @return the generated entity class as a string containing the complete Java source code
-     * @throws IllegalArgumentException if {@code conn} is {@code null}, {@code entityName} is {@code null}, blank or only whitespace and control characters, {@code query} is {@code null} or
-     *         blank, or if the configuration cannot produce valid Java source (for example, generated names are invalid or collide, an annotation is
-     *         unusable, or a field is both read-only and non-updatable), {@code config.customFieldMappings} contains a {@code null} element,
-     *         {@code config.fieldTypeAnnotationArguments} contains a {@code null} element, a {@code null} or blank target name or a {@code null}
-     *         annotation argument, or {@code config.srcDir} is non-empty but blank.
-     *         Also thrown when the column metadata can't produce valid source: a column's label (or, when the label
-     *         is {@code null} or empty, its name) is {@code null} or blank; a
-     *         column name has leading or trailing whitespace while the abacus or JPA ({@code javax}/{@code jakarta.persistence})
-     *         {@code @Column} annotation is emitted; the type of a {@code config.customFieldMappings} entry applied to a generated
-     *         column is not accessible from {@code config.packageName} (also when it is in the unnamed package and
-     *         {@code config.packageName} is set); or {@code config.className} obscures the package of a
-     *         qualified type or annotation name the generator emits or finds in a field of {@code config.additionalClassBodySource}
-     *         (for example class {@code com} with a field of type {@code com.acme.Money}, or with a built-in annotation emitted qualified,
-     *         such as {@code @com.landawn.abacus.annotation.ReadOnly}; the additional class body is checked as a best effort, see
-     *         {@code EntityCodeConfig.className}).
+     * @throws IllegalArgumentException if {@code conn} is {@code null}, {@code entityName} is {@code null}, blank or only whitespace
+     *         and control characters, {@code query} is {@code null} or blank, or {@code config} or the column metadata cannot
+     *         produce valid Java source (see the class description)
      * @throws UncheckedSQLException if querying rows or metadata, or closing the query's JDBC resources fails
      * @throws UncheckedIOException if {@code config.srcDir} is set and writing the generated source file fails
      */
@@ -1034,8 +1001,7 @@ public final class JdbcCodeGenerationUtil {
 
         // WHY: a member type named java obscures the top-level package java throughout the class body (JLS 6.4.2), as a
         // class named java does (rejected above), and Lombok annotates every method it generates with
-        // @java.lang.SuppressWarnings, which then names a member of that type ("cannot find symbol"). Such a body was
-        // accepted, and the generated class did not compile.
+        // @java.lang.SuppressWarnings, which then names a member of that type ("cannot find symbol").
         if (additionalMemberTypeNames.contains("java")) {
             throw new IllegalArgumentException("Additional member type 'java' in entity class '" + finalClassName
                     + "' obscures top-level package 'java' in the class body (such as in the @java.lang.SuppressWarnings Lombok adds to the methods it "
@@ -1048,8 +1014,7 @@ public final class JdbcCodeGenerationUtil {
         final boolean objectShadowed = isSimpleNameObjectShadowed(finalClassName, additionalMemberTypeNames, normalizedRequestedImports);
         // WHY the methods of a declared builder class: Lombok skips a builder method only when the builder class declares
         // a method of its name. An empty "<className>Builder { }", or one declaring only "int other;", declares none, so
-        // Lombok still adds wait(long)/equals(Object) to it and the source does not compile; skipping the check for any
-        // declared builder class accepted that input.
+        // Lombok still adds wait(long)/equals(Object) to it and the source does not compile.
         final Set<String> builderExemptNames = configToUse.isGenerateBuilder()
                 ? getBuilderExemptNames(additionalBody, finalClassName + "Builder", tolerateImported, objectShadowed)
                 : null;
@@ -1097,10 +1062,9 @@ public final class JdbcCodeGenerationUtil {
      * <p>WHY: javac ignores such a character inside an identifier or keyword (JLS 3.8; two identifiers that differ only
      * in them are the same), and so does Lombok: a builder method {@code wa<U+200B>it(Long)} is the method {@code wait}
      * that keeps Lombok from generating {@code wait(long)}, a method {@code getcl<U+200B>ass()} keeps it from generating
-     * {@code getClass()}, and a field {@code wa<U+200B>it} is the field {@code wait}. Comparing the spellings rejected
-     * the first two bodies, which compile. Outside an identifier javac rejects such a character, so removing it there
-     * changes no source that compiles; comments and literals keep theirs, as their delimiters must stay what javac reads
-     * (a block comment doesn't end at a {@code *} and {@code /} separated by one).</p>
+     * {@code getClass()}, and a field {@code wa<U+200B>it} is the field {@code wait}. Outside an identifier javac rejects
+     * such a character, so removing it there changes no source that compiles; comments and literals keep theirs, as their
+     * delimiters must stay what javac reads (a block comment doesn't end at a {@code *} and {@code /} separated by one).</p>
      *
      * @param source the class body source, without text blocks
      * @return the source without those characters, or {@code source} itself if it has none
@@ -1222,8 +1186,7 @@ public final class JdbcCodeGenerationUtil {
         final Set<String> declaredTypeNames = new HashSet<>();
 
         for (final String head : bodyHeads) {
-            // WHY: string and character literals are blanked first: "@Ann("class Object") void m() {}" declares no type
-            // named Object, and counting one skipped the equals(Object) check of a later field.
+            // WHY blanked: "@Ann("class Object") void m() {}" declares no type named Object.
             final Matcher matcher = JAVA_TYPE_DECLARATION_PATTERN.matcher(blankJavaStringLiterals(head));
 
             while (matcher.find()) {
@@ -1232,6 +1195,196 @@ public final class JdbcCodeGenerationUtil {
         }
 
         return declaredTypeNames;
+    }
+
+    /**
+     * Resolves a qualified member name one segment at a time. Only open a nested body when it is used.
+     * Keep this lookup local to one generation so repeated columns can reuse parsed bodies.
+     */
+    private static final class MemberTypeScope {
+        private final ValidatedEntityConfig config;
+        private final MemberTypeScope enclosing;
+        private final String declaration;
+        private final JavaMembers body;
+        private final Map<String, MemberTypeScope> children = new HashMap<>();
+
+        MemberTypeScope(final ValidatedEntityConfig config) {
+            this(config, null, "", config.additionalBody());
+        }
+
+        private MemberTypeScope(final ValidatedEntityConfig config, final MemberTypeScope enclosing, final String declaration, final JavaMembers body) {
+            this.config = config;
+            this.enclosing = enclosing;
+            this.declaration = declaration;
+            this.body = body;
+        }
+
+        private MemberTypeScope declared(final String name) {
+            return children.computeIfAbsent(name, this::readDeclaration);
+        }
+
+        private MemberTypeScope readDeclaration(final String name) {
+            for (int i = 0; i < body.bodyHeads().size(); i++) {
+                final String head = body.bodyHeads().get(i);
+                final int[] range = body.bodies().get(i);
+                final Matcher matcher = JAVA_TYPE_DECLARATION_PATTERN.matcher(blankJavaStringLiterals(head));
+                if (range[1] >= 0 && matcher.find() && name.equals(matcher.group(1))) {
+                    return new MemberTypeScope(config, this, head, splitTopLevelJavaMembers(body.source().substring(range[0], range[1])));
+                }
+            }
+            return null;
+        }
+
+        // The owner and result are either a source scope or a compiled Class. Both identify a declaration
+        // by identity, so a diamond reaches one member while two independent declarations are ambiguous.
+        private record Lookup(Object owner, String name) {
+        }
+
+        private static final Object AMBIGUOUS = new Object();
+
+        boolean contains(final String first, final List<String> rest) {
+            Object scope = declared(first);
+            final Map<Lookup, Object> members = new HashMap<>();
+            for (final String name : rest) {
+                scope = member(scope, name, members);
+                if (scope == null || scope == AMBIGUOUS) {
+                    return false;
+                }
+            }
+            return scope != null;
+        }
+
+        private static Object member(final Object owner, final String name, final Map<Lookup, Object> members) {
+            if (owner == null || owner == AMBIGUOUS) {
+                return owner;
+            }
+            final Lookup lookup = new Lookup(owner, name);
+            if (members.containsKey(lookup)) {
+                return members.get(lookup);
+            }
+            // A qualified base name can itself require inheritance lookup. Break cycles in incomplete source.
+            members.put(lookup, null);
+            final Object result = resolveMember(owner, name, members);
+            members.put(lookup, result);
+            return result;
+        }
+
+        private static Object resolveMember(final Object owner, final String name, final Map<Lookup, Object> members) {
+            Object inherited = null;
+            if (owner instanceof final MemberTypeScope source) {
+                final MemberTypeScope declared = source.declared(name);
+                if (declared != null) {
+                    return declared;
+                }
+                for (final String base : superTypeNames(source.declaration)) {
+                    inherited = mergeInherited(inherited, member(source.findBase(base, members), name, members));
+                    if (inherited == AMBIGUOUS) {
+                        break;
+                    }
+                }
+            } else {
+                final Class<?> type = (Class<?>) owner;
+                try {
+                    // Class.getClasses() omits inherited interface members such as SortedMap.Entry.
+                    for (final Class<?> nested : type.getDeclaredClasses()) {
+                        if (name.equals(nested.getSimpleName())) {
+                            return Modifier.isPublic(nested.getModifiers()) ? nested : null;
+                        }
+                    }
+                    inherited = member(type.getSuperclass(), name, members);
+                    for (final Class<?> base : type.getInterfaces()) {
+                        inherited = mergeInherited(inherited, member(base, name, members));
+                    }
+                } catch (final LinkageError | SecurityException ignored) {
+                    return null; // An unavailable member cannot establish that the name is valid.
+                }
+            }
+            return inherited;
+        }
+
+        private static Object mergeInherited(final Object previous, final Object candidate) {
+            if (candidate == null || candidate instanceof final MemberTypeScope source
+                    && PRIVATE_MODIFIER.matcher(stripLeadingAndInlineAnnotations(source.declaration)).find()) {
+                return previous;
+            }
+            return previous == null || previous == candidate ? candidate : AMBIGUOUS;
+        }
+
+        // A qualified superclass can itself be inherited, including from an enclosing type's interface.
+        private Object findBase(final String baseName, final Map<Lookup, Object> members) {
+            final String[] names = baseName.split("\\.");
+            Object base = null;
+            for (MemberTypeScope owner = enclosing; owner != null && base == null; owner = owner.enclosing) {
+                base = owner.enclosing == null && names[0].equals(config.finalClassName()) ? owner : member(owner, names[0], members);
+            }
+            if (base == null) {
+                return loadBase(baseName);
+            }
+            for (int i = 1; base != null && i < names.length; i++) {
+                base = member(base, names[i], members);
+            }
+            return base;
+        }
+
+        private Class<?> loadBase(final String name) {
+            final int dot = name.indexOf('.');
+            final String first = dot < 0 ? name : name.substring(0, dot);
+            for (final String imported : config.requestedImports().keySet()) {
+                if (imported.endsWith("." + first)) {
+                    final String type = imported.startsWith("static ") ? imported.substring(7) : imported;
+                    return loadClassByCanonicalNameQuietly(type + name.substring(first.length()));
+                }
+            }
+            if (dot >= 0) {
+                return loadClassByCanonicalNameQuietly(name);
+            }
+            final Class<?> local = loadClassByCanonicalNameQuietly(Strings.isEmpty(config.packageName()) ? name : config.packageName() + "." + name);
+            return local != null ? local : loadClassByCanonicalNameQuietly("java.lang." + name);
+        }
+    }
+
+    private static final Pattern PRIVATE_MODIFIER = Pattern.compile("(?<!\\p{javaJavaIdentifierPart})private(?!\\p{javaJavaIdentifierPart})");
+
+    /** Read the extends and implements clauses, ignoring bounds of type parameters and arguments of annotations. */
+    private static List<String> superTypeNames(final String head) {
+        final List<String> names = new ArrayList<>();
+        final String source = stripLeadingAndInlineAnnotations(head);
+        boolean reading = false;
+        StringBuilder name = new StringBuilder();
+        for (int i = 0; i < source.length();) {
+            final char ch = source.charAt(i);
+            if (ch == '<') {
+                i = skipJavaTypeArguments(source, i);
+            } else if (Character.isJavaIdentifierStart(source.codePointAt(i))) {
+                final int end = javaIdentifierEnd(source, i);
+                final String token = source.substring(i, end);
+                if ("permits".equals(token)) {
+                    break;
+                }
+                if ("extends".equals(token) || "implements".equals(token)) {
+                    if (!name.isEmpty()) {
+                        names.add(name.toString());
+                        name = new StringBuilder();
+                    }
+                    reading = true;
+                } else if (reading) {
+                    name.append(token);
+                }
+                i = end;
+            } else {
+                if (ch == ',' && !name.isEmpty()) {
+                    names.add(name.toString());
+                    name = new StringBuilder();
+                } else if (ch == '.' && reading) {
+                    name.append(ch);
+                }
+                i++;
+            }
+        }
+        if (!name.isEmpty()) {
+            names.add(name.toString());
+        }
+        return names;
     }
 
     /**
@@ -1259,8 +1412,7 @@ public final class JdbcCodeGenerationUtil {
                 final String blanked = blankJavaStringLiterals(source);
 
                 // WHY: the head of a nested record has a parameter list too ("public record GetClass() { }"), but declares
-                // a type, not a method: Lombok still generates getClass() for a field named Class next to it, which javac
-                // rejects. Taken for a method named getClass, it exempted that field.
+                // a type, not a method: Lombok still generates getClass() for a field named Class next to it.
                 if (heads && JAVA_TYPE_DECLARATION_PATTERN.matcher(blanked).find()) {
                     continue;
                 }
@@ -1270,8 +1422,8 @@ public final class JdbcCodeGenerationUtil {
 
                 // WHY only methods callable without arguments: Lombok skips its getter only for such a method, so
                 // "GETCLASS(int a)" or "<T> T getClass(T t)" next to a field named Class still gets a generated getClass(),
-                // which javac rejects (it overrides the final Object.getClass()); counting every method of the name accepted
-                // that uncompilable input. Likewise Lombok ignores a method annotated @lombok.experimental.Tolerate.
+                // which javac rejects (it overrides the final Object.getClass()). Likewise Lombok ignores a method annotated
+                // @lombok.experimental.Tolerate.
                 if (methodName != null && mayBeCallableWithoutArguments(decl, decl.indexOf('(')) && !carriesLombokTolerate(blanked, tolerateImported)) {
                     lowerCaseMethodNames.add(methodName.toLowerCase(Locale.ROOT));
                 }
@@ -1349,8 +1501,7 @@ public final class JdbcCodeGenerationUtil {
 
         if (receiver.find()) {
             // WHY the receiver is left out instead of counting as doubt: "getclass(Entity this, int a)" requires an
-            // argument, so Lombok still generates getClass() next to it; exempting every method with a receiver
-            // parameter accepted that uncompilable input.
+            // argument, so Lombok still generates getClass() next to it.
             final String first = (firstComma < 0 ? parameters : decl.substring(parenthesis + 1, firstComma)).trim();
 
             if (receiver.end() != first.length() || Strings.isBlank(first.substring(0, receiver.start())) || receiver.find()) {
@@ -1468,7 +1619,7 @@ public final class JdbcCodeGenerationUtil {
      * another type). A declared field of the colliding type changes nothing: the colliding method is still
      * generated.</li>
      * </ul>
-     * A field of another name, a nested type or a method of another name doesn't stop Lombok.
+     * A field of another name, a constructor or a method of another name doesn't stop Lombok.
      *
      * <p>The result is empty when the body declares no such class, or one whose body is empty (whitespace and comments
      * only), whatever the form of its head. It is {@code null}, for which the builder methods are not checked at all,
@@ -1561,14 +1712,16 @@ public final class JdbcCodeGenerationUtil {
                     continue;
                 }
 
-                final String methodName = getJavaMethodDeclarationName(decl);
+                final String declarationHead = decl.substring(0, parenthesis).stripTrailing();
+                final int nameStart = javaIdentifierStart(declarationHead, declarationHead.length());
 
-                if (methodName == null || decl.indexOf('@') >= 0) {
-                    return null; // not a method declaration this check can interpret
+                if (nameStart == declarationHead.length() || decl.indexOf('@') >= 0) {
+                    return null; // not a method or constructor declaration this check can interpret
                 }
 
-                if (!carriesLombokTolerate(blanked, tolerateImported)) {
-                    exemptNames.add(methodName);
+                // A constructor replaces no builder method, but it is no reason to give up on the class either.
+                if (!isConstructorDeclaration(declarationHead, nameStart) && !carriesLombokTolerate(blanked, tolerateImported)) {
+                    exemptNames.add(declarationHead.substring(nameStart));
                 }
             }
         }
@@ -1584,9 +1737,9 @@ public final class JdbcCodeGenerationUtil {
      * the name belong to the type.
      *
      * <p>WHY: Lombok adds no builder field when the builder class declares one of the name, and derives the parameter
-     * type of the builder method from that declared field. Next to "Long wait;" (or "int wait;", "String equals;") in
-     * the builder class it generates wait(Long), which overloads Object.wait(long) and compiles; such a body was
-     * rejected for a wait(long) Lombok does not generate. Only a declared field of the colliding type still fails.</p>
+     * type of the builder method from that declared field. Next to {@code Long wait;} (or {@code int wait;},
+     * {@code String equals;}) in the builder class it generates {@code wait(Long)}, which only overloads
+     * {@code Object.wait(long)}, so the source compiles.</p>
      *
      * @param fieldMember a member of the builder class without parameter list: a field declaration (without annotations,
      *        comments or literal content) or an empty declaration
@@ -1772,7 +1925,7 @@ public final class JdbcCodeGenerationUtil {
      * by a type the additional body declares at its top level, or by a type of that simple name that
      * {@code normalizedRequestedImports} imports (other than the {@code java.lang} type itself). The generated class name is not
      * counted: a generated field referring to a {@code java.lang} type it shadows is rejected (see
-     * {@link #checkGeneratedClassNameShadowsOrObscuresTypes(String, List, List, Set, List, List, Set, boolean)}).
+     * {@link #checkGeneratedClassNameShadowsOrObscuresTypes(String, List, List, Set, ValidatedEntityConfig, MemberTypeScope, Set, boolean)}).
      *
      * @param declaredTypeNames the names of the types the additional body declares at its top level
      * @param normalizedRequestedImports the normalized requested imports
@@ -1819,8 +1972,8 @@ public final class JdbcCodeGenerationUtil {
      * front ({@code @A java.lang.String}), the order within each group being kept. Nothing is moved when the name is
      * itself a qualifier ({@code @A Character.UnicodeScript}, where a type annotation is misplaced already).</p>
      *
-     * <p>WHY every name, not only the leading one: a {@code fieldTypeConverter} result such as {@code List<String>} was
-     * emitted unchanged, so its {@code String} silently meant the shadowing type. A type the scan does not understand (a
+     * <p>Every name counts, not only the leading one: the {@code String} of a {@code fieldTypeConverter} result such as
+     * {@code List<String>} would silently mean the shadowing type. A type the scan does not understand (a
      * literal outside an annotation, a malformed annotation) is returned unchanged.</p>
      *
      * @param type the generated field type
@@ -1873,8 +2026,8 @@ public final class JdbcCodeGenerationUtil {
                 final int start = i;
                 i = javaIdentifierEnd(type, i);
 
-                // WHY toJavacName: "Str<U+200B>ing" is the name String to javac, so it means the shadowing type as well
-                // (it was emitted unqualified); the qualified name keeps its spelling.
+                // WHY toJavacName: "Str<U+200B>ing" is the name String to javac, so it means the shadowing type as well.
+                // The qualified name keeps its spelling.
                 if (!afterDot && shadowedJavaLangTypeNames.contains(toJavacName(type.substring(start, i)))) {
                     final int insertAt = angleDepth > 0 && annotationsStart >= 0 ? annotationsStart : start;
                     final String[] placedAnnotations = angleDepth == 0 && annotationsStart >= 0
@@ -2000,16 +2153,13 @@ public final class JdbcCodeGenerationUtil {
      */
     private static boolean isTypeUseOnlyAnnotation(final String writtenAnnotationName, final String className, final Set<String> declaredTypeNames,
             final Set<String> normalizedRequestedImports, final Set<String> typeUseOnlyBodyAnnotationNames) {
-        // WHY toJavacName: the names the body declares are held as javac reads them, and a class is loaded by that name;
-        // the name written "@My<U+200B>Anno" was looked up as spelled, so a TYPE_USE-only annotation of the body (or
-        // a loadable one) was not found and stayed before the qualifier, which javac rejects.
+        // WHY toJavacName: the names the body declares are held as javac reads them, and a class is loaded by that name.
         final String annotationName = toJavacName(writtenAnnotationName);
         final int firstDot = annotationName.indexOf('.');
         final String firstSegment = firstDot < 0 ? annotationName : annotationName.substring(0, firstDot);
 
-        // The generated class and its member types shadow imports and obscure packages, and can't be loaded yet.
-        // WHY the body source is consulted: such an annotation always stayed before the qualifier, which javac rejects
-        // for one declared with @Target(TYPE_USE) ("private @A java.lang.String status;").
+        // The generated class and its member types shadow imports and obscure packages, and can't be loaded yet, so their
+        // targets come from the body source.
         if (firstSegment.equals(className)) {
             return firstDot >= 0 && typeUseOnlyBodyAnnotationNames.contains(annotationName.substring(firstDot + 1));
         } else if (declaredTypeNames.contains(firstSegment)) {
@@ -2041,8 +2191,7 @@ public final class JdbcCodeGenerationUtil {
             }
         }
 
-        // A static import also imports methods and fields. Counting one that names only a method or field as a competing
-        // type left a TYPE_USE-only annotation before the qualifier ("@NonNull java.lang.String"), which javac rejects.
+        // A static import also imports methods and fields, so one that names no loadable class is no competing type.
         // A single-type import wins: a static import of a different type with the same simple name does not compile.
         if (importedName == null && staticImportedNames != null) {
             if (staticImportedNames.size() == 1) {
@@ -2091,8 +2240,8 @@ public final class JdbcCodeGenerationUtil {
             return typeUse;
         } catch (RuntimeException | LinkageError | AnnotationFormatError e) {
             // WHY AnnotationFormatError: getAnnotation throws it (an Error, but no LinkageError) for a malformed annotation
-            // class, such as one with two @Target annotations; it failed the generation, although an annotation whose
-            // targets can't be read only stays before the qualifier.
+            // class, such as one with two @Target annotations. An annotation whose targets can't be read stays before the
+            // qualifier.
             return false; // a broken annotation class
         }
     }
@@ -2318,20 +2467,25 @@ public final class JdbcCodeGenerationUtil {
         return loadClassByCanonicalNameQuietly(canonicalName, contextClassLoader, classClassLoader);
     }
 
+    /**
+     * Loads the class of the given canonical name by the first of the given loaders that finds it.
+     *
+     * @param canonicalName the canonical class name
+     * @param contextClassLoader the thread context class loader, or {@code null}
+     * @param classClassLoader the loader of this class, or {@code null}
+     * @return the class, or {@code null} if it can't be loaded for whatever reason
+     */
     static Class<?> loadClassByCanonicalNameQuietly(final String canonicalName, final ClassLoader contextClassLoader, final ClassLoader classClassLoader) {
-        final ClassLoader[] loaders = { contextClassLoader, classClassLoader };
-        // When both loaders are null, null explicitly denotes the bootstrap class loader rather than a redundant slot.
-        final boolean bootstrapOnly = contextClassLoader == null && classClassLoader == null;
+        final ClassLoader firstLoader = contextClassLoader == null ? classClassLoader : contextClassLoader;
+        // A null loader is the bootstrap loader, which every other loader delegates to: it is tried only if there is no other.
+        final ClassLoader[] loaders = classClassLoader == null || classClassLoader == firstLoader ? new ClassLoader[] { firstLoader }
+                : new ClassLoader[] { firstLoader, classClassLoader };
         String name = canonicalName;
 
         while (true) {
-            for (int i = 0, limit = bootstrapOnly ? 1 : loaders.length; i < limit; i++) {
-                if (!bootstrapOnly && (loaders[i] == null || (i > 0 && loaders[i] == loaders[0]))) {
-                    continue;
-                }
-
+            for (final ClassLoader loader : loaders) {
                 try {
-                    return Class.forName(name, false, bootstrapOnly ? null : loaders[i]);
+                    return Class.forName(name, false, loader);
                 } catch (ClassNotFoundException | LinkageError | RuntimeException e) {
                     // WHY everything but a VirtualMachineError is ignored: a missing or broken class only leaves the
                     // annotation's targets unknown, which keeps the annotation before the qualifier.
@@ -2607,9 +2761,8 @@ public final class JdbcCodeGenerationUtil {
                     // WHY the parameters and @Tolerate count: Lombok skips equals/hashCode only for a method equals that
                     // can be called with one argument or hashCode without arguments, and toString only for a toString()
                     // callable without arguments, ignoring a method annotated @Tolerate; a canEqual method replaces only
-                    // Lombok's canEqual. Any method of these names (and canEqual) counted, so "static boolean
-                    // equals(Object a, Object b)" or "toString(int indent)" next to a field java was accepted while Lombok
-                    // still generated the methods that don't compile ("int cannot be dereferenced").
+                    // Lombok's canEqual. Next to "static boolean equals(Object a, Object b)" or "toString(int indent)" it
+                    // still generates the methods that don't compile ("int cannot be dereferenced").
                     if (methodName == null || carriesLombokTolerate(blanked, tolerateImported)) {
                         continue;
                     }
@@ -2627,8 +2780,7 @@ public final class JdbcCodeGenerationUtil {
         }
 
         // WHY the builder: its toString prints the builder's array fields with java.util.Arrays.toString(...) whatever
-        // equals/hashCode/toString the entity declares, so a body overriding all three next to a field java and an array
-        // field was accepted and did not compile ("int cannot be dereferenced").
+        // equals/hashCode/toString the entity declares.
         if (!equalsGenerated && !toStringGenerated && !builderToStringGenerated) {
             return;
         }
@@ -2638,8 +2790,7 @@ public final class JdbcCodeGenerationUtil {
         boolean brokenByBuilderOnly = false;
 
         for (int i = 0, size = fieldTypes.size(); i < size && brokenBy == null; i++) {
-            // WHY: Lombok leaves a field whose name begins with '$' out of equals, hashCode and toString, as the body's
-            // fields below are; a generated "$data" byte[] next to a field java compiles, and was rejected.
+            // Lombok leaves a field whose name begins with '$' out of equals, hashCode and toString.
             if (javaFieldNames.get(i).startsWith("$")) {
                 continue;
             }
@@ -2702,9 +2853,7 @@ public final class JdbcCodeGenerationUtil {
      * which Lombok ignores the method). A {@code toString} of a nested type of the builder class doesn't count.
      *
      * <p>WHY: Lombok completes a builder class the body declares, and adds its {@code toString} (which prints the array
-     * fields with {@code java.util.Arrays.toString(...)}) unless that class declares one. Skipping the check for any
-     * declared builder class accepted an empty {@code <className>Builder { }} next to a field named {@code java} and an
-     * array field, and the generated class did not compile ("int cannot be dereferenced").</p>
+     * fields with {@code java.util.Arrays.toString(...)}) unless that class declares one.</p>
      *
      * @param body the top-level members of the additional class body, or {@code null} if there is none
      * @param builderClassName the javac-normalized builder class name
@@ -3068,9 +3217,7 @@ public final class JdbcCodeGenerationUtil {
      * @return the normalized type
      */
     private static String normalizeJavaType(final String type) {
-        // WHY the comments: a fieldTypeConverter may return "long /* epoch millis */" or "boolean /* primitive */", which is
-        // the type long or boolean; compared with its comment, a long field named wait passed the builder check and a
-        // boolean field named Class was rejected for a getter getClass() (Lombok generates isClass()).
+        // WHY the comments: a fieldTypeConverter may return "long /* epoch millis */", which is the type long.
         return WHITESPACE_PATTERN.matcher(stripLeadingAndInlineAnnotations(stripJavaTypeComments(type))).replaceAll("");
     }
 
@@ -3124,27 +3271,12 @@ public final class JdbcCodeGenerationUtil {
     }
 
     /**
-     * Rejects a custom field type that cannot appear in generated source.
-     *
-     * <p>WHY the accessibility check depends on {@code packageName}: a package-private type (or a non-private nested type of
-     * one) is accessible from an entity generated into its own package, so rejecting every non-public type in the
-     * {@code FieldMapping} constructor broke such configurations, which generated compilable code. The constructor does
-     * not know the target package and passes {@code null}; generation passes the configured package for each mapping
-     * applied to a generated field.</p>
+     * Rejects a custom field type that cannot be named in Java source, whatever the package it is used in.
      *
      * @param fieldType the custom field type; {@code null} means no custom type
-     * @param packageName the package the entity is generated into ({@code ""} for the unnamed package), or {@code null} to
-     *        skip the accessibility check
-     * @throws IllegalArgumentException if {@code fieldType} is {@code void.class}, lacks a canonical name, or is not
-     *         accessible from {@code packageName} (a type, or array component type, in the unnamed package is not accessible
-     *         from a named package)
+     * @throws IllegalArgumentException if {@code fieldType} is {@code void.class} or lacks a canonical name
      */
-    private static void checkCustomFieldType(final Class<?> fieldType, final String packageName) throws IllegalArgumentException {
-        checkCustomFieldType(fieldType, packageName, null, Collections.emptySet(), Collections.emptySet());
-    }
-
-    private static void checkCustomFieldType(final Class<?> fieldType, final String packageName, final String finalClassName,
-            final Set<String> additionalMemberTypeNames, final Set<String> normalizedRequestedImports) throws IllegalArgumentException {
+    private static void checkCustomFieldType(final Class<?> fieldType) throws IllegalArgumentException {
         if (fieldType == null) {
             return;
         }
@@ -3156,6 +3288,28 @@ public final class JdbcCodeGenerationUtil {
         if (fieldType.getCanonicalName() == null) {
             throw new IllegalArgumentException("FieldMapping.fieldType must have a canonical name: " + fieldType);
         }
+    }
+
+    /**
+     * Rejects a custom field type that the generated source cannot access or name, for a mapping applied to a generated field.
+     *
+     * <p>A type in the unnamed package has no qualified name, so in the generated source its simple name (or that of its
+     * outermost class) must not mean the generated class, a member type of the additional body or an imported type.</p>
+     *
+     * @param fieldType the type of a {@code FieldMapping}; {@code null} means no custom type
+     * @param packageName the package the entity is generated into ({@code ""} for the unnamed package)
+     * @param finalClassName the generated class name
+     * @param additionalMemberTypeNames the names of the types the additional body declares at its top level
+     * @param normalizedRequestedImports the normalized requested imports
+     * @throws IllegalArgumentException if {@code fieldType} is not accessible from {@code packageName} (a type, or array
+     *         component type, in the unnamed package is not accessible from a named package), or is a shadowed type of the
+     *         unnamed package
+     */
+    private static void checkCustomFieldTypeAccessible(final Class<?> fieldType, final String packageName, final String finalClassName,
+            final Set<String> additionalMemberTypeNames, final Set<String> normalizedRequestedImports) throws IllegalArgumentException {
+        if (fieldType == null) {
+            return;
+        }
 
         Class<?> componentType = fieldType;
 
@@ -3163,7 +3317,7 @@ public final class JdbcCodeGenerationUtil {
             componentType = componentType.getComponentType();
         }
 
-        if (packageName == null || componentType.isPrimitive()) {
+        if (componentType.isPrimitive()) {
             return;
         }
 
@@ -3192,7 +3346,7 @@ public final class JdbcCodeGenerationUtil {
         if (componentType.getPackageName().isEmpty()) {
             final String outermostName = outermostType.getSimpleName();
 
-            if (finalClassName != null && finalClassName.equals(outermostName)) {
+            if (outermostName.equals(finalClassName)) {
                 throw new IllegalArgumentException("Generated class name '" + finalClassName + "' collides with FieldMapping.fieldType '"
                         + fieldType.getCanonicalName() + "' in the unnamed package. Configure EntityCodeConfig.className with a different name");
             }
@@ -3225,21 +3379,9 @@ public final class JdbcCodeGenerationUtil {
      * @param rs the result set whose column metadata defines the generated fields
      * @param config the configuration for customizing the generated entity class. If {@code null}, default configuration is used
      * @return the generated entity class as a string containing the complete Java source code
-     * @throws IllegalArgumentException if {@code entityName} is {@code null}, blank or only whitespace and control characters, {@code rs} is {@code null},
-     *         {@code config.customFieldMappings} contains a {@code null} element, {@code config.fieldTypeAnnotationArguments} contains a
-     *         {@code null} element, a {@code null} or blank target name or a {@code null} annotation argument, {@code config.srcDir} is non-empty
-     *         but blank, or the configuration cannot produce valid Java source (for example, generated names are invalid or collide, an annotation
-     *         is unusable, or a field is both read-only and non-updatable).
-     *         Also thrown when the column metadata can't produce valid source: a column's label (or, when the label
-     *         is {@code null} or empty, its name) is {@code null} or blank; a
-     *         column name has leading or trailing whitespace while the abacus or JPA ({@code javax}/{@code jakarta.persistence})
-     *         {@code @Column} annotation is emitted; the type of a {@code config.customFieldMappings} entry applied to a generated
-     *         column is not accessible from {@code config.packageName} (also when it is in the unnamed package and
-     *         {@code config.packageName} is set); or {@code config.className} obscures the package of a
-     *         qualified type or annotation name the generator emits or finds in a field of {@code config.additionalClassBodySource}
-     *         (for example class {@code com} with a field of type {@code com.acme.Money}, or with a built-in annotation emitted qualified,
-     *         such as {@code @com.landawn.abacus.annotation.ReadOnly}; the additional class body is checked as a best effort, see
-     *         {@code EntityCodeConfig.className}).
+     * @throws IllegalArgumentException if {@code entityName} is {@code null}, blank or only whitespace and control characters,
+     *         {@code rs} is {@code null}, or {@code config} or the column metadata cannot produce valid Java source (see the class
+     *         description)
      * @throws UncheckedSQLException if reading {@code rs}'s column metadata fails, or if looking up the primary-key metadata through the
      *         statement/connection behind {@code rs} fails
      * @throws UncheckedIOException if {@code config.srcDir} is set and writing the generated source file fails
@@ -3252,18 +3394,45 @@ public final class JdbcCodeGenerationUtil {
         return generateEntityClass(entityName, rs, null, null, checkEntityCodeConfig(entityName, config));
     }
 
-    private record AnnotationNames(Class<? extends Annotation> tableAnnotationClass, Class<? extends Annotation> columnAnnotationClass,
-            Class<? extends Annotation> idAnnotationClass, String tableAnnotationClassName, String columnAnnotationClassName, String idAnnotationClassName,
-            boolean isJavaPersistenceTable, boolean isJavaPersistenceColumn, boolean isJavaPersistenceId, boolean isAbacusTable, boolean isAbacusColumn,
-            boolean isAbacusId, boolean qualifyTableAnnotation, boolean qualifyColumnAnnotation, boolean qualifyIdAnnotation, boolean classNamedTable,
-            boolean classNamedColumn, boolean classNamedId, String tableAnnotationName, String columnAnnotationName, String idAnnotationName,
-            String readOnlyAnnotationName, String nonUpdatableAnnotationName, String typeAnnotationName, String jsonXmlConfigAnnotationName,
-            String namingPolicyTypeName, String enumTypeTypeName) {
+    /**
+     * The configured table, column or id annotation, and how the generated source names it.
+     *
+     * @param annotationClass the annotation class
+     * @param className its canonical name
+     * @param simpleName the simple name of the built-in annotations of its kind: {@code Table}, {@code Column} or {@code Id}
+     * @param builtIn whether it is abacus's or JPA's annotation of that kind; a custom one is always emitted fully qualified
+     * @param javaPersistence whether it is the {@code javax.persistence} or {@code jakarta.persistence} annotation
+     * @param simpleNameTaken whether a requested import or a member type claims the simple name of the built-in annotation
+     * @param classNamedAlike whether the generated class has the simple name of the built-in annotation
+     * @param emittedName the simple or fully qualified name to emit
+     */
+    private record EntityAnnotation(Class<? extends Annotation> annotationClass, String className, String simpleName, boolean builtIn, boolean javaPersistence,
+            boolean simpleNameTaken, boolean classNamedAlike, String emittedName) {
     }
 
+    /** The configured annotations and the names, simple or fully qualified, to emit for the other built-in types. */
+    private record AnnotationNames(EntityAnnotation table, EntityAnnotation column, EntityAnnotation id, String readOnlyAnnotationName,
+            String nonUpdatableAnnotationName, String typeAnnotationName, String jsonXmlConfigAnnotationName, String namingPolicyTypeName,
+            String enumTypeTypeName) {
+    }
+
+    /**
+     * The columns of the result and the fields generated for them. The arrays hold every result column in JDBC order; the
+     * lists are parallel and hold only the columns that are not excluded.
+     *
+     * @param rawColumnNames the label of each column, or its name if it has none
+     * @param physicalNames the physical column names read so far; {@code null} for a column with a label
+     * @param exactColumnNames the distinct elements of {@code rawColumnNames}
+     * @param candidateFieldNames the field name of each column; {@code null} for an excluded one
+     * @param columnNameList the names of the emitted columns
+     * @param columnClassNameList the emitted field types
+     * @param fieldNameList the field names as configured or converted, which the selectors are matched against
+     * @param javaFieldNameList the field names as javac reads them, which are emitted
+     * @param classMappedFieldNames the names (as in {@code fieldNameList}) of the fields whose type is a mapped class
+     */
     private record GeneratedColumns(String[] rawColumnNames, String[] physicalNames, Set<String> exactColumnNames, String[] candidateFieldNames,
             List<String> columnNameList, List<String> columnClassNameList, List<String> fieldNameList, List<String> javaFieldNameList,
-            Set<String> classMappedFieldNames, boolean hasIgnorableFieldNames) {
+            Set<String> classMappedFieldNames) {
     }
 
     private record PreparedImportsAndAnnotations(List<Collection<String>> importGroups, Set<String> emittedNormalizedImports, List<String> classAnnotations,
@@ -3310,11 +3479,11 @@ public final class JdbcCodeGenerationUtil {
         try {
             final ResultSetMetaData rsmd = preparedMetadata == null ? JdbcUtil.requireColumnMetadata(rs) : preparedMetadata.metadata();
             final int columnCount = preparedMetadata == null ? rsmd.getColumnCount() : preparedMetadata.classNames().length;
-            final GeneratedColumns columns = extractGeneratedColumns(rsmd, columnCount, preparedMetadata, configToUse, validatedConfig, strippedEntityName,
-                    annotations, shadowedJavaLangTypeNames);
+            final MemberTypeScope memberTypes = additionalMemberTypeNames.isEmpty() ? null : new MemberTypeScope(validatedConfig);
+            final GeneratedColumns columns = extractGeneratedColumns(rsmd, columnCount, preparedMetadata, validatedConfig, strippedEntityName, annotations,
+                    shadowedJavaLangTypeNames, memberTypes);
 
-            final Set<String> exactFieldNames = columns.hasIgnorableFieldNames() ? new HashSet<>(columns.fieldNameList())
-                    : new HashSet<>(columns.javaFieldNameList());
+            final Set<String> exactFieldNames = new HashSet<>(columns.fieldNameList());
             final FieldSelectors ids = FieldSelectors.of(selectors.ids(), columns.exactColumnNames(), exactFieldNames);
             final FieldSelectors readOnly = FieldSelectors.of(selectors.readOnly(), columns.exactColumnNames(), exactFieldNames);
             final FieldSelectors nonUpdatable = FieldSelectors.of(selectors.nonUpdatable(), columns.exactColumnNames(), exactFieldNames);
@@ -3323,20 +3492,17 @@ public final class JdbcCodeGenerationUtil {
             final Set<String> idFieldNames = resolvePrimaryKeyFieldNames(rs, rsmd, columnCount, sourceConnection, strippedEntityName, columns, ids);
             final boolean emitsAnyId = !idFieldNames.isEmpty();
 
-            final String classBody = emitEntityClassBody(configToUse, finalClassName, strippedEntityName, annotations, columns, idFieldNames, emitsAnyId,
-                    readOnly, nonUpdatable, typeArguments, validatedConfig.topLevelFields(), shadowedJavaLangTypeNames, additionalMemberTypeNames,
-                    normalizedRequestedImports, validatedConfig.typeUseOnlyBodyAnnotationNames());
+            final String classBody = emitEntityClassBody(validatedConfig, strippedEntityName, annotations, columns, idFieldNames, readOnly, nonUpdatable,
+                    typeArguments, shadowedJavaLangTypeNames);
 
-            final PreparedImportsAndAnnotations prepared = collectImportsAndLombokAnnotations(configToUse, validatedConfig, annotations, columns, classBody,
-                    emitsAnyId);
+            final PreparedImportsAndAnnotations prepared = collectImportsAndLombokAnnotations(validatedConfig, annotations, columns, classBody, emitsAnyId);
 
             // Checked on the final (pruned) import list, before anything is written to srcDir.
             checkGeneratedClassNameCollision(finalClassName, packageName, prepared.emittedNormalizedImports(), configToUse.isGeneratePropNameTable());
             checkUnnamedPackageAnnotationShadowing(annotations, !columns.columnNameList().isEmpty(), emitsAnyId, Strings.nullToEmpty(packageName),
                     prepared.emittedNormalizedImports(), prepared.memberTypeNames());
             checkGeneratedClassNameShadowsOrObscuresTypes(finalClassName, columns.fieldNameList(), columns.columnClassNameList(),
-                    columns.classMappedFieldNames(), validatedConfig.additionalFields(), validatedConfig.topLevelFields(), prepared.memberTypeNames(),
-                    configToUse.isGeneratePropNameTable());
+                    columns.classMappedFieldNames(), validatedConfig, memberTypes, prepared.memberTypeNames(), configToUse.isGeneratePropNameTable());
 
             final String result = assembleEntitySource(packageName, prepared.importGroups(), prepared.classAnnotations(), classBody);
 
@@ -3360,47 +3526,14 @@ public final class JdbcCodeGenerationUtil {
 
     private static AnnotationNames resolveAnnotationNames(final EntityCodeConfig configToUse, final String finalClassName,
             final Set<String> normalizedRequestedImports, final Set<String> additionalMemberTypeNames) {
-        final Class<? extends Annotation> tableAnnotationClass = configToUse.getTableAnnotationClass() == null ? Table.class
-                : configToUse.getTableAnnotationClass();
-        final Class<? extends Annotation> columnAnnotationClass = configToUse.getColumnAnnotationClass() == null ? Column.class
-                : configToUse.getColumnAnnotationClass();
-        final Class<? extends Annotation> idAnnotationClass = configToUse.getIdAnnotationClass() == null ? Id.class : configToUse.getIdAnnotationClass();
-
-        final String tableAnnotationClassName = ClassUtil.getCanonicalClassName(tableAnnotationClass);
-        final String columnAnnotationClassName = ClassUtil.getCanonicalClassName(columnAnnotationClass);
-        final String idAnnotationClassName = ClassUtil.getCanonicalClassName(idAnnotationClass);
-
-        final boolean isJavaPersistenceTable = "javax.persistence.Table".equals(tableAnnotationClassName)
-                || "jakarta.persistence.Table".equals(tableAnnotationClassName);
-        final boolean isJavaPersistenceColumn = "javax.persistence.Column".equals(columnAnnotationClassName)
-                || "jakarta.persistence.Column".equals(columnAnnotationClassName);
-        final boolean isJavaPersistenceId = "javax.persistence.Id".equals(idAnnotationClassName) || "jakarta.persistence.Id".equals(idAnnotationClassName);
-        final boolean isAbacusTable = Table.class.getCanonicalName().equals(tableAnnotationClassName);
-        final boolean isAbacusColumn = Column.class.getCanonicalName().equals(columnAnnotationClassName);
-        final boolean isAbacusId = Id.class.getCanonicalName().equals(idAnnotationClassName);
-
-        // WHY qualified: when classNamesToImport imports another type of a simple name the generator itself emits (e.g.
-        // org.hibernate.annotations.Table or com.acme.ReadOnly), the built-in import is left out (two single-type imports of
-        // one simple name don't compile, JLS 7.5.1) and the simple name means the requested type in the additional body. The
-        // generator's own uses are then emitted fully qualified. A requested Table/Column/Id of another built-in family is
-        // not such a type: competing built-in imports are dropped in favor of the selected annotation.
-        final boolean qualifyTableAnnotation = (isJavaPersistenceTable || isAbacusTable)
-                && isSimpleNameImportedFromElsewhere(tableAnnotationClassName, normalizedRequestedImports, true);
         // Inside the class body, a member type shadows the import of its simple name as well (JLS 6.4.1).
         // Class-level annotations (@Table, @JsonXmlConfig and Lombok's) precede the body, so they keep simple names.
-        final boolean qualifyColumnAnnotation = (isJavaPersistenceColumn || isAbacusColumn)
-                && (isSimpleNameImportedFromElsewhere(columnAnnotationClassName, normalizedRequestedImports, true)
-                        || additionalMemberTypeNames.contains("Column"));
-        final boolean qualifyIdAnnotation = (isJavaPersistenceId || isAbacusId)
-                && (isSimpleNameImportedFromElsewhere(idAnnotationClassName, normalizedRequestedImports, true) || additionalMemberTypeNames.contains("Id"));
-        final boolean classNamedTable = (isJavaPersistenceTable || isAbacusTable) && "Table".equals(finalClassName);
-        final boolean classNamedColumn = (isJavaPersistenceColumn || isAbacusColumn) && "Column".equals(finalClassName);
-        final boolean classNamedId = (isJavaPersistenceId || isAbacusId) && "Id".equals(finalClassName);
-        final String tableAnnotationName = (isJavaPersistenceTable || isAbacusTable) && !qualifyTableAnnotation && !classNamedTable ? "Table"
-                : tableAnnotationClassName;
-        final String columnAnnotationName = (isJavaPersistenceColumn || isAbacusColumn) && !qualifyColumnAnnotation && !classNamedColumn ? "Column"
-                : columnAnnotationClassName;
-        final String idAnnotationName = (isJavaPersistenceId || isAbacusId) && !qualifyIdAnnotation && !classNamedId ? "Id" : idAnnotationClassName;
+        final EntityAnnotation table = resolveEntityAnnotation(configToUse.getTableAnnotationClass(), Table.class, finalClassName, normalizedRequestedImports,
+                Collections.emptySet());
+        final EntityAnnotation column = resolveEntityAnnotation(configToUse.getColumnAnnotationClass(), Column.class, finalClassName,
+                normalizedRequestedImports, additionalMemberTypeNames);
+        final EntityAnnotation id = resolveEntityAnnotation(configToUse.getIdAnnotationClass(), Id.class, finalClassName, normalizedRequestedImports,
+                additionalMemberTypeNames);
         final String readOnlyAnnotationName = simpleNameUnlessTaken(READ_ONLY_CLASS_NAME, normalizedRequestedImports, finalClassName,
                 additionalMemberTypeNames);
         final String nonUpdatableAnnotationName = simpleNameUnlessTaken(NON_UPDATABLE_CLASS_NAME, normalizedRequestedImports, finalClassName,
@@ -3411,16 +3544,45 @@ public final class JdbcCodeGenerationUtil {
         final String namingPolicyTypeName = simpleNameUnlessTaken(NAMING_POLICY_CLASS_NAME, normalizedRequestedImports, finalClassName, Collections.emptySet());
         final String enumTypeTypeName = simpleNameUnlessTaken(ENUM_TYPE_CLASS_NAME, normalizedRequestedImports, finalClassName, Collections.emptySet());
 
-        return new AnnotationNames(tableAnnotationClass, columnAnnotationClass, idAnnotationClass, tableAnnotationClassName, columnAnnotationClassName,
-                idAnnotationClassName, isJavaPersistenceTable, isJavaPersistenceColumn, isJavaPersistenceId, isAbacusTable, isAbacusColumn, isAbacusId,
-                qualifyTableAnnotation, qualifyColumnAnnotation, qualifyIdAnnotation, classNamedTable, classNamedColumn, classNamedId, tableAnnotationName,
-                columnAnnotationName, idAnnotationName, readOnlyAnnotationName, nonUpdatableAnnotationName, typeAnnotationName, jsonXmlConfigAnnotationName,
+        return new AnnotationNames(table, column, id, readOnlyAnnotationName, nonUpdatableAnnotationName, typeAnnotationName, jsonXmlConfigAnnotationName,
                 namingPolicyTypeName, enumTypeTypeName);
     }
 
+    /**
+     * Resolves how the table, column or id annotation is named in the generated source.
+     *
+     * <p>When {@code classNamesToImport} imports another type of the built-in annotation's simple name (e.g.
+     * {@code org.hibernate.annotations.Table}), the built-in import is left out (two single-type imports of one simple name
+     * don't compile, JLS 7.5.1) and the generator's own uses are emitted fully qualified. A requested
+     * {@code Table}/{@code Column}/{@code Id} of another built-in family is not such a type: competing built-in imports are
+     * dropped in favor of the selected annotation.</p>
+     *
+     * @param configuredClass the configured annotation class, or {@code null} for the default
+     * @param defaultClass abacus's annotation of that kind
+     * @param finalClassName the generated class name
+     * @param normalizedRequestedImports the normalized requested imports
+     * @param shadowingMemberTypeNames the member types in scope where the annotation is emitted
+     * @return the resolved annotation
+     */
+    private static EntityAnnotation resolveEntityAnnotation(final Class<? extends Annotation> configuredClass, final Class<? extends Annotation> defaultClass,
+            final String finalClassName, final Set<String> normalizedRequestedImports, final Set<String> shadowingMemberTypeNames) {
+        final Class<? extends Annotation> annotationClass = configuredClass == null ? defaultClass : configuredClass;
+        final String className = ClassUtil.getCanonicalClassName(annotationClass);
+        final String simpleName = defaultClass.getSimpleName();
+        final boolean javaPersistence = ("javax.persistence." + simpleName).equals(className) || ("jakarta.persistence." + simpleName).equals(className);
+        final boolean builtIn = javaPersistence || defaultClass.getCanonicalName().equals(className);
+        final boolean simpleNameTaken = builtIn
+                && (isSimpleNameImportedFromElsewhere(className, normalizedRequestedImports, true) || shadowingMemberTypeNames.contains(simpleName));
+        final boolean classNamedAlike = builtIn && simpleName.equals(finalClassName);
+
+        return new EntityAnnotation(annotationClass, className, simpleName, builtIn, javaPersistence, simpleNameTaken, classNamedAlike,
+                builtIn && !simpleNameTaken && !classNamedAlike ? simpleName : className);
+    }
+
     private static GeneratedColumns extractGeneratedColumns(final ResultSetMetaData rsmd, final int columnCount, final PreparedColumns preparedMetadata,
-            final EntityCodeConfig configToUse, final ValidatedEntityConfig validatedConfig, final String strippedEntityName, final AnnotationNames annotations,
-            final Set<String> shadowedJavaLangTypeNames) throws SQLException {
+            final ValidatedEntityConfig validatedConfig, final String strippedEntityName, final AnnotationNames annotations,
+            final Set<String> shadowedJavaLangTypeNames, final MemberTypeScope memberTypes) throws SQLException {
+        final EntityCodeConfig configToUse = validatedConfig.config();
         final String finalClassName = validatedConfig.finalClassName();
         final String packageName = validatedConfig.packageName();
         final Set<String> additionalMemberTypeNames = validatedConfig.additionalMemberTypeNames();
@@ -3438,7 +3600,6 @@ public final class JdbcCodeGenerationUtil {
         // A mapped class is a compiled type, never a member type of the generated class.
         final Set<String> classMappedFieldNames = new HashSet<>();
         final Map<String, String> javaFieldNameToColumnName = new HashMap<>();
-        boolean hasIgnorableFieldNames = false;
 
         final String[] rawColumnNames = new String[columnCount];
         final String[] physicalNames = new String[columnCount];
@@ -3506,9 +3667,9 @@ public final class JdbcCodeGenerationUtil {
                 continue;
             }
 
-            if ((annotations.isAbacusColumn() || annotations.isJavaPersistenceColumn()) && !columnName.equals(Strings.strip(columnName))) {
+            if (annotations.column().builtIn() && !columnName.equals(Strings.strip(columnName))) {
                 throw new IllegalArgumentException(
-                        "Column '" + columnName + "' has leading or trailing whitespace, which is rejected by @" + annotations.columnAnnotationName());
+                        "Column '" + columnName + "' has leading or trailing whitespace, which is rejected by @" + annotations.column().emittedName());
             }
 
             // WHY validate fieldName before duplicate tracking / custom type checks / fieldTypeConverter: an invalid
@@ -3528,7 +3689,6 @@ public final class JdbcCodeGenerationUtil {
                         + "EntityCodeConfig.fieldNameConverter or customFieldMappings");
             }
 
-            hasIgnorableFieldNames |= javaFieldName != fieldName; //NOSONAR toJavacName returns its input when unchanged
             final String previousColumnName = javaFieldNameToColumnName.putIfAbsent(javaFieldName, columnName);
             if (previousColumnName != null) {
                 final boolean exact = fieldNameList.contains(fieldName);
@@ -3539,7 +3699,7 @@ public final class JdbcCodeGenerationUtil {
 
             final String fieldType;
             if (customFieldMapping != null && customFieldMapping.fieldType() != null) {
-                checkCustomFieldType(customFieldMapping.fieldType(), Strings.nullToEmpty(packageName), finalClassName, additionalMemberTypeNames,
+                checkCustomFieldTypeAccessible(customFieldMapping.fieldType(), Strings.nullToEmpty(packageName), finalClassName, additionalMemberTypeNames,
                         normalizedRequestedImports);
                 fieldType = mapColumnClassName(ClassUtil.getCanonicalClassName(customFieldMapping.fieldType()), true, configToUse);
                 classMappedFieldNames.add(fieldName);
@@ -3552,7 +3712,9 @@ public final class JdbcCodeGenerationUtil {
 
             final String columnClassName = qualifyShadowedJavaLangType(fieldType, shadowedJavaLangTypeNames, finalClassName, additionalMemberTypeNames,
                     normalizedRequestedImports, validatedConfig.typeUseOnlyBodyAnnotationNames());
-            checkPackageNotObscuredByMemberTypes(additionalMemberTypeNames, finalClassName, columnClassName, "type of generated field '" + javaFieldName + "'");
+            // A converter may name a type nested in a member type of the body; a mapped class is never one.
+            checkPackageNotObscuredByMemberTypes(additionalMemberTypeNames, classMappedFieldNames.contains(fieldName) ? null : memberTypes, finalClassName,
+                    columnClassName, "type of generated field '" + javaFieldName + "'");
             checkLombokFieldMethodCollision(javaFieldName, columnClassName, validatedConfig.lowerCaseAdditionalMethodNames(),
                     validatedConfig.builderExemptNames() != null && !validatedConfig.builderExemptNames().contains(javaFieldName),
                     "Object".equals(finalClassName), finalClassName, false);
@@ -3585,9 +3747,13 @@ public final class JdbcCodeGenerationUtil {
                 additionalMemberTypeNames, normalizedRequestedImports);
 
         return new GeneratedColumns(rawColumnNames, physicalNames, exactColumnNames, candidateFieldNames, columnNameList, columnClassNameList, fieldNameList,
-                javaFieldNameList, classMappedFieldNames, hasIgnorableFieldNames);
+                javaFieldNameList, classMappedFieldNames);
     }
 
+    /**
+     * Returns the names (as in {@code fieldNameList}) of the fields emitted with the id annotation: those the configured id
+     * selectors match or, if there is none, those of the primary-key columns the database metadata reports for the table.
+     */
     private static Set<String> resolvePrimaryKeyFieldNames(final ResultSet rs, final ResultSetMetaData rsmd, final int columnCount,
             final Connection sourceConnection, final String strippedEntityName, final GeneratedColumns columns, final FieldSelectors ids) throws SQLException {
         // Configured IDs can name Java fields or database columns. Resolve them in column order so a
@@ -3662,10 +3828,15 @@ public final class JdbcCodeGenerationUtil {
         int resolvedColumn = 0;
         final String requestedTable = pkTable;
         final boolean isUnquotedTable = unquotedTable;
+        // When the database stores mixed case but compares names ignoring case, the key lookup can still require the stored
+        // spelling: recover it from a matching projected table. Catalog and schema comparisons stay exact, as H2 can
+        // distinguish schema names that differ only in case.
         final String foldedTable = optionalMetadata(() -> ((isUnquotedTable && metadata.storesMixedCaseIdentifiers())
                 || (metadata.storesMixedCaseQuotedIdentifiers() && !metadata.supportsMixedCaseQuotedIdentifiers())) ? requestedTable.toUpperCase(Locale.ROOT)
                         : null);
         if (unqualifiedTable || foldedTable != null) {
+            // A join may project another schema's table of the same name first: prefer the one in the current schema and
+            // catalog, and keep the first other one for a table resolved through a search path.
             final String currentCatalog = pkCatalog;
             final String currentSchema = pkSchema;
             for (int i = 1; i <= columnCount; i++) {
@@ -3711,13 +3882,15 @@ public final class JdbcCodeGenerationUtil {
                 continue;
             }
 
+            // In a join, another table (or the same table name in another schema) can have its own column of that name.
             final String table = tables.name(index);
             if (index != resolvedColumn && ((table.isEmpty() ? tables.hasAnyOrigin() : !pkTable.equals(table))
                     || !matchesOrigin(pkSchema, () -> rsmd.getSchemaName(index)) || !matchesOrigin(pkCatalog, () -> rsmd.getCatalogName(index)))) {
                 continue;
             }
 
-            if (Strings.isEmpty(table) || Strings.isEmpty(physicalName)) {
+            // Prefer an identified source, and never turn a repeated projection of one key column into a composite id.
+            if (table.isEmpty() || Strings.isEmpty(physicalName)) {
                 fieldsByKey.putIfAbsent(key, fieldName);
             } else {
                 fieldsByKey.put(key, fieldName);
@@ -3728,27 +3901,29 @@ public final class JdbcCodeGenerationUtil {
         return idFieldNames;
     }
 
-    private static String emitEntityClassBody(final EntityCodeConfig configToUse, final String finalClassName, final String strippedEntityName,
-            final AnnotationNames annotations, final GeneratedColumns columns, final Set<String> idFieldNames, final boolean emitsAnyId,
-            final FieldSelectors readOnly, final FieldSelectors nonUpdatable, final TypeArguments typeArguments, final List<AdditionalBodyField> topLevelFields,
-            final Set<String> shadowedJavaLangTypeNames, final Set<String> additionalMemberTypeNames, final Set<String> normalizedRequestedImports,
-            final Set<String> typeUseOnlyBodyAnnotationNames) {
+    /** Returns the class declaration with its non-Lombok annotations and its body, without package, imports and Lombok annotations. */
+    private static String emitEntityClassBody(final ValidatedEntityConfig validatedConfig, final String strippedEntityName, final AnnotationNames annotations,
+            final GeneratedColumns columns, final Set<String> idFieldNames, final FieldSelectors readOnly, final FieldSelectors nonUpdatable,
+            final TypeArguments typeArguments, final Set<String> shadowedJavaLangTypeNames) {
+        final EntityCodeConfig configToUse = validatedConfig.config();
+        final String finalClassName = validatedConfig.finalClassName();
+        final Set<String> additionalMemberTypeNames = validatedConfig.additionalMemberTypeNames();
         final List<String> columnNameList = columns.columnNameList();
         final List<String> fieldNameList = columns.fieldNameList();
         final List<String> javaFieldNameList = columns.javaFieldNameList();
         final List<String> columnClassNameList = columns.columnClassNameList();
 
         // Class-level annotations are in scope of the class's own name (JLS 6.3), not member types.
-        checkPackageNotObscured(finalClassName, annotations.tableAnnotationName(), "annotation");
+        checkPackageNotObscured(finalClassName, annotations.table().emittedName(), "annotation");
 
         if (!columnNameList.isEmpty()) {
-            checkPackageNotObscured(finalClassName, annotations.columnAnnotationName(), "annotation");
-            checkPackageNotObscuredByMemberTypes(additionalMemberTypeNames, finalClassName, annotations.columnAnnotationName(), "annotation");
+            checkPackageNotObscured(finalClassName, annotations.column().emittedName(), "annotation");
+            checkPackageNotObscuredByMemberTypes(additionalMemberTypeNames, finalClassName, annotations.column().emittedName(), "annotation");
         }
 
-        if (emitsAnyId) {
-            checkPackageNotObscured(finalClassName, annotations.idAnnotationName(), "annotation");
-            checkPackageNotObscuredByMemberTypes(additionalMemberTypeNames, finalClassName, annotations.idAnnotationName(), "annotation");
+        if (!idFieldNames.isEmpty()) {
+            checkPackageNotObscured(finalClassName, annotations.id().emittedName(), "annotation");
+            checkPackageNotObscuredByMemberTypes(additionalMemberTypeNames, finalClassName, annotations.id().emittedName(), "annotation");
         }
 
         // Keep generated imports separate from the declaration and body.
@@ -3795,7 +3970,7 @@ public final class JdbcCodeGenerationUtil {
         }
 
         sb.append('@')
-                .append(annotations.tableAnnotationName())
+                .append(annotations.table().emittedName())
                 .append("(name = \"")
                 .append(EscapeUtil.escapeJava(strippedEntityName))
                 .append("\")")
@@ -3813,7 +3988,7 @@ public final class JdbcCodeGenerationUtil {
             sb.append(LINE_SEPARATOR);
 
             if (idFieldNames.contains(fieldName)) {
-                sb.append("    @").append(annotations.idAnnotationName()).append(LINE_SEPARATOR); //NOSONAR
+                sb.append("    @").append(annotations.id().emittedName()).append(LINE_SEPARATOR); //NOSONAR
             }
 
             final boolean isReadOnlyField = readOnly.consume(fieldName, columnName);
@@ -3835,7 +4010,7 @@ public final class JdbcCodeGenerationUtil {
             }
 
             sb.append("    @")
-                    .append(annotations.columnAnnotationName())
+                    .append(annotations.column().emittedName())
                     .append("(name = \"")
                     .append(EscapeUtil.escapeJava(columnName))
                     .append("\")")
@@ -3873,7 +4048,7 @@ public final class JdbcCodeGenerationUtil {
                 sb.append("        copy.").append(fieldName).append(" = this.").append(fieldName).append(";").append(LINE_SEPARATOR);
             }
 
-            for (final AdditionalBodyField field : topLevelFields) {
+            for (final AdditionalBodyField field : validatedConfig.topLevelFields()) {
                 if (field.isStatic() || field.isFinal()) {
                     continue;
                 }
@@ -3900,8 +4075,7 @@ public final class JdbcCodeGenerationUtil {
                     .append(LINE_SEPARATOR)
                     .append(LINE_SEPARATOR);
 
-            final String propNameType = qualifyShadowedJavaLangType("String", shadowedJavaLangTypeNames, finalClassName, additionalMemberTypeNames,
-                    normalizedRequestedImports, typeUseOnlyBodyAnnotationNames);
+            final String propNameType = shadowedJavaLangTypeNames.contains("String") ? "java.lang.String" : "String";
 
             for (final String fieldName : javaFieldNameList) {
                 sb.append("        /** Property(field) name {@code \"")
@@ -3926,15 +4100,16 @@ public final class JdbcCodeGenerationUtil {
         return sb.toString();
     }
 
-    private static PreparedImportsAndAnnotations collectImportsAndLombokAnnotations(final EntityCodeConfig configToUse,
-            final ValidatedEntityConfig validatedConfig, final AnnotationNames annotations, final GeneratedColumns columns, final String classBody,
-            final boolean emitsAnyId) {
+    private static PreparedImportsAndAnnotations collectImportsAndLombokAnnotations(final ValidatedEntityConfig validatedConfig,
+            final AnnotationNames annotations, final GeneratedColumns columns, final String classBody, final boolean emitsAnyId) {
+        final EntityCodeConfig configToUse = validatedConfig.config();
         final String finalClassName = validatedConfig.finalClassName();
         final Map<String, String> requestedImports = validatedConfig.requestedImports();
         final Set<String> normalizedRequestedImports = requestedImports.keySet();
         final Set<String> additionalMemberTypeNames = validatedConfig.additionalMemberTypeNames();
         final List<AdditionalBodyField> topLevelFields = validatedConfig.topLevelFields();
 
+        // The names of the body as javac reads them, to find which built-in imports are used. The emitted source keeps its spelling.
         final String body = removeJavaIdentifierIgnorableChars(stripCommentsAndLiteralsFromTypeDeclaration(translateJavaUnicodeEscapes(classBody)));
         final Set<String> javaUtilImports = new LinkedHashSet<>();
         final Set<String> genericTypeNames = new LinkedHashSet<>();
@@ -3978,51 +4153,24 @@ public final class JdbcCodeGenerationUtil {
 
         final Set<String> competingBuiltInImports = new HashSet<>();
 
-        if (annotations.isJavaPersistenceTable() || annotations.isAbacusTable()) {
-            addCompetingBuiltInImports(competingBuiltInImports, annotations.tableAnnotationClassName());
+        if (annotations.table().builtIn()) {
+            addCompetingBuiltInImports(competingBuiltInImports, annotations.table().className());
         }
 
-        if (annotations.isJavaPersistenceColumn() || annotations.isAbacusColumn()) {
-            addCompetingBuiltInImports(competingBuiltInImports, annotations.columnAnnotationClassName());
+        if (annotations.column().builtIn()) {
+            addCompetingBuiltInImports(competingBuiltInImports, annotations.column().className());
         }
 
-        if (emitsAnyId && (annotations.isJavaPersistenceId() || annotations.isAbacusId())) {
-            addCompetingBuiltInImports(competingBuiltInImports, annotations.idAnnotationClassName());
+        if (emitsAnyId && annotations.id().builtIn()) {
+            addCompetingBuiltInImports(competingBuiltInImports, annotations.id().className());
         }
 
         final Set<String> persistenceImports = new LinkedHashSet<>();
         final Set<String> abacusImports = new LinkedHashSet<>();
 
-        final boolean keepSelectedColumnImport = (!annotations.qualifyColumnAnnotation()
-                && (!annotations.classNamedColumn() || containsUnqualifiedAnnotation(body, "Column")))
-                || normalizedRequestedImports.contains(annotations.columnAnnotationClassName());
-        final boolean keepSelectedIdImport = (emitsAnyId && !annotations.qualifyIdAnnotation()
-                && (!annotations.classNamedId() || containsUnqualifiedAnnotation(body, "Id")))
-                || normalizedRequestedImports.contains(annotations.idAnnotationClassName());
-        final boolean keepSelectedTableImport = (!annotations.qualifyTableAnnotation()
-                && (!annotations.classNamedTable() || containsUnqualifiedAnnotation(body, "Table")))
-                || normalizedRequestedImports.contains(annotations.tableAnnotationClassName());
-
-        if (annotations.isJavaPersistenceColumn() && keepSelectedColumnImport) {
-            persistenceImports.add(annotations.columnAnnotationClassName());
-        }
-
-        if (annotations.isJavaPersistenceId() && keepSelectedIdImport) {
-            persistenceImports.add(annotations.idAnnotationClassName());
-        }
-
-        if (annotations.isJavaPersistenceTable() && keepSelectedTableImport) {
-            persistenceImports.add(annotations.tableAnnotationClassName());
-        }
-
-        if (annotations.isAbacusColumn() && keepSelectedColumnImport) {
-            abacusImports.add(annotations.columnAnnotationClassName());
-        }
-
-        if (annotations.isAbacusId() && keepSelectedIdImport) {
-            abacusImports.add(annotations.idAnnotationClassName());
-        }
-
+        // The imports of each group are added in alphabetical order.
+        addEntityAnnotationImportIfNeeded(persistenceImports, abacusImports, annotations.column(), true, body, normalizedRequestedImports);
+        addEntityAnnotationImportIfNeeded(persistenceImports, abacusImports, annotations.id(), emitsAnyId, body, normalizedRequestedImports);
         addBuiltInImportIfNeeded(abacusImports, JOINED_BY_CLASS_NAME, containsUnqualifiedAnnotation(body, "JoinedBy"), normalizedRequestedImports);
         addBuiltInImportIfNeeded(abacusImports, JSON_XML_CONFIG_CLASS_NAME, containsUnqualifiedAnnotation(body, "JsonXmlConfig"), normalizedRequestedImports);
         addBuiltInImportIfNeeded(abacusImports, NON_UPDATABLE_CLASS_NAME,
@@ -4030,10 +4178,7 @@ public final class JdbcCodeGenerationUtil {
         addBuiltInImportIfNeeded(abacusImports, READ_ONLY_CLASS_NAME,
                 !additionalMemberTypeNames.contains("ReadOnly") && containsUnqualifiedAnnotation(body, "ReadOnly"), normalizedRequestedImports);
 
-        if (annotations.isAbacusTable() && keepSelectedTableImport) {
-            abacusImports.add(annotations.tableAnnotationClassName());
-        }
-
+        addEntityAnnotationImportIfNeeded(persistenceImports, abacusImports, annotations.table(), true, body, normalizedRequestedImports);
         addBuiltInImportIfNeeded(abacusImports, TYPE_CLASS_NAME, !additionalMemberTypeNames.contains("Type") && containsUnqualifiedAnnotation(body, "Type"),
                 normalizedRequestedImports);
         addBuiltInImportIfNeeded(abacusImports, ENUM_TYPE_CLASS_NAME, !"EnumType".equals(finalClassName) && referencesUnqualifiedName(body, "EnumType"),
@@ -4186,12 +4331,30 @@ public final class JdbcCodeGenerationUtil {
 
     private static void checkPackageNotObscuredByMemberTypes(final Set<String> memberTypeNames, final String finalClassName, final String emittedName,
             final String kind) throws IllegalArgumentException {
+        checkPackageNotObscuredByMemberTypes(memberTypeNames, null, finalClassName, emittedName, kind);
+    }
+
+    /**
+     * Rejects a member type of the additional body that obscures the leading package segment of a qualified name the
+     * generator emits inside the class body (JLS 6.4.2), such as {@code com.acme.Money} next to a member type {@code com}.
+     *
+     * @param memberTypeNames the names of the types the additional body declares at its top level
+     * @param nestingBody the additional body, to accept a name such as {@code address.Kind} of a type nested in a member type
+     *        {@code address}; {@code null} if the emitted name can't mean such a type
+     * @param finalClassName the generated class name, for the message
+     * @param emittedName the emitted type or annotation name
+     * @param kind what {@code emittedName} is, for the message
+     * @throws IllegalArgumentException if a member type obscures the package of {@code emittedName}
+     */
+    private static void checkPackageNotObscuredByMemberTypes(final Set<String> memberTypeNames, final MemberTypeScope nestingBody, final String finalClassName,
+            final String emittedName, final String kind) throws IllegalArgumentException {
         if (memberTypeNames.isEmpty() || emittedName.indexOf('.') <= 0) {
             return;
         }
 
         for (final String memberTypeName : memberTypeNames) {
-            if (obscuresLeadingPackageSegment(memberTypeName, emittedName)) {
+            if (obscuresLeadingPackageSegment(memberTypeName, emittedName,
+                    names -> nestingBody != null && !names.isEmpty() && nestingBody.contains(memberTypeName, names))) {
                 throw new IllegalArgumentException("Additional member type '" + memberTypeName + "' in entity class '" + finalClassName
                         + "' obscures the package of " + kind + " '" + emittedName + "'. Rename the type in EntityCodeConfig.additionalClassBodySource");
             }
@@ -4200,16 +4363,16 @@ public final class JdbcCodeGenerationUtil {
 
     private static void checkUnnamedPackageAnnotationShadowing(final AnnotationNames annotations, final boolean emitsColumns, final boolean emitsAnyId,
             final String targetPackage, final Set<String> emittedNormalizedImports, final Set<String> memberTypeNames) throws IllegalArgumentException {
-        checkUnnamedPackageAnnotationNotShadowed(annotations.tableAnnotationClass(), "tableAnnotationClass", targetPackage, emittedNormalizedImports,
+        checkUnnamedPackageAnnotationNotShadowed(annotations.table().annotationClass(), "tableAnnotationClass", targetPackage, emittedNormalizedImports,
                 Collections.emptySet());
 
         if (emitsColumns) {
-            checkUnnamedPackageAnnotationNotShadowed(annotations.columnAnnotationClass(), "columnAnnotationClass", targetPackage, emittedNormalizedImports,
+            checkUnnamedPackageAnnotationNotShadowed(annotations.column().annotationClass(), "columnAnnotationClass", targetPackage, emittedNormalizedImports,
                     memberTypeNames);
         }
 
         if (emitsAnyId) {
-            checkUnnamedPackageAnnotationNotShadowed(annotations.idAnnotationClass(), "idAnnotationClass", targetPackage, emittedNormalizedImports,
+            checkUnnamedPackageAnnotationNotShadowed(annotations.id().annotationClass(), "idAnnotationClass", targetPackage, emittedNormalizedImports,
                     memberTypeNames);
         }
     }
@@ -4366,8 +4529,7 @@ public final class JdbcCodeGenerationUtil {
         int end = len;
 
         // WHY isISOControl instead of "<= ' '": DEL (U+007F) and the C1 controls (U+0080 to U+009F, such as U+0085) are
-        // control characters too, but were kept: an entity name made of U+007F passed the entity-name check, and with
-        // className set an entity with that character as its @Table name was generated. (' ' itself is whitespace.)
+        // control characters too. (' ' itself is whitespace.)
         while (start < end) {
             final char ch = str.charAt(start);
 
@@ -4646,6 +4808,29 @@ public final class JdbcCodeGenerationUtil {
     }
 
     /**
+     * Adds the import of the selected built-in table, column or id annotation to the imports of its family when it is
+     * explicitly requested, or when its simple name is used for it.
+     *
+     * <p>In a class of that simple name, the generator emits the annotation fully qualified, and its import is kept only
+     * if the additional body uses the simple name as an annotation: that use would mean the class itself, so the collision
+     * of the import with the class name is reported.</p>
+     *
+     * @param persistenceImports the destination for a {@code javax.persistence} or {@code jakarta.persistence} annotation
+     * @param abacusImports the destination for an abacus annotation
+     * @param annotation the selected annotation; a custom one is never imported
+     * @param emitted whether the generator emits the annotation
+     * @param body the class body, without comments and literals
+     * @param normalizedRequestedImports the normalized requested imports
+     */
+    private static void addEntityAnnotationImportIfNeeded(final Set<String> persistenceImports, final Set<String> abacusImports,
+            final EntityAnnotation annotation, final boolean emitted, final String body, final Set<String> normalizedRequestedImports) {
+        if (annotation.builtIn() && (normalizedRequestedImports.contains(annotation.className()) || (emitted && !annotation.simpleNameTaken()
+                && (!annotation.classNamedAlike() || containsUnqualifiedAnnotation(body, annotation.simpleName()))))) {
+            (annotation.javaPersistence() ? persistenceImports : abacusImports).add(annotation.className());
+        }
+    }
+
+    /**
      * Adds a built-in type import to {@code targetImports} when explicitly requested, or when the generated class uses
      * its simple name and no other requested import claims that simple name.
      *
@@ -4845,7 +5030,7 @@ public final class JdbcCodeGenerationUtil {
                     continue;
                 }
 
-                String decl = skipLeadingWhitespace(declaration, afterVisibility);
+                String decl = declaration.substring(afterVisibility).stripLeading();
 
                 // Strip modifiers and interspersed annotations to leave the bare type.
                 while (!decl.isEmpty()) {
@@ -4853,7 +5038,7 @@ public final class JdbcCodeGenerationUtil {
                         final int afterAnnotation = skipLeadingJavaAnnotation(decl, 0);
 
                         if (afterAnnotation > 0) {
-                            decl = skipLeadingWhitespace(decl, afterAnnotation);
+                            decl = decl.substring(afterAnnotation).stripLeading();
                             continue;
                         }
                     }
@@ -4862,7 +5047,7 @@ public final class JdbcCodeGenerationUtil {
 
                     if (tokenEnd > 0 && tokenEnd < decl.length() && Character.isWhitespace(decl.charAt(tokenEnd))
                             && Strings.equalsAny(decl.substring(0, tokenEnd), "static", "final", "transient", "volatile")) {
-                        decl = skipLeadingWhitespace(decl, tokenEnd);
+                        decl = decl.substring(tokenEnd).stripLeading();
                     } else {
                         break;
                     }
@@ -4900,16 +5085,6 @@ public final class JdbcCodeGenerationUtil {
 
         final String token = declaration.substring(0, tokenEnd);
         return "private".equals(token) || "protected".equals(token) || "public".equals(token) ? tokenEnd : -1;
-    }
-
-    private static String skipLeadingWhitespace(final String src, int index) {
-        final int len = src.length();
-
-        while (index < len && Character.isWhitespace(src.charAt(index))) {
-            index++;
-        }
-
-        return src.substring(index);
     }
 
     /**
@@ -4968,21 +5143,7 @@ public final class JdbcCodeGenerationUtil {
                 final char ch = src.charAt(i);
 
                 if (isJavaCommentStart(src, i)) {
-                    if (src.charAt(i + 1) == '*') {
-                        final int commentEnd = src.indexOf("*/", i + 2);
-
-                        if (commentEnd < 0) {
-                            return -1; // unclosed block comment
-                        }
-
-                        i = commentEnd + 2;
-                    } else {
-                        i += 2;
-
-                        while (i < len && src.charAt(i) != '\n' && src.charAt(i) != '\r') {
-                            i++;
-                        }
-                    }
+                    i = skipJavaWhitespaceAndComments(src, i); // an unclosed comment ends the scan without a ')'
                 } else if (src.startsWith("\"\"\"", i)) {
                     i = skipJavaTextBlock(src, i);
                 } else if (ch == '"' || ch == '\'') {
@@ -5437,18 +5598,16 @@ public final class JdbcCodeGenerationUtil {
      * (best effort; a qualified name inside a method body, for example). A simple name in an additional field's type is
      * not checked for shadowing: that source is written inside the generated class, so the name means the class itself.
      *
-     * <p>A qualified type whose leading segment is the class name and whose next segment names a member type of the class,
-     * such as {@code user.Address} in a class {@code user} declaring {@code Address} in the additional class body (or the
-     * generated property-name interface {@code user.x} or Lombok builder class {@code user.userBuilder}), refers to that
-     * member type (a self-qualified name, JLS 6.5.5.2) and is accepted, except as the type of a {@code customFieldMappings}
-     * class: that is a compiled class, which the member type would hide.</p>
+     * <p>A self-qualified name such as {@code user.Address} in a class {@code user} must name a member type.
+     * This includes the generated property-name interface and Lombok builder. Check all subsequent segments
+     * against the additional body. A compiled {@code customFieldMappings} class cannot denote a member type.</p>
      *
      * @param className the generated class name
      * @param fieldNames the names of the generated fields, parallel to {@code fieldTypes}
      * @param fieldTypes the emitted types of the generated fields
      * @param classMappedFieldNames the generated fields whose type is a {@code customFieldMappings} class
-     * @param additionalFields the fields recognized in the additional class body, as (type, name) tuples
-     * @param topLevelFields the top-level fields recognized in the additional class body, including annotations
+     * @param validatedConfig the parsed additional fields and their annotations
+     * @param memberTypes the additional member types, or {@code null} when none were declared
      * @param memberTypeNames the names of the member types of the class: those declared in the additional class body, and the
      *        generated property-name interface and builder class
      * @param generatePropNameTable whether the property-name interface (whose constants are of type {@code String}) is generated
@@ -5457,13 +5616,15 @@ public final class JdbcCodeGenerationUtil {
      *         property-name interface) refers to by its simple name
      */
     private static void checkGeneratedClassNameShadowsOrObscuresTypes(final String className, final List<String> fieldNames, final List<String> fieldTypes,
-            final Set<String> classMappedFieldNames, final List<Tuple2<String, String>> additionalFields, final List<AdditionalBodyField> topLevelFields,
+            final Set<String> classMappedFieldNames, final ValidatedEntityConfig validatedConfig, final MemberTypeScope memberTypes,
             final Set<String> memberTypeNames, final boolean generatePropNameTable) throws IllegalArgumentException {
         final String suggestion = ". Configure EntityCodeConfig.className with a different name";
+        final Predicate<List<String>> isMemberType = names -> !names.isEmpty() && memberTypeNames.contains(names.getFirst())
+                && (names.size() == 1 || memberTypes != null && memberTypes.contains(names.getFirst(), names.subList(1, names.size())));
 
         for (int i = 0, size = fieldTypes.size(); i < size; i++) {
             if (obscuresLeadingPackageSegment(className, fieldTypes.get(i),
-                    classMappedFieldNames.contains(fieldNames.get(i)) ? Collections.emptySet() : memberTypeNames)) {
+                    classMappedFieldNames.contains(fieldNames.get(i)) ? names -> false : isMemberType)) {
                 throw new IllegalArgumentException("Generated class name '" + className + "' obscures the package of type '" + fieldTypes.get(i)
                         + "' used by generated field '" + fieldNames.get(i) + "'" + suggestion);
             }
@@ -5473,15 +5634,15 @@ public final class JdbcCodeGenerationUtil {
             // The line scan also finds declarations in nested classes, but can miss a top-level field
             // that starts with an annotation, has package access or spans lines. Check the same complete
             // declarations used by copy() so javac cannot resolve a package name to the generated class.
-            for (final Tuple2<String, String> field : additionalFields) {
-                checkAdditionalFieldType(className, field._1, field._2, memberTypeNames);
+            for (final Tuple2<String, String> field : validatedConfig.additionalFields()) {
+                checkAdditionalFieldType(className, field._1, field._2, isMemberType);
             }
 
-            for (final AdditionalBodyField field : topLevelFields) {
-                checkAdditionalFieldType(className, field.type(), field.name(), memberTypeNames);
+            for (final AdditionalBodyField field : validatedConfig.topLevelFields()) {
+                checkAdditionalFieldType(className, field.type(), field.name(), isMemberType);
 
                 for (final String annotation : field.annotations()) {
-                    if (obscuresLeadingPackageSegment(className, annotation, memberTypeNames)) {
+                    if (obscuresLeadingPackageSegment(className, annotation, isMemberType)) {
                         throw new IllegalArgumentException("Generated class name '" + className + "' obscures the package of annotation '"
                                 + getJavaAnnotationName(annotation) + "' used by additional field '" + field.name() + "'" + suggestion);
                     }
@@ -5514,31 +5675,33 @@ public final class JdbcCodeGenerationUtil {
         // e.g. "private Record parent;" in a class named Record.
     }
 
-    private static void checkAdditionalFieldType(final String className, final String type, final String fieldName, final Set<String> memberTypeNames) {
-        if (obscuresLeadingPackageSegment(className, type, memberTypeNames)) {
+    private static void checkAdditionalFieldType(final String className, final String type, final String fieldName,
+            final Predicate<List<String>> isMemberType) {
+        if (obscuresLeadingPackageSegment(className, type, isMemberType)) {
             throw new IllegalArgumentException("Generated class name '" + className + "' obscures the package of type '" + type + "' used by additional field '"
                     + fieldName + "'. Configure EntityCodeConfig.className with a different name");
         }
     }
 
     private static boolean obscuresLeadingPackageSegment(final String className, final String typeSource) {
-        return obscuresLeadingPackageSegment(className, typeSource, Collections.emptySet());
+        return obscuresLeadingPackageSegment(className, typeSource, names -> false);
     }
 
     /**
      * Tests whether {@code className} obscures the leading package segment of a qualified type name in {@code typeSource}.
      * Whitespace and comments around the {@code '.'} and type annotations after it ({@code user . @A Address}) are allowed,
-     * as Java allows them; a segment after such an annotation ({@code org.acme.@A user.Inner}) is not a leading one. Of an annotation only the (possibly qualified) name is checked, not its argument list: the
-     * arguments are expressions, in which {@code user.MAX} or {@code user.class} names the class itself; string and
-     * character literals are not names.
+     * as Java allows them; a segment after such an annotation ({@code org.acme.@A user.Inner}) is not a leading one.
+     * Of an annotation only the (possibly qualified) name is checked, not its argument list: the arguments are
+     * expressions, in which {@code user.MAX} or {@code user.class} names the class itself; string and character literals
+     * are not names.
      *
      * @param className the generated class name
      * @param typeSource the type source, which may contain several (e.g. generic) type names
-     * @param memberTypeNames the member types of the generated class: {@code className.M} with {@code M} among them is a
-     *        self-qualified member type name, not an obscured package
+     * @param isMemberType whether the names that follow {@code className} (never {@code null}, possibly empty) name a member type of
+     *        it: {@code className.M} then is a self-qualified member type name, not an obscured package
      * @return {@code true} if a qualified name in {@code typeSource} starts with {@code className} as an obscured package name
      */
-    private static boolean obscuresLeadingPackageSegment(final String className, final String typeSource, final Set<String> memberTypeNames) {
+    private static boolean obscuresLeadingPackageSegment(final String className, final String typeSource, final Predicate<List<String>> isMemberType) {
         // A capitalized qualifier (for example Map in Map.Entry) is treated as a type, following Java package conventions.
         if (!Character.isLowerCase(className.codePointAt(0)) || Strings.isEmpty(typeSource) || typeSource.indexOf('.') <= 0) {
             return false;
@@ -5573,7 +5736,7 @@ public final class JdbcCodeGenerationUtil {
                     final int argsStart = findJavaAnnotationArgumentsStart(typeSource, i);
                     final int nameEnd = argsStart >= 0 ? argsStart : afterAnnotation;
 
-                    if (obscuresLeadingPackageSegment(className, typeSource.substring(i + 1, nameEnd), memberTypeNames)) {
+                    if (obscuresLeadingPackageSegment(className, typeSource.substring(i + 1, nameEnd), isMemberType)) {
                         return true;
                     }
 
@@ -5595,11 +5758,11 @@ public final class JdbcCodeGenerationUtil {
             i = javaIdentifierEnd(typeSource, i);
 
             if (previousToken != '.' && className.equals(toJavacName(typeSource.substring(start, i)))) {
-                final int dot = skipJavaWhitespaceAndComments(typeSource, i);
+                final int dot = afterJavaTypeSegment(typeSource, i);
 
                 // WHY the member types: inside the class its own name is in scope as a type (JLS 6.3), so className.M names its
                 // member type M (JLS 6.5.5.2) and compiles; only without such a member is className taken for an obscured package.
-                if (dot < len && typeSource.charAt(dot) == '.' && !memberTypeNames.contains(memberNameAfterDot(typeSource, dot))) {
+                if (dot < len && typeSource.charAt(dot) == '.' && !isMemberType.test(memberNamesAfterDot(typeSource, dot))) {
                     return true;
                 }
             }
@@ -5611,29 +5774,68 @@ public final class JdbcCodeGenerationUtil {
     }
 
     /**
-     * Returns the identifier that follows the {@code '.'} at {@code dotIndex}, after whitespace, comments and type annotations.
+     * Returns the identifiers after the dot in a qualified type, including those after a parameterized segment.
+     * The outer scan independently checks the names inside its type arguments.
      *
      * @param source the type source
      * @param dotIndex the index of the {@code '.'}
-     * @return the identifier, or an empty string if none follows
+     * @return the identifiers; empty if none follows
      */
-    private static String memberNameAfterDot(final String source, final int dotIndex) {
+    private static List<String> memberNamesAfterDot(final String source, final int dotIndex) {
         final int len = source.length();
-        int start = skipJavaWhitespaceAndComments(source, dotIndex + 1);
+        final List<String> names = new ArrayList<>(2);
 
-        while (start < len && source.charAt(start) == '@') {
-            final int afterAnnotation = skipLeadingJavaAnnotation(source, start);
+        for (int dot = dotIndex; dot < len && source.charAt(dot) == '.';) {
+            int start = skipJavaWhitespaceAndComments(source, dot + 1);
 
-            if (afterAnnotation <= start) {
-                return "";
+            while (start < len && source.charAt(start) == '@') {
+                final int afterAnnotation = skipLeadingJavaAnnotation(source, start);
+
+                if (afterAnnotation <= start) {
+                    return names;
+                }
+
+                start = skipJavaWhitespaceAndComments(source, afterAnnotation);
             }
 
-            start = skipJavaWhitespaceAndComments(source, afterAnnotation);
+            if (start >= len || !Character.isJavaIdentifierStart(source.codePointAt(start))) {
+                break;
+            }
+
+            final int end = javaIdentifierEnd(source, start);
+            names.add(toJavacName(source.substring(start, end)));
+            dot = afterJavaTypeSegment(source, end);
         }
 
-        return start < len && Character.isJavaIdentifierStart(source.codePointAt(start))
-                ? toJavacName(source.substring(start, javaIdentifierEnd(source, start)))
-                : "";
+        return names;
+    }
+
+    private static int afterJavaTypeSegment(final String source, final int end) {
+        final int next = skipJavaWhitespaceAndComments(source, end);
+        return next < source.length() && source.charAt(next) == '<' ? skipJavaWhitespaceAndComments(source, skipJavaTypeArguments(source, next)) : next;
+    }
+
+    // An annotation argument can contain comparisons, strings and comments with angle brackets.
+    private static int skipJavaTypeArguments(final String source, final int opening) {
+        int depth = 1;
+        int i = opening + 1;
+        while (i < source.length() && depth > 0) {
+            final char ch = source.charAt(i);
+            if (isJavaCommentStart(source, i)) {
+                i = skipJavaWhitespaceAndComments(source, i);
+            } else if (ch == '@') {
+                final int after = skipLeadingJavaAnnotation(source, i);
+                i = after > i ? after : i + 1;
+            } else {
+                if (ch == '<') {
+                    depth++;
+                } else if (ch == '>') {
+                    depth--;
+                }
+                i++;
+            }
+        }
+        return i;
     }
 
     private static boolean isJavaCommentStart(final String source, final int index) {
@@ -6848,7 +7050,8 @@ public final class JdbcCodeGenerationUtil {
      *       The input expressions must be valid SQL. Conversion trims surrounding whitespace and keeps the
      *       terminating line break after a trailing line comment. On HSQLDB, appending a WHERE clause that
      *       contains a carriage return can extend a line comment. In that case, conversion uses CRLF for
-     *       line comments previously terminated by LF alone. SQLite, MySQL, MariaDB, CockroachDB and Snowflake end a line comment only at LF.</li>
+     *       line comments previously terminated by LF alone. SQLite, MySQL, MariaDB, CockroachDB and Snowflake end a
+     *       line comment only at LF.</li>
      *   <li>Both quotes in a doubled quote escape belong to the literal. Backslashes escape characters in MySQL/MariaDB
      *       strings, single-quoted Snowflake strings, and explicit {@code E'...'} escape strings on supporting databases.
      *       Continuations on a new line retain the first segment's escape rules, including in array subscripts.
@@ -6861,7 +7064,7 @@ public final class JdbcCodeGenerationUtil {
      *       accepts bind names such as {@code $name$} and {@code $ns::name(suffix)}. Non-ASCII spaces in a
      *       SQLite bind name and punctuation inside its suffix are preserved. Named placeholders such as
      *       {@code #{amount, jdbcType=BIGINT}} are copied together with their attributes.
-     *       Comments in the column list are removed before the column names are validated (MySQL/MariaDB executable comments in column lists are rejected). Comments in the value list are kept.</li>
+     *       Comments in the column list are removed before the column names are validated. Comments in the value list are kept.</li>
      *   <li>Nested {@code ARRAY[...]} constructors, including {@code ARRAY[[...], [...]]}, and array subscripts are kept
      *       together. DuckDB and Snowflake also accept standalone arrays, and their struct, map and object
      *       literals in braces ({@code {'x': 1, 'y': 2}}) are kept together as well. Array elements follow the same literal
@@ -6946,34 +7149,25 @@ public final class JdbcCodeGenerationUtil {
         return convertInsertSqlToUpdateSql(JdbcUtil.getDBProductInfo(conn), insertSql, tableNameStart, whereClause);
     }
 
+    // Returns the index of the first non-whitespace character after "INSERT INTO".
     private static int validateInsertIntoPrefix(final String insertSql) throws IllegalArgumentException {
         N.checkArgNotBlank(insertSql, cs.insertSql);
 
-        int keywordIndex = skipSqlWhitespace(insertSql, 0);
+        int index = 0;
 
-        if (!matchesSqlKeyword(insertSql, keywordIndex, "INSERT")) {
-            throw new IllegalArgumentException("Not an INSERT INTO SQL: " + insertSql);
+        for (final String keyword : new String[] { "INSERT", "INTO" }) {
+            index = skipSqlWhitespace(insertSql, index);
+            final int keywordEnd = index + keyword.length();
+
+            if (!insertSql.regionMatches(true, index, keyword, 0, keyword.length()) || keywordEnd >= insertSql.length()
+                    || !Character.isWhitespace(insertSql.charAt(keywordEnd))) {
+                throw new IllegalArgumentException("Not an INSERT INTO SQL: " + insertSql);
+            }
+
+            index = keywordEnd;
         }
 
-        int nextIndex = keywordIndex + "INSERT".length();
-
-        if (nextIndex >= insertSql.length() || !Character.isWhitespace(insertSql.charAt(nextIndex))) {
-            throw new IllegalArgumentException("Not an INSERT INTO SQL: " + insertSql);
-        }
-
-        keywordIndex = skipSqlWhitespace(insertSql, nextIndex);
-
-        if (!matchesSqlKeyword(insertSql, keywordIndex, "INTO")) {
-            throw new IllegalArgumentException("Not an INSERT INTO SQL: " + insertSql);
-        }
-
-        nextIndex = keywordIndex + "INTO".length();
-
-        if (nextIndex >= insertSql.length() || !Character.isWhitespace(insertSql.charAt(nextIndex))) {
-            throw new IllegalArgumentException("Not an INSERT INTO SQL: " + insertSql);
-        }
-
-        return skipSqlWhitespace(insertSql, nextIndex);
+        return skipSqlWhitespace(insertSql, index);
     }
 
     private static String convertInsertSqlToUpdateSql(final ProductInfo dbProductInfo, final String insertSql, final int tableNameStart,
@@ -7012,7 +7206,7 @@ public final class JdbcCodeGenerationUtil {
             final int valuesIdx = skipSqlWhitespaceAndComments(insertSql, idx3 + 1, syntax);
             final int afterValuesIdx = valuesIdx + "VALUES".length();
 
-            if (afterValuesIdx > insertSql.length() || !insertSql.regionMatches(true, valuesIdx, "VALUES", 0, "VALUES".length())
+            if (!insertSql.regionMatches(true, valuesIdx, "VALUES", 0, "VALUES".length())
                     || (afterValuesIdx < insertSql.length() && Character.isJavaIdentifierPart(insertSql.charAt(afterValuesIdx)))) {
                 throw new IllegalArgumentException("Missing VALUES clause in SQL: " + insertSql);
             }
@@ -7113,20 +7307,6 @@ public final class JdbcCodeGenerationUtil {
 
             index = commentEnd;
         }
-    }
-
-    /**
-     * Checks whether {@code keyword} occurs in {@code sql} starting exactly at {@code startIndex},
-     * case-insensitively. No word-boundary check is performed.
-     *
-     * @param sql the SQL text to inspect
-     * @param startIndex the index at which the keyword is expected
-     * @param keyword the keyword to match
-     * @return {@code true} if the keyword occurs at {@code startIndex}
-     */
-    private static boolean matchesSqlKeyword(final String sql, final int startIndex, final String keyword) {
-        final int endIndex = startIndex + keyword.length();
-        return startIndex >= 0 && endIndex <= sql.length() && sql.regionMatches(true, startIndex, keyword, 0, keyword.length());
     }
 
     /**
@@ -7363,9 +7543,8 @@ public final class JdbcCodeGenerationUtil {
             final int parameterEnd = commentStyle == SqlCommentStyle.SQLITE ? skipSqliteParameter(sql, i) : i;
             if (parameterEnd > i) {
                 i = parameterEnd - 1;
-            } else if (ch == '[' && (arrayDepth > 0 || syntax.standaloneArrays
-                    || startsArrayExpression(sql, i, previousTokenStart, previousTokenEnd, commentStyle, syntax.bracketIdentifiers,
-                            syntax.lastHsqlCarriageReturn, commentStyle == SqlCommentStyle.SQLITE ? DollarQuoteMode.NONE : DollarQuoteMode.FULL))) {
+            } else if (ch == '[' && (arrayDepth > 0 || syntax.standaloneArrays || startsArrayExpression(sql, i, previousTokenStart, previousTokenEnd,
+                    commentStyle, syntax.bracketIdentifiers, syntax.lastHsqlCarriageReturn, DollarQuoteMode.FULL))) {
                 arrayDepth++;
             } else if (ch == '\'' || ch == '"' || ch == '`' || ch == '[') {
                 i = findSqlQuotedTokenEnd(sql, i, commentStyle.escapes, commentStyle);
@@ -7386,7 +7565,7 @@ public final class JdbcCodeGenerationUtil {
                     break;
                 } else if (end > i) {
                     i = end - 1;
-                } else if (i + 1 < len && Character.isDigit(sql.charAt(i + 1))) {
+                } else {
                     // Consume PostgreSQL positional parameters ($1, $2, ...) as a single token so $1[...] is a subscript.
                     while (i + 1 < len && Character.isDigit(sql.charAt(i + 1))) {
                         i++;
@@ -7446,22 +7625,11 @@ public final class JdbcCodeGenerationUtil {
      * @param tokenEnd the exclusive end of that preceding token
      * @param commentStyle the dialect's comment syntax, used when checking an inferred subscript's body
      * @param bracketIdentifiers whether this dialect always treats brackets as identifier delimiters
+     * @param lastHsqlCarriageReturn the last CR in an HSQLDB statement, otherwise {@code -1}; computed once per statement
+     * @param dollarQuoteMode the dollar-quoted strings recognized in an inferred subscript's body
      * @return {@code true} for an explicit {@code ARRAY} constructor or a balanced inferred subscript;
      *         {@code false} when the bracket should be treated as an identifier delimiter
      */
-    static boolean startsArrayExpression(final String sql, final int openingBracketIndex, final int tokenStart, final int tokenEnd,
-            final SqlCommentStyle commentStyle, final boolean bracketIdentifiers) {
-        return startsArrayExpression(sql, openingBracketIndex, tokenStart, tokenEnd, commentStyle, bracketIdentifiers,
-                commentStyle.lastHsqlCarriageReturn(sql));
-    }
-
-    // Callers scanning a whole statement share the last CR across every inferred subscript.
-    static boolean startsArrayExpression(final String sql, final int openingBracketIndex, final int tokenStart, final int tokenEnd,
-            final SqlCommentStyle commentStyle, final boolean bracketIdentifiers, final int lastHsqlCarriageReturn) {
-        return startsArrayExpression(sql, openingBracketIndex, tokenStart, tokenEnd, commentStyle, bracketIdentifiers, lastHsqlCarriageReturn,
-                DollarQuoteMode.FULL);
-    }
-
     static boolean startsArrayExpression(final String sql, final int openingBracketIndex, final int tokenStart, final int tokenEnd,
             final SqlCommentStyle commentStyle, final boolean bracketIdentifiers, final int lastHsqlCarriageReturn, final DollarQuoteMode dollarQuoteMode) {
         if (bracketIdentifiers || tokenStart < 0) {
@@ -7768,11 +7936,14 @@ public final class JdbcCodeGenerationUtil {
         final char ch = sql.charAt(index);
 
         if (ch == '#') {
+            if (commentStyle != SqlCommentStyle.MYSQL) {
+                return false;
+            } else if (!sql.startsWith("#{", index)) {
+                return true;
+            }
+
             // ParsedSql leaves blank markers such as #{} in the SQL. MySQL treats these as
             // comments, so preserving the line break protects any following assignment or WHERE.
-            if (commentStyle != SqlCommentStyle.MYSQL || !sql.startsWith("#{", index)) {
-                return commentStyle == SqlCommentStyle.MYSQL;
-            }
             final int first = skipSqlWhitespace(sql, index + 2);
             return first < sql.length() && sql.charAt(first) == '}';
         }
@@ -7895,8 +8066,8 @@ public final class JdbcCodeGenerationUtil {
     }
 
     /**
-     * Splits one physical source line into top-level field declarations, excluding their terminal
-     * semicolons. Semicolons inside literals, block comments, or nested initializer expressions are ignored.
+     * Splits one physical source line, without comments, into top-level field declarations, excluding their terminal
+     * semicolons. Semicolons inside literals or nested initializer expressions are ignored.
      */
     private static List<String> splitJavaFieldDeclarations(final String line) {
         final List<String> result = new ArrayList<>();
@@ -7905,25 +8076,16 @@ public final class JdbcCodeGenerationUtil {
         int bracketDepth = 0;
         int braceDepth = 0;
         char quote = 0;
-        boolean inBlockComment = false;
 
         for (int i = 0, len = line.length(); i < len; i++) {
             final char ch = line.charAt(i);
 
-            if (inBlockComment) {
-                if (ch == '*' && i + 1 < len && line.charAt(i + 1) == '/') {
-                    inBlockComment = false;
-                    i++;
-                }
-            } else if (quote != 0) {
-                if (ch == '\\' && i + 1 < len) {
+            if (quote != 0) {
+                if (ch == '\\') {
                     i++;
                 } else if (ch == quote) {
                     quote = 0;
                 }
-            } else if (ch == '/' && i + 1 < len && line.charAt(i + 1) == '*') {
-                inBlockComment = true;
-                i++;
             } else if (ch == '"' || ch == '\'') {
                 quote = ch;
             } else if (ch == '(') {
@@ -8151,7 +8313,7 @@ public final class JdbcCodeGenerationUtil {
      * Determines whether the {@code <} at {@code angleIndex} opens a generic type-argument list rather than
      * being a less-than operator, by examining the tokens before and after it.
      *
-     * @param declaration the declaration source containing the character
+     * @param declaration the declaration source containing the character, without annotation arguments
      * @param angleIndex the index of the {@code <} character
      * @return {@code true} if the {@code <} starts generic type arguments
      */
@@ -8235,7 +8397,8 @@ public final class JdbcCodeGenerationUtil {
         if (previousWordEnd >= 0) {
             final CharSequence previousWord = declaration.subSequence(previous + 1, previousWordEnd + 1);
 
-            if ("new".contentEquals(previousWord) || "instanceof".contentEquals(previousWord)) {
+            // In an expression only a type pattern ("o instanceof final Map<?, ?> m") has a "final" before a type.
+            if ("new".contentEquals(previousWord) || "instanceof".contentEquals(previousWord) || "final".contentEquals(previousWord)) {
                 return true;
             }
         }
@@ -8330,11 +8493,10 @@ public final class JdbcCodeGenerationUtil {
     }
 
     /**
-     * Skips backward over the type annotations ({@code @Name}, {@code @a.b.Name}, {@code @Name(...)}) that end at
-     * {@code end}, the index just before an annotated type name. Parenthesized argument scanning ignores delimiters
-     * inside string and character literals.
+     * Skips backward over the type annotations ({@code @Name}, {@code @a.b.Name}) that end at {@code end}, the index
+     * just before an annotated type name.
      *
-     * @param declaration the declaration source
+     * @param declaration the declaration source, whose annotation arguments {@link #omitJavaAnnotationArguments(String)} removed
      * @param end the index of the last character before the annotated name
      * @return the index of the last character before the annotations, or {@code end} if none ends there
      */
@@ -8346,18 +8508,6 @@ public final class JdbcCodeGenerationUtil {
 
             while (i >= 0 && Character.isWhitespace(declaration.charAt(i))) {
                 i--;
-            }
-
-            if (i >= 0 && declaration.charAt(i) == ')') {
-                final int openParen = findMatchingOpenParenBackward(declaration, i);
-                if (openParen < 0) {
-                    return result;
-                }
-                i = openParen - 1;
-
-                while (i >= 0 && Character.isWhitespace(declaration.charAt(i))) {
-                    i--;
-                }
             }
 
             final int nameEnd = i;
@@ -8398,37 +8548,6 @@ public final class JdbcCodeGenerationUtil {
 
             result = i - 1;
         }
-    }
-
-    private static int findMatchingOpenParenBackward(final String declaration, final int closeIndex) {
-        int depth = 0;
-        char quote = 0;
-
-        for (int i = closeIndex; i >= 0; i--) {
-            final char ch = declaration.charAt(i);
-
-            if (quote != 0) {
-                if (ch == quote && !isBackslashEscaped(declaration, i)) {
-                    quote = 0;
-                }
-            } else if (ch == '"' || ch == '\'') {
-                quote = ch;
-            } else if (ch == ')') {
-                depth++;
-            } else if (ch == '(' && --depth == 0) {
-                return i;
-            }
-        }
-
-        return -1;
-    }
-
-    private static boolean isBackslashEscaped(final String text, final int index) {
-        int backslashes = 0;
-        for (int i = index - 1; i >= 0 && text.charAt(i) == '\\'; i--) {
-            backslashes++;
-        }
-        return (backslashes & 1) == 1;
     }
 
     /**
@@ -8843,13 +8962,17 @@ public final class JdbcCodeGenerationUtil {
     }
 
     /**
-     * Validates that an annotation class configured for code generation can actually be emitted: it must be an
-     * annotation interface with a canonical name, be publicly accessible (and, if in the unnamed package, be usable
-     * from the target package without its outermost enclosing type colliding with {@code finalClassName}, emitted
-     * imports, or—for field annotations—class member types), declare a no-arg {@code String} element
-     * named {@code suppliedStringMember} when one is supplied, have no other elements without defaults, and be
-     * applicable to {@code requiredTarget} (an annotation without {@code @Target} is applicable to every declaration;
-     * {@code TYPE_USE} satisfies {@code TYPE}, but not {@code FIELD}).
+     * Validates that an annotation class configured for code generation can be emitted. It must:
+     * <ul>
+     * <li>be a publicly accessible annotation interface with a canonical name;</li>
+     * <li>if it is in the unnamed package, be used by a class generated into that package whose name differs from the
+     * annotation's outermost enclosing type (shadowing by imports and member types is checked separately, when these are
+     * known; see {@link #checkUnnamedPackageAnnotationShadowing});</li>
+     * <li>declare a no-arg {@code String} element named {@code suppliedStringMember}, if one is supplied, and no other
+     * element without a default;</li>
+     * <li>be applicable to {@code requiredTarget} (an annotation without {@code @Target} is applicable to every
+     * declaration; {@code TYPE_USE} satisfies {@code TYPE}, but not {@code FIELD}).</li>
+     * </ul>
      *
      * @param annotationClass the annotation class to validate
      * @param suppliedStringMember the name of the {@code String} member the generator supplies, or {@code null} if none
@@ -9043,7 +9166,14 @@ public final class JdbcCodeGenerationUtil {
      * <p>Generation snapshots the options and collection contents before accessing JDBC. A converter
      * can update the configuration for a later call without changing the source currently being generated.</p>
      *
-     * <p>Example configuration</p>
+     * <p><b>Selecting columns:</b> a name in {@code readOnlyFields}, {@code nonUpdatableFields}, {@code idFields} or
+     * {@code excludedFields} selects a column when it equals the generated field name or the column name exactly
+     * (case-sensitively). A name that exactly names neither a column of the result nor a generated field selects every
+     * column whose name it matches ignoring case, so {@code "USER_ID"} selects column {@code user_id}. Field names are
+     * only matched exactly: {@code "fullName"}, the field of column {@code full_name}, doesn't also select a column
+     * {@code FULLNAME}.</p>
+     *
+     * <p><b>Example configuration:</b></p>
      * <pre>{@code
      * EntityCodeConfig ecc = EntityCodeConfig.builder()
      *        .className("User")
@@ -9121,7 +9251,7 @@ public final class JdbcCodeGenerationUtil {
              */
             public FieldMapping(final String columnName, final String fieldName, final Class<?> fieldType) {
                 N.checkArgNotBlank(columnName, cs.columnName);
-                checkCustomFieldType(fieldType, null);
+                checkCustomFieldType(fieldType);
                 this.columnName = columnName;
                 this.fieldName = fieldName;
                 this.fieldType = fieldType;
@@ -9155,9 +9285,8 @@ public final class JdbcCodeGenerationUtil {
          * with {@code IllegalArgumentException} when the generated source could not compile because of it: the names
          * {@code java} and {@code lombok} (which would obscure those top-level packages inside the class), a name that
          * collides with an imported type (a type of {@link #classNamesToImport}), that shadows a {@code java.lang} type a
-         * generated field refers to, or that
-         * obscures the package of a qualified type or annotation name (a lower-case name such as {@code com}). For the
-         * last, the generated field types and the annotations the generator emits are checked, and, as a best effort, the
+         * generated field refers to, or that obscures the package of a qualified type or annotation name (a lower-case
+         * name such as {@code com}). For the last, the generated field types and the annotations the generator emits are checked, and, as a best effort, the
          * types of the fields recognized in {@link #additionalClassBodySource} and the annotations of its top-level fields
          * (a qualified name elsewhere in that body, such as inside a method, is not checked). A class may have the simple
          * name of a built-in type whose import it does not need (a table {@code enum_type} gives the class
@@ -9181,9 +9310,8 @@ public final class JdbcCodeGenerationUtil {
          * <p>A generated field must not be named {@code java} when the entity has a {@code float}, {@code double} or array
          * field (generated, unless its name begins with {@code $}, as Lombok leaves such a field out of {@code equals},
          * {@code hashCode} and {@code toString}; or a plain top-level field of {@link #additionalClassBodySource}): such a
-         * field name obscures
-         * the top-level package {@code java} in the {@code equals}/{@code hashCode}/{@code toString} code Lombok generates
-         * for those fields ({@code java.lang.Double.compare(...)}, {@code java.util.Arrays.equals(...)}), so the source
+         * field name obscures the top-level package {@code java} in the {@code equals}/{@code hashCode}/{@code toString}
+         * code Lombok generates for those fields ({@code java.lang.Double.compare(...)}, {@code java.util.Arrays.equals(...)}), so the source
          * would not compile, and generation fails with {@code IllegalArgumentException}. Without such a field the name is
          * accepted. See {@link #additionalClassBodySource} for the other field names Lombok can't generate code for.</p>
          */
@@ -9197,6 +9325,13 @@ public final class JdbcCodeGenerationUtil {
          * stripped and boxed primitive types are reduced to primitives (for example {@code java.lang.Integer}
          * arrives as {@code int} and {@code oracle.sql.TIMESTAMP} as {@code java.sql.Timestamp}).
          * Example: {@code (entity, field, column, className) -> "int".equals(className) ? "Integer" : className}
+         *
+         * <p>When a lower-case qualifier names the generated class or one of its member types, the generator checks
+         * the remaining member names, including those after type arguments, as in {@code address.Box<String>.Value}.
+         * It recognizes types declared in {@link #additionalClassBodySource} and inherited members of types declared
+         * there. For a compiled superclass or interface, only public members of a loadable type are recognized.
+         * An inherited name must identify one declaration. Multiple paths to that same declaration are allowed.
+         * This check is best effort and does not validate the entire Java type expression.</p>
          */
         private QuadFunction<String, String, String, String, String> fieldTypeConverter;
 
@@ -9252,36 +9387,24 @@ public final class JdbcCodeGenerationUtil {
         /**
          * Collection of field names or database-column names that should be annotated with {@code @ReadOnly}.
          * Read-only fields cannot be updated or inserted. A field cannot be both read-only and non-updatable.
-         * A name selects a column when it equals the generated field name or the column name exactly (case-sensitively);
-         * otherwise it falls back to a case-insensitive match against the column name, selecting every column it matches (so {@code "USER_ID"} selects column
-         * {@code user_id}, for H2 upper-case or PostgreSQL lower-case metadata). The fallback is skipped for a name that exactly
-         * names a column of the result or a generated field: such a name selects only that column/field, so {@code "fullName"}
-         * (the field of column {@code full_name}) doesn't also select a column {@code FULLNAME}. Field names are matched only exactly.
-         * A name that is the field name of one column and the name of another column selects only the first of them.
+         * The names are matched as described under "Selecting columns" in {@link EntityCodeConfig}; a name that is the field
+         * name of one column and the name of another column selects only the first of them.
          */
         private Collection<String> readOnlyFields;
 
         /**
          * Collection of field names or database-column names that should be annotated with {@code @NonUpdatable}.
          * Non-updatable fields can be inserted but cannot be updated. A field cannot be both read-only and non-updatable.
-         * A name selects a column when it equals the generated field name or the column name exactly (case-sensitively);
-         * otherwise it falls back to a case-insensitive match against the column name, selecting every column it matches (so {@code "USER_ID"} selects column
-         * {@code user_id}, for H2 upper-case or PostgreSQL lower-case metadata). The fallback is skipped for a name that exactly
-         * names a column of the result or a generated field: such a name selects only that column/field, so {@code "fullName"}
-         * (the field of column {@code full_name}) doesn't also select a column {@code FULLNAME}. Field names are matched only exactly.
-         * A name that is the field name of one column and the name of another column selects only the first of them.
+         * The names are matched as described under "Selecting columns" in {@link EntityCodeConfig}; a name that is the field
+         * name of one column and the name of another column selects only the first of them.
          */
         private Collection<String> nonUpdatableFields;
 
         /**
          * Collection of field names or database-column names that should be annotated with {@code @Id}.
          * These fields represent the primary key columns of the table.
-         * A name selects a column when it equals the generated field name or the column name exactly (case-sensitively);
-         * otherwise it falls back to a case-insensitive match against the column name, selecting every column it matches (so {@code "USER_ID"} selects column
-         * {@code user_id}, for H2 upper-case or PostgreSQL lower-case metadata). The fallback is skipped for a name that exactly
-         * names a column of the result or a generated field: such a name selects only that column/field, so {@code "fullName"}
-         * (the field of column {@code full_name}) doesn't also select a column {@code FULLNAME}. Field names are matched only exactly.
-         * A name that is the field name of one column and the name of another column selects only the first of them.
+         * The names are matched as described under "Selecting columns" in {@link EntityCodeConfig}; a name that is the field
+         * name of one column and the name of another column selects only the first of them.
          * If no configured name matches a generated field/column, primary keys are auto-detected from database metadata
          * when the entity or table name names an existing table (otherwise no {@code @Id} field is generated).
          * Primary keys reported by JDBC are matched against the exact physical column names and the originating
@@ -9300,11 +9423,8 @@ public final class JdbcCodeGenerationUtil {
         /**
          * Collection of field names or database-column names to exclude from the generated entity class.
          * Fields in this collection will not appear in the generated code.
-         * A name selects a column when it equals the generated field name or the column name exactly (case-sensitively);
-         * otherwise it falls back to a case-insensitive match against the column name, selecting every column it matches (so {@code "USER_ID"} selects column
-         * {@code user_id}, for H2 upper-case or PostgreSQL lower-case metadata). The fallback is skipped for a name that exactly
-         * names a column of the result or the field name of any of its columns (excluded or not): such a name selects only that column/field, so {@code "fullName"}
-         * (the field of column {@code full_name}) doesn't also select a column {@code FULLNAME}. Field names are matched only exactly.
+         * The names are matched as described under "Selecting columns" in {@link EntityCodeConfig}; here the field name of an
+         * excluded column counts as well.
          */
         private Collection<String> excludedFields;
 
@@ -9367,8 +9487,8 @@ public final class JdbcCodeGenerationUtil {
          * {@code equals}). Lombok completes that class: its own methods replace the builder methods of their names, and a
          * builder method takes its parameter type from the builder class's field of its name ({@code Long wait;} there
          * gives {@code wait(Long)}, which only overloads {@code Object.wait(long)}). This also exempts a generated field
-         * named {@code wait} or {@code equals}. A builder class declaring neither (an empty one, one with only methods and
-         * fields of other names, or one declaring the field as {@code long wait;} or {@code Object equals;}) exempts
+         * named {@code wait} or {@code equals}. A builder class declaring neither (an empty one, one with only constructors,
+         * methods and fields of other names, or one declaring the field as {@code long wait;} or {@code Object equals;}) exempts
          * nothing. Neither field is checked when the builder class is declared more than once, or is not empty and is
          * declared in a form the check does not interpret: with annotations, type parameters, a superclass or interfaces,
          * with nested types, with a field declaration that can't be parsed, or not as a {@code static} class. And {@code equals}

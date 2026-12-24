@@ -25,7 +25,10 @@ import java.lang.annotation.Target;
  * Controls whether column values of a {@code Dataset} result are read using the property types of the DAO's
  * entity class. This annotation applies to abstract query {@link Query @Query} methods returning {@code Dataset}
  * and to abstract re-declarations of built-in {@code Dataset}-returning {@code query(Condition)} and
- * {@code query(Collection<String>, Condition)} methods (checked or unchecked).
+ * {@code query(Collection<String>, Condition)} methods (checked or unchecked). Applying it to an
+ * {@code INSERT}/{@code UPDATE}/{@code DELETE} statement, a {@code default} method, any other built-in method (such as
+ * {@code query(Condition, ResultExtractor)}), or a method with any other return type fails DAO initialization with
+ * {@code IllegalArgumentException}.
  *
  * <p>When enabled (default), each column whose label matches an entity property (directly, through the
  * entity's column-name mapping, or through a {@link PrefixFieldMapping @PrefixFieldMapping} prefix) is read
@@ -60,18 +63,6 @@ import java.lang.annotation.Target;
  *     // department_name has no matching property and uses the default mapping.
  * }
  * }</pre>
- *
- * <p>This annotation is particularly useful when:</p>
- * <ul>
- *   <li>Entity properties use types that the default mapping does not produce (enums, {@code java.time} types, custom types)</li>
- *   <li>Prefixed join columns should resolve to nested properties through {@link PrefixFieldMapping @PrefixFieldMapping}</li>
- * </ul>
- *
- * <p>Note: This annotation applies only to abstract query {@link Query @Query} methods returning {@code Dataset}
- * and to abstract re-declarations of built-in {@code Dataset}-returning {@code query(Condition)} and
- * {@code query(Collection<String>, Condition)} methods. Applying it to an {@code INSERT}/{@code UPDATE}/{@code DELETE}
- * statement, a {@code default} method, any other built-in method (such as {@code query(Condition, ResultExtractor)}),
- * or a method with any other return type fails DAO initialization with {@code IllegalArgumentException}.</p>
  *
  * @see DaoConfig#fetchColumnByEntityClassForDatasetQuery()
  */

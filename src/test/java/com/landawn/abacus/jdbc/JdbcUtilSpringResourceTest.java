@@ -244,7 +244,7 @@ class JdbcUtilSpringResourceTest {
         final ConnectionHolder holder = mock(ConnectionHolder.class);
 
         assertSame(proxy, JdbcUtil.dataSourceOutsideSpringTransaction(proxy));
-        assertFalse(JdbcUtil.isInSpringManagedTransaction(proxy));
+        assertFalse(JdbcUtil.isInTransaction(proxy));
         assertNull(JdbcUtil.boundSpringResource(proxy));
         assertNull(JdbcUtil.springResourceRecordingCompletion(proxy));
         assertFalse(JdbcUtil.registerSpringRollbackAction(proxy, action));
@@ -386,13 +386,13 @@ class JdbcUtilSpringResourceTest {
         TransactionSynchronizationManager.bindResource(factory, new EntityManagerHolder(manager));
         try {
             final ConnectionHolder missing = mock(ConnectionHolder.class);
-            assertFalse(JdbcUtil.SpringRollbackActions.canMarkRollbackOnlyForHolder(source, missing));
+            assertFalse(JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(source, missing));
             final ConnectionHolder unrelated = new ConnectionHolder(new ManagerHandle(mock(EntityManager.class)));
-            assertFalse(JdbcUtil.SpringRollbackActions.canMarkRollbackOnlyForHolder(source, unrelated));
+            assertFalse(JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(source, unrelated));
             final ConnectionHolder holder = new ConnectionHolder(new ManagerHandle(manager));
             TransactionSynchronizationManager.bindResource(source, holder);
             try {
-                assertTrue(JdbcUtil.SpringRollbackActions.canMarkRollbackOnlyForHolder(source, holder));
+                assertTrue(JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(source, holder));
                 assertNull(JdbcUtil.markSpringTransactionRollbackOnly(source));
                 assertTrue(holder.isRollbackOnly());
                 verify(transaction).setRollbackOnly();
@@ -410,7 +410,6 @@ class JdbcUtilSpringResourceTest {
         doThrow(new NoSuchMethodError()).when(holder).released();
         try (MockedStatic<TransactionSynchronizationManager> synchronization = mockStatic(TransactionSynchronizationManager.class)) {
             synchronization.when(TransactionSynchronizationManager::isSynchronizationActive).thenThrow(new NoSuchMethodError());
-            assertNull(JdbcUtil.participationSynchronization());
             JdbcUtil.SpringRollbackActions.watchCompletion(source);
             JdbcUtil.releaseUnboundParticipatingConnection(source, holder);
             verify(holder).released();

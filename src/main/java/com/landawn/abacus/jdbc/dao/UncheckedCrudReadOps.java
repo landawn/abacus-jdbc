@@ -581,27 +581,20 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * bound by name in one ID and by ordinal in another, remain distinct.</p>
      *
      * <p>Different IDs can select the same row, for example {@code "abc"} and {@code "ABC"} under a
-     * case-insensitive collation. A matching row is returned once across batches when the selection includes
-     * every ID property and the returned ID can be verified. A handler can change an individual batch's
-     * selection. A row with an incomplete selection can appear once per matching batch.</p>
+     * case-insensitive collation. Such a row is returned once across batches when the executed selection, which
+     * a handler can change for each batch, includes every ID property and the returned ID can be verified.
+     * Otherwise it can appear once per matching batch.</p>
      *
-     * <p>When a default method or {@code @Query} overrides {@code list}, an {@code afterInvoke} handler can
-     * edit the results, or the effective selection can return JDBC handles, matching uses IDs captured by the JDBC
-     * bean mapper on the calling thread. Each ID is converted once, including when a column getter supplies
-     * a stream or reader. Arrays, collections and maps are copied for comparison before application edits.
-     * Copying the list preserves this information. Rows with omitted ID columns, cyclic ID containers
-     * or replacement objects without a captured ID are kept in every matching batch.</p>
+     * <p>If a default method or {@code @Query} overrides {@code list}, an {@code afterInvoke} handler can edit the
+     * rows, or the selection can return JDBC handles, rows are compared by the IDs that the JDBC bean mapper read
+     * on the calling thread. Later edits to the entities do not affect the comparison. A row without such an ID
+     * (an omitted ID column, a cyclic ID container or a replacement object) is kept in every matching batch.
+     * These batch queries, and nested reads on this DAO or of the same entity class, bypass the result caches. The
+     * completed {@code batchGet} result can still be cached unless the mapper read JDBC handles or LOB streams.</p>
      *
-     * <p>During capture, reads on this DAO and delegated reads targeting or returning the same entity
-     * class bypass both result caches. This includes rows declared through supertypes, optionals and
-     * nested result containers. A built-in list that omits handle columns needs no capture solely for
-     * handle cleanup. The completed {@code batchGet} result remains eligible for caching. The mapper
-     * releases owned handles on discarded duplicates after checking the returned entities for shared
-     * handles. This includes locators wrapped by the mapper in optional values, single-element
-     * collections or arrays and those moved to other direct properties by a handler.
-     * Close any LOB streams opened by the mapper and delivered in the returned entities. The caller
-     * remains responsible for delivered handles. Custom getters retain ownership of their locators
-     * unless explicitly marked with {@code Jdbc.ColumnGetter.owned}.</p>
+     * <p>The caller must release the JDBC handles and close the LOB streams held by the returned entities. The ones
+     * the mapper opened for a discarded duplicate are released unless a returned entity shares them. A custom
+     * getter keeps ownership of its locators unless it is marked with {@code Jdbc.ColumnGetter.owned}.</p>
      *
      * @param ids IDs to retrieve, or {@code null} for an empty result
      * @param selectPropNames properties to load, or {@code null} or empty for all mapped non-join properties. The collection

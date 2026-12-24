@@ -819,7 +819,7 @@ public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupp
         assertTrue(result.contains("@Id"));
     }
 
-    // isJavaPersistenceId=true with idFields non-empty — L562-L565
+    // A jakarta.persistence Id annotation with configured idFields.
     @Test
     public void testGenerateEntityClass_WithJakartaIdAndIdFields() throws SQLException {
         setupFullGenerateEntityClassMock();

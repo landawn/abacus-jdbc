@@ -233,8 +233,8 @@ final class MappedSelect {
             return true;
         }
 
-        // Comparing only the expression almost never matched: the builders lower-case keywords and add this label, so
-        // the first column was rendered once more on every query build.
+        // The builders lower-case keywords and add a label, so the text rarely matches. Accepting a unique label avoids
+        // rendering the first column once more on every query build.
         final char quote = sql.charAt(offset - 1);
         if (quote != '"' && quote != '`') {
             return false;

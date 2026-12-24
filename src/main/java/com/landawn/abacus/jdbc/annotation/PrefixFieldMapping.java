@@ -26,57 +26,45 @@ import java.lang.annotation.Target;
  * companion to {@link MergedById} for queries that join multiple tables and want to populate
  * nested entity properties from columns whose aliases use a short prefix.
  *
- * <p>The DAO proxy ({@code DaoImpl}) reads this annotation when building the row mapper for an
- * abstract query {@link Query @Query} method. This annotation applies only to abstract query
- * {@code @Query} methods; declaring it on an {@code INSERT}/{@code UPDATE}/{@code DELETE} statement,
- * a {@code default} method, or a built-in DAO method re-declaration is rejected at DAO initialization
- * with {@code IllegalArgumentException}. For each column whose alias starts
- * with {@code prefix.}, the proxy strips the {@code prefix.} and then assigns the value to the
- * corresponding nested property on the target object.</p>
+ * <p>For each column whose alias starts with {@code prefix.}, the DAO proxy replaces the prefix with the mapped
+ * property name and assigns the value to that nested property of the target object. {@link #value()} describes the
+ * mapping syntax.</p>
  *
- * <p>The method's {@code QueryOperation} must be one of {@code QueryOperation.DEFAULT}, {@code QueryOperation.findFirst},
- * {@code QueryOperation.findOnlyOne}, {@code QueryOperation.list}, {@code QueryOperation.query}, or {@code QueryOperation.stream}.
- * The supported return types are {@link com.landawn.abacus.util.u.Optional} (see below; {@code java.util.Optional} is
- * rejected on DAO methods with {@code UnsupportedOperationException}), list-dispatched
- * {@code List}/{@code Collection}/{@code Iterable} (including {@code ImmutableCollection}), or Abacus {@code Stream}
- * whose (concrete, non-wildcard) element type is a concrete bean class that is the entity type, an entity subtype
- * (for example {@code List<UserSub>} or {@code Optional<UserSub>}), or a concrete bean supertype; {@code Dataset};
- * a concrete bean return type directly (the entity type, an entity subtype, or a concrete bean supertype); and the
- * return shapes of a method that also carries {@link MappedByKey @MappedByKey} or {@link MergedById @MergedById}.</p>
+ * <p>This annotation applies only to abstract query {@link Query @Query} methods. Declaring it on an
+ * {@code INSERT}/{@code UPDATE}/{@code DELETE} statement, a {@code default} method, or a built-in DAO method
+ * re-declaration fails DAO initialization with {@code IllegalArgumentException}. So does violating one of these
+ * rules, unless {@link #value()} is empty and therefore maps nothing:</p>
+ * <ul>
+ *   <li>The {@code QueryOperation} is {@code DEFAULT}, {@code findFirst}, {@code findOnlyOne}, {@code list},
+ *       {@code query} or {@code stream}.</li>
+ *   <li>The return type is one of those listed below.</li>
+ *   <li>Every field name names a property of the class the rows are mapped into (see {@link #value()}).</li>
+ * </ul>
  *
- * <p>Each row of a non-{@code @MappedByKey}/non-{@code @MergedById} bean, {@code Optional},
- * {@code List}/{@code Collection}, or {@code Stream} method is mapped into the <i>declared</i> target or element type,
- * which must therefore be a concrete bean class. A concrete bean supertype of the entity is accepted and instantiated
- * as that supertype (with its own properties only), whereas a non-bean, abstract, or interface supertype (such as
- * {@code Object} or an abstract base class) is rejected eagerly at DAO initialization with
- * {@code IllegalArgumentException}. Only a {@code @MappedByKey}/{@code @MergedById} method, which merges the rows into
- * the DAO's entity class, may declare a non-bean, abstract, or interface supertype.</p>
+ * <p>Supported return types:</p>
+ * <ul>
+ *   <li>With {@link MappedByKey @MappedByKey} or {@link MergedById @MergedById}: the return types which that
+ *       annotation accepts. The rows are merged into the DAO's entity class, so the declared element type may also be a
+ *       non-bean, abstract or interface supertype.</li>
+ *   <li>{@code Dataset}, provided that columns are fetched by entity class (see {@link FetchColumnByEntityClass} and
+ *       {@link DaoConfig#fetchColumnByEntityClassForDatasetQuery()}); otherwise the mapping would be ignored.</li>
+ *   <li>A concrete bean class that is the entity type, a subtype or a supertype of it. Each row is mapped into the
+ *       <i>declared</i> class, with that class's own properties only, so {@code Object}, an abstract class or an
+ *       interface is rejected.</li>
+ *   <li>{@link com.landawn.abacus.util.u.Optional} of such a bean class, with {@code findFirst} or
+ *       {@code findOnlyOne}, or with {@code DEFAULT} when the method name starts with neither {@code queryForSingle}
+ *       nor {@code queryForUnique}.</li>
+ *   <li>{@code List}, {@code Collection} (including {@code ImmutableCollection}), {@code Iterable} or Abacus
+ *       {@code Stream} of such a bean class, not declared as a wildcard.</li>
+ * </ul>
  *
- * <p>A {@code u.Optional} return is supported only with {@code QueryOperation.findFirst} or
- * {@code QueryOperation.findOnlyOne}, or with {@code QueryOperation.DEFAULT} when the method name starts with
- * neither {@code queryForSingle} nor {@code queryForUnique}. Methods that dispatch as single-column scalar
- * queries (such as {@code QueryOperation.DEFAULT} methods named {@code queryForSingle...} or
- * {@code queryForUnique...}), {@code Collection}-returning methods dispatched as single-row queries (such as
- * {@code QueryOperation.DEFAULT} methods with a single-query name prefix like {@code getItems()} or with
- * {@code QueryOperation.findFirst}/{@code findOnlyOne}), methods returning {@code u.Nullable}, and methods returning
- * {@code Map} without {@link MappedByKey @MappedByKey} are not supported and fail fast at DAO initialization with
- * {@code IllegalArgumentException}. With {@code QueryOperation.list}, {@code QueryOperation.query}, or
- * {@code QueryOperation.stream}, a {@code u.Optional} return type is rejected at DAO initialization with
- * {@code UnsupportedOperationException}, as on any {@link Query @Query} method.</p>
- *
- * <p>DAO initialization fails with {@code IllegalArgumentException} if the {@code QueryOperation} is another one,
- * if the method dispatches as a {@code queryForSingle*}/{@code queryForUnique*} scalar query or single-row
- * {@code Collection} query, or if the return type is none of: a {@code Dataset}, a concrete bean class that is the
- * entity type, an entity subtype, or a concrete bean supertype, the return type of a
- * {@code @MappedByKey}/{@code @MergedById} method, or a supported container ({@code u.Optional}, list-dispatched
- * {@code List}/{@code Collection}/{@code Iterable}, or Abacus {@code Stream}) whose element type is a concrete
- * (non-wildcard) bean class that is the entity type, an entity subtype, or a concrete bean supertype. A
- * {@code Dataset}-returning method additionally requires
- * {@code fetchColumnByEntityClass = true} (via {@link FetchColumnByEntityClass} or {@code DaoConfig}) — without it
- * the mapping would be silently ignored, so DAO initialization fails as well. It also fails with
- * {@code IllegalArgumentException} if the field name of an entry names no property of the class the rows are mapped
- * into (see {@link #value()}). On an abstract query method, an empty {@link #value()} maps nothing and skips the
- * operation, return-type, and field-name checks.</p>
+ * <p>Not supported are therefore methods dispatched as single-column scalar queries (such as {@code DEFAULT} methods
+ * named {@code queryForSingle...} or {@code queryForUnique...}), {@code Collection}-returning methods dispatched as
+ * single-row queries (with {@code findFirst}/{@code findOnlyOne}, or {@code DEFAULT} methods with a single-query name
+ * prefix like {@code getItems()}), and methods returning {@code u.Nullable} or a {@code Map} without
+ * {@code @MappedByKey}. As on any {@code @Query} method, {@code java.util.Optional}, and {@code u.Optional} with
+ * {@code list}, {@code query} or {@code stream}, are rejected with {@code UnsupportedOperationException}, and so is an
+ * operation that is not allowed for the statement, such as a procedure-only one.</p>
  *
  * <p><b>Usage Examples:</b></p>
  *
@@ -128,13 +116,9 @@ public @interface PrefixFieldMapping {
      * <p>The annotation and the SQL alias specify different parts of a property path.</p>
      * <ul>
      *   <li><b>Mapping syntax (this element's value):</b> a comma-separated list of {@code prefix=fieldName}
-     *       pairs. The left side ({@code prefix}) is the alias prefix; the right side ({@code fieldName}) must name a
-     *       direct property on the target entity (e.g., {@code "addr=address"} or {@code "bill=billing"}), or, for a
-     *       {@link MergedById @MergedById}/{@link MappedByKey @MappedByKey} method, of a bean nested in it. Deeper
-     *       nesting is expressed in the SQL column alias after the prefix (e.g., {@code "bill.address.street"}).
-     *       The {@code =} separates the two. A {@code fieldName} that names no such property &mdash; a misspelled name,
-     *       or a nested path such as {@code "bill=billing.address"} &mdash; fails DAO initialization with
-     *       {@code IllegalArgumentException} (see the field-name check below).</li>
+     *       pairs, where {@code prefix} is the alias prefix and {@code fieldName} is a single property name (see the
+     *       field-name check below), not a nested path such as {@code "bill=billing.address"}. Deeper
+     *       nesting is expressed in the SQL column alias after the prefix (e.g., {@code "bill.address.street"}).</li>
      *   <li><b>Column-alias syntax (in the SQL query):</b> each matching column alias must be of the form
      *       {@code prefix.columnName}, i.e. the prefix is joined to the remaining property path by a dot
      *       (e.g., {@code addr.street} or {@code bill.address.street});
@@ -157,16 +141,17 @@ public @interface PrefixFieldMapping {
      * </ul>
      *
      * <p>Field-name check: at DAO initialization, the {@code fieldName} of every entry must resolve to a property of the
-     * class the rows are mapped into (the name is looked up as leniently as a column label, ignoring case and
-     * underscores). For a method mapping each row to an object (an entity, {@code u.Optional},
-     * {@code List}/{@code Collection} or {@code Stream} return), that class is the declared return or element type, and
-     * the entries apply to its own properties only. A {@code Dataset}-returning method reads the columns through the DAO's
-     * entity class and applies the entries to the entity class's own properties only (to the leading segment of an
-     * alias), so there the {@code fieldName} must name a property of the entity class. A {@link MergedById @MergedById}
-     * or {@link MappedByKey @MappedByKey} method merges the rows into the DAO's entity class and applies the entries at
-     * every nesting level (with the entry {@code c=city}, the alias {@code address.c.name} is merged into
-     * {@code address.city.name}), so there the {@code fieldName} may name a property of the entity class or of a bean
-     * nested in it (through bean-typed properties and collections of beans).</p>
+     * class the rows are mapped into, or initialization fails with {@code IllegalArgumentException}. The name is looked
+     * up as leniently as a column label, ignoring case and underscores. That class is:</p>
+     * <ul>
+     *   <li>the declared return or element type, for a method mapping each row to an object (an entity,
+     *       {@code u.Optional}, {@code List}/{@code Collection} or {@code Stream} return);</li>
+     *   <li>the DAO's entity class, for a {@code Dataset}-returning method;</li>
+     *   <li>the DAO's entity class or a bean nested in it (through bean-typed properties and collections of beans), for a
+     *       {@link MergedById @MergedById} or {@link MappedByKey @MappedByKey} method. Such a method applies the entries
+     *       at every nesting level: with the entry {@code c=city}, the alias {@code address.c.name} is merged into
+     *       {@code address.city.name}. The other methods apply them to the leading segment of an alias only.</li>
+     * </ul>
      *
      * <p>Example mappings:</p>
      * <pre>{@code

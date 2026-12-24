@@ -38,6 +38,7 @@ sealed interface CrudUpdateOps<T, ID, TD extends DaoBase<T, TD>> extends UpdateO
     /**
      * Updates an existing row using the entity's ID properties as the search key.
      * The statement writes all updatable non-ID properties, including nulls.
+     * A {@code null} ID component is bound as {@code key = NULL}, which matches no row, so nothing is updated.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

@@ -88,7 +88,8 @@ import com.landawn.abacus.util.N;
  *       element with {@code IS NULL}. {@code batchDeleteByIds} binds a {@code null} single-property id, or a
  *       {@code null} component of a composite id, as {@code key = NULL}, deleting no row for it (a {@code null} composite
  *       id is rejected), and {@code batchRefresh} leaves an entity whose id is {@code null}, or has a {@code null}
- *       component, unrefreshed.</li>
+ *       component, unrefreshed. {@code update}, {@code batchUpdate}, {@code delete} and {@code batchDelete} likewise change
+ *       no row for an entity with a {@code null} id property.</li>
  *   <li>The upsert methods ({@code upsert(entity)}, {@code upsert(entity, matchPropNames)}, {@code batchUpsert})
  *       ask whether a row with the entity's values already exists, so a {@code null} value is matched with
  *       {@code IS NULL}. This keeps an upsert repeatable: if a {@code null} matched nothing, every upsert of

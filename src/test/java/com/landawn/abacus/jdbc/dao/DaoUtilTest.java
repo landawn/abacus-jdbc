@@ -26,8 +26,6 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 import org.springframework.jdbc.CannotGetJdbcConnectionException;
 
@@ -746,10 +744,10 @@ public class DaoUtilTest extends TestBase {
         holder.getInner().setStreet("Main");
 
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
-                () -> DaoUtil.typedAllEqual(holder, List.of("id", "inner.street")));
+                () -> DaoUtil.typedAllEqual(holder, List.of("id", "inner.street"), null));
         assertTrue(failure.getMessage().contains("inner.street"), failure.getMessage());
 
-        final Condition cond = DaoUtil.typedAllEqual(holder, List.of("id"));
+        final Condition cond = DaoUtil.typedAllEqual(holder, List.of("id"), null);
         assertEquals(List.of("id"), equalPropNames(cond));
         assertTrue(cond.parameters().get(0) instanceof DaoUtil.TypedParameter);
         assertEquals(5L, ((DaoUtil.TypedParameter) cond.parameters().get(0)).value());
@@ -991,7 +989,7 @@ public class DaoUtilTest extends TestBase {
             throw updateFailure;
         }, Runnable::run);
 
-        DaoUtil.complete(List.of(load), false, null, failures::add);
+        DaoUtil.complete(List.of(load), null, failures::add);
         final int sum = DaoUtil.completeSum(List.of(ContinuableFuture.completed(2), update, ContinuableFuture.completed(3)), null, failures::add);
 
         assertEquals(5, sum);
@@ -1416,53 +1414,49 @@ public class DaoUtilTest extends TestBase {
         }
     }
 
-    // BUG FIX: inside a transaction the parallel join loads run their tasks on the calling thread; an InterruptedException such
-    // a task failed with was converted as one from another thread, so the calling thread lost its interrupt request. With
-    // ranOnCallingThread, complete/uncheckedComplete set the interrupt status when that exception is wrapped (the
-    // UncheckedInterruptedException thrown) or suppressed on an earlier failure; for tasks on other threads they leave it alone.
+    // The tasks run on other threads: an InterruptedException one of them failed with, wrapped or suppressed on an earlier
+    // failure, says nothing about the calling thread.
     @Test
-    public void testCompletionOfTasksRunOnTheCallingThreadRestoresTheInterruptStatus() {
+    public void testCompletionOfAnInterruptedTaskLeavesTheCallersInterruptStatusAlone() {
         try {
-            for (final boolean callingThread : new boolean[] { false, true }) {
-                for (int variant = 0; variant < 2; variant++) {
-                    final int v = variant;
-                    final InterruptedException interrupted = new InterruptedException("task interrupted");
-                    final List<ContinuableFuture<Void>> runs = List.of(ContinuableFuture.run(() -> {
-                        throw interrupted;
-                    }, Runnable::run));
+            for (int variant = 0; variant < 2; variant++) {
+                final int v = variant;
+                final InterruptedException interrupted = new InterruptedException("task interrupted");
+                final List<ContinuableFuture<Void>> runs = List.of(ContinuableFuture.run(() -> {
+                    throw interrupted;
+                }, Runnable::run));
 
-                    final UncheckedInterruptedException thrown = assertThrows(UncheckedInterruptedException.class, () -> {
-                        if (v == 0) {
-                            DaoUtil.complete(runs, callingThread);
-                        } else {
-                            DaoUtil.uncheckedComplete(runs, callingThread);
-                        }
-                    });
+                final UncheckedInterruptedException thrown = assertThrows(UncheckedInterruptedException.class, () -> {
+                    if (v == 0) {
+                        DaoUtil.complete(runs);
+                    } else {
+                        DaoUtil.uncheckedComplete(runs);
+                    }
+                });
 
-                    assertSame(interrupted, thrown.getCause());
-                    assertEquals(callingThread, Thread.interrupted(), "variant " + v + ", calling thread " + callingThread);
+                assertSame(interrupted, thrown.getCause());
+                assertFalse(Thread.interrupted(), "variant " + v);
 
-                    // Suppressed on the failure of a task awaited before it.
-                    final SQLException first = new SQLException("first task");
-                    final InterruptedException laterInterrupted = new InterruptedException("second task interrupted");
-                    final List<ContinuableFuture<Void>> twoRuns = List.of(ContinuableFuture.run(() -> {
-                        throw first;
-                    }, Runnable::run), ContinuableFuture.run(() -> {
-                        throw laterInterrupted;
-                    }, Runnable::run));
+                // Suppressed on the failure of a task awaited before it.
+                final SQLException first = new SQLException("first task");
+                final InterruptedException laterInterrupted = new InterruptedException("second task interrupted");
+                final List<ContinuableFuture<Void>> twoRuns = List.of(ContinuableFuture.run(() -> {
+                    throw first;
+                }, Runnable::run), ContinuableFuture.run(() -> {
+                    throw laterInterrupted;
+                }, Runnable::run));
 
-                    final Exception primary = assertThrows(Exception.class, () -> {
-                        if (v == 0) {
-                            DaoUtil.complete(twoRuns, callingThread);
-                        } else {
-                            DaoUtil.uncheckedComplete(twoRuns, callingThread);
-                        }
-                    });
+                final Exception primary = assertThrows(Exception.class, () -> {
+                    if (v == 0) {
+                        DaoUtil.complete(twoRuns);
+                    } else {
+                        DaoUtil.uncheckedComplete(twoRuns);
+                    }
+                });
 
-                    assertSame(first, v == 0 ? primary : primary.getCause());
-                    assertTrue(Arrays.asList(first.getSuppressed()).contains(laterInterrupted), Arrays.toString(first.getSuppressed()));
-                    assertEquals(callingThread, Thread.interrupted(), "variant " + v + ", calling thread " + callingThread);
-                }
+                assertSame(first, v == 0 ? primary : primary.getCause());
+                assertTrue(Arrays.asList(first.getSuppressed()).contains(laterInterrupted), Arrays.toString(first.getSuppressed()));
+                assertFalse(Thread.interrupted(), "variant " + v);
             }
         } finally {
             Thread.interrupted();
@@ -1856,9 +1850,8 @@ public class DaoUtilTest extends TestBase {
         verify(failed).get();
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = { false, true })
-    void aSuppressedUncheckedInterruptionAffectsOnlyTheThreadThatRanTheTask(final boolean inline) {
+    @Test
+    void aSuppressedUncheckedInterruptionOfATaskDoesNotInterruptTheCaller() {
         final SQLException first = new SQLException("first");
         final UncheckedInterruptedException later = new UncheckedInterruptedException(new InterruptedException("later"));
         final List<ContinuableFuture<Void>> tasks = List.of(ContinuableFuture.run(() -> {
@@ -1867,9 +1860,9 @@ public class DaoUtilTest extends TestBase {
             throw later;
         }, Runnable::run));
         try {
-            assertSame(first, assertThrows(SQLException.class, () -> DaoUtil.complete(tasks, inline)));
+            assertSame(first, assertThrows(SQLException.class, () -> DaoUtil.complete(tasks)));
             assertEquals(List.of(later), Arrays.asList(first.getSuppressed()));
-            assertEquals(inline, Thread.interrupted());
+            assertFalse(Thread.interrupted());
         } finally {
             Thread.interrupted();
         }
@@ -1889,7 +1882,7 @@ public class DaoUtilTest extends TestBase {
             final ContinuableFuture<Void> task = ContinuableFuture.run(() -> {
                 throw completion;
             }, Runnable::run);
-            assertThrows(UncheckedInterruptedException.class, () -> DaoUtil.complete(List.of(task), true));
+            assertThrows(UncheckedInterruptedException.class, () -> DaoUtil.complete(List.of(task)));
             assertFalse(Thread.currentThread().isInterrupted());
         } finally {
             Thread.interrupted();

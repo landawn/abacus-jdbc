@@ -980,7 +980,7 @@ public class JdbcD6ReviewFixesTest extends TestBase {
     // ---- F194 ----
 
     @Test
-    void rowExtractorBuilderMarksAllOwnedExtractorsAsOwned() throws SQLException {
+    void rowExtractorBuilderTracksHandleOwnershipPerColumn() throws SQLException {
         final RowExtractor ownedBuilder = RowExtractor.builder().get(1, ColumnGetter.GET_BLOB).build();
         assertEquals(ResultShape.CELLS, ResultShape.forExtractor(ResultExtractor.toDataset(ownedBuilder), false));
 
@@ -1031,10 +1031,10 @@ public class JdbcD6ReviewFixesTest extends TestBase {
         assertEquals(Map.of(), rejectMapper.apply(rs4, List.of("b")));
         verify(b4, times(1)).free();
 
-        // 5. Custom getter builder stays unowned and does NOT free borrowed Blob
+        // 5. A custom getter may share the row with built-in getters. Track its cells but protect the loan.
         final Blob borrowed = mock(Blob.class);
         final RowExtractor customBuilder = RowExtractor.builder().get(1, (rs, idx) -> borrowed).build();
-        assertEquals(ResultShape.OTHER, ResultShape.forExtractor(ResultExtractor.toDataset(customBuilder), false));
+        assertEquals(ResultShape.CELLS, ResultShape.forExtractor(ResultExtractor.toDataset(customBuilder), false));
         final ResultSet rs5 = mock(ResultSet.class);
         when(rs5.getMetaData()).thenReturn(mdB);
         when(rs5.next()).thenReturn(true).thenThrow(new SQLException("fail"));

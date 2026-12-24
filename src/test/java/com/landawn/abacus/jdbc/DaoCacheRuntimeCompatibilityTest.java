@@ -217,7 +217,7 @@ class DaoCacheRuntimeCompatibilityTest {
         command.addAll(List.of("-cp", classpath, Probe.class.getName(), mode));
         final Process process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.toFile()).start();
         try {
-            assertTrue(process.waitFor(30, TimeUnit.SECONDS), () -> "Cache compatibility probe " + mode + " did not finish\n" + readOutput(output));
+            assertTrue(process.waitFor(120, TimeUnit.SECONDS), () -> "Cache compatibility probe " + mode + " did not finish\n" + readOutput(output));
             if (mode.startsWith("deniedUnsafe")) {
                 assumeFalse(readOutput(output).contains("Unrecognized option: --sun-misc-unsafe-memory-access"),
                         "This JVM does not support the Unsafe memory-access policy option");

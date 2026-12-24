@@ -2572,8 +2572,7 @@ public class DaoAndJoinReviewFixesTest extends TestBase {
 
     @Test
     public void testSnapshotJoinEntityPropNamesExactClassFastPathVsCustomSubclass() {
-        // An exact HashSet/LinkedHashSet is already duplicate-free, so it is only copied (in its iteration order), never
-        // re-hashed; the copy is independent of the caller's set.
+        // A HashSet/LinkedHashSet is copied in its iteration order; the copy is independent of the caller's set.
         final HashSet<String> exactHashSet = new HashSet<>(List.of("ones", "twos"));
         final List<String> hashSetOrder = List.copyOf(exactHashSet);
         final Collection<String> hashSetSnapshot = JoinEntityReadOps.snapshotJoinEntityPropNames(exactHashSet);

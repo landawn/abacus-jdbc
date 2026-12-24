@@ -4091,10 +4091,10 @@ class SpringTransactionParticipationTest extends TestBase {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = { "synchronized", "unsynchronized", "commitFailure", "rollbackFailure" })
-    void aParticipantRollingBackInsideASpringSavepointKeepsEarlierIds(final String mode) {
+    @ValueSource(booleans = { true, false })
+    void aParticipantRollingBackInsideASpringSavepointKeepsEarlierIds(final boolean synchronizedOwner) {
         final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSourceA);
-        if (!mode.equals("synchronized")) {
+        if (!synchronizedOwner) {
             manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
         }
         final Item earlier = item(null, "earlier");
@@ -4105,12 +4105,6 @@ class SpringTransactionParticipationTest extends TestBase {
                 assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(earlier)));
                 assertThrows(UnexpectedRollbackException.class, () -> nestedTemplate(manager).executeWithoutResult(nested -> {
                     assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(later)));
-                    // Exercise the completion callback while the nested status still holds the failed savepoint.
-                    if (mode.equals("rollbackFailure")) {
-                        new SpringTransactionTracker().afterRollback(nested, new SQLException("savepoint still held"));
-                    } else if (mode.equals("commitFailure")) {
-                        new SpringTransactionTracker().afterCommit(nested, new SQLException("savepoint still held"));
-                    }
                     participant.rollbackIfNotCommitted();
                 }));
             }

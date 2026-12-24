@@ -33,25 +33,20 @@ import java.sql.Types;
  * it is normally a {@link Types} constant, although a driver may also accept its own vendor-specific
  * type code.</p>
  *
- * <p>The annotation is placed on a stored-procedure DAO method (per its
- * {@link ElementType#METHOD METHOD} target) and is {@link Repeatable repeatable}: declaring several
- * {@code @OutParameter}s on the same method collects them into an {@link OutParameters}. Exactly one
- * of {@link #name()} or {@link #position()} must be supplied on each instance ({@link #position()} must
- * be {@code >= 1} when specified and cannot be set alongside {@link #name()}), while {@link #sqlType()}
- * is always mandatory. Optionally, {@link #scale()} (for {@code DECIMAL}/{@code NUMERIC} types) or
- * {@link #typeName()} (for user-defined types such as {@code STRUCT}/{@code ARRAY}/{@code REF}) may be
- * provided, but not both on the same annotation. The accompanying {@link Query @Query} should declare
- * {@code procedure = true} and a {@code QueryOperation} that retrieves the OUT values (for example
+ * <p>The annotation is {@link Repeatable repeatable}: the compiler collects several
+ * {@code @OutParameter}s on the same method into an {@link OutParameters}. The accompanying {@link Query @Query}
+ * must declare {@code procedure = true}, and its {@code QueryOperation} should retrieve the OUT values (for example
  * {@code QueryOperation.executeAndGetOutParameters}).</p>
  *
- * <p>OUT-parameter names and positive positions must be unique within a method, and all
- * {@code @OutParameter} annotations on a method must use the same style (either all named or all
- * positional). Declaring an {@code @OutParameter} on a non-procedure query, repeating a name or
- * position, mixing named ({@link #name()}) and positional ({@link #position()}) declarations on the
- * same method, specifying an invalid name/position combination, setting {@link #scale()} to a value
- * less than {@code -1}, supplying a blank (whitespace-only) {@link #typeName()}, or setting both
- * {@link #scale()} and {@link #typeName()} simultaneously fails DAO initialization with
- * {@code UnsupportedOperationException}.</p>
+ * <p>The following rules are checked at DAO initialization, and a violation fails with
+ * {@code UnsupportedOperationException}:</p>
+ * <ul>
+ *   <li>The annotated method is a procedure call ({@link Query#procedure()} is {@code true}).</li>
+ *   <li>Each instance sets exactly one of {@link #name()} (nonblank) and {@link #position()} ({@code >= 1}).</li>
+ *   <li>All instances on a method are named, or all are positional, and no name or position is repeated.</li>
+ *   <li>{@link #scale()} is not less than {@code -1}, {@link #typeName()} is not whitespace-only, and at most one of
+ *       the two is set.</li>
+ * </ul>
  *
  * <p><b>Usage Example:</b></p>
  * <pre>{@code
@@ -81,16 +76,9 @@ import java.sql.Types;
 public @interface OutParameter {
 
     /**
-     * Specifies the name of the output parameter.
-     * Use this for named parameters in the stored procedure call.
-     *
-     * <p>Exactly one of {@code name} or {@code position} must be specified for a given
-     * {@code @OutParameter}; supplying both (for example setting {@code position} alongside {@code name}),
-     * or neither, fails with {@code UnsupportedOperationException} at DAO initialization time. Mixing
-     * named ({@code name}) and positional ({@code position}) {@code @OutParameter} annotations on the
-     * same method is likewise rejected at DAO creation with {@code UnsupportedOperationException}. Named
-     * parameters are generally preferred for readability and maintainability when the JDBC driver and
-     * procedure support them.</p>
+     * Specifies the name of the output parameter. Set either this or {@link #position()}, in the same style for
+     * every {@code @OutParameter} of the method. Names are generally more readable when the JDBC driver and
+     * procedure support them.
      *
      * <p>A supplied name must be nonblank. The proxy passes it directly to the matching
      * {@link CallableStatement#registerOutParameter(String, int)} overload (including the
@@ -115,23 +103,9 @@ public @interface OutParameter {
     String name() default "";
 
     /**
-     * Specifies the position of the output parameter.
-     * Use this for positional parameters in the stored procedure call.
-     *
-     * <p>Positions start from {@code 1}, following JDBC convention: {@code position} must be
-     * {@code >= 1} when specified (a value of {@code 0} or any negative value when {@link #name()} is
-     * empty is rejected). Exactly one of {@code name} or {@code position} must be specified for a given
-     * {@code @OutParameter} — {@code position} cannot be set alongside {@code name}, and supplying both
-     * or neither fails with {@code UnsupportedOperationException} at DAO initialization time. Mixing
-     * positional ({@code position}) and named ({@code name}) {@code @OutParameter} annotations on the
-     * same method is likewise rejected at DAO creation with {@code UnsupportedOperationException}.</p>
-     *
-     * <p>Position-based parameters are useful when:</p>
-     * <ul>
-     *   <li>The stored procedure doesn't support named parameters</li>
-     *   <li>You're working with legacy procedures</li>
-     *   <li>The database doesn't support named parameters</li>
-     * </ul>
+     * Specifies the position of the output parameter, starting from {@code 1} as in JDBC. Set either this or
+     * {@link #name()}, in the same style for every {@code @OutParameter} of the method. Use positions when the
+     * procedure or the JDBC driver does not support named parameters.
      *
      * <p>Declared positions only register OUT parameters; they do not move the IN arguments. In positional
      * procedure SQL the method's arguments (no {@code @Bind}, no {@code Map}) are bound to positions {@code 1..n} in

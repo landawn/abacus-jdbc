@@ -91,14 +91,8 @@ import java.lang.annotation.Target;
  * // parameter form above instead.
  * }</pre>
  *
- * <p>Best practices:</p>
- * <ul>
- *   <li>Use descriptive parameter names for clarity</li>
- *   <li>Be consistent with naming conventions</li>
- *   <li>Consider using explicit names for better refactoring support</li>
- *   <li>For variable-length lists in positional SQL, use {@link BindList}</li>
- *   <li>For dynamic SQL structure, use {@link SqlFragment} instead</li>
- * </ul>
+ * <p>For variable-length lists in positional SQL, use {@link BindList}. For dynamic SQL structure, use
+ * {@link SqlFragment}.</p>
  *
  * @see BindList
  * @see SqlFragment

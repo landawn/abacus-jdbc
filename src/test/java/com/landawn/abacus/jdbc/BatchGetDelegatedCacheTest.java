@@ -217,7 +217,7 @@ public class BatchGetDelegatedCacheTest {
         final var info = ParserUtil.getBeanInfo(Row.class);
         final List<Object> cycle = new ArrayList<>();
         cycle.add(cycle);
-        try (var scope = new BatchProjection(null, info, new PropInfo[] { info.getPropInfo("code") })) {
+        try (var scope = new BatchProjection(null, info, new PropInfo[] { info.getPropInfo("code") }, new BatchProjection.Handles())) {
             assertFalse(BatchProjection.containsRows(cycle));
             assertTrue(BatchProjection.containsRows(Map.of(new Row(), "key")));
             assertTrue(BatchProjection.containsRows(Tuple.of("rows", List.of(new Row()))));

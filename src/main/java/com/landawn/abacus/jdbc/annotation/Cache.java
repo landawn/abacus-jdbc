@@ -28,13 +28,11 @@ import com.landawn.abacus.jdbc.JdbcUtil;
 
 /**
  * Configures the shared DAO cache used by methods with {@link CacheResult} enabled.
- * This annotation is typically used for DAOs that interact with static or rarely-changing tables,
- * where caching can significantly improve performance by reducing database queries.
  *
  * <p><strong>Note:</strong> This feature is marked as {@code @Beta} and may change in future versions.</p>
  *
- * <p>Implementing cache at the Data Access Layer (DAL) can lead to data consistency issues if not
- * managed properly. Consider whether caching should be implemented at a higher layer instead.</p>
+ * <p>Caching in the data access layer suits static or rarely-changing tables: writes made outside the DAOs that
+ * share the cache do not invalidate it. Consider whether caching should be implemented at a higher layer instead.</p>
  *
  * <p><strong>What {@code @Cache} does:</strong> {@code @Cache} is a type-level annotation that only
  * configures the cache pool (capacity, eviction sweep interval, and implementation) shared by the DAO.
@@ -60,13 +58,6 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * through {@link JdbcUtil.DaoCreationOptions} ({@code cache}) is used instead of one configured here:
  * {@link #capacity()}, {@link #evictDelayMillis()} and {@link #impl()} are then ignored, although
  * negative values still fail DAO initialization.</p>
- *
- * <p>When applied to such a DAO interface, methods annotated with {@link CacheResult} (whose
- * {@code enabled} attribute defaults to {@code true}) or eligible methods when {@code @CacheResult} is
- * applied at the type level (unless opted out with {@code @CacheResult(enabled = false)}) will have their
- * results cached according to the specified configuration. The cache key is automatically derived from the
- * fully-qualified method name, the DAO's table name, the identity of the DAO proxy and of the
- * {@code DataSource} returned for that invocation, and the serialized method arguments.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -104,9 +95,7 @@ public @interface Cache {
      * combined with TTL/idle-time-based eviction; see {@link CacheResult#maxLiveTimeMillis()} and
      * {@link CacheResult#maxIdleTimeMillis()}).
      *
-     * <p>The default value is {@link JdbcUtil#DEFAULT_CACHE_CAPACITY} (1000 entries), which is
-     * typically suitable for most use cases. For DAOs handling large amounts
-     * of frequently accessed data, consider increasing this value. With the default
+     * <p>The default value is {@link JdbcUtil#DEFAULT_CACHE_CAPACITY} (1000 entries). With the default
      * {@link Jdbc.DefaultDaoCache}, a capacity of {@code 0} passes DAO initialization but stores no
      * entries, so every call executes its query.</p>
      *
@@ -126,8 +115,7 @@ public @interface Cache {
      * Specifies the interval (in milliseconds) at which the background eviction scheduler
      * runs to remove expired entries from the cache. This is <em>not</em> the per-entry
      * time-to-live; entry expiration is controlled by {@link CacheResult#maxLiveTimeMillis()} and
-     * {@link CacheResult#maxIdleTimeMillis()} when the {@link CacheResult} annotation is used on
-     * individual methods.
+     * {@link CacheResult#maxIdleTimeMillis()}.
      *
      * <p>The default value is {@link JdbcUtil#DEFAULT_CACHE_EVICT_DELAY} (3 seconds).
      * Smaller values cause more frequent sweeps (lower memory footprint, higher CPU cost);
@@ -135,14 +123,6 @@ public @interface Cache {
      * With the default {@link Jdbc.DefaultDaoCache}, {@code 0} disables the background sweep entirely:
      * an expired entry is still never returned (it is discarded when it is next looked up), but it can
      * keep occupying capacity until it is looked up or evicted to make room.</p>
-     *
-     * <p>Common interval values:</p>
-     * <ul>
-     *   <li>1 second: {@code 1000}</li>
-     *   <li>3 seconds (default): {@code 3000}</li>
-     *   <li>30 seconds: {@code 30000}</li>
-     *   <li>1 minute: {@code 60000}</li>
-     * </ul>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

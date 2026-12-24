@@ -226,15 +226,6 @@ class AbstractQueryTest extends AbstractQueryTestSupport {
     }
 
     @Test
-    public void testGetFetchSettings() throws SQLException {
-        when(preparedStatement.getFetchSize()).thenReturn(128);
-        when(preparedStatement.getFetchDirection()).thenReturn(ResultSet.FETCH_REVERSE);
-
-        assertEquals(128, query.getFetchSize());
-        assertEquals(ResultSet.FETCH_REVERSE, query.getFetchDirection());
-    }
-
-    @Test
     public void testNullOnCloseDoesNotRunCloseHandlersUnderQueryMonitor() {
         final CountDownLatch registrationFinished = new CountDownLatch(1);
         final AtomicReference<Throwable> registrationFailure = new AtomicReference<>();

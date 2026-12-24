@@ -181,8 +181,8 @@ class QueryStreamCrossThreadCloseTest {
     }
 
     private static void setTraversing(final ObjIteratorEx<Integer> traversal, final boolean value) throws Exception {
-        final Field traversing = traversal.getClass().getDeclaredField("traversing");
-        traversing.setAccessible(true);
-        traversing.setBoolean(traversal, value);
+        final Field traversingThread = traversal.getClass().getDeclaredField("traversingThread");
+        traversingThread.setAccessible(true);
+        traversingThread.set(traversal, value ? new Thread("query-stream-traversal") : null);
     }
 }

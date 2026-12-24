@@ -60,11 +60,18 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
     private JoinTasks(final Executor executor, final Throwables.Function<String, R, SQLException> action, final TransactionState txState) {
         this.executor = executor;
         this.action = action;
-        this.daoBase = txState != null ? txState.dao() : null;
-        this.dataSource = txState != null ? txState.dataSource() : null;
+        this.daoBase = txState.dao();
+        this.dataSource = txState.dataSource();
     }
 
-    /** Captures a DAO's resolved data source and whether it is currently in a transaction from a single lookup. */
+    /**
+     * A DAO's data source, resolved once, and whether the caller must stay on its own thread.
+     *
+     * @param dao the DAO, or {@code null} for a helper that is not a {@link DaoBase}
+     * @param dataSource the resolved data source, or {@code null} if the DAO has none (always {@code null} without a DAO)
+     * @param inTransaction whether {@code dataSource} is in a transaction; also {@code true} if that cannot be determined
+     *        or there is no data source
+     */
     record TransactionState(DaoBase<?, ?> dao, DataSource dataSource, boolean inTransaction) {
     }
 
@@ -80,10 +87,9 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
         // dataSource() cannot switch targets mid-transaction.
         final TransactionState txState = transactionState(dao);
         if (txState.inTransaction()) {
-            // WHY: run sequentially and fail-fast on the calling thread without FutureTask/executor
-            // overhead while preserving the Executor-overload SQL exception translation and caller
-            // interrupt restoration, so a caller sees the same failure types on both paths.
-            final Throwables.Supplier<Void, SQLException> sequentialLoad = () -> {
+            // Translate failures and restore the caller's interrupt status as the executor path does,
+            // so a caller sees the same failure types on both paths.
+            withPin(txState.dao(), txState.dataSource(), () -> {
                 for (final String name : names) {
                     try {
                         action.accept(name);
@@ -100,14 +106,7 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
                     }
                 }
                 return null;
-            };
-
-            // WHY: skip pushing a redundant ThreadLocal pin frame when the resolved data source is already pinned.
-            if (txState.dao() != null && txState.dataSource() != null && DaoUtil.pinnedDataSource(txState.dao()) != txState.dataSource()) {
-                DaoUtil.withPinnedDataSource(txState.dao(), txState.dataSource(), sequentialLoad);
-            } else {
-                sequentialLoad.get();
-            }
+            });
 
             return;
         }
@@ -120,9 +119,9 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
         try {
             final List<ContinuableFuture<Void>> futures = submit(names, tasks);
             if (dao instanceof UncheckedJoinEntityReadOps<?, ?>) {
-                DaoUtil.complete(futures, false, tasks, DaoUtil.throwUncheckedSQLException);
+                DaoUtil.complete(futures, tasks, DaoUtil.throwUncheckedSQLException);
             } else {
-                DaoUtil.complete(futures, false, tasks, DaoUtil.throwSQLExceptionAction);
+                DaoUtil.complete(futures, tasks, DaoUtil.throwSQLExceptionAction);
             }
         } catch (final Throwable failure) {
             tasks.finish(failure);
@@ -200,14 +199,9 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
             }
 
             try {
-                // WHY: pin the resolved DataSource on worker threads so dynamically routed DAOs or
-                // operations under a calling-thread pin target the same database across all workers,
-                // skipping a redundant frame if the executor runs inline with ds already pinned.
-                if (daoBase != null && dataSource != null && DaoUtil.pinnedDataSource(daoBase) != dataSource) {
-                    return DaoUtil.withPinnedDataSource(daoBase, dataSource, () -> action.apply(name));
-                }
-
-                return action.apply(name);
+                // Pins are per thread. Pin the source resolved by the caller here too, so a dynamically
+                // routed DAO uses the same database on every worker.
+                return withPin(daoBase, dataSource, () -> action.apply(name));
             } catch (final Throwable ex) {
                 failure = ex;
                 // A caller-runs executor can mix inline work with background tasks. Only the submitting
@@ -339,13 +333,15 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
         });
     }
 
+    /** Whether {@link #callPinned(JoinEntityBase, Throwables.Supplier)} is running for {@code dao} on this thread. */
     static boolean isReadingParent(final DaoBase<?, ?> dao) {
         return dao != null && READING_PARENT.get() == dao;
     }
 
     /**
-     * Resolves {@code dao}'s data source once and pins it across {@code action} when not already pinned,
-     * returning {@code action}'s result so a parent query and its join loads stay on a single database.
+     * Runs a parent query and its join loads on a single database: resolves {@code dao}'s data source once and pins
+     * it across {@code action} when not already pinned. While {@code action} runs, {@link #isReadingParent(DaoBase)}
+     * reports {@code dao}, so its cache does not hand out a shared parent that the join loads would modify.
      */
     static <R> R callPinned(final JoinEntityBase<?, ?> dao, final Throwables.Supplier<R, SQLException> action) throws SQLException {
         if (!(dao instanceof final DaoBase<?, ?> base)) {
@@ -384,7 +380,7 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
             final DataSource ds = pinned != null ? pinned : dao.dataSource();
 
             // A stream override can capture dataSource() immediately even when the query itself is lazy.
-            return withStreamPin(dao, ds, () -> {
+            return withPin(dao, ds, () -> {
                 final Stream<T> parent = dao.stream(selection, cond);
                 try {
                     final Stream<List<T>> batches = parent.split(JdbcUtil.DEFAULT_BATCH_SIZE).onEach(batch -> {
@@ -400,7 +396,7 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
 
                     // Either iterator operation can fetch another page. Flatten outside the pin before invoking caller code.
                     final Iterator<List<T>> iterator = Stream.iteratorWithoutCloseWarning(batches);
-                    return Stream.iterate(() -> withStreamPin(dao, ds, iterator::hasNext), () -> withStreamPin(dao, ds, iterator::next))
+                    return Stream.iterate(() -> withPin(dao, ds, iterator::hasNext), () -> withPin(dao, ds, iterator::next))
                             .onClose(batches::close)
                             .flatmap(Fn.identity());
                 } catch (final Throwable failure) {
@@ -413,7 +409,11 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
         });
     }
 
-    private static <T> T withStreamPin(final DaoBase<?, ?> dao, final DataSource ds, final Throwables.Supplier<T, RuntimeException> operation) {
+    /**
+     * Runs {@code operation} with {@code ds} pinned for {@code dao}. Adds no pin if {@code ds} is {@code null}
+     * or already the effective pin.
+     */
+    static <T, E extends Exception> T withPin(final DaoBase<?, ?> dao, final DataSource ds, final Throwables.Supplier<T, E> operation) throws E {
         return ds == null || DaoUtil.pinnedDataSource(dao) == ds ? operation.get() : DaoUtil.withPinnedDataSource(dao, ds, operation);
     }
 

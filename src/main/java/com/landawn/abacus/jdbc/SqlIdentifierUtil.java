@@ -52,10 +52,6 @@ final class SqlIdentifierUtil {
     /** Fixed build policy: changing this requires recompilation; an operation cannot observe a mid-statement toggle. */
     private static final boolean IDENTIFIER_QUOTING_ENABLED = false;
 
-    /** Length bounds of {@link #UNQUOTED_KEYWORDS}, a fast pre-check; derived from the set so a new keyword is never skipped. */
-    private static final int MIN_UNQUOTED_KEYWORD_LENGTH;
-    private static final int MAX_UNQUOTED_KEYWORD_LENGTH;
-
     /**
      * Common SQL keywords and bare value expressions that must not be emitted as unquoted identifiers.
      * USER/CURRENT_USER, CURRENT_PATH and ROWNUM can execute successfully while reading an expression instead of
@@ -75,17 +71,6 @@ final class SqlIdentifierUtil {
                 "SESSION_USER", "SET", "SOME", "SYSTEM_USER", "TABLE", "THEN", "TRUE", "UNION", "UNIQUE", "UNKNOWN", "UPDATE", "USER", "USING", "VALUE",
                 "VALUES", "WHEN", "WHERE", "WITH", "YEAR", "_ROWID_");
         UNQUOTED_KEYWORDS = Collections.unmodifiableSet(keywords);
-
-        int minLength = Integer.MAX_VALUE;
-        int maxLength = 0;
-
-        for (final String keyword : keywords) {
-            minLength = Math.min(minLength, keyword.length());
-            maxLength = Math.max(maxLength, keyword.length());
-        }
-
-        MIN_UNQUOTED_KEYWORD_LENGTH = minLength;
-        MAX_UNQUOTED_KEYWORD_LENGTH = maxLength;
     }
 
     /**
@@ -131,12 +116,7 @@ final class SqlIdentifierUtil {
      *         database-specific restrictions and stored letter case are not checked
      */
     static boolean isUnquotedIdentifier(final String identifier) {
-        if (!isSimpleSqlIdentifier(identifier)) {
-            return false;
-        }
-
-        final int len = identifier.length();
-        return len < MIN_UNQUOTED_KEYWORD_LENGTH || len > MAX_UNQUOTED_KEYWORD_LENGTH || !UNQUOTED_KEYWORDS.contains(identifier);
+        return isSimpleSqlIdentifier(identifier) && !UNQUOTED_KEYWORDS.contains(identifier);
     }
 
     /**
@@ -267,17 +247,7 @@ final class SqlIdentifierUtil {
      *         (while quoting is disabled: not a simple name, or a common keyword or bare expression)
      */
     static String renderStoredIdentifier(final String identifier, final String quote) {
-        N.checkArgNotBlank(identifier, cs.identifier);
-        if (!isIdentifierQuotingEnabled()) {
-            return checkUnquotedIdentifier(identifier);
-        }
-        if (!Strings.isBlank(quote)) {
-            return quoteIdentifier(identifier, quote);
-        }
-        if (!isUnquotedIdentifier(identifier)) {
-            throw new IllegalArgumentException("Database does not support quoting identifier: " + identifier);
-        }
-        return identifier;
+        return renderStoredIdentifier(identifier, quote, 0);
     }
 
     /**
@@ -360,7 +330,10 @@ final class SqlIdentifierUtil {
      * @return {@code true} if the text opens and closes with the same delimiter style and has no unescaped interior closing delimiter
      */
     static boolean isDelimitedIdentifier(final String identifier) {
-        final String trimmed = stripAsParsed(identifier);
+        return isDelimited(stripAsParsed(identifier));
+    }
+
+    private static boolean isDelimited(final String trimmed) {
         final int len = trimmed.length();
 
         if (len < 2) {
@@ -406,54 +379,17 @@ final class SqlIdentifierUtil {
      *         or {@code [a]b]}); an empty string for {@code null}
      */
     static String stripIdentifierDelimiters(final String identifier) {
-        return stripIdentifierDelimiters(identifier, true);
+        return decodeDelimited(stripAsParsed(identifier));
     }
 
-    private static String stripIdentifierDelimiters(final String identifier, final boolean stripControlChars) {
-        final String trimmed = stripControlChars ? stripAsParsed(identifier) : Strings.stripToEmpty(identifier);
-        final int len = trimmed.length();
-
-        if (len < 2) {
+    private static String decodeDelimited(final String trimmed) {
+        if (!isDelimited(trimmed)) {
             return trimmed;
         }
 
-        final char first = trimmed.charAt(0);
-        final char closingQuote = closingDelimiter(first);
-        final int end = len - 1;
-
-        if (closingQuote == 0 || trimmed.charAt(end) != closingQuote) {
-            return trimmed;
-        }
-
-        boolean hasEscapedQuote = false;
-
-        for (int i = 1; i < end; i++) {
-            if (trimmed.charAt(i) == closingQuote) {
-                if (i + 1 < end && trimmed.charAt(i + 1) == closingQuote) {
-                    hasEscapedQuote = true;
-                    i++;
-                } else {
-                    return trimmed;
-                }
-            }
-        }
-
-        if (!hasEscapedQuote) {
-            return trimmed.substring(1, end);
-        }
-
-        final StringBuilder sb = new StringBuilder(end - 2);
-
-        for (int i = 1; i < end; i++) {
-            final char ch = trimmed.charAt(i);
-            sb.append(ch);
-
-            if (ch == closingQuote) {
-                i++;
-            }
-        }
-
-        return sb.toString();
+        // Every closing delimiter inside the body is doubled, so replacing the pairs cannot split one.
+        final String closingQuote = String.valueOf(closingDelimiter(trimmed.charAt(0)));
+        return trimmed.substring(1, trimmed.length() - 1).replace(closingQuote + closingQuote, closingQuote);
     }
 
     /**
@@ -582,7 +518,7 @@ final class SqlIdentifierUtil {
 
     private static String decodeIdentifierPart(final String text, final String qualifiedName, final String argName) {
         // Inner components of a qualified name (e.g. a.\u0001[b]) keep control characters so they remain non-delimited.
-        final String part = stripIdentifierDelimiters(text, false);
+        final String part = decodeDelimited(Strings.stripToEmpty(text));
         if (Strings.isEmpty(part)) {
             throw new IllegalArgumentException("Invalid " + argName + ": " + qualifiedName);
         }

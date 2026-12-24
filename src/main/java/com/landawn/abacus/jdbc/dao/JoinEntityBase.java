@@ -56,25 +56,20 @@ import com.landawn.abacus.jdbc.annotation.NonDBOperation;
  * reject each task, or cancel its future. Silently discarding queued work can leave the caller
  * waiting indefinitely.</p>
  *
- * <p><b>Spring Connection Acquisition Failures:</b> Under Spring-managed data sources, connection
- * acquisition failures may throw Spring's {@code CannotGetJdbcConnectionException}. Checked
- * sequential join operations propagate it directly (except when a registered unchecked child DAO
- * executes a sequential join read or delete on a checked parent, in which case an
- * {@link java.sql.SQLException}-caused acquisition failure is translated to
- * {@link com.landawn.abacus.exception.UncheckedSQLException}), whereas checked {@link Executor} and
- * {@code inParallel = true} overloads unwrap an {@link java.sql.SQLException}-caused
- * {@code CannotGetJdbcConnectionException} into its {@link java.sql.SQLException} cause (while
- * propagating one with a non-{@code SQLException} cause unconverted); however, {@link Executor} and
- * {@code inParallel = true} deletes inside an active transaction, when transaction ownership cannot be
- * determined, or when {@code dataSource()} returns {@code null} take the sequential calling-thread
- * fallback without using the executor and follow the sequential rules. Unchecked join read/delete operations translate
- * {@link java.sql.SQLException}-caused acquisition failures into
- * {@link com.landawn.abacus.exception.UncheckedSQLException}, except when a registered checked child
- * DAO executes a sequential join read or delete, when opening a transaction for sequential
- * multi-property or multi-entity (including single-property) deletes, or when the cause is not an
- * {@link java.sql.SQLException} (in all of which cases {@code CannotGetJdbcConnectionException}
- * propagates directly, including for unchecked {@link Executor} and {@code inParallel = true} deletes
- * taking the sequential calling-thread fallback).</p>
+ * <p><b>Spring Connection Acquisition Failures:</b> With a Spring-managed data source, failing to
+ * acquire a connection raises Spring's {@code CannotGetJdbcConnectionException}. One whose cause is not
+ * an {@link java.sql.SQLException} always propagates as is. Otherwise:</p>
+ * <ul>
+ *   <li>Sequential operations follow the DAO that runs the statement: the one registered for the join
+ *       entity class, or this DAO if there is none. An unchecked DAO translates the failure to
+ *       {@link com.landawn.abacus.exception.UncheckedSQLException}, a checked DAO propagates it. It also
+ *       propagates, whichever DAO runs the statement, when it occurs while opening the transaction
+ *       shared by the deletes of several properties or entities.</li>
+ *   <li>{@link Executor} and {@code inParallel = true} overloads always translate it: to its
+ *       {@link java.sql.SQLException} cause for a checked DAO, or to {@code UncheckedSQLException} for an
+ *       unchecked one. Deletes that stay on the calling thread, in the cases listed above for
+ *       parallel loaders, follow the sequential rules instead.</li>
+ * </ul>
  *
  * @param <T> the entity type managed by this DAO
  * @param <TD> the self-referencing DAO type

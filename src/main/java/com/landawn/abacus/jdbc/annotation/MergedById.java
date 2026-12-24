@@ -24,30 +24,28 @@ import java.lang.annotation.Target;
 import com.landawn.abacus.annotation.JoinedBy;
 
 /**
- * Merges multiple result rows into single entities based on ID fields.
- * This annotation is particularly useful for handling one-to-many relationships
- * where a SQL join produces multiple rows for each parent entity.
- *
- * <p>When a query with joins returns multiple rows for the same entity (due to
- * one-to-many relationships), this annotation automatically merges those rows
- * into a single entity with nested collections.</p>
+ * Merges the result rows that share an ID (or another merge key) into one entity. When a join over a one-to-many
+ * relationship returns several rows for each parent entity, the parent is returned once, with nested collections.
  *
  * <p>The default merge key is the entity's ID or, when combined with {@link MappedByKey},
  * the map key. Use {@link #value()} to select the properties that identify a group of rows.</p>
  *
- * <p>Per its {@code @Target}, this annotation applies only to abstract query {@link Query @Query}
+ * <p>This annotation applies only to abstract query {@link Query @Query}
  * methods; declaring it on an {@code INSERT}/{@code UPDATE}/{@code DELETE} statement, a {@code default}
  * method, or a built-in DAO method re-declaration is rejected at DAO initialization with
- * {@code IllegalArgumentException}. The method must return the entity type
- * produced by a one-to-many join (or a supertype, declared as a concrete type argument rather than a
- * wildcard) wrapped in a {@code List}, another {@code Collection}, or {@code Iterable},
- * with {@code QueryOperation} {@code DEFAULT} or {@code list}, or in a
- * {@link com.landawn.abacus.util.u.Optional} ({@code java.util.Optional} is rejected on DAO methods
- * with {@code UnsupportedOperationException}), with {@code DEFAULT}, {@code findFirst} or
- * {@code findOnlyOne} &mdash; a bare entity return type is rejected; any other return type or
- * {@code QueryOperation} that reaches {@code @MergedById} validation fails DAO initialization with
- * {@code IllegalArgumentException}. Contrast with
- * {@link MappedByKey}, which returns the merged entities keyed in a {@code Map}; when the two are
+ * {@code IllegalArgumentException}. So is any return type or {@code QueryOperation} other than:</p>
+ * <ul>
+ *   <li>{@code List}, another {@code Collection} or {@code Iterable} of the entity type, with {@code DEFAULT} or
+ *       {@code list}</li>
+ *   <li>{@link com.landawn.abacus.util.u.Optional} of the entity type, with {@code DEFAULT}, {@code findFirst} or
+ *       {@code findOnlyOne} (as on any {@code @Query} method, {@code java.util.Optional} is rejected with
+ *       {@code UnsupportedOperationException})</li>
+ * </ul>
+ * <p>The element type may also be a supertype of the entity type, declared as a concrete type argument rather than a
+ * wildcard. A bare entity return type is not supported. An operation that {@code @Query} itself does not allow for the
+ * statement, such as a procedure-only one, fails with {@code UnsupportedOperationException} instead.</p>
+ *
+ * <p>{@link MappedByKey} returns the merged entities keyed in a {@code Map} instead. When the two are
  * combined on the same method, the method returns that {@code Map} and {@code @MappedByKey}'s
  * return-type and {@code QueryOperation} rules apply instead of the ones above.</p>
  *
@@ -81,11 +79,8 @@ import com.landawn.abacus.annotation.JoinedBy;
  * }
  * }</pre>
  *
- * <p>Column naming conventions for nested properties:</p>
- * <ul>
- *   <li>Use dot notation in a quoted identifier: {@code "devices.id"}, {@code "devices.model"}</li>
- *   <li>Or use nested aliases in query results</li>
- * </ul>
+ * <p>Alias the column of a nested property with its property path in a quoted identifier, such as
+ * {@code "devices.id"}, or with a prefix mapped by {@link PrefixFieldMapping @PrefixFieldMapping}.</p>
  *
  * <p>The annotation supports:</p>
  * <ul>

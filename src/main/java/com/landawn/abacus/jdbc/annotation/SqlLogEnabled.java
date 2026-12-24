@@ -48,15 +48,6 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * custom {@link JdbcUtil#setSqlLogHandler SQL log handler} are configured separately, so
  * {@code @SqlLogEnabled(false)} alone does not suppress those outputs.</p>
  *
- * <p><b>Filter semantics (type-level only):</b> each {@link #filter()} entry matches when the method
- * name starts with it (case-insensitive) or matches the full method name as a regular
- * expression. The filter is ignored entirely for method-level usage. Typical patterns:</p>
- * <ul>
- *   <li>{@code ".*"} (default) — every method.</li>
- *   <li>{@code "insert", "update", "delete"} match method-name prefixes, including a read named {@code updateCount}.</li>
- *   <li>{@code "find.*"} — methods whose name starts with {@code find}.</li>
- * </ul>
- *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * // Disable standard SQL logging for the lookup only.
@@ -87,21 +78,9 @@ public @interface SqlLogEnabled {
     /**
      * Specifies whether SQL logging is enabled or disabled.
      *
-     * <p>When set to {@code true}, SQL statements will be logged for the annotated scope; when set to
-     * {@code false}, SQL logging is disabled for that scope. This element defaults to {@code true},
-     * meaning a bare {@code @SqlLogEnabled} turns logging on for the scope it is placed on &mdash; it
-     * does <em>not</em> mean SQL statements are logged by default: without it, a thread's SQL logging is off
-     * until enabled with {@link JdbcUtil#enableSqlLog()}. When no {@code @SqlLogEnabled}
-     * is present at all, logging follows the current thread's setting configured on {@link JdbcUtil}. A method-level
-     * {@code @SqlLogEnabled} still takes precedence over a type-level one (see the type-level
-     * documentation).</p>
-     *
-     * <p>This is useful for:</p>
-     * <ul>
-     *   <li>Temporarily disabling logging for specific methods</li>
-     *   <li>Excluding sensitive queries from logs</li>
-     *   <li>Reducing log volume for high-frequency operations</li>
-     * </ul>
+     * <p>This element defaults to {@code true}, so a bare {@code @SqlLogEnabled} turns logging on for the scope it is
+     * placed on. It does <em>not</em> mean SQL statements are logged by default: without the annotation, a thread's
+     * SQL logging is off until enabled with {@link JdbcUtil#enableSqlLog()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -125,14 +104,6 @@ public @interface SqlLogEnabled {
      * A non-positive value falls back to {@link JdbcUtil#DEFAULT_MAX_SQL_LOG_LENGTH}; values of 1-3
      * are raised to 4, the smallest length the truncation marker supports.
      *
-     * <p>This is particularly useful when dealing with:</p>
-     * <ul>
-     *   <li>Large INSERT statements with many values</li>
-     *   <li>Complex queries with multiple joins</li>
-     *   <li>Queries with large IN clauses</li>
-     *   <li>Statements with embedded large text or binary data</li>
-     * </ul>
-     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * @Query(value = "INSERT INTO data_table (payload) VALUES (:payload)", batch = true)
@@ -153,8 +124,8 @@ public @interface SqlLogEnabled {
      * Specifies the type-level method-name filter.
      *
      * <p>Each entry matches when the method name starts with it (ignoring case), or when
-     * it matches the full method name as a regular expression. This filter is ignored for
-     * method-level usage.</p>
+     * it matches the full method name as a (case-sensitive) regular expression. For example, {@code "update"} also
+     * matches a read named {@code updateCount}. This filter is ignored for method-level usage.</p>
      *
      * @return array of filter patterns (default matches all methods)
      */

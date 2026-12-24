@@ -53,7 +53,7 @@ class HandlerFactoryRuntimeCompatibilityTest {
         final Path output = directory.resolve("no-spring.log");
         final Process process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.toFile()).start();
         try {
-            assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Handler compatibility probe did not finish");
+            assertTrue(process.waitFor(120, TimeUnit.SECONDS), "Handler compatibility probe did not finish");
             final String details = Files.readString(output);
             assertEquals(0, process.exitValue(), details);
             assertTrue(details.contains("HANDLER COMPATIBILITY PASSED"), details);

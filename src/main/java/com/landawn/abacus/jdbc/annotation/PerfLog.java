@@ -54,13 +54,9 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * execution follows the current global/thread-local performance-logging settings on {@link JdbcUtil};
  * the DAO proxy does not add whole-method timing for that invocation.</p>
  *
- * <p><b>Filter semantics (type-level only):</b> each entry matches when the method name starts with
- * it (case-insensitive) or matches the full method name as a regular expression. The
- * filter is ignored entirely when the annotation is placed on a single method.</p>
- *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Monitor DAO methods that take at least five seconds.
+ * // Log SQL that takes at least one second and DAO methods that take at least five seconds.
  * @PerfLog(sqlPerfLogThresholdMillis = 1000,
  *          daoMethodPerfLogThresholdMillis = 5000)
  * public interface UserDao extends CrudDao<User, Long, UserDao> {
@@ -96,9 +92,6 @@ public @interface PerfLog {
      * A non-positive value falls back to {@link JdbcUtil#DEFAULT_MAX_SQL_LOG_LENGTH}; values of 1-3
      * are raised to 4, the smallest length the truncation marker supports.
      *
-     * <p>This is useful for maintaining readable logs when dealing with complex queries
-     * or queries with large parameter lists.</p>
-     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * @PerfLog(maxSqlLogLength = 500) // Truncate SQL to 500 characters
@@ -115,9 +108,7 @@ public @interface PerfLog {
      * Specifies the minimum execution time threshold (in milliseconds) for logging SQL performance.
      * SQL statements that execute faster than this threshold will not be logged.
      *
-     * <p>This helps filter out fast queries and focus on potentially problematic slow queries.
-     * Set a lower value to capture more queries or a higher value to only log the slowest ones.
-     * A negative value disables SQL performance logging for the annotated scope.</p>
+     * <p>{@code 0} logs every statement. A negative value disables SQL performance logging for the annotated scope.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -136,8 +127,8 @@ public @interface PerfLog {
      * DAO operations that complete faster than this threshold will not be logged.
      *
      * <p>This threshold is typically set higher than {@link #sqlPerfLogThresholdMillis()} since DAO operations
-     * may include multiple SQL executions, result processing, and business logic. A negative value
-     * disables DAO-method performance logging for the annotated scope.</p>
+     * may include multiple SQL executions, result processing, and business logic. {@code 0} logs every invocation,
+     * and a negative value disables DAO-method performance logging for the annotated scope.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -155,7 +146,7 @@ public @interface PerfLog {
      * Specifies the type-level method-name filter.
      *
      * <p>Each entry matches when the method name starts with it (ignoring case), or when
-     * it matches the full method name as a regular expression. This filter is ignored for
+     * it matches the full method name as a (case-sensitive) regular expression. This filter is ignored for
      * method-level usage.</p>
      *
      * @return array of filter patterns (default matches all methods)

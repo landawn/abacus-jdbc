@@ -41,6 +41,7 @@ import com.landawn.abacus.query.condition.Operator;
 import com.landawn.abacus.query.condition.SqlExpression;
 import com.landawn.abacus.query.condition.SubQuery;
 import com.landawn.abacus.query.condition.Where;
+import com.landawn.abacus.util.Strings;
 
 class DaoImplRowLimitTest extends DaoImplAnnotatedQueryTestSupport {
 
@@ -510,6 +511,20 @@ class DaoImplRowLimitTest extends DaoImplAnnotatedQueryTestSupport {
             assertTrue(sql.contains("RESULT\\"), sql);
             assertTrue(sql.endsWith("WHERE ID = ?"), sql);
             verify(statement).setLong(1, 2L);
+        }
+    }
+
+    // The scanner passes the whole parameter, starting at its marker, as the token before the quoted alias.
+    @ParameterizedTest
+    @ValueSource(strings = { "?", "?1", ":p", "@p", "$p", "#{p}", ":limit" })
+    void sqliteQuotedAliasOfABindParameterStaysAnIdentifier(final String parameter) throws SQLException {
+        final LimitDao dao = dialect("SQLite");
+        final String where = "id IN (SELECT " + parameter + " 'col\\' FROM items) AND name = 'v\\'";
+        try (var query = dao.prepareQuery(List.of("id"), Filters.expr(where))) {
+            final String sql = preparedSql();
+            assertTrue(sql.contains("[COL\\]") || sql.contains("[col\\]"), sql);
+            // The value next to an operator is still rewritten.
+            assertEquals(1, Strings.countMatches(sql, "REPLACE("), sql);
         }
     }
 

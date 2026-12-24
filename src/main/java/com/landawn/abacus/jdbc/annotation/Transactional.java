@@ -48,14 +48,17 @@ import com.landawn.abacus.jdbc.Propagation;
  * <p>{@code SUPPORTS} uses any current transaction without opening a scope. A failure escaping
  * that method does not by itself mark the transaction rollback-only. A nested operation can still
  * mark it, and the caller decides how to handle a failure.</p>
+ *
+ * <h2>Existing transactions</h2>
  * <p>An existing transaction is one started through {@code JdbcUtil} (for example
  * {@code JdbcUtil.beginTransaction}) on the current thread for the DAO's {@code DataSource} or,
  * when there is none and Spring transaction participation is enabled (Spring on the classpath and
  * not disabled on the thread, e.g. by {@code JdbcUtil.runIgnoringSpringTransaction}), an active Spring-managed
- * transaction on that {@code DataSource}. A {@code REQUIRED}/{@code MANDATORY} method that joins
- * a Spring-managed transaction runs in a transaction scope that participates in it (see
- * {@code JdbcUtil.beginTransaction}): Spring commits or rolls it back, a failure marks it
- * rollback-only, and {@link #isolationLevel()} is not applied. It joins only a
+ * transaction on that {@code DataSource}.</p>
+ *
+ * <p>A {@code REQUIRED}/{@code MANDATORY} method that joins a Spring-managed transaction runs in a
+ * transaction scope that participates in it (see {@code JdbcUtil.beginTransaction}): Spring commits or
+ * rolls it back, a failure marks it rollback-only, and {@link #isolationLevel()} is not applied. It joins only a
  * transaction that owns the {@code DataSource}'s connection: one begun by
  * {@code DataSourceTransactionManager} or {@code JdbcTransactionManager} for that {@code DataSource},
  * or by a JPA or Hibernate transaction manager that exposes its JDBC connection. A connection Spring
@@ -64,27 +67,27 @@ import com.landawn.abacus.jdbc.Propagation;
  * {@code REQUIRED} opens its own transaction, {@code MANDATORY} rejects the call, and {@code NEVER}
  * accepts it. JTA transactions are not detected, so they are neither joined nor reported as existing
  * transactions.</p>
- * <p>Transaction handling surrounds method execution inside the cache interceptor. A result served
- * from a DAO or thread-local cache bypasses execution and therefore does not start, suspend, or
- * validate a transaction context (the caches are not read inside a transaction on the DAO's data source, so this
- * concerns calls outside one). In particular, on calls outside a transaction, cache hits bypass
- * {@code MANDATORY}'s active-transaction check (and the non-null {@code dataSource()} check for propagations
- * other than {@code SUPPORTS}); avoid result caching when those checks must apply to every call. By contrast,
- * {@code NEVER} still rejects calls inside an active transaction on the DAO's data source because caches are
- * bypassed inside transactions.</p>
  *
- * <p>This annotation may only be placed on methods (not on the DAO type). To make every method
- * transactional, mix in a base interface or apply {@code @Transactional} to each method
- * explicitly. A method without the annotation (a {@code default} method, or an abstract re-declaration) that overrides an
- * annotated method of a super-interface (also a generic one, such as {@code save(T)} of {@code Base<T>}) inherits the
- * annotation of the nearest overridden method that declares one, as in Spring: an override in between that declares none
- * does not stop the search. Declare {@code @Transactional(propagation = Propagation.SUPPORTS)}
+ * <h2>Cached results</h2>
+ * <p>Outside a transaction on the DAO's data source, a result served
+ * from a DAO or thread-local cache bypasses execution and therefore does not start, suspend, or
+ * validate a transaction context. Such a cache hit bypasses {@code MANDATORY}'s active-transaction check and the
+ * non-null {@code dataSource()} check for propagations other than {@code SUPPORTS}; avoid result caching when those
+ * checks must apply to every call. Inside such a transaction the caches are not read, so {@code NEVER} still
+ * rejects every call there.</p>
+ *
+ * <h2>Inherited annotations</h2>
+ * <p>This annotation applies to methods, not to the DAO type. A method without the annotation
+ * (a {@code default} method, or an abstract re-declaration) that overrides an annotated method of a
+ * super-interface (also a generic one, such as {@code save(T)} of {@code Base<T>}) inherits the annotation of the
+ * nearest overridden method that declares one, as in Spring: an override in between that declares none does not stop
+ * the search. Declare {@code @Transactional(propagation = Propagation.SUPPORTS)}
  * on an override to avoid starting a transaction while still participating in a caller's transaction.
  * A {@link NonDBOperation} method ignores inherited transaction annotations. Declaring both annotations
  * on the same method fails DAO creation.</p>
  *
- * <p>{@link Propagation#REQUIRED},
- * {@link Propagation#REQUIRES_NEW}, {@link Propagation#NOT_SUPPORTED}, and
+ * <h2>Methods returning live results</h2>
+ * <p>{@link Propagation#REQUIRED}, {@link Propagation#REQUIRES_NEW}, {@link Propagation#NOT_SUPPORTED}, and
  * {@link Propagation#NEVER} cannot be used on a method returning an
  * Abacus {@link com.landawn.abacus.util.stream.BaseStream} (including
  * {@link com.landawn.abacus.util.stream.Stream}), a {@link java.util.stream.BaseStream}, a
@@ -92,8 +95,9 @@ import com.landawn.abacus.jdbc.Propagation;
  * {@link com.landawn.abacus.jdbc.AbstractQuery}. Such a live result
  * performs work after the method returns, when an invocation-owned transaction may already have
  * completed, while a temporarily suspended or prohibited transaction context may have changed.
- * The DAO rejects those combinations at initialization with {@code UnsupportedOperationException}.
- * If a broad declaration such as {@code Object} or an {@code Optional} or {@code Nullable} wrapper
+ * The DAO rejects those combinations at initialization with {@code UnsupportedOperationException}.</p>
+ *
+ * <p>If a broad declaration such as {@code Object} or an {@code Optional} or {@code Nullable} wrapper
  * hides a live result, the proxy rejects it with the same exception after the method body returns,
  * before committing an invocation-owned transaction.
  * It closes the undelivered result under the same rules as {@link Handler#impl()}.

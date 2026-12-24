@@ -23,22 +23,23 @@ import com.landawn.abacus.annotation.Beta;
  * <p><strong>Note:</strong> Marked {@link Beta} along with {@link Cache}, {@link CacheResult},
  * and {@link RefreshCache}.</p>
  *
- * <p>The copying strategies bypass serialization only for values on an explicit deeply-immutable allowlist:
- * {@code null}, {@code String}, boxed primitives ({@code Boolean}, {@code Byte}, {@code Short}, {@code Integer},
- * {@code Long}, {@code Float}, {@code Double}, {@code Character}), exact {@link java.math.BigInteger}, exact
- * {@link java.math.BigDecimal}, {@link java.util.UUID}, {@code Enum} constants, primitive optional wrappers
- * ({@code java.util.OptionalInt}/{@code OptionalLong}/{@code OptionalDouble} and all Abacus primitive optional wrappers
- * from {@code u.OptionalBoolean} through {@code u.OptionalDouble}), empty
- * {@code Optional}/{@code Nullable} wrappers, and present-{@code null} {@code Nullable} wrappers.
- * A {@link com.landawn.abacus.jdbc.Jdbc.OutParamResult} can also be shared when every value belongs to
- * this list. Its definitions and keys are immutable. The copying strategies isolate mutable output
- * values whether returned directly, combined with result sets or wrapped in an optional or nullable
- * value. Results with live JDBC output handles bypass caching.
- * Other values—including
- * {@link com.landawn.abacus.util.Immutable} marker implementations (such as {@code ImmutableList},
- * {@code ImmutableEntry}, or user-defined {@code Immutable} types), which may wrap mutable elements or state—are copied
- * through the selected strategy, except that {@link #JSON} additionally shares {@code java.time} values and top-level
- * {@code Optional}/{@code Nullable} wrappers holding an allowlisted value as-is.</p>
+ * <p>{@link #KRYO} and {@link #JSON} share a value instead of copying it only when it is known to be deeply
+ * immutable:</p>
+ * <ul>
+ *   <li>{@code null}, {@code String}, boxed primitives, {@link java.util.UUID} and {@code Enum} constants;</li>
+ *   <li>{@link java.math.BigInteger} and {@link java.math.BigDecimal}, but not their subclasses;</li>
+ *   <li>primitive optional wrappers ({@code java.util.OptionalInt}/{@code OptionalLong}/{@code OptionalDouble} and
+ *       the Abacus {@code u.OptionalBoolean} through {@code u.OptionalDouble});</li>
+ *   <li>empty {@code Optional}/{@code Nullable} wrappers, and {@code Nullable} wrappers holding {@code null};</li>
+ *   <li>a {@link com.landawn.abacus.jdbc.Jdbc.OutParamResult} whose output values all belong to this list;</li>
+ *   <li>with {@link #JSON} only: {@code java.time} values, and top-level {@code Optional}/{@code Nullable} wrappers
+ *       holding a value of this list.</li>
+ * </ul>
+ *
+ * <p>All other values are copied. This includes {@link com.landawn.abacus.util.Immutable} implementations (such as
+ * {@code ImmutableList}, {@code ImmutableEntry} or user-defined types), which may wrap mutable elements or state, and
+ * mutable procedure outputs, whether returned directly, combined with result sets or wrapped in an optional or
+ * nullable value. Results with live JDBC handles are not cached (see {@link CacheResult}).</p>
  *
  * @see CacheResult#serialization()
  */
@@ -58,13 +59,26 @@ public enum CacheSerialization {
      * <p>Library {@code ImmutableCollection}/{@code ImmutableList}/{@code ImmutableSet} and immutable map
      * families are copied with their elements, keys and values, including nested containers and references
      * back to the root. Their runtime types and backing-container equality policies are retained. Shared
-     * references and cycles follow Kryo's copying rules. Sorted containers retain their comparator instance,
-     * as Kryo's standard sorted-container serializers do; {@code BiMap} retains its map-factory instances.
-     * The JDK's {@code Collections.unmodifiable*} wrappers, {@code Collections.newSetFromMap} sets,
-     * {@code ArrayList}/{@code AbstractList} {@code subList} views, and {@code TreeMap}
-     * {@code headMap}/{@code subMap}/{@code tailMap} and {@code descendingMap} views are
-     * adapted the same way, so they are copied as views over their copied backing containers rather than
-     * handed to Kryo's field serializer.</p>
+     * references and cycles follow Kryo's copying rules. Sorted containers, including
+     * {@code PriorityQueue} and {@code PriorityBlockingQueue}, retain their comparator instance; {@code BiMap} retains
+     * its map-factory instances.
+     * The following JDK wrappers and views are adapted the same way, so they are copied as views over their
+     * copied backing containers rather than handed to Kryo's field serializer:</p>
+     * <ul>
+     *   <li>{@code Collections.unmodifiable*} and {@code Collections.synchronized*} wrappers, and
+     *       {@code Collections.newSetFromMap} sets</li>
+     *   <li>{@code ArrayList}/{@code AbstractList} {@code subList} views, and the {@code reversed()} views that
+     *       {@link java.util.List} itself provides for random-access lists such as {@code ArrayList}, {@code Arrays.asList}
+     *       and {@code List.of}, as well as {@link java.util.concurrent.CopyOnWriteArrayList#reversed()}.
+     *       The reversed view of {@code LinkedList} is unsupported.</li>
+     *   <li>{@code TreeMap} {@code headMap}/{@code subMap}/{@code tailMap} and {@code descendingMap} views</li>
+     *   <li>{@code keySet()}, {@code values()} and {@code entrySet()} views of {@code HashMap},
+     *       {@code LinkedHashMap}, {@code TreeMap} (and of its views above), {@code ConcurrentHashMap},
+     *       {@code ConcurrentSkipListMap} (not of its sub-map and descending views), {@code EnumMap} and
+     *       {@code Map.of}</li>
+     *   <li>{@link java.util.Map#entry(Object, Object)} entries (of the other JDK or library {@code Map.Entry}
+     *       implementations, only {@code ImmutableEntry} is supported)</li>
+     * </ul>
      *
      * <p>Repeated references to a {@code List.of}, {@code Set.of}, {@code Map.of} or
      * {@code Collections.singleton*} result share the finished immutable copy, including inside other
@@ -73,17 +87,20 @@ public enum CacheSerialization {
      * factory result before its elements are copied fails with {@code UnsupportedOperationException},
      * which Kryo may wrap when copying a bean field. Common mutable maps such as {@link java.util.LinkedHashMap}
      * and {@link java.util.TreeMap} support references back to the map from its entries and views.
+    * A {@code LinkedHashMap} preserves insertion order or access order, including through its live views.
+     * An {@link java.util.EnumMap} keeps its key type, even when it is empty.
      * These factory and map adapters use public JDK APIs.</p>
      *
-     * <p>The immutable-wrapper adapter requires Kryo's {@code sun.misc.Unsafe} support, without additional
+     * <p>The adapter for these wrappers and views requires Kryo's {@code sun.misc.Unsafe} support, without additional
      * module-open flags. Both Kryo's Unsafe setting and the JVM's permission to perform Unsafe memory-access
      * operations are required. Disabling Kryo's support or denying those operations, for example with
      * {@code --sun-misc-unsafe-memory-access=deny}, makes adapted-wrapper copying throw
      * {@code UnsupportedOperationException}. The adapter checks these capabilities lazily and retains the
      * cause when an operation is rejected. The underlying parser may also report Kryo unavailable because
      * its own initialization fails under the runtime settings; ordinary copying retains that parser's
-     * existing requirements. Custom application
-     * serializers take precedence. Class/ID-only registrations of library immutable wrappers are supported;
+     * existing requirements.</p>
+     *
+     * <p>Custom application serializers take precedence. Class/ID-only registrations of library immutable wrappers are supported;
      * explicitly registered application subclasses need a suitable application serializer. Other object
      * types and backing containers must be supported by Kryo.</p>
      *
@@ -102,9 +119,11 @@ public enum CacheSerialization {
     KRYO,
 
     /**
-     * Uses JSON to deep-copy cached values that require copying.
+     * Uses JSON to deep-copy cached values that require copying. JSON does not preserve shared object identity,
+     * does not support cyclic result graphs, and can change the Java type or precision of some values, as
+     * described below. Use {@link #KRYO} or {@link #NONE} when a result must keep them.
      *
-     * <p>The top-level copy is rebuilt as the value's runtime class, using the element, key/value or wrapped types
+     * <p><b>Element, key and value types.</b> The top-level copy is rebuilt as the value's runtime class, using the element, key/value or wrapped types
      * declared by the DAO method's generic return type (for example {@code List<User>},
      * {@code Map<Long, User>} or {@code u.Optional<User>}). For {@link MappedByKey} and {@link MergedById},
      * the copy uses the DAO entity type and, for a map, its key property's type even when the method
@@ -117,7 +136,7 @@ public enum CacheSerialization {
      * unresolved types fall back to the serializer's defaults; nested generic type arguments cannot be recovered from
      * runtime classes alone.</p>
      *
-     * <p>Beans that are elements or map values of the top-level collection or map are copied as beans also when they do
+     * <p><b>Beans in unresolved positions.</b> Beans that are elements or map values of the top-level collection or map are copied as beans also when they do
      * not share one class and their declared type is not resolved beyond {@code Object} (a type variable, a wildcard,
      * {@code Object}, or a raw collection or map): each is then copied as its own runtime class, with the properties of
      * that class, element by element, and the other elements keep the serializer's defaults. The same holds, at any depth
@@ -136,7 +155,7 @@ public enum CacheSerialization {
      * a type variable that the DAO interface binds to an abstract class or an interface ({@code List<T[]>}), which is
      * read as an {@code Object[]}.</p>
      *
-     * <p>A position declared through a type variable that the DAO interface binds to a concrete class is read as that
+     * <p><b>Type variables.</b> A position declared through a type variable that the DAO interface binds to a concrete class is read as that
      * class, with one exception, at any depth of the result's collection, map or optional/nullable container tree: the
      * elements of a collection (the values of a map, or the value held by an optional/nullable wrapper) that all have
      * the same subclass of the bound class are read as that subclass, with its properties, if the JSON parser can
@@ -156,42 +175,49 @@ public enum CacheSerialization {
      * result whose declared type the parser cannot read it as (an abstract class, or an interface it has no type for,
      * such as {@code Comparable<Long>}), bound or declared directly, is rebuilt as its runtime class.</p>
      *
-     * <p>A top-level collection or map whose runtime class the JSON parser cannot construct (a class that is not
-     * public, such as the class of {@code List.of(...)}, of a JDK stream's {@code toList()}, of
-     * {@code Arrays.asList(...)}, of a {@code Collections.unmodifiable*} view or of {@code Collections.asLifoQueue(...)},
-     * or a public JDK class without a no-argument constructor, such as {@code ArrayBlockingQueue}) is rebuilt instead
-     * as the first default container of its kind that the method's return type accepts, iterating like the source: for a
-     * collection an {@code ArrayList}, else a {@code LinkedList} (a declared {@code Queue} or {@code Deque}), else a
-     * {@code LinkedBlockingDeque} (a declared {@code BlockingQueue} or {@code BlockingDeque}); for a set a
-     * {@code LinkedHashSet}; for a map a {@code LinkedHashMap}; for a sorted set a {@code TreeSet}; and for a sorted
-     * map a {@code TreeMap}, else a {@code ConcurrentSkipListMap} (a declared {@code ConcurrentNavigableMap}, such as a
-     * {@code descendingMap()} view); a sorted one keeps the source's ordering (its comparator, see below). Only if the
-     * return type accepts none of them, because it names the runtime class itself (for example a declared
-     * {@code ArrayBlockingQueue} or {@code ConcurrentHashMap.KeySetView}), does the copy fail. A library
-     * {@code ImmutableCollection} of such a class that
-     * is not a {@code Set} (for example the one {@code N.slice(Collection, int, int)} returns for a collection that is
-     * not a {@code List}) is rebuilt as an {@code ImmutableList} instead. Such a container held by an optional/nullable wrapper
-     * whose declared value type is not resolved beyond {@code Object}, or is a type variable that the DAO interface binds
-     * to a parameterized collection or map type accepting that container, is rebuilt the same way even when the
-     * wrapper is nested in another wrapper, array, collection or map. An {@code EnumSet},
+     * <p><b>Containers the parser cannot construct.</b> Some collection and map classes cannot be constructed by the
+     * JSON parser: classes that are not public, such as those of {@code List.of(...)}, a JDK stream's {@code toList()},
+     * {@code Arrays.asList(...)}, a {@code Collections.unmodifiable*} view or {@code Collections.asLifoQueue(...)},
+     * and public JDK classes without a no-argument constructor, such as {@code ArrayBlockingQueue}. A top-level
+     * collection or map of such a class is rebuilt instead as the first of these default containers that the method's
+     * return type accepts, iterating like the source:</p>
+     * <ul>
+     *   <li>collection: {@code ArrayList}, else {@code LinkedList} (for a declared {@code Queue} or {@code Deque}), else
+     *       {@code LinkedBlockingDeque} (for a declared {@code BlockingQueue} or {@code BlockingDeque})</li>
+     *   <li>set: {@code LinkedHashSet}</li>
+     *   <li>sorted set: {@code TreeSet} with the source's comparator</li>
+     *   <li>map: {@code LinkedHashMap}</li>
+     *   <li>sorted map: {@code TreeMap}, else {@code ConcurrentSkipListMap} (for a declared
+     *       {@code ConcurrentNavigableMap}, such as a {@code descendingMap()} view), with the source's comparator</li>
+     *   <li>library {@code ImmutableCollection} that is not a {@code Set} (for example the one
+     *       {@code N.slice(Collection, int, int)} returns for a collection that is not a {@code List}):
+     *       {@code ImmutableList}</li>
+     * </ul>
+     * <p>The copy fails only if the return type accepts none of them, because it names the runtime class itself (for
+     * example a declared {@code ArrayBlockingQueue} or {@code ConcurrentHashMap.KeySetView}). The same rules apply to
+     * such a container held by an optional/nullable wrapper, at any nesting level, if the wrapper's declared value type
+     * is not resolved beyond {@code Object}, or is a type variable that the DAO interface binds
+     * to a parameterized collection or map type accepting that container.</p>
+     *
+     * <p><b>Enum containers.</b> An {@code EnumSet},
      * as the result, as a wrapper's value or anywhere in a container, is copied as an {@code EnumSet} holding the same
      * enum constants, and an {@code EnumMap} in any of those positions is likewise copied as an {@code EnumMap} of the
      * same key type with JSON-copied values (also where a plain {@code Map} or {@code Object} is declared).</p>
      *
-     * <p>Through arrays, collections, maps and nested wrappers, the copy preserves each
+     * <p><b>Optional and nullable wrappers.</b> Through arrays, collections, maps and nested wrappers, the copy preserves each
      * {@code java.util.Optional}, {@code u.Optional} and {@code u.Nullable} and copies its contents.
      * An empty outer wrapper stays distinct from a present wrapper holding an empty one. A
      * {@code u.Nullable} also distinguishes a present SQL {@code NULL} from no row. A null reference
      * in a slot declared as {@code u.Nullable} follows the parser's convention and becomes an empty
      * wrapper. Bean properties still follow the JSON parser's own rules.</p>
      *
-     * <p>A {@code Dataset} is copied together with its column types (the common class of each column's non-null
+     * <p><b>Datasets and untyped values.</b> A {@code Dataset} is copied together with its column types (the common
+     * class of each column's non-null
      * values). Other values typed only as {@code Object}, such as the values of a {@code Map<String, Object>} row,
      * are read back with the JSON parser's default types (for example, a {@code Long} id may come back as an
-     * {@code Integer}) unless the runtime-class fallback above applies to them. Use {@link #KRYO} or {@link #NONE}
-     * when such values must keep their exact Java types.</p>
+     * {@code Integer}) unless the runtime-class fallback above applies to them.</p>
      *
-     * <p>A {@code java.util.Date} keeps its milliseconds. One that is a map key inside a bean property, or a map
+     * <p><b>Dates and times.</b> A {@code java.util.Date} keeps its milliseconds. One that is a map key inside a bean property, or a map
      * key whose key type does not resolve to a date type (for example in a nested, unsorted {@code Map<Object, V>}:
      * only the top-level map and sorted maps fall back to the keys' common runtime class), is still copied through
      * its string form, which has whole seconds only (an untyped key comes back as that {@code String}).</p>
@@ -202,22 +228,23 @@ public enum CacheSerialization {
      * result itself, as the value held by an optional/nullable wrapper, and as an element, map key or map value
      * anywhere in the result's array, collection, map or optional/nullable container tree, whatever the declared type
      * at that position (even {@code Object}): a {@code Timestamp} or {@code Calendar} is cloned, and a
-     * {@code java.time} value, being immutable, is shared as-is. Values the JSON parser copies itself keep its date/time
+     * {@code java.time} value, being immutable, is shared as-is.</p>
+     *
+     * <p>Values the JSON parser copies itself keep its date/time
      * handling: in a bean property (also inside a bean nested in that container tree) or among the values of a
      * {@code Dataset}, a {@code Calendar}, {@code ZonedDateTime}, {@code OffsetDateTime} or {@code Instant} is written
      * as epoch milliseconds, so it loses any sub-millisecond part, and a {@code Calendar}, {@code ZonedDateTime} or
      * {@code OffsetDateTime} comes back in the JVM default time zone; a {@code Timestamp} loses its sub-millisecond
      * nanos; and a {@code java.time} type the parser cannot write (for example {@code OffsetTime}, {@code Period} or
-     * {@code YearMonth}) fails the copy. Use {@link #KRYO} or {@link #NONE} when such bean properties must be copied
-     * exactly.</p>
+     * {@code YearMonth}) fails the copy.</p>
      *
-     * <p>Supported standard and library sorted sets and maps, {@link java.util.PriorityQueue} and
+     * <p><b>Sorted containers and comparators.</b> Supported standard and library sorted sets and maps, {@link java.util.PriorityQueue} and
      * {@link java.util.concurrent.PriorityBlockingQueue} reached through the result's array, collection,
      * map or optional/nullable container tree retain their comparator instance while their contents are copied.
      * Supported library immutable container wrappers are retained when required by the declared type or the
      * root runtime type; plain {@code ImmutableSet}, {@code ImmutableMap} and {@code ImmutableBiMap} copies keep
-     * the source's iteration order, as their own factories do. The comparator is shared as an ordering policy and must remain stable; its own mutable
-     * state is not cloned. This also preserves comparator-distinct entries and
+     * the source's iteration order, as their own factories do. The comparator is shared as an ordering policy and
+     * must remain stable; its own mutable state is not cloned. This also preserves comparator-distinct entries and
      * supports keys or elements that do not implement {@link Comparable}. Nested containers use their declared
      * generic types where available; unresolved comparison keys or elements use a common runtime type when
      * possible so that they remain compatible with the comparator.</p>
@@ -236,14 +263,12 @@ public enum CacheSerialization {
      * are not copied beyond the parser's existing behavior. Natural ordering alone does not require
      * the comparator-preserving copy path.</p>
      *
-     * <p>JSON writes map keys as strings. A {@code null} key of a map reached through the result's array,
+     * <p><b>Null map keys.</b> JSON writes map keys as strings. A {@code null} key of a map reached through the result's array,
      * collection, map or optional/nullable container tree is copied as a {@code null} key, rather than read back
      * as the String {@code "null"} (or rejected by a non-String key type such as {@code Integer}).</p>
      *
      * <p>Bean properties and other values handled directly by the JSON parser retain that parser's existing
-     * behavior, including its limitations for custom comparators inside bean properties. JSON does not
-     * preserve shared object identity, and cyclic result graphs are not supported. Use {@link #KRYO} when
-     * those relationships or comparators inside arbitrary bean graphs must be retained.</p>
+     * behavior, including its limitations for custom comparators inside bean properties.</p>
      */
     JSON
 }

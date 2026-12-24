@@ -41,6 +41,7 @@ sealed interface UncheckedCrudUpdateOps<T, ID, TD extends UncheckedDaoBase<T, TD
     /**
      * Updates an existing row using the entity's ID properties as the search key.
      * The statement writes all updatable non-ID properties, including nulls.
+     * A {@code null} ID component is bound as {@code key = NULL}, which matches no row, so nothing is updated.
      *
      * @param entity the entity with updated values (must have its ID populated)
      * @return the number of rows updated (typically 1 if successful, 0 if not found); also 0, without executing any

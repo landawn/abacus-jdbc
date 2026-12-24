@@ -53,7 +53,7 @@ class JdbcBeanHandleConversionTest {
 
     private static BatchProjection track(final Class<?> type) {
         final var info = ParserUtil.getBeanInfo(type);
-        return new BatchProjection(null, info, new PropInfo[] { info.getPropInfo("line") });
+        return new BatchProjection(null, info, new PropInfo[] { info.getPropInfo("line") }, new BatchProjection.Handles());
     }
 
     private static Jdbc.ColumnGetter<?> source(final Object handle, final boolean owned) {

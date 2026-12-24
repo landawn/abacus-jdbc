@@ -1021,7 +1021,8 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
         final EntityManagerFactory emfKey = mock(EntityManagerFactory.class);
         TransactionSynchronizationManager.bindResource(emfKey, errorHolder);
 
-        assertSame(emError, assertThrows(AssertionError.class, () -> JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(ds)));
+        assertSame(emError, assertThrows(AssertionError.class,
+                () -> JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(ds, TransactionSynchronizationManager.getResource(ds))));
         TransactionSynchronizationManager.unbindResource(emfKey);
 
         // Site 2: jpaOwnerTransactions (getEntityManager sneaky-throws InterruptedException)
@@ -1032,7 +1033,7 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
             }
         };
         TransactionSynchronizationManager.bindResource(emfKey, interruptedHolder);
-        assertFalse(JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(ds));
+        assertFalse(JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(ds, TransactionSynchronizationManager.getResource(ds)));
         assertTrue(Thread.interrupted(), "interrupt flag must be restored in jpaOwnerTransactions");
         TransactionSynchronizationManager.unbindResource(emfKey);
 
@@ -1047,14 +1048,15 @@ class SpringTransactionAndJdbcUtilReviewFixesTest extends TestBase {
         when(failingFactory.getDataSource()).thenThrow(dsError);
         TransactionSynchronizationManager.bindResource(failingFactory, new EntityManagerHolder(activeEm));
 
-        assertSame(dsError, assertThrows(AssertionError.class, () -> JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(ds)));
+        assertSame(dsError, assertThrows(AssertionError.class,
+                () -> JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(ds, TransactionSynchronizationManager.getResource(ds))));
         TransactionSynchronizationManager.unbindResource(failingFactory);
 
         final EntityManagerFactoryInfo interruptedFactory = mock(EntityManagerFactoryInfo.class);
         when(interruptedFactory.getDataSource()).thenAnswer(inv -> sneakyThrow(new InterruptedException("ds-interrupted")));
         TransactionSynchronizationManager.bindResource(interruptedFactory, new EntityManagerHolder(activeEm));
 
-        assertFalse(JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(ds));
+        assertFalse(JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(ds, TransactionSynchronizationManager.getResource(ds)));
         assertTrue(Thread.interrupted(), "interrupt flag must be restored in dataSourceOf");
     }
 

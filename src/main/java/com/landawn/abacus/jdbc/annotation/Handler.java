@@ -28,8 +28,7 @@ import com.landawn.abacus.jdbc.Jdbc;
 
 /**
  * Defines an interceptor handler for DAO methods or entire DAO interfaces.
- * Handlers provide AOP-like functionality to intercept and modify the behavior
- * of DAO method invocations, useful for cross-cutting concerns like logging,
+ * Handlers run around DAO method invocations, for cross-cutting concerns like logging,
  * performance monitoring, security checks, or inspection/mutation of mutable result objects.
  *
  * <p><strong>Note:</strong> This feature is marked as {@code @Beta} and may change in future versions.</p>
@@ -107,17 +106,18 @@ import com.landawn.abacus.jdbc.Jdbc;
 public @interface Handler {
 
     /**
-     * Specifies a qualifier used to look up a pre-registered handler instance: the name of a
-     * {@code static final} {@link Jdbc.Handler} field declared in the DAO interface, one of its
-     * super-interfaces, or their directly nested classes, or the qualifier of a handler registered with
-     * {@code Jdbc.HandlerFactory} (which, when Spring is available, also finds a {@code Jdbc.Handler}
-     * Spring bean of that name). When non-empty, the qualifier takes precedence over {@link #impl()};
-     * the framework resolves the handler by this name instead of instantiating one from the
-     * {@code impl} attribute.
+     * Specifies the name of an existing handler instance, for example one created with custom
+     * configuration or dependencies and referenced from multiple DAO interfaces or methods.
+     * When non-empty, the qualifier takes precedence over {@link #impl()}.
      *
-     * <p>This is useful when you want to register a handler instance once (with custom
-     * configuration or dependencies) and then reference it from multiple DAO interfaces or
-     * methods by name.</p>
+     * <p>The name is resolved at DAO initialization time, in this order:</p>
+     * <ol>
+     *   <li>a {@code static final} {@link Jdbc.Handler} field of that name declared in the DAO interface, one of its
+     *       super-interfaces, or their directly nested classes;</li>
+     *   <li>a handler registered under that qualifier with {@code Jdbc.HandlerFactory};</li>
+     *   <li>when Spring is available, a {@code Jdbc.Handler} Spring bean of that name.</li>
+     * </ol>
+     * <p>If none is found, DAO initialization fails with {@code IllegalArgumentException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -127,11 +127,6 @@ public @interface Handler {
      *     // The handler registered under "auditHandler" will be applied
      * }
      * }</pre>
-     *
-     * <p>The qualifier must resolve to a handler instance at DAO initialization time: a
-     * {@code static final} field of that name on the DAO, its super-interfaces or their directly nested classes
-     * is looked up first, then {@code Jdbc.HandlerFactory}. If neither yields a handler, DAO
-     * initialization fails with {@code IllegalArgumentException}.</p>
      *
      * <p>For a selected field, DAO initialization checks both the field's declared handler type and
      * the implementation's handler type. For example, a field declared as {@code Jdbc.Handler<UserDao>}
@@ -156,15 +151,15 @@ public @interface Handler {
      * DAO with {@link IllegalArgumentException}. If neither the implementation nor a selected
      * field exposes the proxy type, an incompatible callback can still fail at invocation time. Use a common
      * supertype such as {@code DaoBase<?, ?>} or {@code Object} for a handler shared by multiple DAO types.
-     * It is resolved through {@code Jdbc.HandlerFactory.getOrCreate(Class)} at DAO initialization time, which
+     *
+     * <p>The class is resolved through {@code Jdbc.HandlerFactory.getOrCreate(Class)} at DAO initialization time, which
      * checks its registry and, when Spring is available, the Spring application context (by handler class and
      * canonical class name) before instantiating via the no-argument constructor. Registered or framework-created
      * instances are shared by declarations referencing the same class, while Spring-resolved beans retain their
      * configured Spring scope (for example, prototype beans are not shared). If no instance is already registered
-     * or provided by Spring, the class
-     * must be concrete and have a usable no-argument constructor; invalid construction requirements
-     * fail with {@code IllegalArgumentException}, while constructor or reflective-access failures
-     * can propagate other runtime exceptions.
+     * or provided by Spring, the class must be concrete and have a usable no-argument constructor; invalid
+     * construction requirements fail with {@code IllegalArgumentException}, while constructor or reflective-access
+     * failures can propagate other runtime exceptions.</p>
      *
      * <p>The handler lifecycle methods are called in this order:</p>
      * <ol>
@@ -189,6 +184,8 @@ public @interface Handler {
      * {@link com.landawn.abacus.jdbc.Jdbc.OutParamResult} procedure outputs (standalone or as the last tuple
      * element), the proxy releases that result. The proxy captures DAO-created handles before calling
      * {@code afterInvoke()} so handler mutations cannot leak them or release handler-supplied replacements.
+     * This includes built-in non-null scalar reads with an owned mapper and JDBC handles mapped into
+     * batch lookup or refresh rows whose delivery a handler prevents. Custom mappers retain handles they lend.
      * Any resource or handle supplied as a query-bound input argument (including inside bean or map arguments)
      * remains under the caller's control.</p>
      *
@@ -220,10 +217,8 @@ public @interface Handler {
      * Only methods whose names match at least one of these patterns will be intercepted by this handler.
      *
      * <p>Each entry matches when the method name starts with that entry (case-insensitive) or when the
-     * entry matches the full method name as a regular expression. Multiple patterns are combined with
-     * OR logic — a method is intercepted if it matches at least one entry.</p>
-     *
-     * <p>This filter is ignored when the annotation is applied at the method level.</p>
+     * entry matches the full method name as a (case-sensitive) regular expression. This filter is ignored for
+     * method-level usage.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

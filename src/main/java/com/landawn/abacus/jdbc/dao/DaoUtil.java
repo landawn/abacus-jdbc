@@ -35,6 +35,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.AbstractList;
+import java.util.AbstractSet;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -153,16 +154,17 @@ public final class DaoUtil {
         }
     };
 
-    // An excluded field can still have a getter and even a physical column. A default SELECT
-    // omits it, so it cannot supply the stored value for a refresh or an upsert match.
     /**
-     * Resolves {@code name} against {@code bean} and verifies that the property maps to a column
-     * included in the default SELECT projection (excluding {@code @Transient} and {@code @JoinedBy} properties).
+     * Resolves {@code name} against {@code bean} (see {@link #selectedProperty(BeanInfo, String)}) and verifies that the
+     * property maps to a column of the default SELECT projection. An excluded property (such as a {@code @Transient} or
+     * {@code @JoinedBy} one) can still have a getter and even a physical column, but it cannot supply the stored value for
+     * a refresh or an upsert match.
      *
-     * @param bean the entity bean metadata
+     * @param bean the entity bean metadata; must not be {@code null}
      * @param name the property or column name to resolve
-     * @return the resolved {@link PropInfo}, or {@code null} if {@code name} does not match a property of {@code bean}
-     * @throws IllegalArgumentException if {@code name} matches a transient or non-mapped property, or is blank/commented
+     * @return the resolved {@link PropInfo}, or {@code null} if {@code name} does not resolve to a property of {@code bean}
+     *         (including a {@code null} or blank name)
+     * @throws IllegalArgumentException if {@code name} resolves to a transient or otherwise unmapped property
      */
     @Internal
     public static PropInfo mappedProperty(final BeanInfo bean, final String name) {
@@ -606,31 +608,17 @@ public final class DaoUtil {
     /**
      * Builds the condition the upsert family matches a row with: {@code name = ?} for each of {@code matchPropNames}, with the
      * entity's value bound with the property's type (see {@link TypedParameter}), and {@code name IS NULL} for a {@code null}
-     * value, the documented upsert match of a null key. Each name must be a property of the entity's class: a nested property
-     * path (such as {@code "address.street"}) is rejected, since it is not a column of the entity's table and would be rendered
-     * into the SQL as a qualified name.
+     * value, the documented upsert match of a null key. The names are resolved against {@code targetEntityClass} (the DAO's
+     * entity class): the values are still read from {@code entity}, which may be an instance of a subclass, but a property only
+     * the subclass declares is rejected, since it is not a column of the DAO's table. So is a nested property path (such as
+     * {@code "address.street"}), which would be rendered into the SQL as a qualified name. Several spellings of one property
+     * give one comparison.
      *
      * <p>WHY: {@code Filters.allEqual} binds each value by its runtime class, so an ID or match property with a custom
      * {@code @Type} (an enum stored as its ordinal) failed to convert, or on a lenient database compared with another value.</p>
      *
      * @param entity the entity holding the values to match
      * @param matchPropNames the properties to match (each resolved to its canonical property name)
-     * @return the condition
-     * @throws IllegalArgumentException if {@code entity} is {@code null}, {@code matchPropNames} is {@code null} or empty, or
-     *                                  a name does not resolve to a mapped column of the entity's class
-     */
-    static Condition typedAllEqual(final Object entity, final Collection<String> matchPropNames) throws IllegalArgumentException {
-        return typedAllEqual(entity, matchPropNames, null);
-    }
-
-    /**
-     * Builds the condition of {@link #typedAllEqual(Object, Collection)}, with the names resolved against
-     * {@code targetEntityClass} (the DAO's entity class) instead of the entity's runtime class when it is given: the values are
-     * still read from {@code entity}, which may be an instance of a subclass, but a property only the subclass declares is
-     * rejected, since it is not a column of the DAO's table.
-     *
-     * @param entity the entity holding the values to match
-     * @param matchPropNames the properties to match (each resolved to its canonical property name of {@code targetEntityClass})
      * @param targetEntityClass the class the names are resolved against, or {@code null} for the entity's class
      * @return the condition
      * @throws IllegalArgumentException if {@code entity} is {@code null}, {@code matchPropNames} is {@code null} or empty, or
@@ -642,6 +630,11 @@ public final class DaoUtil {
         return typedAllEqual(entity, matchPropNames, targetEntityClass, null);
     }
 
+    /**
+     * Builds the condition of {@link #typedAllEqual(Object, Collection, Class)} and reports the canonical names it compares.
+     *
+     * @param resolvedPropNames receives the canonical property names, and must be empty; {@code null} if they are not needed
+     */
     static Condition typedAllEqual(final Object entity, final Collection<String> matchPropNames, final Class<?> targetEntityClass,
             final Set<String> resolvedPropNames) throws IllegalArgumentException {
         N.checkArgNotNull(entity, cs.entity);
@@ -1241,20 +1234,11 @@ public final class DaoUtil {
      * deduplication in {@code batchGet}, regardless of whether a batch ran with or without {@code BatchProjection}.
      */
     static Object rowIdKey(final Object entity, final PropInfo[] properties) {
-        if (properties.length == 1) {
-            final Object component = keyComponent(properties[0].getPropValue(entity));
-            if (component != null && component.getClass().isArray()) {
-                final Object[] wrapped = new Object[] { component };
-                return new IdValuesKey(wrapped, null, wrapped);
-            }
-            return component;
-        }
-
         final Object[] values = new Object[properties.length];
         for (int i = 0; i < properties.length; i++) {
             values[i] = keyComponent(properties[i].getPropValue(entity));
         }
-        return new IdValuesKey(values, null, values);
+        return mappedIdKey(values);
     }
 
     // All rows in this lookup use the same entity mapping. Reuse the mapper's captured components
@@ -1948,59 +1932,16 @@ public final class DaoUtil {
     }
 
     /**
-     * Checks all keys needed by a multi-property conditional load before any query or task starts.
-     * The same property can be missing on one entity and already loaded on another. The latter
-     * does not need a valid key for that property, even if other properties still need loading.
-     *
-     * @param dao the DAO defining the joins
-     * @param joinEntityPropNames the requested join properties
-     * @param entities the entities to populate, already checked for null elements
-     * @throws IllegalArgumentException if a missing property requires a key that the join disallows
-     */
-    @SuppressWarnings("deprecation")
-    static void checkMissingJoinKeys(final JoinEntityBase<?, ?> dao, final Collection<String> joinEntityPropNames, final Collection<?> entities) {
-        final Class<?> daoInterface = dao.targetDaoInterface();
-        final Class<?> entityClass = dao.targetEntityClass();
-        final String tableName = dao.targetTableName();
-
-        // A DAO that delegates individual loads can have neither join metadata nor a declared entity class.
-        if (daoInterface == null || entityClass == null || tableName == null) {
-            return;
-        }
-
-        final Map<String, JoinInfo> joins = getEntityJoinInfo(daoInterface, entityClass, tableName);
-
-        if (joins.isEmpty()) {
-            return;
-        }
-
-        final BeanInfo entityInfo = ParserUtil.getBeanInfo(entityClass);
-
-        for (final String name : joinEntityPropNames) {
-            final JoinInfo join = joins.get(name);
-
-            if (join != null) {
-                final PropInfo property = entityInfo.getPropInfo(name);
-
-                for (final Object entity : entities) {
-                    if (property.getPropValue(entity) == null) {
-                        join.checkJoinKeys(entity);
-                    }
-                }
-            }
-        }
-    }
-
-    /**
      * Validates join keys for every missing association on a single entity and appends the absent
      * property names to {@code absentPropNames} in one {@link BeanInfo} pass.
      *
      * @param dao the DAO defining the joins
      * @param joinEntityPropNames the requested join properties
      * @param entity the entity to populate; must not be {@code null}
-     * @param absentPropNames receives each property name whose value on {@code entity} is {@code null}
+     * @param absentPropNames receives each property name whose value on {@code entity} is {@code null}, and each name
+     *        that is not a property of the entity class
      * @return {@code true} if the entity properties were inspected and {@code absentPropNames} is authoritative;
-     *         {@code false} if {@code dao} reports no entity class
+     *         {@code false} if {@code dao} reports no DAO interface, entity class or table name
      * @throws IllegalArgumentException if a missing property requires a key that the join disallows
      */
     @SuppressWarnings("deprecation")
@@ -2045,9 +1986,10 @@ public final class DaoUtil {
      * @param dao the DAO defining the joins
      * @param joinEntityPropNames the requested join properties
      * @param entities the entities to populate, already checked for null elements
-     * @param absentPropNames receives each property name that is {@code null} on at least one entity
+     * @param absentPropNames receives each property name that is {@code null} on at least one entity, and each name
+     *        that is not a property of the entity class
      * @return {@code true} if the entity properties were inspected and {@code absentPropNames} is authoritative;
-     *         {@code false} if {@code dao} reports no entity class
+     *         {@code false} if {@code dao} reports no DAO interface, entity class or table name
      * @throws IllegalArgumentException if a missing property requires a key that the join disallows
      */
     @SuppressWarnings("deprecation")
@@ -2259,84 +2201,45 @@ public final class DaoUtil {
         }
     }
 
-    // Immutable, already-deduplicated snapshot so repeated snapshotJoinEntityPropNames calls
-    // (such as inParallel -> Executor delegation) are O(1) with zero allocation.
-    private static final Class<?> IMMUTABLE_SET_12 = Set.of(1).getClass();
-    private static final Class<?> IMMUTABLE_SET_N = Set.of(1, 2, 3).getClass();
+    // An immutable snapshot already known to hold no duplicates, so a selection passed on through several
+    // overloads (such as inParallel -> Executor) is copied only once.
+    private static final class DistinctSet<E> extends AbstractSet<E> {
+        private final Set<E> elements;
 
-    private static final class DistinctSet<E> extends java.util.AbstractSet<E> {
-        private final Object[] elements;
-        private final Set<E> lookup;
-
-        @SuppressWarnings("unchecked")
-        DistinctSet(final Collection<E> unique) {
-            elements = unique.toArray();
-            // Keep small sets array-only; larger sets keep a private HashSet for O(1) contains().
-            // Use HashSet rather than Set.copyOf so null elements survive to documented argument validation.
-            lookup = elements.length > 8 && unique instanceof Set<?> set ? new HashSet<>((Set<E>) set) : null;
+        DistinctSet(final Collection<E> values) {
+            elements = Collections.unmodifiableSet(new LinkedHashSet<>(values));
         }
 
         @Override
         public Iterator<E> iterator() {
-            return new Iterator<>() {
-                private int index;
-
-                @Override
-                public boolean hasNext() {
-                    return index < elements.length;
-                }
-
-                @Override
-                @SuppressWarnings("unchecked")
-                public E next() {
-                    if (index >= elements.length) {
-                        throw new java.util.NoSuchElementException();
-                    }
-                    return (E) elements[index++];
-                }
-            };
+            return elements.iterator();
         }
 
         @Override
         public boolean contains(final Object o) {
-            if (lookup != null) {
-                return lookup.contains(o);
-            }
-            return super.contains(o);
+            return elements.contains(o);
         }
 
         @Override
         public int size() {
-            return elements.length;
+            return elements.size();
         }
     }
 
+    /**
+     * Captures {@code values} without duplicates, in encounter order. {@code null} elements are kept, so that the caller's
+     * own validation reports them.
+     *
+     * @param values the values to capture; may be {@code null}
+     * @return an unmodifiable snapshot; empty for a {@code null} or empty input
+     */
     static <E> Collection<E> distinctSnapshot(final Collection<E> values) {
-        if (N.isEmpty(values)) {
-            return List.of();
-        }
-        final Class<?> cls = values.getClass();
-        if (values instanceof DistinctSet<E> || cls == IMMUTABLE_SET_12 || cls == IMMUTABLE_SET_N) {
+        if (values instanceof DistinctSet<E>) {
             return values;
         }
-        // Limit the shortcut to known value-based sets. An identity set can contain equal names.
-        if (cls == HashSet.class || cls == LinkedHashSet.class) {
-            return new DistinctSet<>(values);
-        }
-        if (values.size() > 1) {
-            final Set<E> unique = LinkedHashSet.newLinkedHashSet(values.size());
-            unique.addAll(values);
-            return new DistinctSet<>(unique);
-        }
-        // A live singleton can shrink to zero or acquire duplicates while copied. Use the captured
-        // size for dispatch, without casting a raw element before the other arguments are checked.
-        final List<E> copy = snapshotArguments(values);
-        if (copy.size() <= 1) {
-            return copy;
-        }
-        final Set<E> unique = LinkedHashSet.newLinkedHashSet(copy.size());
-        unique.addAll(copy);
-        return new DistinctSet<>(unique);
+        // A live collection can shrink or grow while it is copied. Read it once and decide by the captured size.
+        final List<E> copy = values == null ? List.of() : ArgumentSnapshot.copyOf(values);
+        return copy.size() <= 1 ? copy : new DistinctSet<>(copy);
     }
 
     /**
@@ -2450,75 +2353,23 @@ public final class DaoUtil {
     private static final ClassValue<Boolean> APPLICATION_LIST_OVERRIDE = new ClassValue<>() {
         @Override
         protected Boolean computeValue(final Class<?> type) {
-            return resolveApplicationListOverride(type);
+            return type.isInterface() ? hasApplicationList(type) : N.anyMatch(type.getInterfaces(), DaoUtil::hasApplicationList);
         }
     };
 
-    private static boolean resolveApplicationListOverride(final Class<?> type) {
-        final Set<Class<?>> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        final ArrayDeque<Class<?>> queue = new ArrayDeque<>();
-        if (type.isInterface()) {
-            queue.add(type);
-        } else {
-            Collections.addAll(queue, type.getInterfaces());
-        }
-        Method winner = null;
-        while (!queue.isEmpty()) {
-            final Class<?> iface = queue.poll();
-            if (!visited.add(iface)) {
-                continue;
-            }
-            Collections.addAll(queue, iface.getInterfaces());
-            final Method candidate;
-            try {
-                candidate = iface.getDeclaredMethod("list", Collection.class, Condition.class);
-            } catch (final NoSuchMethodException ignored) {
-                continue;
-            }
-            if (candidate.isSynthetic() || candidate.isBridge()) {
-                continue;
-            }
-            if (winner == null || isMoreSpecificListOverride(candidate, winner)) {
-                winner = candidate;
+    // getMethods() leaves out a method redeclared in a subinterface. It keeps the methods of unrelated interfaces, of which
+    // any one can be dispatched. Assuming the application's one is safe: batchGet then checks the IDs it reads.
+    private static boolean hasApplicationList(final Class<?> daoInterface) {
+        for (final Method method : daoInterface.getMethods()) {
+            if ("list".equals(method.getName()) && method.getParameterCount() == 2 && !method.isBridge()
+                    && (method.isDefault() || method.isAnnotationPresent(Query.class))) {
+                final Class<?>[] parameterTypes = method.getParameterTypes();
+                if (parameterTypes[0] == Collection.class && parameterTypes[1] == Condition.class) {
+                    return true;
+                }
             }
         }
-        return winner != null && (winner.isDefault() || winner.isAnnotationPresent(Query.class));
-    }
-
-    private static boolean isMoreSpecificListOverride(final Method candidate, final Method existing) {
-        final Class<?> candidateDecl = candidate.getDeclaringClass();
-        final Class<?> existingDecl = existing.getDeclaringClass();
-        if (candidateDecl != existingDecl) {
-            if (existingDecl.isAssignableFrom(candidateDecl)) {
-                return true;
-            }
-            if (candidateDecl.isAssignableFrom(existingDecl)) {
-                return false;
-            }
-        }
-        if (candidate.isDefault() != existing.isDefault()) {
-            return candidate.isDefault();
-        }
-        final Class<?> candidateRet = candidate.getReturnType();
-        final Class<?> existingRet = existing.getReturnType();
-        if (candidateRet != existingRet) {
-            if (existingRet.isAssignableFrom(candidateRet)) {
-                return true;
-            }
-            if (candidateRet.isAssignableFrom(existingRet)) {
-                return false;
-            }
-        }
-        final boolean candidateHasQuery = candidate.isAnnotationPresent(Query.class);
-        final boolean existingHasQuery = existing.isAnnotationPresent(Query.class);
-        if (candidateHasQuery != existingHasQuery) {
-            return candidateHasQuery;
-        }
-        final boolean candidateBuiltIn = isDaoOperationDeclaringClass(candidateDecl) || isCrudDaoOperationDeclaringClass(candidateDecl)
-                || isJoinEntityHelperDeclaringClass(candidateDecl);
-        final boolean existingBuiltIn = isDaoOperationDeclaringClass(existingDecl) || isCrudDaoOperationDeclaringClass(existingDecl)
-                || isJoinEntityHelperDeclaringClass(existingDecl);
-        return candidateBuiltIn && !existingBuiltIn;
+        return false;
     }
 
     /**
@@ -2869,15 +2720,20 @@ public final class DaoUtil {
      * A consumer that converts an exception to {@link UncheckedSQLException} (or another runtime exception) and throws it.
      * <p>
      * Used by {@link #uncheckedComplete(List)}, {@link #uncheckedCompleteSum(List)} and the join tasks of unchecked DAOs to
-     * surface failures from completed futures. An {@link InterruptedException} never sets the calling thread's interrupt
-     * status here (the failure may come from a worker thread); the callers restore it themselves. An existing {@link UncheckedSQLException} is rethrown as itself, not wrapped
-     * again: unchanged when it is the exception passed in; when it is found under carrier wrappers
-     * ({@link ExecutionException}, {@link CompletionException}, {@link InvocationTargetException}, {@link UndeclaredThrowableException}),
-     * failures suppressed on the dropped wrappers are added to it. A {@link SQLException}, or an exception
-     * whose cause is one, is wrapped in an {@code UncheckedSQLException}; an {@link Error} a future's task threw is rethrown
-     * as itself; otherwise the exception is converted to a runtime exception via {@link ExceptionUtil#toRuntimeException}.
-     * Later collected failures remain suppressed, as do failures suppressed on any wrapper unwrapped to reach the thrown exception.
-     * This consumer never returns normally when invoked — it always throws.
+     * surface failures from completed futures. It never returns normally:
+     * </p>
+     * <ul>
+     *   <li>An {@link UncheckedSQLException} is rethrown as itself, also when it is found under carrier wrappers
+     *       ({@link ExecutionException}, {@link CompletionException}, {@link InvocationTargetException},
+     *       {@link UndeclaredThrowableException}).</li>
+     *   <li>A {@link SQLException}, or an exception whose cause is one, is wrapped in an {@code UncheckedSQLException}.</li>
+     *   <li>An {@link Error} a future's task threw is rethrown as itself.</li>
+     *   <li>Any other exception is converted via {@link ExceptionUtil#toRuntimeException}.</li>
+     * </ul>
+     * <p>
+     * Failures suppressed on the exception passed in, or on any dropped wrapper, stay reachable from the thrown one, suppressed
+     * on it or on its cause. An {@link InterruptedException} never sets the calling thread's interrupt status here (it may come
+     * from a worker thread); the callers restore it themselves.
      * </p>
      */
     static final Throwables.Consumer<? super Exception, UncheckedSQLException> throwUncheckedSQLException = e -> throwUnchecked(e, false);
@@ -2949,11 +2805,9 @@ public final class DaoUtil {
      * A consumer that re-throws an exception as a checked {@link SQLException} when possible, or as a runtime exception otherwise.
      * <p>
      * Used by {@link #complete(List)}, {@link #completeSum(List)} and the join tasks of checked DAOs to surface failures from
-     * completed futures; like {@link #throwUncheckedSQLException}, it never sets the interrupt status. If the exception is a {@link SQLException} or has a SQLException as its
-     * cause, the SQLException is re-thrown. Suppressed failures collected on an enclosing exception, or on any
-     * wrapper unwrapped to reach the SQLException, are transferred to that SQLException. An {@link Error} a future's
-     * task threw is rethrown as itself. Otherwise, the exception is converted to a runtime exception via {@link ExceptionUtil#toRuntimeException}.
-     * This consumer never returns normally when invoked — it always throws.
+     * completed futures. It never returns normally: a {@link SQLException}, or the {@code SQLException} an exception (such as an
+     * {@link UncheckedSQLException}) has as its cause, is rethrown as itself. Any other failure, the suppressed failures and
+     * the interrupt status are handled as by {@link #throwUncheckedSQLException}.
      * </p>
      */
     static final Throwables.Consumer<? super Exception, SQLException> throwSQLExceptionAction = e -> {
@@ -3003,7 +2857,6 @@ public final class DaoUtil {
      * suppressed exceptions to the first failure, except that the first {@code Error} a task threw (or a later
      * {@link VirtualMachineError}, when that {@code Error} is not one) is the failure thrown whichever future it comes from,
      * with the failure collected before it (carrying the ones suppressed on it) and every later failure suppressed on it.
-     * The tasks are taken to have run on other threads (see {@link #uncheckedComplete(List, boolean)}).
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3027,30 +2880,7 @@ public final class DaoUtil {
      */
     static void uncheckedComplete(final List<ContinuableFuture<Void>> futures)
             throws NullPointerException, UncheckedSQLException, UncheckedInterruptedException {
-        uncheckedComplete(futures, false);
-    }
-
-    /**
-     * Completes all futures in the list and propagates the first failure as an unchecked exception, as
-     * {@link #uncheckedComplete(List)} does, with the tasks having run on the calling thread when
-     * {@code ranOnCallingThread} is {@code true} (for example, submitted to a direct executor such as {@code Runnable::run}).
-     * <p>
-     * An {@link InterruptedException} a task failed with is then taken to have been thrown on the calling thread: when it is
-     * wrapped (thrown as an {@link UncheckedInterruptedException}) or suppressed on another failure, the thread's interrupt
-     * status is set, as for a failure the calling thread caught itself. For tasks on other threads ({@code false}), such an
-     * exception says nothing about the calling thread, whose interrupt status is left alone.
-     * </p>
-     *
-     * @param futures the list of futures to complete. Must not be {@code null}.
-     * @param ranOnCallingThread whether the tasks of {@code futures} ran on the calling thread
-     * @throws NullPointerException if {@code futures} is {@code null} or a null element is the primary failure
-     * @throws UncheckedSQLException if the first failed future has a SQL-related exception and no task threw an {@code Error}
-     * @throws UncheckedInterruptedException if the first collected failure is an interruption while waiting for a future or executing its action,
-     *         and no task threw an {@code Error}
-     */
-    static void uncheckedComplete(final List<ContinuableFuture<Void>> futures, final boolean ranOnCallingThread)
-            throws NullPointerException, UncheckedSQLException, UncheckedInterruptedException {
-        complete(futures, ranOnCallingThread, null, throwUncheckedSQLException);
+        complete(futures, null, throwUncheckedSQLException);
     }
 
     /**
@@ -3130,34 +2960,16 @@ public final class DaoUtil {
      *         and no task threw an {@code Error}
      */
     static void complete(final List<ContinuableFuture<Void>> futures) throws NullPointerException, SQLException, UncheckedInterruptedException {
-        complete(futures, false);
-    }
-
-    /**
-     * Completes all futures in the list and propagates the first failure, as {@link #complete(List)} does, with the tasks
-     * having run on the calling thread when {@code ranOnCallingThread} is {@code true} (for example, submitted to a direct
-     * executor such as {@code Runnable::run}): an {@link InterruptedException} a task failed with then sets the thread's
-     * interrupt status when it is wrapped or suppressed (see {@link #uncheckedComplete(List, boolean)}).
-     *
-     * @param futures the list of futures to complete. Must not be {@code null}.
-     * @param ranOnCallingThread whether the tasks of {@code futures} ran on the calling thread
-     * @throws NullPointerException if {@code futures} is {@code null} or a null element is the primary failure
-     * @throws SQLException if the first failed future has a SQL-related exception and no task threw an {@code Error}
-     * @throws UncheckedInterruptedException if the first collected failure is an interruption while waiting for a future or executing its action,
-     *         and no task threw an {@code Error}
-     */
-    static void complete(final List<ContinuableFuture<Void>> futures, final boolean ranOnCallingThread)
-            throws NullPointerException, SQLException, UncheckedInterruptedException {
-        complete(futures, ranOnCallingThread, null, throwSQLExceptionAction);
+        complete(futures, null, throwSQLExceptionAction);
     }
 
     /**
      * Drains load tasks before applying the checked or unchecked DAO's failure policy. When supplied,
      * {@code tasks} also tracks actions that are still running after their futures were cancelled.
      */
-    static <E extends Exception> void complete(final List<ContinuableFuture<Void>> futures, final boolean ranOnCallingThread, final JoinTasks<Void> tasks,
+    static <E extends Exception> void complete(final List<ContinuableFuture<Void>> futures, final JoinTasks<Void> tasks,
             final Throwables.Consumer<? super Exception, E> onFailure) throws E {
-        final Exception firstException = awaitAll(futures, null, ranOnCallingThread, tasks);
+        final Exception firstException = awaitAll(futures, null, tasks);
 
         if (firstException != null) {
             onFailure.accept(firstException);
@@ -3214,7 +3026,7 @@ public final class DaoUtil {
     static <E extends Exception> int completeSum(final List<ContinuableFuture<Integer>> futures, final JoinTasks<Integer> tasks,
             final Throwables.Consumer<? super Exception, E> onFailure) throws E {
         final UpdateCounts results = new UpdateCounts();
-        final Exception firstException = awaitAll(futures, results, false, tasks);
+        final Exception firstException = awaitAll(futures, results, tasks);
 
         if (firstException != null) {
             onFailure.accept(firstException);
@@ -3231,23 +3043,21 @@ public final class DaoUtil {
      * <p>A caller interrupted while waiting retries that future so a join task cannot keep modifying
      * entities or deleting rows after completion returns. The first wait interruption is collected in
      * order and the thread's interrupt status is restored after every task finishes. A task's own
-     * {@link InterruptedException} or {@link UncheckedInterruptedException} affects the caller's interrupt
-     * status only if it ran inline.</p>
+     * {@link InterruptedException} or {@link UncheckedInterruptedException} says nothing about the caller,
+     * whose interrupt status is left alone.</p>
      *
      * @param <R> the result type of the futures
      * @param futures the futures to wait for
      * @param results receives the result of each successful future, in order; may be {@code null}
-     * @param ranOnCallingThread whether the tasks of {@code futures} ran on the calling thread
      * @param tasks the actions backing these futures, when available, to drain cancelled calls in submission order
      * @return the failure to propagate (the first collected one, or the first one carrying a task's {@code Error}), or
      *         {@code null} if no future failed and the thread was not interrupted
      * @throws NullPointerException if {@code futures} is {@code null}
      */
-    private static <R> Exception awaitAll(final List<ContinuableFuture<R>> futures, final Consumer<? super R> results, final boolean ranOnCallingThread,
-            final JoinTasks<R> tasks) throws NullPointerException {
+    private static <R> Exception awaitAll(final List<ContinuableFuture<R>> futures, final Consumer<? super R> results, final JoinTasks<R> tasks)
+            throws NullPointerException {
         TaskFailures failures = null;
         boolean interrupted = false;
-        boolean taskInterruptedCallingThread = false;
         int index = 0;
 
         try {
@@ -3274,12 +3084,7 @@ public final class DaoUtil {
 
                         continue;
                     } catch (final Exception e) {
-                        final Exception failure = taskFailure(e);
-                        if (ranOnCallingThread && isLocalInterruption(failure)) {
-                            taskInterruptedCallingThread = true;
-                        }
-
-                        failures = TaskFailures.collect(failures, failure);
+                        failures = TaskFailures.collect(failures, taskFailure(e));
                         if (e instanceof CancellationException && tasks != null) {
                             // Cancellation hides a running action's result. Collect it before any later task.
                             // Promoting it after collection could suppress two recurring errors on each other.
@@ -3305,7 +3110,7 @@ public final class DaoUtil {
                 index++;
             }
         } finally {
-            if (interrupted || taskInterruptedCallingThread) {
+            if (interrupted) {
                 Thread.currentThread().interrupt();
             }
         }

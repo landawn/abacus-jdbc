@@ -28,6 +28,7 @@ import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -184,7 +185,6 @@ public final class DBLock implements AutoCloseable {
     // 64 chars with a deterministic prefix + SHA-256 suffix prevents truncation/SQL errors on pre-existing schemas
     // while keeping long container/FQDN hostnames distinct across restarts.
     private static final int MAX_HOST_NAME_LENGTH = 64;
-    private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
 
     /** The scheduler registers a shutdown hook while refresh workers are running. */
     static final ScheduledExecutorService scheduledExecutor = JdbcWorkerFactory.newLockScheduler();
@@ -300,15 +300,7 @@ public final class DBLock implements AutoCloseable {
         N.checkArgNotNull(leaseTimeMillis, cs.leaseTimeMillis);
         // Validate quoting policy before borrowing a connection so quote-requiring or explicitly
         // delimited table names fail fast with IllegalArgumentException even when the DataSource is unavailable.
-        final SqlIdentifierUtil.QualifiedName parsedName = SqlIdentifierUtil.parseQualifiedName(tableName, cs.tableName);
-        if (!SqlIdentifierUtil.isIdentifierQuotingEnabled()) {
-            final String[] parts = parsedName.parts();
-            final boolean[] exact = parsedName.exact();
-            for (int i = 0; i < parts.length; i++) {
-                SqlIdentifierUtil.checkExplicitDelimiters(parts[i], exact[i]);
-                SqlIdentifierUtil.renderStoredIdentifier(parts[i], null);
-            }
-        }
+        JdbcUtil.validateUnquotedPolicy(SqlIdentifierUtil.parseQualifiedName(tableName, cs.tableName));
 
         this.ds = ds;
         this.leaseTimeMillis = leaseTimeMillis;
@@ -400,14 +392,7 @@ public final class DBLock implements AutoCloseable {
 
     private static String hostNameHashSuffix(final String hostName) {
         try {
-            final byte[] digest = MessageDigest.getInstance("SHA-256").digest(hostName.getBytes(StandardCharsets.UTF_8));
-            final char[] hex = new char[16];
-            for (int i = 0; i < 8; i++) {
-                final int b = digest[i] & 0xFF;
-                hex[i * 2] = HEX_DIGITS[b >>> 4];
-                hex[i * 2 + 1] = HEX_DIGITS[b & 0x0F];
-            }
-            return new String(hex);
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(hostName.getBytes(StandardCharsets.UTF_8)), 0, 8);
         } catch (final NoSuchAlgorithmException e) {
             // SHA-256 is required by the Java specification; fallback only for defense-in-depth.
             return String.format(Locale.ROOT, "%08x", hostName.hashCode());
@@ -589,8 +574,8 @@ public final class DBLock implements AutoCloseable {
      *
      * @param target the unique identifier of the resource to lock. Must not be {@code null} or empty.
      * @return a unique {@code String} code representing the acquired lock, or {@code null} if the lock
-     *         could not be acquired within the default timeout, or if the calling thread was interrupted
-     *         while waiting (in which case the thread's interrupt status is preserved).
+     *         could not be acquired within the default timeout, or if the calling thread is or was interrupted
+     *         before the acquisition (in which case the thread's interrupt status is preserved).
      * @throws IllegalStateException if the lock is closed before a retry or acquisition. If a concurrent
      *         acquisition inserted a row, deletion of that row is attempted and no lock
      *         code is returned. If deletion fails, the row remains until it expires or is reclaimed as stale.
@@ -636,8 +621,8 @@ public final class DBLock implements AutoCloseable {
      * @param target the unique identifier of the resource to lock. Must not be {@code null} or empty.
      * @param timeout the retry budget in milliseconds. Zero permits one attempt. Must be non-negative.
      * @return a unique {@code String} code representing the acquired lock, or {@code null} if the lock
-     *         could not be acquired within the specified timeout, or if the calling thread was interrupted
-     *         while waiting (in which case the thread's interrupt status is preserved). A final wait is followed
+     *         could not be acquired within the specified timeout, or if the calling thread is or was interrupted
+     *         before the acquisition (in which case the thread's interrupt status is preserved). A final wait is followed
      *         by one last attempt even when it used up the timeout.
      * @throws IllegalStateException if the lock is closed before a retry or acquisition. If a concurrent
      *         acquisition inserted a row, deletion of that row is attempted and no lock
@@ -691,8 +676,8 @@ public final class DBLock implements AutoCloseable {
      *        9999-12-31T00:00:00Z. Must be positive.
      * @param timeout the retry budget in milliseconds. Zero permits one attempt. Must be non-negative.
      * @return a unique {@code String} code representing the acquired lock, or {@code null} if the lock
-     *         could not be acquired within the specified timeout, or if the calling thread was interrupted
-     *         while waiting (in which case the thread's interrupt status is preserved). A final wait is followed
+     *         could not be acquired within the specified timeout, or if the calling thread is or was interrupted
+     *         before the acquisition (in which case the thread's interrupt status is preserved). A final wait is followed
      *         by one last attempt even when it used up the timeout.
      * @throws IllegalStateException if the lock is closed before a retry or acquisition. If a concurrent
      *         acquisition inserted a row, deletion of that row is attempted and no lock
@@ -766,7 +751,7 @@ public final class DBLock implements AutoCloseable {
      * @param retryInterval the time in milliseconds to wait between retry attempts. A value of 0 means
      *        an internal minimum (1 ms) delay is used to avoid a tight spin loop. Must be non-negative.
      * @return a unique {@code String} code representing the acquired lock, or {@code null} if the lock
-     *         could not be acquired within the retry budget or the thread was interrupted while waiting.
+     *         could not be acquired within the retry budget, or if the thread is or was interrupted before the acquisition.
      *         An exception from an individual acquisition attempt is logged. An {@link Error}
      *         (for example a driver {@link LinkageError}) propagates.
      * @throws IllegalStateException if the lock is closed before a retry or acquisition. If a concurrent
@@ -1220,9 +1205,7 @@ public final class DBLock implements AutoCloseable {
         final boolean alreadyClosed;
         synchronized (registrationLock) {
             alreadyClosed = isClosed;
-            if (!alreadyClosed) {
-                isClosed = true;
-            }
+            isClosed = true;
         }
         if (alreadyClosed) {
             JdbcUtil.logSafely(() -> logger.debug("DBLock is already closed"));
@@ -1233,8 +1216,7 @@ public final class DBLock implements AutoCloseable {
 
         // Once the closed flag is visible a second close cannot retry cleanup. Defer diagnostic
         // errors so they cannot strand rows or mask an error stopping the task or releasing a lock.
-        // A VirtualMachineError among them is merged as primary: it was suppressed under an earlier
-        // diagnostic error or a failure to stop the task or release a lock, and reported as an ordinary failure.
+        // Only a VirtualMachineError among them takes precedence over those errors.
         Throwable logFailure = logCapturingError(() -> logger.info("Closing DBLock(activeLocks={})", targetCodePool.size()));
 
         // Cancel the scheduled refresh task first to prevent interference during lock release

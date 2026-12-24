@@ -55,9 +55,9 @@ import com.landawn.abacus.util.u.Optional;
  * <p>When a load targets multiple properties by name or by class, it checks all required
  * keys before populating any of them. Materialized reads check the complete parent list. A stream checks
  * one batch at a time. Database or mapping failures can still leave earlier associations
- * populated. Inside a transaction on the DAO's data source (or when its {@code dataSource()} returns {@code null},
- * which disables executor use), parallel loaders run on the calling thread so
- * they can see uncommitted writes. Outside a transaction they run on the executor. A class or property name listed more than once in
+ * populated. Inside a transaction on the DAO's data source (or when transaction ownership cannot be determined or
+ * {@code dataSource()} returns {@code null}), parallel loaders run on the calling thread so they can see uncommitted
+ * writes. Otherwise they run on the executor. A class or property name listed more than once in
  * a collection is processed once. Reads capture the requested classes and columns before querying
  * the parent. Built-in loads retain the selected owners, properties and columns across routing
  * and executor callbacks. An empty property selection at the time of the copy skips loading,

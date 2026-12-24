@@ -93,19 +93,19 @@ import com.landawn.abacus.util.stream.ObjIteratorEx;
  * failures follow the rule in {@link AbstractQuery}. The first {@link VirtualMachineError} takes
  * precedence, with any earlier read or cleanup failure suppressed on it.</p>
  *
- * <p>Methods returning OUT parameters transfer ownership of {@link java.sql.Array} and
- * {@link java.sql.SQLXML} handles to the caller, who must free them after use. This includes
- * handles in cursor outputs, in datasets read by default or class-based extractors, in scalar,
- * array, list and map rows read by class-based list extractors or by the built-in {@code BiRowMapper}s
- * ({@code TO_ARRAY}, {@code TO_LIST}, {@code TO_MAP}, {@code TO_LINKED_HASH_MAP}, {@code to(Class)} and its overloads,
- * also through a builder with default getters, and {@code toMap(Function)}), and in the values, including
- * {@code Blob} and {@code Clob} handles, read by the {@code RowMapper}s {@link Jdbc.Columns.ColumnOne#GET_OBJECT},
- * {@link Jdbc.Columns.ColumnOne#GET_BLOB} and {@link Jdbc.Columns.ColumnOne#GET_CLOB}, and by class-based
- * {@link Jdbc.Columns.ColumnOne#get(Class)} readers. Close any returned {@link ResultSet} handles after use.
- * If reading or closing fails before delivery, the query releases these handles. A handle
- * shared by a completed result and a partially read OUT map is released once. Each result set
- * follows its own mapping, so cleanup stops at a single column even when it contains a list.
- * Explicit {@link Jdbc.Columns.ColumnOne#get(Type)} handlers, custom extractors and user-written or
+ * <p>Methods returning OUT parameters hand over the JDBC handles in their results: free them, and close any returned
+ * {@link ResultSet}, after use. If reading or closing fails before delivery, the query releases these handles instead, each
+ * once even if a result row and an OUT value share it. This applies to:</p>
+ * <ul>
+ *   <li>{@link java.sql.Array} and {@link java.sql.SQLXML} handles in OUT values (including cursor outputs), in datasets read
+ *       by default or class-based extractors, and in scalar, array, list and map rows read by class-based list extractors or by
+ *       the built-in {@code BiRowMapper}s ({@code TO_ARRAY}, {@code TO_LIST}, {@code TO_MAP}, {@code TO_LINKED_HASH_MAP},
+ *       {@code to(Class)} and its overloads, also through a builder with default getters, and {@code toMap(Function)});</li>
+ *   <li>the values, including {@code Blob} and {@code Clob} handles, read by the {@code RowMapper}s
+ *       {@link Jdbc.Columns.ColumnOne#GET_OBJECT}, {@link Jdbc.Columns.ColumnOne#GET_BLOB} and
+ *       {@link Jdbc.Columns.ColumnOne#GET_CLOB}, and by class-based {@link Jdbc.Columns.ColumnOne#get(Class)} readers.</li>
+ * </ul>
+ * <p>Explicit {@link Jdbc.Columns.ColumnOne#get(Type)} handlers, custom extractors and user-written or
  * composed mappers manage their own resources. Getter-based array, collection and map readers and
  * {@code BiRowMapper.toMap(Function, IntFunction)} release undelivered handles during extraction of
  * their own result set. Pre-populated containers remain the supplier's responsibility.</p>
@@ -115,10 +115,9 @@ import com.landawn.abacus.util.stream.ObjIteratorEx;
  * call. For a reusable query ({@code closeAfterExecution(false)}), closing that result set (when the method returns, or its
  * stream is closed) also reads and discards the remaining results of the call, so that the statement can be executed again,
  * and throws a failure met while reading them, such as an error the procedure raises after its first result (SQL Server's
- * {@code RAISERROR}). With MySQL Connector/J
- * streaming, the unread rows and the remaining results are read to their end when the first result set closes, whether or not
- * the query is reusable (the driver accepts no other statement on the connection before that), and an error met while
- * reading them is thrown the same way.</p>
+ * {@code RAISERROR}). With MySQL Connector/J streaming, the unread rows and the remaining results are read to their end when
+ * the first result set closes, whether or not the query is reusable (the driver accepts no other statement on the connection
+ * before that), and an error met while reading them is thrown the same way.</p>
  *
  * <p>Single-result and multi-result reads request forward fetching unless a direction was set on this query.
  * When the driver reports a result set but returns {@code null} from {@code getResultSet()}, these queries
@@ -187,14 +186,6 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * Lazily created; remains {@code null} until the first OUT parameter is registered.
      */
     List<Jdbc.OutParam> outParams;
-
-    // Per-call flag holder allocated only when PendingBindings is created for a stream, so outer catch blocks
-    // preserve AbstractQuery.bufferInput's assertNotClosed() contract without closing a transactional query
-    // on non-owner-thread or closeAfterExecution(false) completion rejections.
-    private static final class PendingState {
-        PendingBindings<String> pending;
-        boolean rejectedByAssertNotClosed;
-    }
 
     /**
      * Creates a callable query that owns the supplied statement.
@@ -1403,7 +1394,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * <pre>{@code
      * String content = "Large text content...";
      * Reader value = new StringReader(content);
-     * query.setCharacterStream("description", value, content.length()).execute();
+     * query.setCharacterStream("description", value, (long) content.length()).execute();   // the cast selects this overload
      * }</pre>
      *
      * @param parameterName the name of the parameter
@@ -1973,8 +1964,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @return this CallableQuery instance for method chaining
      * @throws IllegalArgumentException if the map is null, a key is not a nonblank string, or a built-in conversion of a value to
      *         {@link Timestamp} would overflow. The query is closed on failure.
-     * @throws IllegalStateException if the query is closed (or prepared in a {@code JdbcUtil} transaction and called on another thread
-     *         or after that transaction has completed) and a shared input needs buffering
+     * @throws IllegalStateException if this query was prepared in a transaction of another thread (it is left open, and no parameter is changed),
+     *         or if the query is closed, or its transaction has completed, and a shared input needs buffering
      * @throws SQLException if buffering or binding a value fails, for example because the driver rejects a key of {@code parameters}
      *         that is not a parameter of the stored procedure or the statement is closed; this query is closed before the exception is rethrown
      */
@@ -1984,9 +1975,10 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
 
     // DAO invocation arguments and the Object overload carry no runtime guarantee about the key type.
     CallableQuery setMapParameters(final Map<?, ?> parameters) throws SQLException {
+        checkOwnerThread();
         checkArgNotNull(parameters, cs.parameters);
 
-        PendingState state = null;
+        PendingBindings<String> pending = null;
         try {
             final Iterator<? extends Map.Entry<?, ?>> iter = parameters.entrySet().iterator();
             boolean hasMore = iter.hasNext();
@@ -2005,15 +1997,13 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
                     type = unwrapped.type();
                 }
                 hasMore = iter.hasNext();
-                state = setUnwrappedParameter(name, value, type, hasMore, state);
+                pending = setUnwrappedParameter(name, value, type, hasMore, pending);
             }
-            if (state != null) {
-                state.pending.bind();
+            if (pending != null) {
+                pending.bind();
             }
         } catch (final Throwable e) { // NOSONAR - also close on an undeclared checked exception (Kotlin, sneaky throw)
-            if (state == null || !state.rejectedByAssertNotClosed) {
-                closeSuppressingFailure(e);
-            }
+            closeAfterFailedBinding(e);
             throw e;
         }
 
@@ -2023,52 +2013,41 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
     // Bind all procedure inputs together so a driver reading one @Bind argument cannot exhaust
     // another argument's input. Keep the driver's named setters and the declared argument order.
     void bindArguments(final Object[] args, final int[] indexes, final String[] names) throws SQLException {
-        PendingState state = null;
+        PendingBindings<String> pending = null;
         for (int i = 0; i < names.length; i++) {
             final Object value = args[indexes[i]];
-            state = setParameter(names[i], value, JdbcUtil.runtimeParameterType(value), i + 1 < names.length, state);
+            pending = setParameter(names[i], value, JdbcUtil.runtimeParameterType(value), i + 1 < names.length, pending);
         }
-        if (state != null) {
-            state.pending.bind();
+        if (pending != null) {
+            pending.bind();
         }
     }
 
-    private PendingState setParameter(final String name, final Object value, final Type<Object> type, final boolean mayAliasLater, final PendingState state)
-            throws SQLException {
+    private PendingBindings<String> setParameter(final String name, final Object value, final Type<Object> type, final boolean mayAliasLater,
+            final PendingBindings<String> pending) throws SQLException {
         if (Jdbc.needsHolderUnwrap(value, type)) {
             // WHY: Unwrap built-in holders (Optional, u.Optional, Nullable, Holder) before stream detection so
             // holder-wrapped InputStream/Reader values are buffered and aliased identically to unwrapped streams.
             final Jdbc.UnwrappedParameter unwrapped = Jdbc.unwrapBuiltInHolder(value, type);
-            return setUnwrappedParameter(name, unwrapped.value(), unwrapped.type(), mayAliasLater, state);
+            return setUnwrappedParameter(name, unwrapped.value(), unwrapped.type(), mayAliasLater, pending);
         }
 
-        return setUnwrappedParameter(name, value, type, mayAliasLater, state);
+        return setUnwrappedParameter(name, value, type, mayAliasLater, pending);
     }
 
-    private PendingState setUnwrappedParameter(final String name, final Object value, final Type<Object> type, final boolean mayAliasLater, PendingState state)
-            throws SQLException {
+    private PendingBindings<String> setUnwrappedParameter(final String name, final Object value, final Type<Object> type, final boolean mayAliasLater,
+            PendingBindings<String> pending) throws SQLException {
         final boolean stream = JdbcUtil.usesBuiltInStreamBinding(value, type);
-        if (state != null || (stream && mayAliasLater)) {
-            if (state == null) {
-                final PendingState created = new PendingState();
-                created.pending = new PendingBindings<>(this::bindParameter, source -> {
-                    try {
-                        assertNotClosed();
-                    } catch (final IllegalStateException e) {
-                        // Preserve assertNotClosed()'s non-closing contract for cross-thread and reusable post-transaction calls.
-                        created.rejectedByAssertNotClosed = true;
-                        throw e;
-                    }
-                    return bufferInput(source);
-                });
-                state = created;
+        if (pending != null || (stream && mayAliasLater)) {
+            if (pending == null) {
+                pending = new PendingBindings<>(this::bindParameter, this::bufferInput);
             }
-            state.pending.add(name, value, type, stream);
+            pending.add(name, value, type, stream);
         } else {
             bindParameter(name, value, type);
         }
 
-        return state;
+        return pending;
     }
 
     private void bindParameter(final String name, final Object value, final Type<Object> type) throws SQLException {
@@ -2123,17 +2102,18 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *         not correspond to a property of the {@code entity} class (all listed names are checked before any property value is read or bound),
      *         or if a built-in conversion of a property value to {@link Timestamp} would overflow; this query is closed before the exception
      *         is thrown
-     * @throws IllegalStateException if the query is closed (or prepared in a {@code JdbcUtil} transaction and called on another thread
-     *         or after that transaction has completed) and a shared input needs buffering
+     * @throws IllegalStateException if this query was prepared in a transaction of another thread (it is left open, and no parameter is changed),
+     *         or if the query is closed, or its transaction has completed, and a shared input needs buffering
      * @throws SQLException if buffering or binding a value fails, for example because the driver rejects a name in {@code parameterNamesToSet}
      *         that is not a parameter of the stored procedure or the statement is closed; this query is closed before the exception is rethrown
      * @see Beans#getPropNameList(Class)
      * @see #setParameters(Object)
      */
     public CallableQuery setParameters(final Object entity, final Collection<String> parameterNamesToSet) throws IllegalArgumentException, SQLException {
+        checkOwnerThread();
         checkArgNotNull(entity, cs.entity);
         final Class<?> cls = entity.getClass();
-        PendingState state = null;
+        PendingBindings<String> pending = null;
 
         try {
             // Bean discovery can itself fail while inspecting application classes.
@@ -2199,15 +2179,13 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
                     boundStreamNames.add(parameterName);
                 }
 
-                state = setUnwrappedParameter(parameterName, effectiveValue, effectiveType, i + 1 < size, state);
+                pending = setUnwrappedParameter(parameterName, effectiveValue, effectiveType, i + 1 < size, pending);
             }
-            if (state != null) {
-                state.pending.bind();
+            if (pending != null) {
+                pending.bind();
             }
         } catch (final Throwable e) { // NOSONAR - also close on an undeclared checked exception (Kotlin, sneaky throw)
-            if (state == null || !state.rejectedByAssertNotClosed) {
-                closeSuppressingFailure(e);
-            }
+            closeAfterFailedBinding(e);
             throw e;
         }
 
@@ -2247,8 +2225,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @throws IllegalArgumentException if the input is null, is neither a bean nor a map, contains a key other than a nonblank string,
      *         or has invalid bean property metadata, or if a built-in conversion of a value to {@link Timestamp} would overflow.
      *         The query is closed on failure.
-     * @throws IllegalStateException if the query is closed (or prepared in a {@code JdbcUtil} transaction and called on another thread
-     *         or after that transaction has completed) and a shared input needs buffering
+     * @throws IllegalStateException if this query was prepared in a transaction of another thread (it is left open, and no parameter is changed),
+     *         or if the query is closed, or its transaction has completed, and a shared input needs buffering
      * @throws SQLException if buffering or binding a value fails, for example because the driver rejects a bean property name or map key
      *         that is not a parameter of the stored procedure or the statement is closed; this query is closed before the exception is rethrown
      * @see #setParameters(Object, Collection)
@@ -2256,6 +2234,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @see NamedQuery#setParameters(Object)
      */
     public CallableQuery setParameters(final Object parameters) throws IllegalArgumentException, SQLException {
+        checkOwnerThread();
         checkArgNotNull(parameters, cs.parameters);
 
         // A Map annotated as an entity can also look like a bean. Its entries supply the procedure parameters.
@@ -2264,7 +2243,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         }
 
         final Class<?> cls = parameters.getClass();
-        PendingState state = null;
+        PendingBindings<String> pending = null;
 
         try {
             if (!Beans.isBeanClass(cls)) {
@@ -2278,17 +2257,15 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
                 final PropInfo propInfo = propInfoList.get(i);
                 final Object propValue = propInfo.getPropValue(parameters);
                 // A property with the built-in ObjectType (Object, Closeable, ...) can still hold a stream.
-                state = setParameter(propInfo.name, propValue, NamedQuery.resolveBeanPropDbType(propInfo, propValue), i + 1 < size, state);
+                pending = setParameter(propInfo.name, propValue, NamedQuery.resolveBeanPropDbType(propInfo, propValue), i + 1 < size, pending);
             }
-            if (state != null) {
-                state.pending.bind();
+            if (pending != null) {
+                pending.bind();
             }
 
             return this;
         } catch (final Throwable e) { // NOSONAR - also close on an undeclared checked exception (Kotlin, sneaky throw)
-            if (state == null || !state.rejectedByAssertNotClosed) {
-                closeSuppressingFailure(e);
-            }
+            closeAfterFailedBinding(e);
             throw e;
         }
     }
@@ -2965,10 +2942,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * ({@code closeAfterExecution(false)}), its {@code close()} then reads and discards the statement's remaining results and
      * throws what it meets (for example an error the procedure raised after its first result). With MySQL Connector/J
      * streaming, its {@code close()} reads the unread rows and the remaining results to their end instead of closing the
-     * streamed result directly. If retrieving the first cursor, reading a count or advancing past it
-     * fails, cleanup still attempts to release the remaining results of a reusable statement or a
-     * detected Connector/J stream. A cleanup failure
-     * is suppressed on the lookup error.</p>
+     * streamed result directly. If looking up the first result set fails, the remaining results of a reusable statement or
+     * a Connector/J stream are still discarded, with a cleanup failure suppressed on the lookup failure.</p>
      *
      * @return the first {@link ResultSet} produced by the procedure, or an empty {@code ResultSet} if the procedure
      *         did not return one
@@ -3085,35 +3060,14 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
     }
 
     private static final class EmptyResultSetHandler implements InvocationHandler {
-        // Defer proxy creation until a procedure actually needs an empty cursor.
+        // Held here, not in CallableQuery, so that the proxy is created only once a procedure needs an empty cursor.
         private static final ResultSetMetaData EMPTY_RESULT_SET_METADATA = (ResultSetMetaData) Proxy.newProxyInstance(CallableQuery.class.getClassLoader(),
-                new Class<?>[] { ResultSetMetaData.class }, (proxy, method, args) -> {
-                    final String methodName = method.getName();
+                new Class<?>[] { ResultSetMetaData.class }, (proxy, method, args) -> method.getName().equals("getColumnCount") ? 0
+                        : invokeCommonMethod(proxy, method.getName(), args, "Empty ResultSet metadata has no columns"));
 
-                    if (methodName.equals("getColumnCount")) {
-                        return 0;
-                    } else if (methodName.equals("unwrap")) {
-                        final Class<?> cls = (Class<?>) args[0];
-
-                        if (cls != null && cls.isInstance(proxy)) {
-                            return proxy;
-                        }
-
-                        throw new SQLException("Not a wrapper for " + cls);
-                    } else if (methodName.equals("isWrapperFor")) {
-                        final Class<?> cls = (Class<?>) args[0];
-                        return cls != null && cls.isInstance(proxy);
-                    }
-
-                    return unsupportedEmptyResultSetOperation(proxy, args, methodName, "Empty ResultSet metadata has no columns");
-                });
-
-        // WHY volatile: pairs with volatile closed so close() (closed = true, then producingStatement = null)
-        // and getStatement() (read producingStatement, then check closed) enforce volatile store/load ordering
-        // and eliminate JMM reordering and TOCTOU races where getStatement() could return null instead of throwing.
+        // null once this result set is closed, so that a retained one does not keep the statement reachable.
+        // Volatile: another thread may close the result set.
         private volatile CallableStatement producingStatement;
-        // WHY volatile: matches JDBC ResultSet.isClosed() cross-thread visibility and avoids a boolean[1] allocation.
-        private volatile boolean closed;
 
         EmptyResultSetHandler(final CallableStatement producingStatement) {
             this.producingStatement = producingStatement;
@@ -3122,46 +3076,27 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         @Override
         public Object invoke(final Object proxy, final Method method, final Object[] args) throws Throwable {
             final String methodName = method.getName();
+            // Read once: after a separate closed check, getStatement() could return the null left by a concurrent close().
+            final CallableStatement statement = producingStatement;
 
-            if (methodName.equals("close")) {
-                closed = true;
-                // WHY clear producingStatement: allow GC of the underlying statement even if the closed ResultSet is retained.
-                producingStatement = null;
-                return null;
-            } else if (methodName.equals("isClosed")) {
-                return closed;
-            } else if (methodName.equals("unwrap")) {
-                final Class<?> cls = (Class<?>) args[0];
-
-                if (cls != null && cls.isInstance(proxy)) {
-                    return proxy;
-                }
-
-                throw new SQLException("Not a wrapper for " + cls);
-            } else if (methodName.equals("isWrapperFor")) {
-                final Class<?> cls = (Class<?>) args[0];
-                return cls != null && cls.isInstance(proxy);
-            } else if (methodName.equals("toString") || methodName.equals("hashCode") || methodName.equals("equals")) {
-                return unsupportedEmptyResultSetOperation(proxy, args, methodName, "The stored procedure did not return a ResultSet");
-            } else if (methodName.equals("getStatement")) {
-                // WHY capture before checking closed: close() writes closed = true before producingStatement = null.
-                // Reading volatile producingStatement first and volatile closed second guarantees that any call
-                // observing the cleared null reference also observes closed == true and throws SQLException,
-                // eliminating JMM reordering and TOCTOU races with close().
-                final CallableStatement stmt = producingStatement;
-
-                if (closed) {
-                    throw new SQLException("ResultSet is closed");
-                }
-
-                return stmt;
+            switch (methodName) {
+                case "close":
+                    producingStatement = null;
+                    return null;
+                case "isClosed":
+                    return statement == null;
+                case "unwrap", "isWrapperFor", "toString", "hashCode", "equals":
+                    return invokeCommonMethod(proxy, methodName, args, "The stored procedure did not return a ResultSet");
+                default:
+                    break;
             }
 
-            if (closed) {
+            if (statement == null) {
                 throw new SQLException("ResultSet is closed");
             }
 
             return switch (methodName) {
+                case "getStatement" -> statement;
                 case "next", "isBeforeFirst", "isAfterLast", "isFirst", "isLast", "rowUpdated", "rowInserted", "rowDeleted" -> false;
                 case "getMetaData" -> EMPTY_RESULT_SET_METADATA;
                 case "getWarnings", "clearWarnings" -> null;
@@ -3173,31 +3108,38 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
                 default -> throw new SQLException("The stored procedure did not return a ResultSet");
             };
         }
-    }
 
-    /**
-     * Handles a method invocation on an empty-result-set (or its metadata) proxy: the {@code Object}
-     * methods {@code toString}, {@code hashCode}, and {@code equals} are answered directly, and every
-     * other operation is rejected.
-     *
-     * @param proxy the proxy instance the method was invoked on
-     * @param args the invocation arguments, or {@code null} if the method takes none
-     * @param methodName the name of the invoked method
-     * @param message the detail message used for {@code toString} and for the thrown exception
-     * @return the result of the supported {@code Object} method
-     * @throws SQLException always, unless the invoked method is {@code toString}, {@code hashCode}, or {@code equals}
-     */
-    private static Object unsupportedEmptyResultSetOperation(final Object proxy, final Object[] args, final String methodName, final String message)
-            throws SQLException {
-        if (methodName.equals("toString")) {
-            return message;
-        } else if (methodName.equals("hashCode")) {
-            return System.identityHashCode(proxy);
-        } else if (methodName.equals("equals")) {
-            return args != null && args.length > 0 && proxy == args[0];
+        /**
+         * Answers the {@link java.sql.Wrapper} and {@code Object} methods for the empty result set and its metadata, and
+         * rejects every other method.
+         *
+         * @param proxy the proxy instance the method was invoked on
+         * @param methodName the name of the invoked method
+         * @param args the invocation arguments, or {@code null} if the method takes none
+         * @param message the result of {@code toString}, and the detail message of the exception for a rejected method
+         * @return the result of the method
+         * @throws SQLException if the method is not supported, or {@code unwrap} is asked for a type that the proxy does not implement
+         */
+        private static Object invokeCommonMethod(final Object proxy, final String methodName, final Object[] args, final String message) throws SQLException {
+            switch (methodName) {
+                case "toString":
+                    return message;
+                case "hashCode":
+                    return System.identityHashCode(proxy);
+                case "equals":
+                    return proxy == args[0];
+                case "isWrapperFor":
+                    return args[0] instanceof final Class<?> cls && cls.isInstance(proxy);
+                case "unwrap":
+                    if (args[0] instanceof final Class<?> cls && cls.isInstance(proxy)) {
+                        return proxy;
+                    }
+
+                    throw new SQLException("Not a wrapper for " + args[0]);
+                default:
+                    throw new SQLException(message);
+            }
         }
-
-        throw new SQLException(message);
     }
 
     /**
@@ -3571,12 +3513,9 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *
      * <p>Before reading the OUT parameters, any remaining result sets and update counts produced by
      * the procedure are drained, because some drivers (notably SQL Server and Oracle) only finalize
-     * OUT parameter values once all results have been consumed. If streaming detection fails with
-     * an error before the drain, a reusable query still attempts to discard the outstanding results.
-     * When a drain is needed for streaming or reuse, cleanup retries a failed update count or
-     * streaming cursor lookup once. The original error remains primary even if cleanup succeeds.
-     * A buffered statement closing after execution needs no such retry.
-     * Later failures are suppressed on that error unless a {@link VirtualMachineError} takes precedence.</p>
+     * OUT parameter values once all results have been consumed. If that fails, a query that stays open for
+     * reuse or streams from MySQL Connector/J still attempts to discard the outstanding results. The first
+     * failure is thrown, with later ones suppressed on it, unless a {@link VirtualMachineError} takes precedence.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4909,11 +4848,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *       changed (such as the fetch direction) and then closes the statement</li>
      * </ol>
      *
-     * <p>If both {@code stmt.clearParameters()} and {@code super.closeStatement()} throw an {@link Error},
-     * the earlier {@link Error} remains primary with the close {@link Error} suppressed, unless
-     * {@code super.closeStatement()} throws a {@link VirtualMachineError} while the earlier {@link Error}
-     * is not a {@link VirtualMachineError} (in which case the {@link VirtualMachineError} becomes primary
-     * with the earlier {@link Error} suppressed).</p>
+     * <p>If both steps throw an {@link Error}, the first one is thrown with the second suppressed on it, unless only the
+     * second is a {@link VirtualMachineError}, which then takes precedence.</p>
      *
      * <p>{@link #close()} ensures this cleanup is invoked at most once for this query.</p>
      *

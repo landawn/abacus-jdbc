@@ -44,10 +44,10 @@ import com.landawn.abacus.util.u.OptionalShort;
 /**
  * Unchecked-exception read capability: the {@link ReadOps} operations re-declared to throw
  * {@link UncheckedSQLException} instead of {@link SQLException}.
- * Selections use the same property mappings and result labels as {@link ReadOps}.
- * A generated DAO uses one data source for all pages of a {@code paginate} stream.
- * Dialect detection or an enclosing scope can select that source before the first page is read.
- * Closing the page stream from the setter skips that execution. Closing it during extraction discards the page.
+ * Selections use the same property mappings and result labels as {@link ReadOps}, and the {@code stream}
+ * and {@code paginate} methods inherited from it keep the behavior described there.
+ * A Spring connection acquisition failure caused by an {@link SQLException} is translated to
+ * {@link UncheckedSQLException}. Other Spring acquisition failures propagate unchanged.
  *
  * <p>Besides the per-method argument checks, every read that takes a {@code Condition} or selected
  * property names throws {@link IllegalArgumentException} for SQL text it cannot pass on safely, for
@@ -55,9 +55,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  * comment. A lazy stream can report this when it is first read.</p>
  *
  * <p><b>&#9888; Warning:</b> The caller owns streams returned by this API and must close them. Fetch
- * size is a driver hint, not a portable guarantee of cursor streaming or bounded memory use.
- * During acquisition, a Spring failure with an SQL cause is translated to {@link UncheckedSQLException}.
- * Other Spring acquisition failures propagate unchanged.</p>
+ * size is a driver hint, not a portable guarantee of cursor streaming or bounded memory use.</p>
  *
  * <p><b>&#9888; Warning:</b> Callback overloads that expose {@link DisposableObjArray} may reuse the
  * same array for subsequent rows; copy it before retaining it. Results described as the "first"

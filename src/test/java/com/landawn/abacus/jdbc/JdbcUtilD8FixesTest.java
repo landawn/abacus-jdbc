@@ -655,7 +655,7 @@ class JdbcUtilD8FixesTest extends TestBase {
         row.setId(42L);
         final Dao<?, ?> dao = mock(Dao.class);
 
-        try (BatchProjection ignored = new BatchProjection(dao, beanInfo, new PropInfo[] { idProp })) {
+        try (BatchProjection ignored = new BatchProjection(dao, beanInfo, new PropInfo[] { idProp }, new BatchProjection.Handles())) {
             assertTrue(BatchProjection.containsRows(Tuple.of("a", 1, row)));
             assertTrue(BatchProjection.containsRows(Triple.of("a", row, "c")));
             assertTrue(BatchProjection.containsRows(Pair.of("k", row)));

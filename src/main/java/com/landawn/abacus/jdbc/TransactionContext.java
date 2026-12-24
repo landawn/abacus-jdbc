@@ -40,28 +40,27 @@ import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Throwables;
 
 /**
- * The state one database transaction shares among its nested scopes: the connection, the status, the rollback-only mark,
- * the rollback actions and the stack of open scopes. Every {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} call
- * on the same thread and data source returns a new {@link SqlTransaction} handle (a scope) over one context; only the
- * outermost scope of a transaction of its own commits or rolls back the connection (a transaction participating in a
- * Spring-managed transaction leaves the connection and its outcome to Spring).
+ * The state that all scopes of one database transaction share: the connection, the status, the rollback and commit actions
+ * and the stack of open scopes. Every {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} call on the same thread and
+ * data source returns a new {@link SqlTransaction} handle (a scope) over one context. Only the outermost scope commits or
+ * rolls back the connection; a transaction participating in a Spring-managed transaction leaves the connection and its
+ * outcome to Spring.
  *
- * <p>Each scope records whether it has completed, so a scope's paired cleanup call ({@code rollbackIfNotCommitted()} or
- * {@code close()}) after its {@code commit()} is recognised by the scope itself. A scope that completes while scopes opened
- * inside it are still open exits them first: they were never completed, so the transaction is marked rollback-only, and a
- * {@code commit()} of the completing scope throws ({@link RollbackOnlyException} once the outermost scope has rolled back,
- * {@link IllegalStateException} for a nested one), as does a later {@code commit()} of an exited scope, of a scope that
- * ended without a commit (rolled back, or its commit failed), or of one that committed ({@code commit()} may be called only
- * once per scope). An outermost {@code commit()} of a transaction marked
- * rollback-only rolls back and throws {@link RollbackOnlyException}; until then, the transaction still accepts new scopes,
- * whose work is rolled back with it. A rollback that
- * fails (for a participating transaction: the rollback-only mark of the Spring-managed transaction, also one that does not
- * reach every transaction deciding the outcome) throws its own failure instead, and so does a connection cleanup that fails
- * after the rollback; such a {@code commit()} attaches the reason it failed, worded after the rollback's outcome.</p>
+ * <p>{@link SqlTransaction} documents the completion rules. In short:</p>
+ * <ul>
+ *   <li>Each scope records its own completion: its cleanup call ({@code rollbackIfNotCommitted()} or {@code close()}) after
+ *       that is a no-op, and a further {@code commit()} throws {@link IllegalStateException}.</li>
+ *   <li>A scope that completes while scopes opened inside it are still open exits them first. They were never completed, so
+ *       the transaction is marked rollback-only, and a {@code commit()} of the completing scope throws.</li>
+ *   <li>A transaction marked rollback-only still accepts new scopes, whose work is rolled back with it. Its outermost
+ *       {@code commit()} rolls back and throws {@link RollbackOnlyException}. If the rollback (or the rollback-only mark of the
+ *       Spring-managed transaction) or the connection cleanup after it fails, that failure is thrown instead, with the reason
+ *       the commit failed attached.</li>
+ * </ul>
  *
  * <p>Not thread-safe: a context is used only on the thread that created it (enforced by {@link #assertOwnerThread()}).
- * {@link #status()} may be read from any thread, and so may {@link #assertDeferredQueryCanRun()} be called, which reads the
- * volatile status and the completion of the Spring transaction participated in only: a lazy stream that a query prepared in
+ * {@link #status()} may be read from any thread, and so may {@link #assertDeferredQueryCanRun()} be called, which reads
+ * volatile state and the completion of the Spring transaction participated in only: a lazy stream that a query prepared in
  * the transaction returned may run on a parallel stream's worker threads. {@link #toString()} reads nothing that changes,
  * so the contexts of other threads may be logged.</p>
  */
@@ -327,6 +326,22 @@ final class TransactionContext {
     }
 
     /**
+     * Logs {@code cause}, thrown by the connection's {@code commit()} or {@code rollback()}, and wraps an {@link SQLException}.
+     * Never throws.
+     *
+     * @return the failure to propagate, see {@link #warnWithPrimaryFailure(Throwable, String, Throwable)}
+     */
+    private Throwable wrapAndWarn(final Throwable cause, final String messagePrefix, final String template) {
+        try {
+            return warnWithPrimaryFailure(cause, template,
+                    cause instanceof final SQLException e ? new UncheckedSQLException(messagePrefix + _timedId + ")", e) : cause);
+        } catch (final Throwable e) { //NOSONAR
+            // An OutOfMemoryError/StackOverflowError of the wrapper must not skip the rollback and the release of the connection.
+            return e;
+        }
+    }
+
+    /**
      * Returns the identifier used in transaction diagnostics, including its creation time.
      *
      * @return the transaction's diagnostic identifier
@@ -567,15 +582,15 @@ final class TransactionContext {
 
     /**
      * Attempts to set the connection back to {@code isolationLevel} after a failed change (the driver may have applied the
-     * change before reporting the failure). If that fails too, an {@link Status#ACTIVE} transaction is marked rollback-only
-     * and its pending rollback actions run (unless it participates in a Spring-managed transaction). Ordinary restoration
-     * and rollback action failures are attached to {@code failure}.
+     * change before reporting the failure). If that fails too, an {@link Status#ACTIVE} transaction is marked rollback-only;
+     * the caller then runs the pending rollback actions, once the scope change has ended.
      *
      * @param isolationLevel the scope level to restore ({@link IsolationLevel#DEFAULT}: the connection's original level)
      * @param failure the failure to propagate
      * @param original the exception the failed change threw (the cause of {@code failure}, or {@code failure} itself), not
      *        attached again if the restore rethrows it
-     * @return the failure to propagate, with a {@link VirtualMachineError} taking precedence over ordinary failures
+     * @return the failure to propagate: {@code failure} with a restoration failure suppressed, or a
+     *         {@link VirtualMachineError} of the restoration with an ordinary {@code failure} suppressed
      */
     private Throwable restoreIsolationLevel(final IsolationLevel isolationLevel, final Throwable failure, final Throwable original) {
         try {
@@ -1018,125 +1033,113 @@ final class TransactionContext {
         // would have left the connection unreleased.
 
         if (_springParticipating) {
-            if (hasParticipatedTransactionCompleted()) {
-                // WHY: a scope left open past the Spring transaction it participates in (no commit() before that transaction
-                // completed, or before its completion callbacks, where Spring still binds its connection) reported COMMITTED,
-                // while Spring had decided the outcome of its work without it, and may have rolled it back. Its rollback fails
-                // here as well (see executeRollback); its commit must not claim success.
-                _status = Status.FAILED_COMMIT;
-                final Throwable failure = discardLocalRollbackActions("the Spring-managed transaction it participates in has completed", springCommitFailure());
+            completeParticipation(logFailure);
+        } else {
+            commitConnection();
+        }
+    }
 
-                complete(failure);
-                throw JdbcFailures.rethrow(failure);
-            }
+    /**
+     * Completes the outermost commit of a participating transaction, whose work the Spring-managed transaction commits or
+     * rolls back when it completes.
+     *
+     * @param earlierLogFailure the appender failures collected so far, or {@code null}
+     */
+    private void completeParticipation(final Throwable earlierLogFailure) {
+        if (hasParticipatedTransactionCompleted()) {
+            // WHY: a scope left open past the Spring transaction it participates in (no commit() before that transaction
+            // completed, or before its completion callbacks, where Spring still binds its connection) reported COMMITTED,
+            // while Spring had decided the outcome of its work without it, and may have rolled it back. Its rollback fails
+            // here as well (see markParticipatedTransactionRollbackOnly); its commit must not claim success.
+            _status = Status.FAILED_COMMIT;
+            final Throwable failure = discardLocalRollbackActions("the Spring-managed transaction it participates in has completed", springCommitFailure());
 
-            // The work stays in the Spring-managed transaction, which commits (or rolls back) the connection when it completes.
-            _status = Status.COMMITTED;
-
-            // Recorded here only when Spring's transaction synchronization was not active: its outcome can't be observed.
-            logFailure = discardLocalRollbackActions(
-                    "Spring transaction synchronization is not active, so they can't run if the Spring-managed transaction is rolled back", logFailure);
-            logFailure = logCapturingError(
-                    () -> logger.info("Completed transaction(id={}); the Spring-managed transaction it participates in decides its outcome", _timedId),
-                    logFailure);
-
-            // WHY pass null as primaryFailure to complete(): a connection cleanup failure must stay primary over an appender Error.
-            logFailure = complete(null, logFailure);
-
-            if (logFailure != null) {
-                throw JdbcFailures.rethrow(logFailure);
-            }
-
-            return;
+            complete(failure);
+            throw JdbcFailures.rethrow(failure);
         }
 
-        boolean committed = false;
+        // The work stays in the Spring-managed transaction, which commits (or rolls back) the connection when it completes.
+        _status = Status.COMMITTED;
+
+        // Recorded here only when Spring's transaction synchronization was not active: its outcome can't be observed.
+        Throwable logFailure = discardLocalRollbackActions(
+                "Spring transaction synchronization is not active, so they can't run if the Spring-managed transaction is rolled back", earlierLogFailure);
+        logFailure = logCapturingError(
+                () -> logger.info("Completed transaction(id={}); the Spring-managed transaction it participates in decides its outcome", _timedId), logFailure);
+        logFailure = completeAfter(null, logFailure);
+
+        if (logFailure != null) {
+            throw JdbcFailures.rethrow(logFailure);
+        }
+    }
+
+    /**
+     * Commits the connection of a transaction of its own, runs the commit actions and cleans up the connection. A failed
+     * commit is rolled back.
+     */
+    private void commitConnection() {
         Throwable commitFailure = null;
         _completing = true;
 
         try {
             _conn.commit();
-
-            // Write final _status before clearing _completing so readers never see (!_completing && ACTIVE).
-            committed = true;
             _status = Status.COMMITTED;
-            _completing = false;
-        } catch (final SQLException e) {
-            _status = Status.FAILED_COMMIT;
-            _completing = false;
-            final UncheckedSQLException failure = new UncheckedSQLException("Failed to commit transaction(id=" + _timedId + ")", e);
-            commitFailure = warnWithPrimaryFailure(e, "Failed to commit transaction(id={}). Automatically rolling back", failure);
-            throw JdbcFailures.rethrow(commitFailure);
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             _status = Status.FAILED_COMMIT;
-            _completing = false;
-            commitFailure = warnWithPrimaryFailure(e, "Failed to commit transaction(id={}). Automatically rolling back", e);
-            throw JdbcFailures.rethrow(commitFailure);
+            commitFailure = e;
         } finally {
-            if (!committed) {
-                _status = Status.FAILED_COMMIT;
-                _completing = false;
-            }
-            if (committed) {
-                _rollbackActions = null;
-                Throwable postCommitLogFailure = logCapturingError(() -> logger.info("Transaction(id={}) has been committed successfully", _timedId));
-
-                // Run before the connection cleanup, whose failure must not keep them from running: the work is committed.
-                final ExitResult commitActionResult = runCommitActions();
-                final Throwable commitActionError = commitActionResult.failure();
-                postCommitLogFailure = mergePreservingVmError(postCommitLogFailure, commitActionResult.logFailure());
-
-                final Throwable semanticFailure = commitActionError == null ? null : mergePreservingVmError(commitActionError, postCommitLogFailure);
-
-                // WHY pass only semantic commitActionError (never postCommitLogFailure) to complete(): a connection
-                // cleanup failure must stay primary over an appender Error, with postCommitLogFailure suppressed.
-                postCommitLogFailure = complete(semanticFailure, semanticFailure == null ? postCommitLogFailure : null);
-
-                final Throwable postCommitFailure = semanticFailure != null ? semanticFailure : postCommitLogFailure;
-                if (postCommitFailure != null) {
-                    throw JdbcFailures.rethrow(postCommitFailure);
-                }
-            } else {
-                // The rollback discards the commit actions, though the failed commit may have committed: the database committed, and
-                // only its acknowledgement was lost (the rollback then undoes nothing). They run all the same (see
-                // JdbcUtil.runAfterCommit: cache invalidations, safe to run once too often); dropped, they left caches holding
-                // entries the commit had made stale. The rollback actions run with the rollback, as a failed commit usually rolled
-                // back (a constraint checked at commit, a serialization failure): the generated IDs are put back also in the rare
-                // case of a lost acknowledgement, whose rows exist (see SqlTransaction, scenario 15).
-                final Map<Object, Runnable> uncertainCommitActions = _commitActions;
-                // The commit failure is propagating. A VirtualMachineError of the rollback, an action or an appender used to be
-                // suppressed under it; it propagates instead, with the commit failure suppressed.
-                Throwable propagating = commitFailure;
-
-                try {
-                    final Throwable rollbackLogFailure = executeRollback();
-                    if (commitFailure != null) {
-                        propagating = mergePreservingVmError(propagating, rollbackLogFailure);
-                    }
-                } catch (final Throwable rollbackEx) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-                    if (commitFailure != null) {
-                        propagating = mergePreservingVmError(propagating, rollbackEx);
-                    }
-
-                    final String rollbackWarning = _status == Status.ROLLED_BACK
-                            ? "Rollback succeeded after failed commit of transaction(id={}), but rollback cleanup/action failed. Error attached to commit failure."
-                            : "Failed to roll back transaction(id={}) after failed commit. Rollback error attached to commit failure.";
-                    propagating = warnWithPrimaryFailure(rollbackEx, rollbackWarning, propagating);
-                } finally {
-                    _commitActions = uncertainCommitActions;
-                    final ExitResult commitActionResult = runCommitActions();
-
-                    if (commitFailure != null) {
-                        propagating = mergePreservingVmError(propagating, commitActionResult.failure());
-                        propagating = mergePreservingVmError(propagating, commitActionResult.logFailure());
-                    }
-                }
-
-                if (propagating != commitFailure) {
-                    throw JdbcFailures.rethrow(propagating);
-                }
-            }
+            // Cleared after the final status is written, so that readers never see an ACTIVE transaction that isn't completing.
+            _completing = false;
         }
+
+        if (commitFailure != null) {
+            throw JdbcFailures.rethrow(rollBackFailedCommit(commitFailure));
+        }
+
+        _rollbackActions = null;
+        Throwable logFailure = logCapturingError(() -> logger.info("Transaction(id={}) has been committed successfully", _timedId));
+
+        // Run before the connection cleanup, whose failure must not keep them from running: the work is committed.
+        final ExitResult actionResult = runCommitActions();
+        logFailure = completeAfter(actionResult.failure(), mergePreservingVmError(logFailure, actionResult.logFailure()));
+
+        if (logFailure != null) {
+            throw JdbcFailures.rethrow(logFailure);
+        }
+    }
+
+    /**
+     * Rolls back after the database commit failed, and runs the commit actions all the same.
+     *
+     * @param cause the exception {@code Connection.commit()} threw
+     * @return the failure to propagate: the commit failure (an {@link SQLException} wrapped) with the later failures suppressed,
+     *         or a {@link VirtualMachineError} of the rollback, an action or an appender, with the commit failure suppressed
+     */
+    private Throwable rollBackFailedCommit(final Throwable cause) {
+        Throwable failure = wrapAndWarn(cause, "Failed to commit transaction(id=", "Failed to commit transaction(id={}). Automatically rolling back");
+
+        // The rollback discards the commit actions, though the failed commit may have committed: the database committed, and
+        // only its acknowledgement was lost (the rollback then undoes nothing). They run all the same (see
+        // JdbcUtil.runAfterCommit: cache invalidations, safe to run once too often); dropped, they left caches holding
+        // entries the commit had made stale. The rollback actions run with the rollback, as a failed commit usually rolled
+        // back (a constraint checked at commit, a serialization failure): the generated IDs are put back also in the rare
+        // case of a lost acknowledgement, whose rows exist (see SqlTransaction, scenario 15).
+        final Map<Object, Runnable> uncertainCommitActions = _commitActions;
+
+        try {
+            failure = mergePreservingVmError(failure, executeRollback());
+        } catch (final Throwable rollbackEx) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
+            final String rollbackWarning = _status == Status.ROLLED_BACK
+                    ? "Rollback succeeded after failed commit of transaction(id={}), but rollback cleanup/action failed. Error attached to commit failure."
+                    : "Failed to roll back transaction(id={}) after failed commit. Rollback error attached to commit failure.";
+            failure = warnWithPrimaryFailure(rollbackEx, rollbackWarning, mergePreservingVmError(failure, rollbackEx));
+        }
+
+        _commitActions = uncertainCommitActions;
+        final ExitResult actionResult = runCommitActions();
+        failure = mergePreservingVmError(failure, actionResult.failure());
+
+        return mergePreservingVmError(failure, actionResult.logFailure());
     }
 
     /**
@@ -1207,222 +1210,139 @@ final class TransactionContext {
 
         scope.markCompleted();
 
-        if (!scope.isOutermost()) {
+        if (scope.isOutermost()) {
+            try {
+                logFailure = mergePreservingVmError(logFailure, executeRollback());
+            } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
+                failure = mergePreservingVmError(failure, e);
+            }
+        } else {
             _status = Status.MARKED_ROLLBACK;
             logFailure = logCapturingError(
                     () -> logger.warn("Marked nested transaction(id={}) for rollback; remaining scopes={}", _timedId, _openScopes.size()), logFailure);
             // A rollback-only transaction can only end rolled back: undo the in-memory changes tied to its work right away (unless
             // it participates in a Spring-managed transaction, which decides the outcome).
             final ExitResult actionResult = runRollbackActionsUnlessParticipating(failure);
-            final Throwable primary = mergePreservingVmError(failure, actionResult.failure());
+            failure = mergePreservingVmError(failure, actionResult.failure());
             logFailure = mergePreservingVmError(logFailure, actionResult.logFailure());
-
-            if (primary != null) {
-                throw JdbcFailures.rethrow(mergePreservingVmError(primary, logFailure));
-            }
-
-            if (logFailure != null) {
-                throw JdbcFailures.rethrow(logFailure);
-            }
-
-            return;
         }
 
-        if (failure == null) {
-            try {
-                // WHY merge returned logFailure: preserves chronological order when an exit/leak log Error precedes
-                // an appender Error during a clean executeRollback().
-                logFailure = mergePreservingVmError(logFailure, executeRollback());
-            } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-                throw JdbcFailures.rethrow(mergePreservingVmError(e, logFailure));
-            }
+        // An appender Error stays suppressed under any other failure (unless only it is a VirtualMachineError).
+        final Throwable propagating = mergePreservingVmError(failure, logFailure);
 
-            if (logFailure != null) {
-                throw JdbcFailures.rethrow(logFailure);
-            }
-
-            return;
+        if (propagating != null) {
+            throw JdbcFailures.rethrow(propagating);
         }
-
-        try {
-            logFailure = mergePreservingVmError(logFailure, executeRollback());
-        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-            failure = mergePreservingVmError(failure, e);
-        }
-
-        throw JdbcFailures.rethrow(mergePreservingVmError(failure, logFailure));
     }
 
     /**
-     * Executes the rollback of the outermost scope and cleans up the connection. A participating transaction marks the Spring
-     * transaction it participates in rollback-only instead of rolling back the connection; a mark that fails, does not reach
-     * every transaction deciding the outcome ({@link JdbcUtil#markSpringTransactionRollbackOnly}), or can't change it any more
-     * (the completion of the Spring transaction has started, see {@link #hasParticipatedTransactionCompleted()}), leaves the
-     * status {@link Status#FAILED_ROLLBACK} and propagates. An {@link Error} thrown by a rollback action after a successful rollback
-     * (or mark), also one Spring's transaction synchronization runs once the mark is set, propagates once the connection has
-     * been cleaned up. Any appender failure escaping diagnostic logging on an otherwise clean rollback is returned rather than
-     * thrown so callers (such as an outermost {@code commit()} on a rollback-only or leaked scope) keep their semantic exception
-     * primary.
+     * Executes the rollback of the outermost scope, runs the rollback actions and cleans up the connection; a participating
+     * transaction marks the Spring-managed transaction rollback-only instead of rolling back the connection. An {@link Error}
+     * thrown by a rollback action after a successful rollback (or mark) propagates once the connection has been cleaned up. An
+     * appender failure on an otherwise clean rollback is returned rather than thrown, so that callers (such as an outermost
+     * {@code commit()} of a rollback-only transaction) keep their own exception primary.
      *
-     * @return any appender logging failure captured on a clean rollback, or {@code null}
+     * @return any appender failure captured on a clean rollback, or {@code null}
      * @throws UncheckedSQLException if the JDBC connection rejects the rollback
      */
     private Throwable executeRollback() throws UncheckedSQLException {
-        final Status previousStatus = _status;
         _commitActions = null;
 
-        if (_springParticipating) {
-            // Rolling back the connection would discard the Spring transaction's work done before this scope, and Spring would
-            // then commit whatever follows. Mark the Spring transaction rollback-only instead: it rolls back when it completes.
-            Throwable logFailure = logCapturingError(
-                    () -> logger.warn("Marking the Spring-managed transaction rollback-only for transaction(id={}, status={})", _timedId, previousStatus));
+        return _springParticipating ? markParticipatedTransactionRollbackOnly() : rollBackConnection();
+    }
 
-            Throwable markFailure = null;
-            Throwable actionError = null;
+    /**
+     * Marks the Spring-managed transaction participated in rollback-only: rolling back the connection would discard that
+     * transaction's work done before this scope, and Spring would then commit whatever follows. A mark that fails, does not
+     * reach every transaction deciding the outcome ({@link JdbcUtil#markSpringTransactionRollbackOnly}), or can't change it any
+     * more (the completion of the Spring transaction has started, see {@link #hasParticipatedTransactionCompleted()}), leaves
+     * the status {@link Status#FAILED_ROLLBACK} and propagates.
+     *
+     * @return see {@link #executeRollback()}
+     */
+    private Throwable markParticipatedTransactionRollbackOnly() {
+        final Status previousStatus = _status;
+        Throwable logFailure = logCapturingError(
+                () -> logger.warn("Marking the Spring-managed transaction rollback-only for transaction(id={}, status={})", _timedId, previousStatus));
+        Throwable failure = null;
 
-            try {
-                if (_springOwner.isDeciding()) {
-                    // WHY: the rollback of a scope left open into the completion callbacks of the Spring transaction (where Spring
-                    // still binds its connection) marked it, which had no effect any more, and reported ROLLED_BACK, also after
-                    // Spring had committed the work. Once the callbacks have run, a completed transaction's holder is no longer
-                    // bound (or no longer transaction-active), which the marks below find.
-                    throw new IllegalStateException("Cannot mark the Spring-managed transaction that transaction(id=" + _timedId
-                            + ") participates in rollback-only because " + springCompletionReason() + "; the mark may no longer change the outcome");
-                }
-
-                if (isParticipatedResourceBound()) {
-                    // WHY the result: the Error of a rollback action that Spring's synchronization ran once the mark was set was only
-                    // logged, while one from an action recorded here propagates.
-                    actionError = JdbcUtil.markSpringTransactionRollbackOnly(_ds);
-                } else {
-                    // The transaction participated in, not the one Spring binds now: completed while Spring runs another transaction
-                    // on the data source (REQUIRES_NEW), this marked that one instead, and the one participated in could commit.
-                    actionError = JdbcUtil.markUnboundSpringTransactionRollbackOnly(_ds, _springResource);
-                }
-            } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-                markFailure = e;
-                throw e;
-            } finally {
-                // The mark failure is propagating. An appender VirtualMachineError replaces it below, with it suppressed.
-                final Throwable thrownMarkFailure = markFailure;
-                if (markFailure == null) {
-                    _status = Status.ROLLED_BACK;
-                    // Also the actions of nested scopes that rolled back before (see runRollbackActionsUnlessParticipating).
-                    final ExitResult actionResult = runRollbackActions(null);
-                    actionError = mergePreservingVmError(actionError, actionResult.failure());
-                    logFailure = mergePreservingVmError(logFailure, actionResult.logFailure());
-                } else {
-                    // The mark failed, or did not reach every transaction that decides the work's outcome (no connection holder bound
-                    // any more, a JPA owner that refused it): Spring may still commit the work. A mark that reached no JPA owner used
-                    // to count as done: ROLLED_BACK, no exception, and a commit() claiming a rollback, while Spring committed the work.
-                    _status = Status.FAILED_ROLLBACK;
-                    markFailure = warnWithPrimaryFailure(markFailure,
-                            "Failed to mark the Spring-managed transaction rollback-only for transaction(id={}); it may still"
-                                    + " commit the work, so the in-memory changes tied to this transaction are left to its outcome",
-                            markFailure);
-
-                    // Actions recorded here (synchronization not active) can't follow that outcome: discarded. They used to run after
-                    // a mark that reached no JPA owner, undoing the changes of work that Spring then committed.
-                    markFailure = discardLocalRollbackActions(
-                            "Spring transaction synchronization is not active, so they can't follow the Spring-managed transaction's outcome", markFailure);
-
-                    markFailure = mergePreservingVmError(markFailure, logFailure);
-                }
-
-                final Throwable semanticFailure;
-                if (markFailure != null) {
-                    semanticFailure = markFailure;
-                } else if (actionError != null) {
-                    actionError = mergePreservingVmError(actionError, logFailure);
-                    semanticFailure = actionError;
-                } else {
-                    semanticFailure = null;
-                }
-
-                // WHY pass only semanticFailure (never logFailure) to complete(): a connection cleanup failure on an
-                // otherwise clean rollback must stay primary over an appender Error, with logFailure suppressed.
-                logFailure = complete(semanticFailure, semanticFailure == null ? logFailure : null);
-
-                if (markFailure != thrownMarkFailure) {
-                    throw JdbcFailures.rethrow(markFailure);
-                }
+        try {
+            if (hasParticipatedTransactionCompleted()) {
+                // WHY: the rollback of a scope left open into the completion callbacks of the Spring transaction (where Spring
+                // still binds its connection) marked it, which had no effect any more, and reported ROLLED_BACK, also after
+                // Spring had committed the work. Once the callbacks have run, a completed transaction's holder is no longer
+                // bound (or no longer transaction-active), which the marks below find.
+                throw new IllegalStateException("Cannot mark the Spring-managed transaction that transaction(id=" + _timedId
+                        + ") participates in rollback-only because " + springCompletionReason() + "; the mark may no longer change the outcome");
             }
 
-            if (actionError != null) {
-                throw JdbcFailures.rethrow(actionError);
-            }
+            // The transaction participated in, not the one Spring binds now: completed while Spring runs another transaction
+            // on the data source (REQUIRES_NEW), this marked that one instead, and the one participated in could commit.
+            // WHY the result: the Error of a rollback action that Spring's synchronization ran once the mark was set was only
+            // logged, while one from an action recorded here propagates.
+            failure = isParticipatedResourceBound() ? JdbcUtil.markSpringTransactionRollbackOnly(_ds)
+                    : JdbcUtil.markUnboundSpringTransactionRollbackOnly(_ds, _springResource);
 
-            // WHY return logFailure instead of throwing: callers such as commit() on a rollback-only or leaked scope
-            // must keep RollbackOnlyException / leakedScopeException() primary with logFailure suppressed.
-            return logFailure;
+            _status = Status.ROLLED_BACK;
+        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
+            // The mark failed, or did not reach every transaction that decides the work's outcome (no connection holder bound
+            // any more, a JPA owner that refused it): Spring may still commit the work. A mark that reached no JPA owner used
+            // to count as done: ROLLED_BACK, no exception, and a commit() claiming a rollback, while Spring committed the work.
+            _status = Status.FAILED_ROLLBACK;
+            failure = warnWithPrimaryFailure(e, "Failed to mark the Spring-managed transaction rollback-only for transaction(id={}); it may still"
+                    + " commit the work, so the in-memory changes tied to this transaction are left to its outcome", e);
         }
 
-        boolean rolledBack = false;
-        Throwable rollbackFailure = null;
-        Throwable actionError = null;
-        Throwable logFailure = null;
+        if (_status == Status.ROLLED_BACK) {
+            // Also the actions of nested scopes that rolled back before (see runRollbackActionsUnlessParticipating).
+            final ExitResult actionResult = runRollbackActions(null);
+            failure = mergePreservingVmError(failure, actionResult.failure());
+            logFailure = mergePreservingVmError(logFailure, actionResult.logFailure());
+        } else {
+            // Actions recorded here (synchronization not active) can't follow that outcome: discarded. They used to run after
+            // a mark that reached no JPA owner, undoing the changes of work that Spring then committed.
+            failure = discardLocalRollbackActions(
+                    "Spring transaction synchronization is not active, so they can't follow the Spring-managed transaction's outcome", failure);
+        }
+
+        return completeAfter(failure, logFailure);
+    }
+
+    /**
+     * Rolls back the connection of a transaction of its own. A rejected rollback leaves the status
+     * {@link Status#FAILED_ROLLBACK} and propagates, an {@link SQLException} wrapped.
+     *
+     * @return see {@link #executeRollback()}
+     * @throws UncheckedSQLException if the JDBC connection rejects the rollback
+     */
+    private Throwable rollBackConnection() throws UncheckedSQLException {
+        Throwable failure = null;
         _completing = true;
 
         try {
             _conn.rollback();
-
-            // Write final _status before clearing _completing so readers never see (!_completing && ACTIVE/MARKED_ROLLBACK).
-            rolledBack = true;
             _status = Status.ROLLED_BACK;
-            _completing = false;
-        } catch (final SQLException e) {
-            _status = Status.FAILED_ROLLBACK;
-            _completing = false;
-            final UncheckedSQLException sqlFailure = new UncheckedSQLException("Failed to roll back transaction(id=" + _timedId + ")", e);
-            rollbackFailure = warnWithPrimaryFailure(e, "Failed to roll back transaction(id={})", sqlFailure);
-            throw JdbcFailures.rethrow(rollbackFailure);
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             _status = Status.FAILED_ROLLBACK;
-            _completing = false;
-            rollbackFailure = warnWithPrimaryFailure(e, "Failed to roll back transaction(id={})", e);
-            throw JdbcFailures.rethrow(rollbackFailure);
+            failure = e;
         } finally {
-            if (!rolledBack) {
-                _status = Status.FAILED_ROLLBACK;
-                _completing = false;
-            }
-            // A fatal action or logging failure can replace an ordinary rollback failure after cleanup.
-            final Throwable thrownRollbackFailure = rollbackFailure;
-            Throwable localLogFailure = rolledBack ? logCapturingError(() -> logger.info("Transaction(id={}) has been rolled back successfully", _timedId))
-                    : null;
-
-            // Also after a failed ROLLBACK: the work was never committed, so in-memory changes tied to it are undone either way.
-            final ExitResult actionResult = runRollbackActions(rollbackFailure);
-            actionError = actionResult.failure();
-            localLogFailure = mergePreservingVmError(localLogFailure, actionResult.logFailure());
-            final Throwable semanticFailure;
-            if (rollbackFailure != null) {
-                rollbackFailure = mergePreservingVmError(rollbackFailure, actionError);
-                rollbackFailure = mergePreservingVmError(rollbackFailure, localLogFailure);
-                semanticFailure = rollbackFailure;
-            } else if (actionError != null) {
-                actionError = mergePreservingVmError(actionError, localLogFailure);
-                semanticFailure = actionError;
-            } else {
-                semanticFailure = null;
-            }
-
-            // WHY pass only semanticFailure (never logFailure) to complete(): a connection cleanup failure on an
-            // otherwise clean rollback must stay primary over an appender Error, with logFailure suppressed.
-            logFailure = complete(semanticFailure, semanticFailure == null ? localLogFailure : null);
-
-            if (rollbackFailure != thrownRollbackFailure) {
-                throw JdbcFailures.rethrow(rollbackFailure);
-            }
+            // Cleared after the final status is written, so that readers never see an open transaction that isn't completing.
+            _completing = false;
         }
 
-        if (actionError != null) {
-            throw JdbcFailures.rethrow(actionError);
+        Throwable logFailure = null;
+
+        if (failure == null) {
+            logFailure = logCapturingError(() -> logger.info("Transaction(id={}) has been rolled back successfully", _timedId));
+        } else {
+            failure = wrapAndWarn(failure, "Failed to roll back transaction(id=", "Failed to roll back transaction(id={})");
         }
 
-        // WHY return logFailure instead of throwing: callers such as commit() on a rollback-only or leaked scope
-        // must keep RollbackOnlyException / leakedScopeException() primary with logFailure suppressed.
-        return logFailure;
+        // Also after a failed ROLLBACK: the work was never committed, so in-memory changes tied to it are undone either way.
+        final ExitResult actionResult = runRollbackActions(failure);
+        failure = mergePreservingVmError(failure, actionResult.failure());
+
+        return completeAfter(failure, mergePreservingVmError(logFailure, actionResult.logFailure()));
     }
 
     // A suspended participant can sit below a different transaction on the same data source, so match the owner
@@ -1615,6 +1535,24 @@ final class TransactionContext {
      */
     private ExitResult runRollbackActionsUnlessParticipating(final Throwable primaryFailure) {
         return _springParticipating ? ExitResult.NONE : runRollbackActions(primaryFailure);
+    }
+
+    /**
+     * Cleans up the connection once the outcome of the transaction is known, and throws {@code failure} if there is one.
+     *
+     * @param failure the failure of the completion or of an action, or {@code null}
+     * @param logFailure the appender failures collected so far, or {@code null}
+     * @return without a {@code failure}, the appender failures, those of the cleanup included, for the caller to report
+     */
+    private Throwable completeAfter(final Throwable failure, final Throwable logFailure) {
+        if (failure == null) {
+            // WHY not complete(logFailure): a connection cleanup failure must stay primary over an appender Error.
+            return complete(null, logFailure);
+        }
+
+        final Throwable propagating = mergePreservingVmError(failure, logFailure);
+        complete(propagating);
+        throw JdbcFailures.rethrow(propagating);
     }
 
     /**

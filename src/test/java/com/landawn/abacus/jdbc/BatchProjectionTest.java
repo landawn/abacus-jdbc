@@ -95,7 +95,7 @@ class BatchProjectionTest {
 
     @Test
     void aReentrantLayoutCannotChangeTheOuterRowsIdOrCountANestedId() {
-        final BatchProjection scope = new BatchProjection(dao, bean, ids);
+        final BatchProjection scope = new BatchProjection(dao, bean, ids, new BatchProjection.Handles());
         final byte[] bytes = { 1, 2 };
         final Item item = new Item(bytes, 0, "a");
         try (scope) {
@@ -121,7 +121,7 @@ class BatchProjectionTest {
     void customGettersUseTheDeclaredIdTypeAndPrimitiveDefault() throws SQLException {
         try (var connection = DriverManager.getConnection("jdbc:h2:mem:projection_getters");
              var stmt = connection.createStatement();
-             var scope = new BatchProjection(dao, bean, ids)) {
+             var scope = new BatchProjection(dao, bean, ids, new BatchProjection.Handles())) {
             // getObject("line") uses the property's JDBC type. A custom getter can return an actual null.
             for (final Jdbc.BiRowMapper<Item> mapper : List.of(Jdbc.BiRowMapper.builder().getString("line").to(Item.class),
                     Jdbc.BiRowMapper.builder().get("line", (rs, i) -> rs.getObject(i)).to(Item.class),
@@ -144,7 +144,7 @@ class BatchProjectionTest {
         final BeanInfo info = ParserUtil.getBeanInfo(LongItem.class);
         try (var connection = DriverManager.getConnection("jdbc:h2:mem:projection_long");
              var stmt = connection.createStatement();
-             var scope = new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("id") })) {
+             var scope = new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("id") }, new BatchProjection.Handles())) {
             for (final Jdbc.BiRowMapper<LongItem> mapper : List.of(Jdbc.BiRowMapper.builder().getInt("id").to(LongItem.class),
                     Jdbc.BiRowMapper.builder().getString("id").to(LongItem.class), Jdbc.BiRowMapper.to(LongItem.class))) {
                 try (var rs = stmt.executeQuery("SELECT '01' UNION ALL SELECT '1'")) {
@@ -161,7 +161,7 @@ class BatchProjectionTest {
         final BeanInfo primInfo = ParserUtil.getBeanInfo(PrimitiveLongItem.class);
         try (var connection = DriverManager.getConnection("jdbc:h2:mem:projection_prim_long");
              var stmt = connection.createStatement();
-             var scope = new BatchProjection(dao, primInfo, new PropInfo[] { primInfo.getPropInfo("id") })) {
+             var scope = new BatchProjection(dao, primInfo, new PropInfo[] { primInfo.getPropInfo("id") }, new BatchProjection.Handles())) {
             for (final Jdbc.BiRowMapper<PrimitiveLongItem> mapper : List.of(Jdbc.BiRowMapper.builder().getInt("id").to(PrimitiveLongItem.class),
                     Jdbc.BiRowMapper.to(PrimitiveLongItem.class))) {
                 try (var rs = stmt.executeQuery("SELECT 1")) {
@@ -179,15 +179,15 @@ class BatchProjectionTest {
     @Test
     void repeatedOutOfOrderAndCrossThreadCloseCannotDisplaceAnotherScope() {
         final ItemDao other = mock(ItemDao.class);
-        try (var outer = new BatchProjection(dao, bean, ids)) {
-            final BatchProjection inner = new BatchProjection(other, bean, ids);
+        try (var outer = new BatchProjection(dao, bean, ids, new BatchProjection.Handles())) {
+            final BatchProjection inner = new BatchProjection(other, bean, ids, new BatchProjection.Handles());
             try (inner) {
                 assertThrows(IllegalStateException.class, outer::close);
                 CompletableFuture.runAsync(() -> assertThrows(IllegalStateException.class, inner::close)).join();
                 assertTrue(BatchProjection.isReading(other));
                 assertTrue(BatchProjection.isReading(dao));
             }
-            try (var next = new BatchProjection(other, bean, ids)) {
+            try (var next = new BatchProjection(other, bean, ids, new BatchProjection.Handles())) {
                 inner.close();
                 assertTrue(BatchProjection.isReading(other));
             }
@@ -201,8 +201,8 @@ class BatchProjectionTest {
         final BeanInfo nested = ParserUtil.getBeanInfo(LongItem.class);
         final Item item = new Item(new byte[] { 1 }, 2, "outer");
         final LongItem other = new LongItem(3L);
-        try (var outer = new BatchProjection(dao, bean, ids)) {
-            try (var inner = new BatchProjection(null, nested, new PropInfo[] { nested.getPropInfo("id") })) {
+        try (var outer = new BatchProjection(dao, bean, ids, new BatchProjection.Handles())) {
+            try (var inner = new BatchProjection(null, nested, new PropInfo[] { nested.getPropInfo("id") }, new BatchProjection.Handles())) {
                 assertTrue(BatchProjection.containsRows(List.of(item)));
                 assertTrue(BatchProjection.containsRows(List.of(other)));
             }
@@ -215,9 +215,9 @@ class BatchProjectionTest {
     @Test
     void failureRestoresTheOuterScopeAndDoesNotAffectOtherThreads() {
         final ItemDao other = mock(ItemDao.class);
-        try (var outer = new BatchProjection(dao, bean, ids)) {
+        try (var outer = new BatchProjection(dao, bean, ids, new BatchProjection.Handles())) {
             assertThrows(SQLException.class, () -> {
-                try (var inner = new BatchProjection(other, bean, ids)) {
+                try (var inner = new BatchProjection(other, bean, ids, new BatchProjection.Handles())) {
                     assertTrue(BatchProjection.isReading(dao));
                     assertTrue(BatchProjection.isReading(other));
                     assertFalse(CompletableFuture.supplyAsync(() -> BatchProjection.isReading(dao)).join());
@@ -243,7 +243,7 @@ class BatchProjectionTest {
             }
             assertEquals("{\"k\": 1}", outside.id);
 
-            try (var scope = new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("id") });
+            try (var scope = new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("id") }, new BatchProjection.Handles());
                  var rs = stmt.executeQuery("SELECT 1")) {
                 assertTrue(rs.next());
                 final JsonRawIdBean inside = mapper.apply(rs, List.of("id"));
@@ -269,7 +269,7 @@ class BatchProjectionTest {
             assertTrue(rs.next());
             final LibraryIds ordinary = mapper.apply(rs, labels);
             assertEquals(new LibraryIds("\"MAY\"", "\"MAY\"", "MAY", "MAY"), ordinary);
-            try (var scope = new BatchProjection(dao, info, fields)) {
+            try (var scope = new BatchProjection(dao, info, fields, new BatchProjection.Handles())) {
                 assertTrue(rs.next());
                 final LibraryIds tracked = mapper.apply(rs, labels);
                 assertEquals(ordinary, tracked);
@@ -283,7 +283,7 @@ class BatchProjectionTest {
         final Map<String, List<Integer>> map = new LinkedHashMap<>();
         map.put("values", new ArrayList<>(List.of(1, 2)));
         final BeanInfo info = ParserUtil.getBeanInfo(ContainerId.class);
-        try (var scope = new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("id") })) {
+        try (var scope = new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("id") }, new BatchProjection.Handles())) {
             final BatchProjection.Row row = BatchProjection.beginRow(info, new PropInfo[] { info.getPropInfo("id") }, null);
             final ContainerId entity = new ContainerId(map);
             row.read(0, map);
@@ -310,7 +310,7 @@ class BatchProjectionTest {
         array[0] = array;
         final BeanInfo info = ParserUtil.getBeanInfo(ObjectId.class);
         final PropInfo[] fields = { info.getPropInfo("id") };
-        try (var scope = new BatchProjection(dao, info, fields)) {
+        try (var scope = new BatchProjection(dao, info, fields, new BatchProjection.Handles())) {
             for (final Object cycle : List.of(list, map, array, List.of(Map.of("nested", array)))) {
                 final BatchProjection.Row row = BatchProjection.beginRow(info, fields, null);
                 final ObjectId record = new ObjectId(row.read(0, cycle));
@@ -343,7 +343,7 @@ class BatchProjectionTest {
             final ResultSet rs = mock(ResultSet.class);
             final ResultSet cursor = mock(ResultSet.class);
             when(rs.getObject(2)).thenReturn(cursor);
-            try (var scope = new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("id") });
+            try (var scope = new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("id") }, new BatchProjection.Handles());
                  var pending = new BatchProjection.Handles()) {
                 final Object row = Jdbc.BiRowMapper.to(type).apply(rs, List.of("id", "value"));
                 assertSame(cursor, info.getPropInfo("value").getPropValue(row));
@@ -386,7 +386,8 @@ class BatchProjectionTest {
                     .getObject("numbers", java.sql.Array.class);
         }
         final BeanInfo info = ParserUtil.getBeanInfo(Materialized.class);
-        try (var scope = mode.equals("ordinary") ? null : new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("code") });
+        try (var scope = mode.equals("ordinary") ? null
+                : new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("code") }, new BatchProjection.Handles());
              var pending = new BatchProjection.Handles()) {
             final Materialized row = builder.to(Materialized.class).apply(rs, List.of("code", "payload", "xml", "numbers"));
             assertEquals("abc", row.code());
@@ -440,7 +441,7 @@ class BatchProjectionTest {
             } else {
                 builder.getObject("code", SQLXML.class);
             }
-            try (var scope = new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("code") })) {
+            try (var scope = new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("code") }, new BatchProjection.Handles())) {
                 final var mapper = builder.to(Materialized.class);
                 final RuntimeException failure = assertThrows(RuntimeException.class, () -> mapper.apply(rs, List.of("code")));
                 assertSame(read, failure.getCause());
@@ -466,7 +467,7 @@ class BatchProjectionTest {
              var pending = new BatchProjection.Handles()) {
             Document delivered = null;
             for (int i = 0; i < blobs.size(); i++) {
-                final BatchProjection projection = new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("id") });
+                final BatchProjection projection = new BatchProjection(dao, info, new PropInfo[] { info.getPropInfo("id") }, new BatchProjection.Handles());
                 final Document document;
                 try (projection;
                      var rs = stmt.executeQuery("SELECT 'a', " + i)) {
@@ -498,7 +499,7 @@ class BatchProjectionTest {
         final Blob borrowed = mock(Blob.class);
         final SQLException failure = new SQLException("free failed");
         doThrow(failure).when(discarded).free();
-        try (var scope = new BatchProjection(dao, info, new PropInfo[] { fields[0] });
+        try (var scope = new BatchProjection(dao, info, new PropInfo[] { fields[0] }, new BatchProjection.Handles());
              var pending = new BatchProjection.Handles()) {
             for (final Blob locator : List.of(retained, discarded, borrowed)) {
                 final BatchProjection.Row row = BatchProjection.beginRow(info, fields, null);
@@ -522,7 +523,7 @@ class BatchProjectionTest {
         final BeanInfo info = ParserUtil.getBeanInfo(Document.class);
         final PropInfo[] fields = { info.getPropInfo("id"), info.getPropInfo("content") };
         final Document document = new Document("a", mock(Blob.class));
-        try (var scope = new BatchProjection(dao, info, new PropInfo[] { fields[0] });
+        try (var scope = new BatchProjection(dao, info, new PropInfo[] { fields[0] }, new BatchProjection.Handles());
              var pending = new BatchProjection.Handles()) {
             final BatchProjection.Row row = BatchProjection.beginRow(info, fields, null);
             row.read(0, document.id());
@@ -543,7 +544,7 @@ class BatchProjectionTest {
         final Jdbc.BiRowMapper<ReadOnlyIdBean> mapper = Jdbc.BiRowMapper.builder().getString("id").to(ReadOnlyIdBean.class);
         try (var connection = DriverManager.getConnection("jdbc:h2:mem:projection_readonly_id");
              var stmt = connection.createStatement();
-             var scope = new BatchProjection(dao, info, new PropInfo[] { idProp });
+             var scope = new BatchProjection(dao, info, new PropInfo[] { idProp }, new BatchProjection.Handles());
              var rs = stmt.executeQuery("SELECT 'not-a-number'")) {
             assertTrue(rs.next());
             assertThrows(UnsupportedOperationException.class, () -> mapper.apply(rs, List.of("id")));

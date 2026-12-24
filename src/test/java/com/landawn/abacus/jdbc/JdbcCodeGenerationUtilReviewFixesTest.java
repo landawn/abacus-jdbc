@@ -1001,10 +1001,10 @@ class JdbcCodeGenerationUtilReviewFixesTest extends JdbcCodeGenerationUtilTestSu
         assertCompiles(dir, null, "OrderHistoryAnnotatedMethod", annotatedMethodCode);
     }
 
-    // ---- Fix 17 (Bug #20): keepSelectedIdImport import-group placement when emitsAnyId == false ----
+    // ---- Fix 17 (Bug #20): import group of an explicitly requested Id annotation when no field emits it ----
 
     @Test
-    void keepSelectedIdImport_placesExplicitIdImportInBuiltInGroupWhenNoIdEmitted() throws SQLException {
+    void explicitIdImportStaysInTheBuiltInGroupWhenNoIdIsEmitted() throws SQLException {
         setupFullGenerateEntityClassMock();
 
         // Abacus @Id explicitly requested when no primary key exists -> grouped in abacusImports before customImports.

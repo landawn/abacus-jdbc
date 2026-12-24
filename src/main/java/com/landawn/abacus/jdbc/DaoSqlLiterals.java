@@ -651,7 +651,8 @@ final class DaoSqlLiterals {
         }
         final char ch = sql.charAt(start);
         if (!Character.isJavaIdentifierStart(ch)) {
-            return Character.isDigit(ch) || ")]'\"`[?.".indexOf(ch) >= 0;
+            // ':', '@' and '#' start a bind parameter, which takes an alias as '?' does.
+            return Character.isDigit(ch) || ")]'\"`[?:@#.".indexOf(ch) >= 0;
         }
 
         // An expression can be followed by a quoted alias without AS. SQL operators and

@@ -26,21 +26,25 @@ import java.util.Map;
 /**
  * Indexes the merged entities from a query by a readable property such as an ID or email address.
  *
- * <p>The annotation extracts the value of the specified key from each result row and
- * uses it as the map key. The key must be a property (a getter or a public field) of the DAO's <i>target entity
- * class</i> (for example, {@code id} or {@code email}); SQL column labels must map to that
- * property. The map's value type may be a supertype of the target entity. Even with a declaration
- * such as {@code Map<String, Object>} for a string key, each value is a target entity. Rows sharing the same
- * key value are merged into a single entity (the same merge {@link MergedById} performs), so
- * duplicate keys never overwrite each other.</p>
+ * <p>The key must be a property (a getter or a public field) of the DAO's <i>target entity
+ * class</i> (for example, {@code id} or {@code email}), and a SQL column label must map to that
+ * property. Rows sharing the same key value are merged into a single entity (the same merge {@link MergedById}
+ * performs) before the map is built, so duplicate keys never overwrite each other. Rows whose key value is
+ * {@code null} are skipped, so the map never contains a {@code null} key.</p>
  *
- * <p>Per its {@code @Target}, this annotation applies only to abstract query {@link Query @Query}
- * methods whose declared return type is a {@code Map} (or a {@code Map} subtype); declaring it on an
+ * <p>This annotation applies only to abstract query {@link Query @Query}
+ * methods whose declared return type is a {@code Map} (or a {@code Map} subtype) and whose {@code QueryOperation} is
+ * {@code DEFAULT} or {@code list}. Any other return type or operation, or declaring it on an
  * {@code INSERT}/{@code UPDATE}/{@code DELETE} statement, a {@code default} method, or a built-in DAO
- * method re-declaration is rejected at DAO initialization with {@code IllegalArgumentException}. See
- * {@link #mapClass()} to control the concrete
- * implementation. The method's {@code QueryOperation} must be {@code QueryOperation.DEFAULT} or {@code QueryOperation.list}; any other
- * {@code QueryOperation} fails DAO initialization with {@code IllegalArgumentException}.</p>
+ * method re-declaration, is rejected at DAO initialization with {@code IllegalArgumentException}. An operation that
+ * {@code @Query} itself does not allow for the statement, such as a procedure-only one, fails with
+ * {@code UnsupportedOperationException} instead. See {@link #mapClass()} to control the concrete implementation.</p>
+ *
+ * <p>The map's value type must be the target entity type or a supertype. Even with a declaration
+ * such as {@code Map<String, Object>}, each value is a target entity. Declare both type arguments
+ * as concrete types (for example {@code Map<Long, User>}): a wildcard such as
+ * {@code Map<Long, ? super User>} cannot be resolved and fails DAO initialization with
+ * {@code IllegalArgumentException}.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -66,19 +70,6 @@ import java.util.Map;
  *     return active.get(id);
  * }
  * }</pre>
- *
- * <p>Important considerations:</p>
- * <ul>
- *   <li>The key must be a property (a getter or a public field) of the DAO's target entity class</li>
- *   <li>The map's value type must be the target entity type or a supertype. Declare both type arguments
- *       as concrete types (for example {@code Map<Long, User>}): a wildcard such as
- *       {@code Map<Long, ? super User>} cannot be resolved and fails DAO initialization with
- *       {@code IllegalArgumentException}</li>
- *   <li>Rows whose key value is {@code null} are skipped while merging, so they never appear in the
- *       map and no {@code null} key is ever produced</li>
- *   <li>Rows sharing the same key are merged into one entity before the map is built</li>
- *   <li>The return type must be a Map or a subtype of Map</li>
- * </ul>
  *
  * @see MergedById
  */

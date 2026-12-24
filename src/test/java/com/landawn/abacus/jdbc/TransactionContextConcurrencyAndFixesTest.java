@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -32,6 +33,8 @@ import javax.sql.DataSource;
 
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.DefaultTransactionDefinition;
@@ -80,6 +83,38 @@ class TransactionContextConcurrencyAndFixesTest extends TestBase {
     // -------------------------------------------------------------------------
     // F097: _completing keeps volatile _status truthful during healthy commit/rollback
     // -------------------------------------------------------------------------
+
+    /** The in-flight flag is cleared whatever the outcome: a query run afterwards learns the final status. */
+    @ParameterizedTest
+    @CsvSource({ "true, false, false, COMMITTED", "true, true, false, ROLLED_BACK", "true, true, true, FAILED_ROLLBACK", "false, false, false, ROLLED_BACK",
+            "false, false, true, FAILED_ROLLBACK" })
+    void completedTransactionIsNotReportedAsCompleting(final boolean commit, final boolean commitFails, final boolean rollbackFails,
+            final SqlTransaction.Status expected) throws Exception {
+        final Connection conn = mock(Connection.class);
+        when(conn.getAutoCommit()).thenReturn(true);
+        when(conn.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
+        final DataSource ds = mock(DataSource.class);
+        when(ds.getConnection()).thenReturn(conn);
+        if (commitFails) {
+            doThrow(new SQLException("commit")).when(conn).commit();
+        }
+        if (rollbackFails) {
+            doThrow(new SQLException("rollback")).when(conn).rollback();
+        }
+
+        final SqlTransaction tx = JdbcUtil.beginTransaction(ds);
+        if (commitFails || rollbackFails) {
+            assertThrows(UncheckedSQLException.class, commit ? tx::commit : tx::close);
+        } else if (commit) {
+            tx.commit();
+        } else {
+            tx.close();
+        }
+
+        assertEquals(expected, tx.status());
+        final String message = assertThrows(IllegalStateException.class, () -> tx.context().assertDeferredQueryCanRun()).getMessage();
+        assertTrue(message.contains("has completed (status: " + expected + ")"), message);
+    }
 
     @Test
     void healthyCommitAndRollbackNeverExposeFailedStatusWhileInFlight() throws Exception {

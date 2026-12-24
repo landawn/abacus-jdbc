@@ -275,51 +275,55 @@ import com.landawn.abacus.util.Throwables;
  * return type fails DAO creation. A broader type that hides a live result can fail at invocation instead.
  * Cache hits bypass method execution, transaction handling and the {@code MANDATORY}/{@code NEVER} checks.</p>
  *
- * <p><b>Inside a Spring-managed transaction:</b> With Spring JDBC on the class path, connections are acquired through Spring's
- * {@code DataSourceUtils}, so operations without a {@code JdbcUtil} transaction already run on the connection Spring bound to
- * the data source. When {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} is called
- * while no {@code JdbcUtil} transaction exists for the data source on the current thread, and a Spring-managed
- * transaction owns that data source's connection (see {@link JdbcUtil#isInTransaction(javax.sql.DataSource)}), the
- * returned transaction <i>participates</i> in the Spring transaction instead of completing its connection: it neither
- * changes the connection's auto-commit mode nor its isolation level (requested isolation levels are ignored and
- * {@link #isolationLevel()} reports {@link IsolationLevel#DEFAULT}); the outermost {@link #commit()} completes the scope
- * without a database {@code COMMIT}; and a rollback (an outermost {@code rollbackIfNotCommitted()} without a successful
- * {@code commit()}, or the commit of a transaction marked rollback-only) issues no database {@code ROLLBACK} but marks the
- * Spring transaction rollback-only, so Spring rolls it back when it completes (Spring then reports an
- * {@code UnexpectedRollbackException} for a commit attempt). Either way the connection is released back to Spring.
- * The transaction marked is the one participated in: completed while Spring runs another transaction on the data source
- * ({@code REQUIRES_NEW}) or none ({@code NOT_SUPPORTED}), a participating transaction marks the connection
- * holder of the suspended one (that of {@code DataSourceTransactionManager} or {@code JdbcTransactionManager}), which it
- * consults when it completes, and leaves its connection to it.
- * If the Spring transaction cannot be marked rollback-only - it has completed, or it is suspended and exposes its connection
- * through a handle of its own (JPA), a JPA transaction that owns the connection refuses the mark or can no longer be
- * identified, or the mark throws - the rollback fails: it throws an {@link IllegalStateException} (or the mark's own
- * failure as it is: a {@link RuntimeException}, an {@link Error}, or a checked exception thrown without being declared), the status becomes {@link Status#FAILED_ROLLBACK}, the connection is still
- * released back to Spring, and the in-memory changes tied to the work (such as generated IDs written back to entities) are
- * not undone but left to the Spring transaction's outcome, as Spring may still commit the work (if the exception propagates
- * out of a Spring transaction's callback or {@code @Transactional} method, Spring usually rolls it back). A Spring transaction
- * that no rollback-only mark would reach is refused: {@code beginTransaction} then throws {@link IllegalStateException}
- * before any work runs.
- * Nested scopes and queries on the data source on this thread use the participating transaction as they would any other,
- * except while Spring binds another transaction to the data source ({@code REQUIRES_NEW}) or none (it suspended its
- * transaction for {@code NOT_SUPPORTED}): they follow Spring's binding then, until Spring binds the
- * participated transaction again. An unclosed scope in a completed {@code REQUIRES_NEW} transaction does not hide
- * a resumed outer participant. A transaction begun in a completion callback uses an independent connection
- * (see {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}), even if Spring still binds the completed owner's holder.
- * A participating scope left open into those callbacks cannot commit there. Queries prepared in it also fail.
- * Participation requires the actual owner to be
- * tracked before the transaction begins. Another manager's inner completion does not complete this scope's owner.
- * Register a {@link SpringTransactionTracker} with the transaction managers (first, before their other execution listeners,
- * as {@code SpringTransactionTracker.register} does, and with every one on the data source, as its {@code Registrar}
- * does) to have the transaction manager that owns the connection report when its transaction commits or rolls back: the
- * completion of the transaction participated in is then recognized whatever synchronizations Spring runs meanwhile (in
- * another transaction manager's transaction begun in it, or in a synchronization registered late in its completion
- * callbacks), including when synchronization is disabled or a JPA holder cannot report completion.
- * A connection Spring bound only for synchronization (a non-transactional scope such as {@code SUPPORTS}) is not a
- * Spring-managed transaction, and JTA transactions are not detected: the returned transaction then completes the connection
- * itself. So does a transaction that an operation begins of its own (a DAO batch operation of more than one element, or a
- * {@code @Transactional} DAO method, outside a transaction this library sees), which fails on a connection a JTA
- * transaction manages, as such a connection rejects {@code commit()} and {@code rollback()}.</p>
+ * <p><b>Inside a Spring-managed transaction</b></p>
+ * <p>With Spring JDBC on the class path, connections are acquired through Spring's {@code DataSourceUtils}, so operations
+ * without a {@code JdbcUtil} transaction already run on the connection Spring bound to the data source. When
+ * {@link JdbcUtil#beginTransaction(javax.sql.DataSource)} is called while no {@code JdbcUtil} transaction exists for the
+ * data source on the current thread, and a Spring-managed transaction owns that data source's connection (see
+ * {@link JdbcUtil#isInTransaction(javax.sql.DataSource)}), the returned transaction <i>participates</i> in the Spring
+ * transaction instead of completing its connection:</p>
+ * <ul>
+ *   <li>It changes neither the connection's auto-commit mode nor its isolation level: a requested isolation level is ignored,
+ *       and {@link #isolationLevel()} reports {@link IsolationLevel#DEFAULT}.</li>
+ *   <li>The outermost {@link #commit()} completes the scope without a database {@code COMMIT}.</li>
+ *   <li>A rollback (an outermost {@code rollbackIfNotCommitted()} without a successful {@code commit()}, or the commit of a
+ *       transaction marked rollback-only) issues no database {@code ROLLBACK} but marks the Spring transaction rollback-only,
+ *       so Spring rolls it back when it completes (and reports an {@code UnexpectedRollbackException} for a commit
+ *       attempt).</li>
+ *   <li>Either way the connection is released back to Spring.</li>
+ * </ul>
+ * <p><i>Which transaction is marked:</i> the one participated in. If Spring runs another transaction on the data source
+ * ({@code REQUIRES_NEW}) or none ({@code NOT_SUPPORTED}) when the scope completes, the connection holder of the suspended
+ * transaction is marked (that of {@code DataSourceTransactionManager} or {@code JdbcTransactionManager}, which consults it
+ * when it completes), and its connection is left to it.</p>
+ * <p><i>When it can't be marked:</i> the Spring transaction has completed, it is suspended and exposes its connection through
+ * a handle of its own (JPA), a JPA transaction that owns the connection refuses the mark or can no longer be identified, or
+ * the mark throws. The rollback then fails with an {@link IllegalStateException}, or with the mark's own failure as it is (a
+ * {@link RuntimeException}, an {@link Error}, or a checked exception thrown without being declared). The status becomes
+ * {@link Status#FAILED_ROLLBACK}, the connection is still released back to Spring, and the in-memory changes tied to the work
+ * (such as generated IDs written back to entities) are left to the Spring transaction's outcome, as Spring may still commit
+ * the work. If the exception propagates out of a Spring transaction's callback or {@code @Transactional} method, Spring
+ * usually rolls it back. A Spring transaction that no rollback-only mark would reach is refused: {@code beginTransaction}
+ * throws {@link IllegalStateException} before any work runs.</p>
+ * <p><i>While Spring binds another transaction:</i> nested scopes and queries on the data source on this thread use the
+ * participating transaction as they would any other, except while Spring runs another transaction on the data source
+ * ({@code REQUIRES_NEW}) or none ({@code NOT_SUPPORTED}). They follow Spring's binding then, until Spring binds the
+ * participated transaction again. An unclosed scope in a completed {@code REQUIRES_NEW} transaction does not hide a resumed
+ * outer participant.</p>
+ * <p><i>In completion callbacks:</i> a transaction begun there uses an independent connection (see
+ * {@link JdbcUtil#beginTransaction(javax.sql.DataSource)}), even if Spring still binds the completed owner's holder. A
+ * participating scope left open into those callbacks cannot commit there, and queries prepared in it fail.</p>
+ * <p><i>Tracking:</i> participation requires the transaction manager that owns the connection to be tracked before its
+ * transaction begins. Register a {@link SpringTransactionTracker} with every transaction manager on the data source (as its
+ * {@code Registrar} does), before their other execution listeners (as {@code SpringTransactionTracker.register} does). The
+ * owner then reports itself when it commits or rolls back, so its completion is recognized whatever synchronizations Spring
+ * runs meanwhile, with synchronization disabled, and for a JPA holder that cannot report completion. The completion of
+ * another manager's transaction begun inside it does not complete this scope's owner.</p>
+ * <p><i>What is not a Spring-managed transaction:</i> a connection Spring bound only for synchronization (a non-transactional
+ * scope such as {@code SUPPORTS}) is none, and JTA transactions are not detected. The returned transaction then completes the
+ * connection itself. So does a transaction that an operation begins of its own (a DAO batch operation of more than one
+ * element, or a {@code @Transactional} DAO method, outside a transaction this library sees), which fails on a connection a
+ * JTA transaction manages, as such a connection rejects {@code commit()} and {@code rollback()}.</p>
  *
  * <p><b>Rollback actions</b></p>
  * <p>DAO inserts that write generated IDs back onto their entities register an action that puts the previous IDs back.
@@ -934,62 +938,49 @@ public final class SqlTransaction implements AutoCloseable {
     }
 
     /**
-     * Commits this scope.
+     * Commits this scope. It may be called only once per scope.
      *
-     * <p>A nested scope's commit only completes the scope: the database {@code COMMIT} is issued when the outermost scope
-     * commits. If the transaction has been marked rollback-only (a nested scope rolled back, typically because its failure
-     * was caught and the work went on), the outermost commit rolls back instead and throws {@link RollbackOnlyException}:
-     * none of the transaction's work was committed. If the rollback fails, its failure is thrown instead (such as the
-     * {@link UncheckedSQLException} of the rollback), as is a failure of the connection cleanup after the rollback (see
-     * below: any failure other than an {@link SQLException} of restoring a setting, also a checked exception a driver throws
-     * without declaring it); the reason the commit failed is attached to it as a suppressed exception (a {@code RollbackOnlyException}
-     * once the transaction has been rolled back, an {@code IllegalStateException} otherwise).</p>
+     * <p><b>Nested scope.</b> Its commit only completes the scope: the database {@code COMMIT} is issued when the outermost
+     * scope commits. If the driver fails to restore the enclosing scope's isolation level, the failure propagates and this
+     * scope stays open, so its {@link #rollbackIfNotCommitted()} can complete it. If reinstating the nested level also fails,
+     * the transaction becomes rollback-only.</p>
      *
-     * <p>Scopes opened inside this one that are still open when it commits were never completed (for example, a nested scope
-     * whose code threw before its {@code commit()} and has no {@code finally} block): they are exited, the transaction is
-     * marked rollback-only, and this method throws: an outermost scope rolls the transaction back and throws
-     * {@link RollbackOnlyException} (or the failure of the rollback, as above), a nested scope throws
-     * {@link IllegalStateException}. If restoring an isolation level while exiting such a scope fails with a failure other
-     * than an {@link SQLException}, that failure is thrown instead (by an outermost scope, after the same rollback).</p>
+     * <p><b>Outermost scope.</b> The database {@code COMMIT} is issued and the status becomes {@link Status#COMMITTED}. If it
+     * fails, the transaction is rolled back automatically, leaving the status {@link Status#ROLLED_BACK}, or
+     * {@link Status#FAILED_ROLLBACK} if that rollback fails too. Then the connection's original auto-commit mode and isolation
+     * level are restored and the connection is released (after a failed rollback, it is aborted and released instead).</p>
      *
-     * <p>If the driver fails to restore the enclosing scope's isolation level when this nested scope exits, the failure
-     * propagates (an SQL error as an {@link UncheckedSQLException}, any other failure as it is) and this scope
-     * stays open, so its {@link #rollbackIfNotCommitted()} can complete it. If reinstating the nested level
-     * also fails, the transaction becomes rollback-only.</p>
+     * <p><b>Transaction marked rollback-only</b> (a nested scope rolled back, typically because its failure was caught and the
+     * work went on). The outermost commit rolls back instead and throws {@link RollbackOnlyException}: none of the work was
+     * committed. If the rollback fails, its failure is thrown instead, and so is, after the rollback, an {@link Error} of a
+     * rollback action or a failure of the connection cleanup, unless it is only logged (such as an {@link SQLException} of
+     * restoring a connection setting, as after a successful commit, see below). The reason the commit failed is then attached
+     * as a suppressed exception (a {@code RollbackOnlyException} once the transaction has been rolled back, an
+     * {@code IllegalStateException} otherwise).</p>
      *
-     * <p>When the outermost scope actually commits, the status becomes {@link Status#COMMITTED} on success. On failure the
-     * transaction is rolled back automatically, leaving the status {@link Status#ROLLED_BACK} (or
-     * {@link Status#FAILED_ROLLBACK} if that rollback also fails). Then the connection's original auto-commit mode and
-     * isolation level are restored and the connection is released (after a failed rollback it is aborted and released). For a
-     * transaction participating in a Spring-managed transaction, the outermost commit issues no database {@code COMMIT}: it
-     * completes the transaction and releases the connection to Spring, which commits the work when its transaction
-     * completes; a rollback-only one marks the Spring transaction rollback-only and throws {@link RollbackOnlyException}, or the
-     * failure of the mark (the status is then {@link Status#FAILED_ROLLBACK}; see {@link #rollbackIfNotCommitted()}). If the
-     * Spring transaction has completed already (the scope was left open past it), or has started deciding its outcome (from
-     * the owning transaction manager's {@code beforeCommit}/{@code beforeRollback} execution listener notifications through
-     * its {@code afterCommit}/{@code afterCompletion} callbacks), the commit throws {@link IllegalStateException}
-     * because Spring is deciding or has decided the outcome of the work without it. A nested scope exits without committing, leaving
-     * cleanup to the enclosing scope. An outermost commit in this state sets {@link Status#FAILED_COMMIT}
-     * (see row 27 of the completion scenarios).</p>
+     * <p><b>Scopes opened inside this one that are still open</b> were never completed (for example, their code threw and has no
+     * {@code finally} block). They are exited and the transaction is marked rollback-only. An outermost scope then rolls back
+     * and throws as above; a nested scope throws {@link IllegalStateException}. If exiting such a scope fails with a failure
+     * other than an {@link SQLException}, that failure is thrown instead (by an outermost scope, after the same rollback).</p>
      *
-     * <p>After a successful database commit, this library runs its actions registered to run after the commit (such as the
-     * invalidation of DAO result caches). Exceptions are logged. An {@link Error} thrown by an action propagates from this method,
-     * once the connection has been cleaned up, although the work has been committed (the status is {@link Status#COMMITTED}).
-     * So does any other failure of that cleanup, also a checked exception that a driver throws without declaring it: of
-     * restoring the connection's auto-commit mode or isolation level (an {@link SQLException} there is only logged), or of
-     * releasing the connection (an {@link Error} from closing it; other close failures are logged, and so is every failure of
-     * releasing a connection acquired through Spring's {@code DataSourceUtils}, which Spring itself logs). Every step of the
-     * cleanup is attempted. The first failure propagates with later failures attached as suppressed exceptions.
-     * A {@link VirtualMachineError} during an action, rollback, logging or connection cleanup takes precedence
-     * over an ordinary failure, including a failed database commit.</p>
+     * <p><b>Participating in a Spring-managed transaction.</b> The outermost commit issues no database {@code COMMIT}: it
+     * completes the scope and releases the connection to Spring, which commits the work when its transaction completes. A
+     * rollback-only one marks the Spring transaction rollback-only and throws {@link RollbackOnlyException}, or the failure of
+     * the mark (see {@link #rollbackIfNotCommitted()}). If the Spring transaction has completed or has started to (from the
+     * owning transaction manager's {@code beforeCommit}/{@code beforeRollback} execution listener notifications through its
+     * completion callbacks), Spring decides the outcome without this scope: the commit throws {@link IllegalStateException},
+     * and an outermost one sets {@link Status#FAILED_COMMIT}, or {@link Status#FAILED_ROLLBACK} if the transaction was marked
+     * rollback-only (see row 27 of the completion scenarios).</p>
      *
-     * <p>A commit of a scope that has completed throws {@link IllegalStateException}. {@code commit()} may be called only once
-     * per scope, as in Spring: a repeated commit after a successful one throws too (it used to be ignored, and for a nested
-     * scope returned normally also after the transaction had rolled back the scope's work). The work of a scope that has
-     * ended otherwise can't be committed: a scope that was rolled back (by
-     * {@link #rollbackIfNotCommitted()}, {@link #close()} or {@link #rollback()}), whose commit failed (for example with
-     * {@link RollbackOnlyException}), or that an enclosing scope exited because it completed while this one was still open.
-     * The paired {@link #rollbackIfNotCommitted()} (or {@link #close()}) of a completed scope is a no-op.</p>
+     * <p><b>After a successful database commit</b>, the actions registered to run after it run (such as the invalidation of DAO
+     * result caches), then the connection is cleaned up. Every action and every step of the cleanup is attempted. An exception
+     * of an action, an {@link SQLException} of restoring a connection setting and an exception of closing the connection are
+     * logged, and so is every failure of a release through Spring's {@code DataSourceUtils}. The first other failure (an
+     * {@link Error}, or a runtime or undeclared checked exception of restoring a setting) propagates with later ones
+     * suppressed, although the work has been committed.</p>
+     *
+     * <p>A {@link VirtualMachineError} during an action, rollback, logging or connection cleanup takes precedence over any
+     * ordinary failure, including a failed database commit, which it carries as a suppressed exception.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1000,58 +991,30 @@ public final class SqlTransaction implements AutoCloseable {
      * }
      * }</pre>
      *
-     * @throws IllegalStateException if called from a different thread or during a change to the same transaction's scope stack, if a scope opened
-     *         inside this one was never completed, if this scope has already completed (committed, rolled back, its commit
-     *         failed, or an enclosing scope completed and exited it while it was still open), if the outermost commit of a
-     *         participating transaction marked rollback-only cannot mark the Spring transaction rollback-only (see
-     *         {@link #rollbackIfNotCommitted()}), or if the Spring-managed transaction a participating transaction participates in
-     *         has completed, or begun to complete, before this scope commits
+     * @throws IllegalStateException if called from a different thread or during a change to the same transaction's scope stack;
+     *         if this scope has already completed (committed, rolled back, its commit failed, or an enclosing scope exited
+     *         it); if this is a nested scope and a scope opened inside it was never completed; or if the Spring-managed
+     *         transaction participated in has completed, has begun to complete, or cannot be marked rollback-only
      * @throws RollbackOnlyException if this is the outermost scope and the transaction was marked rollback-only, or a scope
      *         opened inside this one was never completed: the transaction has been rolled back (a participating transaction:
      *         the Spring-managed transaction has been marked rollback-only, so Spring rolls back the work)
-     * @throws UncheckedSQLException if an SQL error occurs while restoring the enclosing scope's isolation level (the scope
-     *         then stays open, so its {@link #rollbackIfNotCommitted()} can complete it), committing, or rolling back a
-     *         rollback-only transaction (why the commit failed is then attached as suppressed). A failed database commit
-     *         triggers an automatic rollback. Ordinary rollback failures are suppressed on the commit exception
-     * @throws RuntimeException if this is the outermost scope of a participating transaction that is marked rollback-only,
-     *         or in which a scope opened inside this one was never completed, and marking the Spring transaction rollback-only
-     *         fails with another runtime exception (an {@link Error} from the mark propagates as well); the status is then
-     *         {@link Status#FAILED_ROLLBACK}, and an {@link IllegalStateException} saying why the commit failed is attached as
-     *         suppressed: for a scope left open, that it was never completed, and for a transaction marked rollback-only, that
-     *         it could not be rolled back
+     * @throws UncheckedSQLException if an SQL error occurs while restoring the enclosing scope's isolation level (this scope
+     *         then stays open), committing (ordinary rollback failures are suppressed on it), or rolling back a rollback-only
+     *         transaction
+     * @throws RuntimeException if marking the Spring transaction rollback-only fails with another runtime exception (an
+     *         {@link Error} propagates as well); the status is then {@link Status#FAILED_ROLLBACK}, and an
+     *         {@link IllegalStateException} saying why the commit failed is attached as suppressed
      */
     public void commit() throws IllegalStateException, UncheckedSQLException {
         _context.commit(this);
     }
 
     /**
-     * Rolls back this scope.
+     * Rolls back this scope. It does what {@link #rollbackIfNotCommitted()} does, except that it throws on a scope that has
+     * already completed, as {@link #commit()} does.
      *
-     * <p>A nested scope's rollback marks the transaction rollback-only ({@link Status#MARKED_ROLLBACK}); the database
-     * {@code ROLLBACK} is issued when the outermost scope completes, whether it commits or rolls back. The outermost rollback
-     * sets the status to {@link Status#ROLLED_BACK} (or {@link Status#FAILED_ROLLBACK} if the rollback fails), restores the
-     * connection's original state and releases it (after a failed rollback, aborts and releases it without restoring its
-     * state). For a participating transaction, see {@link #rollbackIfNotCommitted()}.
-     * The scope is always exited, as by {@link #rollbackIfNotCommitted()}: if the enclosing scope's isolation level cannot be
-     * restored, the transaction stays marked rollback-only; an {@link SQLException} from the connection is logged, while any
-     * other failure (a {@link RuntimeException}, an {@link Error}, or a checked exception the driver throws without declaring
-     * it) is thrown after the scope has been exited (it used to leave a nested scope open, and the transaction
-     * {@link Status#ACTIVE}, after an explicit rollback). Scopes opened inside this one that are still open are exited first;
-     * such a failure while exiting them is thrown after this scope has been rolled back. The connection cleanup after the
-     * outermost rollback behaves as after a commit (see {@link #commit()}): every step is attempted, and its first failure
-     * other than an {@link SQLException} of restoring the auto-commit mode or isolation level (which is logged), such as an
-     * {@link Error} from closing the connection or a checked exception the driver throws without declaring it, propagates,
-     * attached as a suppressed exception to the failure of the rollback, if any. A {@link VirtualMachineError}
-     * during a rollback action or cleanup takes precedence over ordinary failures. A failure of the database {@code ROLLBACK}
-     * other than an {@link SQLException} propagates as it is (the status is then {@link Status#FAILED_ROLLBACK}).</p>
-     *
-     * <p>A rollback of a scope that has already completed (committed, rolled back, or exited by an enclosing scope) throws
-     * {@link IllegalStateException}, as in Spring and as {@link #commit()} does (it used to be logged and ignored); the
-     * cleanup calls {@link #rollbackIfNotCommitted()} and {@link #close()} stay no-ops on a completed scope.</p>
-     *
-     * @throws IllegalStateException if called from a different thread or during a change to the same transaction's scope stack, if this scope has
-     *         already completed, or if the outermost rollback of a participating transaction cannot mark the Spring
-     *         transaction rollback-only (see {@link #rollbackIfNotCommitted()}; the status is then {@link Status#FAILED_ROLLBACK})
+     * @throws IllegalStateException if this scope has already completed (committed, rolled back, or exited by an enclosing
+     *         scope), or as {@link #rollbackIfNotCommitted()} throws it
      * @throws UncheckedSQLException if an SQL error occurs during the outermost rollback
      * @throws RuntimeException if marking the Spring transaction rollback-only fails with another exception (an {@link Error}
      *         from the mark propagates as well); the status is then {@link Status#FAILED_ROLLBACK}
@@ -1067,31 +1030,26 @@ public final class SqlTransaction implements AutoCloseable {
      * scope, and on any further call. Call it from the {@code finally} block paired with the scope (or use try-with-resources:
      * {@link #close()} does the same).
      *
-     * <p>A nested scope that is ended this way marks the transaction {@link Status#MARKED_ROLLBACK}; the database
-     * {@code ROLLBACK} is issued when the outermost scope completes. The scope is always exited: if the enclosing scope's
-     * isolation level cannot be restored on the connection, the transaction stays marked rollback-only; an
-     * {@link SQLException} from the connection is logged, while any other failure (a {@link RuntimeException}, an
-     * {@link Error}, or a checked exception the driver throws without declaring it) is propagated after the scope has been
-     * exited (for the outermost scope, after the rollback). Scopes opened inside this one that are still open are exited
-     * first. The connection cleanup after the outermost rollback behaves as after a commit (see {@link #commit()}): every
-     * step is attempted, and its first failure other than an {@link SQLException} of restoring the auto-commit mode or
-     * isolation level (which is logged), such as an {@link Error} from closing the connection or a checked exception the
-     * driver throws without declaring it, propagates, attached as a suppressed exception to the failure of the rollback, if
-     * any. A {@link VirtualMachineError} during a rollback action or cleanup takes precedence over ordinary failures.
-     * A failure of the database {@code ROLLBACK} other than an {@link SQLException} propagates as it is (the status is
-     * then {@link Status#FAILED_ROLLBACK}).</p>
+     * <p><b>Nested scope.</b> The transaction is marked rollback-only ({@link Status#MARKED_ROLLBACK}); the database
+     * {@code ROLLBACK} is issued when the outermost scope completes.</p>
      *
-     * <p>For a transaction participating in a Spring-managed transaction, the outermost rollback issues no database
-     * {@code ROLLBACK}; it marks the Spring transaction rollback-only and releases the connection to Spring (if Spring
-     * currently runs another transaction on the data source, such as {@code REQUIRES_NEW}, or none, such as
-     * {@code NOT_SUPPORTED}, it marks the suspended transaction's connection holder for {@code DataSourceTransactionManager}
-     * or {@code JdbcTransactionManager} and leaves its connection to it). If the Spring transaction cannot be marked (it has
-     * completed, it is suspended and exposes the connection through a handle of its own such as JPA, a JPA transaction that
-     * owns the connection refuses the mark or can no longer be identified, the completion of the Spring transaction has
-     * started so that the mark can't change its outcome any more, see {@link #commit()}, or the mark throws), the rollback
-     * fails with an {@link IllegalStateException} (or the mark's own failure), the status becomes
-     * {@link Status#FAILED_ROLLBACK} (Spring may still commit the work), and the in-memory changes tied to the work (such as
-     * generated IDs written back to entities) are not undone but left to the Spring transaction's outcome.</p>
+     * <p><b>Outermost scope.</b> The database {@code ROLLBACK} is issued and the status becomes {@link Status#ROLLED_BACK}, or
+     * {@link Status#FAILED_ROLLBACK} if it fails (a failure other than an {@link SQLException} propagates as it is). The
+     * connection is then cleaned up as after a {@link #commit()}; a failure of that cleanup is attached to the failure of the
+     * rollback, if any.</p>
+     *
+     * <p>The scope is always exited, after the scopes opened inside it that are still open. If the isolation level of an
+     * enclosing scope cannot be restored on the connection, the transaction stays marked rollback-only: an
+     * {@link SQLException} is logged, while any other failure propagates once this scope has ended (for the outermost scope,
+     * after the rollback). A {@link VirtualMachineError} during a rollback action or cleanup takes precedence over ordinary
+     * failures.</p>
+     *
+     * <p><b>Participating in a Spring-managed transaction.</b> The outermost rollback issues no database {@code ROLLBACK}: it
+     * marks the Spring transaction rollback-only and releases the connection to Spring. If the Spring transaction cannot be
+     * marked, or has started to complete so that the mark can't change its outcome any more (see {@link #commit()}), the
+     * rollback fails and the status becomes {@link Status#FAILED_ROLLBACK}. Spring may then still commit the work, so the
+     * in-memory changes tied to it (such as generated IDs written back to entities) are left to the Spring transaction's
+     * outcome. See <i>Inside a Spring-managed transaction</i> in the description of this class.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1105,9 +1063,8 @@ public final class SqlTransaction implements AutoCloseable {
      * }</pre>
      *
      * @throws IllegalStateException if called from a different thread, if this would end an open scope during another
-     *         change to the same transaction's scope stack, or if the outermost
-     *         rollback of a participating transaction cannot mark the Spring transaction rollback-only (see above); the status
-     *         is then {@link Status#FAILED_ROLLBACK}
+     *         change to the same transaction's scope stack, or if the outermost rollback of a participating transaction cannot
+     *         mark the Spring transaction rollback-only
      * @throws UncheckedSQLException if an SQL error occurs during the outermost rollback
      * @throws RuntimeException if marking the Spring transaction rollback-only fails with another exception (an {@link Error}
      *         from the mark propagates as well); the status is then {@link Status#FAILED_ROLLBACK}
@@ -1117,17 +1074,18 @@ public final class SqlTransaction implements AutoCloseable {
     }
 
     /**
-     * Executes {@code cmd} outside of this transaction: whatever transactions are registered on the current thread for this
-     * transaction's data source are unregistered while {@code cmd} runs (this transaction with any it shadows, or the newer
-     * transaction shadowing it, also when this one has already completed), so operations on the data source inside it acquire
-     * their own connections and commit independently. Afterwards those transactions are registered again, except the ones
-     * that completed while {@code cmd} ran (nothing is registered again if all of them did). This library's participation in
-     * Spring-managed transactions is also suspended for the transaction's data source while {@code cmd} runs, so those
-     * connections come neither from a Spring transaction this transaction participates in nor, while Spring's transaction
-     * synchronization is active, from Spring's binding of this transaction's own connection to the thread. Work on other
-     * data sources inside {@code cmd} still joins their Spring-managed transactions. If {@code cmd}
-     * leaves a transaction open, both suspensions remain in effect while it is rolled back, including
-     * during rollback callbacks.
+     * Executes {@code cmd} outside of this transaction, so that operations on this transaction's data source inside it acquire
+     * their own connections and commit independently. While {@code cmd} runs:
+     * <ul>
+     *   <li>Every transaction registered on the current thread for the data source is unregistered: this transaction with any
+     *       it shadows, or a newer transaction shadowing it (also when this one has already completed). Afterwards those still
+     *       open are registered again.</li>
+     *   <li>This library's participation in Spring-managed transactions is suspended for the data source, so the connections
+     *       come neither from a Spring transaction nor from Spring's binding of this transaction's own connection to the
+     *       thread. Work on other data sources still joins their Spring-managed transactions.</li>
+     * </ul>
+     * <p>If {@code cmd} leaves a transaction open, that transaction is rolled back, as by {@link #rollbackIfNotCommitted()} of
+     * its outermost scope, with both suspensions still in effect, and the leak is reported.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1140,16 +1098,11 @@ public final class SqlTransaction implements AutoCloseable {
      *
      * @param <E> the exception type that may be thrown during execution
      * @param cmd the {@code Runnable} to be executed outside of this transaction, must not be {@code null}
-     * @throws IllegalStateException if called from a thread other than the transaction's owner thread, or if, after
-     *         {@code cmd} completes normally, another transaction has been opened on this thread for the same data source and
-     *         was not closed. A rollback of that transaction is attempted (also when {@code cmd} throws), as by
-     *         {@link #rollbackIfNotCommitted()} of its outermost scope; if it fails (the database {@code ROLLBACK} fails, or a
-     *         participating transaction cannot mark its Spring-managed transaction rollback-only), that transaction ends in
-     *         {@link Status#FAILED_ROLLBACK}. The leak report includes rollback failures as suppressed exceptions.
-     *         If {@code cmd} throws, its exception carries the leak report as a suppressed exception.
-     *         A {@link VirtualMachineError} during cleanup takes precedence over ordinary failures and
-     *         carries the leak report and any ordinary command failure as suppressed exceptions.
-     *         The transactions unregistered for {@code cmd} are registered again as described above
+     * @throws IllegalStateException if called from a thread other than the transaction's owner thread, or if {@code cmd}
+     *         completes normally but leaves a transaction open on this thread for the same data source; failures of its
+     *         rollback are attached as suppressed exceptions. If {@code cmd} throws, its exception carries this report as a
+     *         suppressed exception instead. A {@link VirtualMachineError} during cleanup takes precedence over ordinary
+     *         failures and carries them as suppressed exceptions
      * @throws IllegalArgumentException if {@code cmd} is {@code null}
      * @throws E if the {@code Runnable} throws an exception
      */

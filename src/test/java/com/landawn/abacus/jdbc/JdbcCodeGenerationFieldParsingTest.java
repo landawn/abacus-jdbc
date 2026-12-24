@@ -14,6 +14,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple2;
 
 class JdbcCodeGenerationFieldParsingTest extends JdbcCodeGenerationUtilTestSupport {
@@ -116,17 +117,27 @@ class JdbcCodeGenerationFieldParsingTest extends JdbcCodeGenerationUtilTestSuppo
     }
 
     @Test
-    void splitJavaFieldDeclarations_ignoresSemicolonsInCommentsAndLiterals() throws Exception {
+    void splitJavaFieldDeclarations_ignoresSemicolonsInLiterals() throws Exception {
         final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("splitJavaFieldDeclarations", String.class);
         method.setAccessible(true);
-        final String source = "a = \"x;\\\"y\"; /* ; */ b = 'c';";
+        final String source = "a = \"x;\\\"y\"; b = ';';";
 
         @SuppressWarnings("unchecked")
         final List<String> declarations = (List<String>) method.invoke(null, source);
 
         assertEquals(2, declarations.size());
         assertEquals("a = \"x;\\\"y\"", declarations.get(0));
-        assertEquals("/* ; */ b = 'c'", declarations.get(1));
+        assertEquals("b = ';'", declarations.get(1));
+    }
+
+    // Comments are removed before the line is split, so a ';' or a declaration inside one adds no field.
+    @Test
+    void parseAdditionalFields_ignoresSemicolonsInCommentsBetweenDeclarations() throws Exception {
+        final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFields", List.class);
+        method.setAccessible(true);
+        final String line = "private String a = \"/* ; */\"; /* ; private int ghost; */ private int b /* ; */ = 1; // ; private int ghost;";
+
+        assertEquals(List.of(Tuple.of("String", "a"), Tuple.of("int", "b")), method.invoke(null, List.of(line)));
     }
 
     @ParameterizedTest
@@ -135,7 +146,11 @@ class JdbcCodeGenerationFieldParsingTest extends JdbcCodeGenerationUtilTestSuppo
             "new   @p.Mark(7)   Outer . @q.Tag Inner<String, Integer>()", "new <Long>   @p.Mark Outer . Inner<String, Integer>()",
             "value instanceof @p.Mark (count = 1) Pair<String, Integer>", "Outer.Inner<String, Integer> @Marker [] :: new" })
     void isGenericTypeArgumentStart_skipsNestedAnnotationsAndEnclosingTypeArguments(final String declaration) throws Exception {
-        assertTrue(invokeGenericTypePredicate(declaration, declaration.lastIndexOf('<')), declaration);
+        // splitJavaDeclarators omits annotation arguments before it looks for type arguments.
+        final Method omitArguments = JdbcCodeGenerationUtil.class.getDeclaredMethod("omitJavaAnnotationArguments", String.class);
+        omitArguments.setAccessible(true);
+        final String source = (String) omitArguments.invoke(null, declaration);
+        assertTrue(invokeGenericTypePredicate(source, source.lastIndexOf('<')), declaration);
     }
 
     @ParameterizedTest

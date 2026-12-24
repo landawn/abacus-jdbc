@@ -538,11 +538,12 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
         final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
 
         final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);
-        final Collection<String> selectPropNames = includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceColumns) : sourceColumns;
 
         if (!includeAllJoinEntities) {
-            return crudReadOps.getOrNull(id, selectPropNames);
+            return crudReadOps.getOrNull(id, sourceColumns);
         }
+
+        final Collection<String> selectPropNames = DaoUtil.includeAllSourceJoinPropNames(this, sourceColumns);
 
         // WHY: pin dynamically routed dataSource() across parent query and join loads so all queries read the same database.
         return JoinTasks.callPinned(this, () -> {
@@ -822,8 +823,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
         N.checkArgPositive(batchSize, cs.batchSize);
         final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
         final Collection<? extends ID> requestedIds = DaoUtil.snapshotArguments(ids);
-        // WHY: resolved before the empty-ids return, which runs no SQL: it rejects invalid join metadata (IAE), and argument
-        // validation precedes any early return (as before the empty-ids return was added).
+        // Resolved before the empty-ids return because it rejects invalid join metadata.
         final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, joinEntityClass);
 
         final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);
@@ -895,8 +895,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
         final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
         final Collection<? extends ID> requestedIds = distinctJoinEntityClasses.isEmpty() ? ids : DaoUtil.snapshotArguments(ids);
 
-        // WHY: resolved before the empty-ids return, which runs no SQL: it rejects invalid join metadata (IAE), and argument
-        // validation precedes any early return (as before the empty-ids return was added).
+        // Resolved before the empty-ids return because it rejects invalid join metadata.
         final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, distinctJoinEntityClasses);
 
         final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);
@@ -969,8 +968,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
         N.checkArgPositive(batchSize, cs.batchSize);
         final List<String> sourceColumns = DaoUtil.snapshotSourceSelectPropNames(sourceSelectPropNames);
         final Collection<? extends ID> requestedIds = includeAllJoinEntities ? DaoUtil.snapshotArguments(ids) : ids;
-        // WHY: resolved before the empty-ids return, which runs no SQL: it rejects invalid join metadata (IAE), and argument
-        // validation precedes any early return (as before the empty-ids return was added).
+        // Resolved before the empty-ids return because it rejects invalid join metadata.
         final Collection<String> selectPropNames = includeAllJoinEntities ? DaoUtil.includeAllSourceJoinPropNames(this, sourceColumns) : sourceColumns;
 
         final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);

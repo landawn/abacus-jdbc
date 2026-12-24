@@ -213,4 +213,50 @@ class ResultSetProxyNullMetadataTest extends TestBase {
         assertEquals(timestamp, byIndex.getObject(1));
         assertEquals(timestamp, byLabel.getObject("ts"));
     }
+
+    // A date is the only value whose conversion depends on the metadata. The driver has just reported that there is none.
+    @Test
+    void aDateAsksTheDriverForItsMetadataOncePerRead() throws SQLException {
+        final Date date = Date.valueOf("2026-01-02");
+        final ResultSet delegate = mock(ResultSet.class);
+        when(delegate.getMetaData()).thenReturn(null).thenThrow(new SQLException("second lookup"));
+        when(delegate.getObject(1)).thenReturn(date);
+        assertSame(date, ResultSetProxy.wrap(delegate).getObject(1));
+        verify(delegate, times(1)).getMetaData();
+
+        final Timestamp withTime = Timestamp.valueOf("2026-10-15 08:09:10");
+        final ResultSet oracleRow = mock(ResultSet.class);
+        when(oracleRow.getMetaData()).thenReturn(null).thenThrow(new SQLException("second lookup"));
+        when(oracleRow.getObject(1)).thenReturn(new oracle.sql.DATE(withTime));
+        when(oracleRow.getTimestamp(1)).thenReturn(withTime);
+        assertSame(withTime, ResultSetProxy.wrap(oracleRow).getObject(1));
+        verify(oracleRow, times(1)).getMetaData();
+
+        final ResultSet byLabel = mock(ResultSet.class);
+        when(byLabel.getMetaData()).thenReturn(null).thenThrow(new SQLException("second lookup"));
+        when(byLabel.findColumn("d")).thenReturn(1);
+        when(byLabel.getObject(1)).thenReturn(date);
+        assertSame(date, ResultSetProxy.wrap(byLabel).getObject("d"));
+        verify(byLabel, times(1)).getMetaData();
+    }
+
+    // The next read asks again, so a driver that reports the metadata later on is still served from then on.
+    @Test
+    void everyReadOfADateAsksForMissingMetadataAgain() throws SQLException {
+        final Timestamp timestamp = Timestamp.valueOf("2026-10-15 08:09:10");
+        final Date date = Date.valueOf("2026-10-15");
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final ResultSet delegate = mock(ResultSet.class);
+        when(delegate.getMetaData()).thenReturn(null, null, metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnClassName(1)).thenReturn(Timestamp.class.getName());
+        when(delegate.getObject(1)).thenReturn(date);
+        when(delegate.getTimestamp(1)).thenReturn(timestamp);
+        final ResultSet proxy = ResultSetProxy.wrap(delegate);
+
+        assertSame(date, proxy.getObject(1));
+        assertSame(date, proxy.getObject(1));
+        assertSame(timestamp, proxy.getObject(1));
+        verify(delegate, times(3)).getMetaData();
+    }
 }

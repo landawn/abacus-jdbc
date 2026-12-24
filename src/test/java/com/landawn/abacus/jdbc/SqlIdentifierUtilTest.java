@@ -413,22 +413,13 @@ public class SqlIdentifierUtilTest extends TestBase {
         assertTrue(failure.getMessage().contains(parameter), failure.getMessage());
     }
 
-    // The keyword-length pre-check bounds were hard-coded (2 and 17): a keyword added later outside them would have been
-    // silently accepted as an unquoted identifier. They are now derived from the keyword set.
     @Test
-    public void testUnquotedKeywordLengthBoundsMatchTheKeywordSet() throws Exception {
+    public void testUnquotedKeywordsAreRejectedInAnyLetterCase() throws Exception {
         final java.lang.reflect.Field keywordsField = SqlIdentifierUtil.class.getDeclaredField("UNQUOTED_KEYWORDS");
-        final java.lang.reflect.Field minField = SqlIdentifierUtil.class.getDeclaredField("MIN_UNQUOTED_KEYWORD_LENGTH");
-        final java.lang.reflect.Field maxField = SqlIdentifierUtil.class.getDeclaredField("MAX_UNQUOTED_KEYWORD_LENGTH");
         keywordsField.setAccessible(true);
-        minField.setAccessible(true);
-        maxField.setAccessible(true);
 
         @SuppressWarnings("unchecked")
         final java.util.Set<String> keywords = (java.util.Set<String>) keywordsField.get(null);
-
-        assertEquals(keywords.stream().mapToInt(String::length).min().orElseThrow(), minField.getInt(null));
-        assertEquals(keywords.stream().mapToInt(String::length).max().orElseThrow(), maxField.getInt(null));
 
         for (final String keyword : keywords) {
             assertFalse(SqlIdentifierUtil.isUnquotedIdentifier(keyword), keyword);

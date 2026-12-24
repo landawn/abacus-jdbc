@@ -29,6 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
@@ -203,6 +204,11 @@ final class SpringTransactionOwners {
                 return reservation == null || reservation.isObsolete();
             }
 
+            boolean isConfirmedFor(final Object scope) {
+                // As in matchesReservation: a cleared reference must not match a missing scope.
+                return scope != null && scopeRef != null && scopeRef.refersTo(scope);
+            }
+
             boolean matchesScope(final Object scope) {
                 if (scopeRef != null) {
                     return scopeRef.refersTo(scope);
@@ -222,140 +228,67 @@ final class SpringTransactionOwners {
         }
 
         synchronized void addUnsynchronizedNestedScope(final Object scope) {
-            if (scope == null || synchronization() != null || completed || deciding || uncertain) {
-                return;
+            if (scope != null && canTrackNestedScopes()) {
+                updateNestedEntries(entry -> entry.isConfirmedFor(scope), UnsynchronizedNestedEntry.confirmed(scope));
             }
-
-            if (unsynchronizedNestedEntries == null) {
-                unsynchronizedNestedEntries = new ArrayList<>(2);
-            } else {
-                boolean alreadyTracked = false;
-                for (final var it = unsynchronizedNestedEntries.iterator(); it.hasNext();) {
-                    final UnsynchronizedNestedEntry entry = it.next();
-                    if (entry.isObsolete()) {
-                        it.remove();
-                    } else if (entry.scopeRef != null && entry.scopeRef.refersTo(scope)) {
-                        alreadyTracked = true;
-                    }
-                }
-                if (alreadyTracked) {
-                    return;
-                }
-            }
-
-            unsynchronizedNestedEntries.add(UnsynchronizedNestedEntry.confirmed(scope));
         }
 
         synchronized void addUnsynchronizedPendingReservation(final RollbackActionLog.SavepointReservation reservation) {
-            if (reservation == null || reservation.isObsolete() || synchronization() != null || completed || deciding || uncertain) {
-                return;
+            if (reservation != null && !reservation.isObsolete() && canTrackNestedScopes()) {
+                updateNestedEntries(entry -> entry.matchesReservation(reservation), UnsynchronizedNestedEntry.pending(reservation));
             }
-
-            if (unsynchronizedNestedEntries == null) {
-                unsynchronizedNestedEntries = new ArrayList<>(2);
-            } else {
-                boolean alreadyTracked = false;
-                for (final var it = unsynchronizedNestedEntries.iterator(); it.hasNext();) {
-                    final UnsynchronizedNestedEntry entry = it.next();
-                    if (entry.isObsolete()) {
-                        it.remove();
-                    } else if (entry.matchesReservation(reservation)) {
-                        alreadyTracked = true;
-                    }
-                }
-                if (alreadyTracked) {
-                    return;
-                }
-            }
-
-            unsynchronizedNestedEntries.add(UnsynchronizedNestedEntry.pending(reservation));
         }
 
+        /** Replaces a pending reservation, if any, by its confirmed scope. A {@code null} scope only drops the reservation. */
         synchronized void confirmUnsynchronizedPendingReservation(final RollbackActionLog.SavepointReservation reservation, final Object scope) {
-            if (synchronization() != null || completed || deciding || uncertain) {
-                return;
-            }
-
-            if (reservation == null) {
-                // This scope has no pending reservation to confirm, even if a weak reference was cleared.
-                addUnsynchronizedNestedScope(scope);
-                return;
-            }
-
-            if (unsynchronizedNestedEntries == null) {
-                if (scope != null) {
-                    unsynchronizedNestedEntries = new ArrayList<>(2);
-                    unsynchronizedNestedEntries.add(UnsynchronizedNestedEntry.confirmed(scope));
-                }
-                return;
-            }
-
-            int replacementIndex = -1;
-            boolean scopeAlreadyPresent = false;
-            for (int i = 0; i < unsynchronizedNestedEntries.size();) {
-                final UnsynchronizedNestedEntry entry = unsynchronizedNestedEntries.get(i);
-                if (entry.matchesReservation(reservation)) {
-                    if (replacementIndex < 0 && scope != null && !scopeAlreadyPresent) {
-                        replacementIndex = i;
-                        unsynchronizedNestedEntries.set(i, UnsynchronizedNestedEntry.confirmed(scope));
-                        scopeAlreadyPresent = true;
-                        i++;
-                    } else {
-                        unsynchronizedNestedEntries.remove(i);
-                    }
-                } else if (entry.isObsolete()) {
-                    unsynchronizedNestedEntries.remove(i);
-                } else {
-                    if (scope != null && entry.scopeRef != null && entry.scopeRef.refersTo(scope)) {
-                        if (scopeAlreadyPresent) {
-                            unsynchronizedNestedEntries.remove(i);
-                            continue;
-                        }
-                        scopeAlreadyPresent = true;
-                    }
-                    i++;
-                }
-            }
-
-            if (replacementIndex < 0 && scope != null && !scopeAlreadyPresent) {
-                unsynchronizedNestedEntries.add(UnsynchronizedNestedEntry.confirmed(scope));
-            }
-
-            if (unsynchronizedNestedEntries.isEmpty()) {
-                unsynchronizedNestedEntries = null;
+            if (canTrackNestedScopes()) {
+                updateNestedEntries(entry -> entry.matchesReservation(reservation) || entry.isConfirmedFor(scope),
+                        scope == null ? null : UnsynchronizedNestedEntry.confirmed(scope));
             }
         }
 
         synchronized void removeUnsynchronizedPendingReservation(final RollbackActionLog.SavepointReservation reservation) {
-            if (reservation == null || unsynchronizedNestedEntries == null) {
-                return;
-            }
-
-            for (final var it = unsynchronizedNestedEntries.iterator(); it.hasNext();) {
-                final UnsynchronizedNestedEntry entry = it.next();
-                if (entry.isObsolete() || entry.matchesReservation(reservation)) {
-                    it.remove();
-                }
-            }
-
-            if (unsynchronizedNestedEntries.isEmpty()) {
-                unsynchronizedNestedEntries = null;
+            if (reservation != null) {
+                updateNestedEntries(entry -> entry.matchesReservation(reservation), null);
             }
         }
 
         synchronized void removeUnsynchronizedNestedScope(final Object scope) {
-            if (scope == null || unsynchronizedNestedEntries == null) {
-                return;
+            if (scope != null) {
+                updateNestedEntries(entry -> entry.matchesScope(scope), null);
             }
+        }
 
-            for (final var it = unsynchronizedNestedEntries.iterator(); it.hasNext();) {
-                final UnsynchronizedNestedEntry entry = it.next();
-                if (entry.isObsolete() || entry.matchesScope(scope)) {
-                    it.remove();
+        private boolean canTrackNestedScopes() {
+            return synchronization() == null && !completed && !deciding && !uncertain;
+        }
+
+        /**
+         * Drops the obsolete entries and those {@code matcher} accepts. {@code replacement}, if any, takes the place of the
+         * first match, as the entries are ordered from the outermost scope to the innermost, or is appended without a match.
+         * Called holding the lock.
+         */
+        private void updateNestedEntries(final Predicate<UnsynchronizedNestedEntry> matcher, final UnsynchronizedNestedEntry replacement) {
+            boolean placed = replacement == null;
+
+            if (unsynchronizedNestedEntries != null) {
+                for (final var it = unsynchronizedNestedEntries.listIterator(); it.hasNext();) {
+                    final UnsynchronizedNestedEntry entry = it.next();
+                    final boolean matches = matcher.test(entry);
+                    if (matches && !placed) {
+                        it.set(replacement);
+                        placed = true;
+                    } else if (matches || entry.isObsolete()) {
+                        it.remove();
+                    }
                 }
+            } else if (!placed) {
+                unsynchronizedNestedEntries = new ArrayList<>(2);
             }
 
-            if (unsynchronizedNestedEntries.isEmpty()) {
+            if (!placed) {
+                unsynchronizedNestedEntries.add(replacement);
+            } else if (unsynchronizedNestedEntries != null && unsynchronizedNestedEntries.isEmpty()) {
                 unsynchronizedNestedEntries = null;
             }
         }
@@ -731,10 +664,8 @@ final class SpringTransactionOwners {
          * Returns whether the outcome is unresolved, or the transaction has completed, so that its settlement may be confirmed.
          *
          * <p>Synchronized with {@link #completed()} and {@link #confirmSettled()}, which set the completion flag under this
-         * lock, so that the flag is read in one state. WHY: it was read twice without the lock, here and in
-         * {@code isUnresolved()}; a transaction completed in between, by a late clean report or another caller's
-         * confirmation, looked neither completed nor unresolved, that is active, and a bulk confirmation rejected its whole
-         * batch, leaving the other IDs unconfirmed. Bulk confirmation is rare: the lock costs nothing that matters.</p>
+         * lock. WHY: the flag is read twice, here and in {@code isUnresolved()}; a transaction completed in between would look
+         * still active, and a bulk confirmation would reject its whole batch.</p>
          *
          * @return {@code false} if the transaction is still active with no failure reported
          */

@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -63,6 +64,7 @@ import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.Jdbc;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.PreparedQuery;
+import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.annotation.Handler;
 import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.parser.ParserUtil;
@@ -755,6 +757,94 @@ public class D2ReviewFixesTest extends TestBase {
     public interface BlobDupDao extends CrudDao<BlobDupRow, String, BlobDupDao> {
     }
 
+    @CacheResult(filter = "batchGet")
+    public interface CachedBlobDao extends NonUpdateCrudDao<BlobDupRow, String, CachedBlobDao> {
+    }
+
+    public static class RejectDelivery implements Jdbc.Handler<DaoBase<?, ?>> {
+        @Override
+        public void afterInvoke(final Object result, final DaoBase<?, ?> dao, final Object[] args,
+                final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> signature) {
+            if (result != null) {
+                if (result instanceof final List<?> rows) {
+                    rows.clear(); // Failure cleanup must already have captured the original identities.
+                }
+                throw new IllegalStateException("Rejected " + signature._1.getName());
+            }
+        }
+    }
+
+    @Handler(impl = RejectDelivery.class, filter = { "list", "getOrNull", "queryForSingleNonNull", "queryForUniqueNonNull" })
+    public interface RejectReadDao extends CrudDao<BlobDupRow, String, RejectReadDao> {
+    }
+
+    @Handler(impl = RejectDelivery.class, filter = "batchGet", externalCallsOnly = true)
+    public interface RejectBatchDao extends CrudDao<BlobDupRow, String, RejectBatchDao> {
+    }
+
+    private static DataSource singleBlobSource(final List<AtomicInteger> frees) throws SQLException {
+        final JdbcDataSource ds = newH2DataSource("blob_delivery");
+        try (Connection conn = ds.getConnection();
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE d2_blob_dup (id VARCHAR(32), payload BLOB)");
+            stmt.execute("INSERT INTO d2_blob_dup VALUES ('abc', X'010203')");
+        }
+        return trackBlobFrees(ds, frees);
+    }
+
+    @Test
+    public void completedBatchesWithLocatorsBypassBothResultCaches() throws SQLException {
+        final List<AtomicInteger> frees = new ArrayList<>();
+        final DataSource ds = singleBlobSource(frees);
+        final CachedBlobDao cached = JdbcUtil.createDao(CachedBlobDao.class, ds);
+        final List<String> ids = List.of("abc");
+        final Blob first = cached.batchGet(ids).getFirst().payload;
+        first.free();
+        final Blob second = cached.batchGet(ids).getFirst().payload;
+        assertNotSame(first, second);
+        second.free();
+
+        final BlobDupDao scoped = JdbcUtil.createDao(BlobDupDao.class, ds);
+        try (var scope = JdbcUtil.openDaoCacheScope()) {
+            final Blob a = scoped.batchGet(ids).getFirst().payload;
+            a.free();
+            final Blob b = scoped.batchGet(ids).getFirst().payload;
+            assertNotSame(a, b);
+            b.free();
+        }
+        assertEquals(List.of(1, 1, 1, 1), frees.stream().map(AtomicInteger::get).toList());
+    }
+
+    @Test
+    public void failedScalarDeliveryReleasesOnlyOwnedMappersAndClassReads() throws SQLException {
+        final List<AtomicInteger> frees = new ArrayList<>();
+        final RejectReadDao dao = JdbcUtil.createDao(RejectReadDao.class, singleBlobSource(frees));
+        assertThrows(IllegalStateException.class, () -> dao.queryForSingleNonNull("payload", "abc", Jdbc.Columns.ColumnOne.GET_BLOB));
+        assertThrows(IllegalStateException.class, () -> dao.queryForUniqueNonNull("payload", "abc", Jdbc.Columns.ColumnOne.GET_BLOB));
+        assertThrows(IllegalStateException.class, () -> dao.queryForSingleNonNull("payload", Filters.eq("id", "abc"), Blob.class));
+        assertThrows(IllegalStateException.class, () -> dao.queryForUniqueNonNull("payload", Filters.eq("id", "abc"), Blob.class));
+        assertEquals(List.of(1, 1, 1, 1), frees.stream().map(AtomicInteger::get).toList());
+
+        final Blob loan = mock(Blob.class);
+        assertThrows(IllegalStateException.class, () -> dao.queryForSingleNonNull("payload", "abc", rs -> loan));
+        verify(loan, never()).free();
+    }
+
+    @Test
+    public void failedInnerAndOuterBatchDeliveryReleaseMappedLocatorsOnce() throws SQLException {
+        final List<AtomicInteger> frees = new ArrayList<>();
+        final DataSource ds = singleBlobSource(frees);
+        final RejectReadDao dao = JdbcUtil.createDao(RejectReadDao.class, ds);
+        final BlobDupRow target = new BlobDupRow();
+        target.id = "abc";
+        assertThrows(IllegalStateException.class, () -> dao.batchGet(List.of("abc")));
+        assertThrows(IllegalStateException.class, () -> dao.batchRefresh(List.of(target), List.of("payload"), 100));
+        assertThrows(IllegalStateException.class, () -> dao.refresh(target, List.of("payload")));
+        final RejectBatchDao outer = JdbcUtil.createDao(RejectBatchDao.class, ds);
+        assertThrows(IllegalStateException.class, () -> outer.batchGet(List.of("abc")));
+        assertEquals(List.of(1, 1, 1, 1), frees.stream().map(AtomicInteger::get).toList());
+    }
+
     private static DataSource trackBlobFrees(final DataSource delegate, final List<AtomicInteger> freeCounts) {
         return (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(), new Class<?>[] { DataSource.class }, (proxy, method, args) -> {
             final Object result = invokeUnwrapping(delegate, method, args);
@@ -1375,17 +1465,6 @@ public class D2ReviewFixesTest extends TestBase {
     public void testHasApplicationListOverride_DetectsMixinQueryOverride() {
         final MixedOverrideDao dao = mock(MixedOverrideDao.class);
         assertTrue(DaoUtil.hasApplicationListOverride(dao));
-    }
-
-    // F061: checkMissingJoinKeys returns early on null metadata.
-    @Test
-    @SuppressWarnings("deprecation")
-    public void testCheckMissingJoinKeys_ReturnsEarlyWhenMetadataNull() {
-        final FullJoinDao dao = mock(FullJoinDao.class);
-        doReturn(null).when(dao).targetEntityClass();
-        doReturn(null).when(dao).targetDaoInterface();
-        doReturn(null).when(dao).targetTableName();
-        assertDoesNotThrow(() -> DaoUtil.checkMissingJoinKeys(dao, List.of("children"), List.of(new ParentEntity(1L, "p1"))));
     }
 
     // F062: matchHintForBatch recognizes StringBuilder and StringBuffer keys.

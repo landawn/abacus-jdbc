@@ -32,15 +32,13 @@ import com.landawn.abacus.util.RegExUtil;
  * <p>Place this annotation on an abstract method of a DAO interface to bind that method to a SQL
  * statement. A {@code default} method executes its own body; when its last parameter is a
  * {@code String[]}, this annotation can supply SQL to that parameter for the body to execute.
- * The SQL may be written inline through {@link #value()} or referenced by id
- * from an external SQL mapper through {@link #id()} (see {@link SqlSource}). Ordinary abstract methods
- * must supply exactly one of the two: declaring both, or neither, causes DAO initialization to fail with an
- * {@code IllegalArgumentException}. A default method ending in a {@code String[]} parameter can collect
- * entries from both sources, as described by {@link #value()}. On any other {@code default} method the
+ * The SQL may be written inline through {@link #value()} or referenced by id through {@link #id()}
+ * (see {@link SqlSource} and {@link SqlScript}). An abstract method must supply exactly one entry from one
+ * of the two; {@link #value()} describes this rule and how a default method ending in a {@code String[]}
+ * parameter collects entries from both. On any other {@code default} method the
  * annotation is not used: at most one {@code value} entry and at most one {@code id} entry are ignored and the
  * body runs unchanged, while more than one {@code value} entry, or more than one {@code id} entry, fails DAO
- * initialization with {@code UnsupportedOperationException} (checked before blank-entry filtering and {@code id}
- * resolution).</p>
+ * initialization with {@code UnsupportedOperationException}.</p>
  *
  * <p>For abstract methods on a {@link com.landawn.abacus.jdbc.dao.ReadOnlyDao ReadOnlyDao}, the SQL must
  * be a {@code SELECT}. A {@link com.landawn.abacus.jdbc.dao.NonUpdateDao NonUpdateDao} also accepts
@@ -60,53 +58,65 @@ import com.landawn.abacus.util.RegExUtil;
  * example, an {@code Optional<Integer>}) fails the call with {@code NullPointerException}. Declare
  * {@link com.landawn.abacus.util.u.Nullable Nullable} to receive such a value.</p>
  *
+ * <h2>INSERT statements and generated keys</h2>
  * <p>Every non-procedure INSERT method uses the generated-key path regardless of {@link #op()} (consistent with
- * {@link QueryOperation#update}); query-only {@link QueryOperation} values ({@code exists}, {@code findFirst},
- * {@code findOnlyOne}, {@code list}, {@code query}, {@code stream}, {@code queryForSingle}, and
- * {@code queryForUnique}) are rejected on non-procedure INSERT statements with {@code UnsupportedOperationException}.
- * An INSERT method whose sole statement argument (each element of the batch for {@link #batch()}) may be the
- * DAO entity, judged from the parameter's declared type,
- * writes back and returns the entity's id when inserting into the DAO's own table. An entity used as parameters
- * for another destination retains its original ID; that destination's key is converted to the declared return type.
- * Such a non-batch INSERT method may return {@code void}, {@code Void}, the DAO ID type (or a
- * supertype capable of holding that ID), or {@link com.landawn.abacus.util.u.Optional Optional&lt;ID&gt;}; a
- * return type narrower than the DAO ID type is rejected during DAO creation because a generated ID could not be
- * returned safely. When such an entity argument inserts into the DAO's own table and the driver returns no generated
- * key, an {@code Optional<ID>} holds the entity's own id unless that id is unset or the statement inserted no row (for
- * example {@code INSERT ... SELECT ... WHERE} matching no row), in which case it is empty; inserts into another
- * destination and scalar-argument INSERTs remain empty. Such a batch INSERT may return {@code void}, {@code Void}, or {@code List<ID>}; raw lists and incompatible
- * element types are rejected. The ID type is the one declared by a {@code CrudDao}; for a DAO that declares none
- * it is the entity's id property type ({@link com.landawn.abacus.util.EntityId EntityId} for a composite id).
- * For an INSERT whose arguments cannot be DAO entities (such as scalars or batch rows declared as {@code T[]}),
- * the generated key is converted to the declared key type. A batch INSERT returns a {@code List} of keys.
- * For these non-entity INSERTs, {@code void} and {@code Void} request no generated keys.
- * The proxy resolves the INSERT destination after substituting fragments, using the connection's namespace
- * and identifier case rules. When a key is needed for the DAO's own table, the proxy requests the ID
- * columns by name even with scalar arguments.
- * For another destination whose key is returned, a single primary-key column is selected only if JDBC reports it as
- * auto-incremented or generated. Otherwise,
- * complete column metadata must identify exactly one identity column, or (when there are no identities) exactly one
- * generated column. Column metadata is looked up using the stored table identifiers returned by primary-key metadata,
- * so case-insensitive SQL names can differ from the stored spelling without conflating distinct quoted tables.
- * Defaults alone do not establish generation: the caller may have supplied that value. Unknown or
- * ambiguous generation metadata for a known primary key, and composite primary keys, are rejected before execution.
- * Primary-key rows with a missing column name or conflicting table identifiers also fail before execution.
- * Duplicate rows for the same key are accepted even when a driver omits a catalog or schema.
- * If primary-key lookup is unsupported or returns no key, the driver's generated-key result
- * must have exactly one column. A failure reading or closing a returned metadata cursor stops the INSERT.
- * Multiple returned columns cause {@code SQLException} rather than guessing which is the
- * key. That fallback check happens after execution: an auto-committed single INSERT may already be stored, while a
- * multi-row batch rolls back. Use {@link JdbcUtil#prepareQuery(java.sql.Connection, String, String[])} with explicit key
- * columns when automatic selection is unsuitable. Other-table keys are read independently of the DAO's ID type or
- * custom ID extractor, and converted to the declared return type (the element type for {@code Optional} or {@code List});
- * unset-key checks likewise use that returned value. Inserts into the DAO's own table retain its ID extraction.
- * When the statement binds the whole entity as a single value, a placeholder named {@code :id} still
- * refers to the entity. The proxy assigns a returned key without first comparing it to the ID property.
- * Binding the value or recording rollback state may still read the original ID.
- * On a DAO whose entity class has no id property, every INSERT method must return {@code void} or {@code Void}. Each of
- * those return-type rules is enforced at DAO creation and a violation fails with
- * {@code UnsupportedOperationException}.</p>
+ * {@link QueryOperation#update}). The query-only operations {@code exists}, {@code findFirst},
+ * {@code findOnlyOne}, {@code list}, {@code query}, {@code stream}, {@code queryForSingle} and
+ * {@code queryForUnique} are rejected on such statements with {@code UnsupportedOperationException}.</p>
  *
+ * <p>The return type is checked at DAO creation, and a violation fails with {@code UnsupportedOperationException}.
+ * The rules depend on whether the sole statement argument (each element of the batch for {@link #batch()}) may be
+ * the DAO entity, judged from the parameter's declared type:</p>
+ * <ul>
+ *   <li><b>Entity argument, single INSERT:</b> {@code void}, {@code Void}, the DAO ID type or a supertype capable of
+ *       holding it, or {@link com.landawn.abacus.util.u.Optional Optional&lt;ID&gt;}. A type narrower than the
+ *       ID type is rejected because it could not hold every generated ID.</li>
+ *   <li><b>Entity argument, batch INSERT:</b> {@code void}, {@code Void} or {@code List<ID>}. Raw lists and
+ *       incompatible element types are rejected.</li>
+ *   <li><b>Other arguments</b> (such as scalars, or batch rows declared as {@code T[]}): the generated key is converted
+ *       to the declared key type, and a batch returns a {@code List} of keys. {@code void} and {@code Void} request
+ *       no generated keys.</li>
+ *   <li><b>Entity class without an id property:</b> only {@code void} or {@code Void}, whatever the arguments.</li>
+ * </ul>
+ * <p>The ID type is the one declared by a {@code CrudDao}; for a DAO that declares none
+ * it is the entity's id property type ({@link com.landawn.abacus.util.EntityId EntityId} for a composite id).</p>
+ *
+ * <p>The proxy resolves the INSERT destination after substituting fragments, using the connection's namespace
+ * and identifier case rules.</p>
+ * <ul>
+ *   <li><b>DAO's own table:</b> when a key is needed, the proxy requests the ID columns by name, even with scalar
+ *       arguments, and reads them with the DAO's ID extraction. An entity argument receives the generated ID, and
+ *       the method returns the entity's ID. If the driver returns no key, an {@code Optional<ID>} holds the entity's
+ *       own ID; it is empty if that ID is unset or the statement inserted no row (for example
+ *       {@code INSERT ... SELECT ... WHERE} matching no row).</li>
+ *   <li><b>Another table:</b> an entity used as parameters retains its original ID. The key is read independently of
+ *       the DAO's ID type and custom ID extractor, and is converted to the declared return type (the element type for
+ *       {@code Optional} or {@code List}).</li>
+ * </ul>
+ * <p>With scalar arguments, or for another table, an {@code Optional} result is empty when the driver returns no key.</p>
+ *
+ * <p>For another table whose key is returned, the key column is selected as follows:</p>
+ * <ol>
+ *   <li>A single primary-key column is used if JDBC reports it as auto-incremented or generated.</li>
+ *   <li>Otherwise, complete column metadata must identify exactly one identity column or, when there are no
+ *       identities, exactly one generated column. A column default does not establish generation, because the caller
+ *       may have supplied that value.</li>
+ *   <li>If primary-key lookup is unsupported or returns no key, the driver's generated-key result must have exactly
+ *       one column; several cause {@code SQLException}. This check happens after execution: an auto-committed single
+ *       INSERT may already be stored, while a multi-row batch rolls back.</li>
+ * </ol>
+ * <p>Composite primary keys, unknown or ambiguous generation metadata for a known primary key, primary-key rows with a
+ * missing column name or conflicting table identifiers, and a failure reading or closing a metadata cursor stop the
+ * INSERT before execution. Column metadata is looked up using the stored table identifiers returned by primary-key
+ * metadata, so case-insensitive SQL names can differ from the stored spelling. Duplicate rows for the same key are
+ * accepted even when a driver omits a catalog or schema. When automatic selection is unsuitable, use
+ * {@link JdbcUtil#prepareQuery(java.sql.Connection, String, String[])} with explicit key columns.</p>
+ *
+ * <p>When the statement binds the whole entity as a single value, a placeholder named {@code :id} still
+ * refers to the entity. The proxy assigns a returned key without first comparing it to the ID property.
+ * Binding the value or recording rollback state may still read the original ID.</p>
+ *
+ * <h2>Return types and exceptions</h2>
  * <p>A query method may return {@code void} (or {@code Void}) when it runs only for its side effect, for example
  * {@code SELECT ... FOR UPDATE}: the statement is executed and its rows are discarded. Non-unique void queries read
  * all rows to the end; queries with {@code findOnlyOne}/{@code queryForUnique} semantics stop as soon as a second
@@ -123,6 +133,7 @@ import com.landawn.abacus.util.RegExUtil;
  * declaring either on a {@code Stream}-returning method, fails DAO initialization with
  * {@code UnsupportedOperationException}.</p>
  *
+ * <h2>Parameters and resources</h2>
  * <p>Use {@link Bind} for named values and {@link BindList} for variable-length lists in positional SQL.
  * Declare stored-procedure outputs with {@link OutParameter} or {@link OutParameters}. Each query argument
  * may have only one of {@link Bind}, {@link BindList}, {@link SqlFragment} and {@link SqlFragmentList}.
@@ -192,9 +203,6 @@ import com.landawn.abacus.util.RegExUtil;
  * }
  * }</pre>
  *
- * <p>This annotation is retained at runtime ({@link RetentionPolicy#RUNTIME}) and may only be applied
- * to methods ({@link ElementType#METHOD}).</p>
- *
  * @see Bind
  * @see BindList
  * @see SqlFragment
@@ -215,14 +223,14 @@ public @interface Query {
      * Specifies the inline SQL statement(s) to execute.
      * This can contain any valid SQL, including SELECT, INSERT, UPDATE, DELETE, or stored procedure calls.
      *
-     * <p>An ordinary abstract DAO method must specify exactly one entry; supplying more than one entry
-     * (in {@code value} or {@link #id()}) fails DAO initialization with {@code UnsupportedOperationException}
-     * (checked before blank-entry filtering and {@code id} resolution), while supplying one entry in both
-     * {@code value} and {@link #id()} fails with {@link IllegalArgumentException}.
-     * When the annotated method is a {@code default} method whose last parameter is a {@code String[]}, all
+     * <p>An abstract DAO method must specify exactly one entry, in either {@code value} or {@link #id()}. More than one
+     * entry in either element fails DAO initialization with {@code UnsupportedOperationException} (checked before
+     * blank-entry filtering and {@code id} resolution). An entry in both elements, or in neither, fails with
+     * {@link IllegalArgumentException}.</p>
+     *
+     * <p>A {@code default} method whose last parameter is a {@code String[]} can specify any number of entries. All
      * non-blank entries from {@code value} and all entries from {@link #id()} are collected, dereferenced through
-     * the SQL mapper if applicable, and passed to that {@code String[]} parameter at runtime. Blank {@code value}
-     * entries are dropped; if no entries remain, the argument check and injection are skipped and caller-supplied
+     * the SQL mapper if applicable, and passed to that parameter at runtime. If no entries remain, caller-supplied
      * {@code String[]} values pass through. Otherwise, the caller must leave that
      * parameter empty; passing any SQL in it fails the call with {@code IllegalArgumentException}. Inline
      * SQL is passed as written (only trimmed and without a trailing {@code ;}, as described below), but SQL resolved
@@ -232,7 +240,9 @@ public @interface Query {
      * <p>The SQL can include:</p>
      * <ul>
      *   <li>Named parameters using {@code :paramName} syntax for value binding</li>
-     *   <li>Template variables using {@code {variableName}} syntax (defined by {@link SqlFragment} or {@link SqlFragmentList}); set {@link #fragmentsContainNamedParameters()} to {@code true} if the replaced fragments contain named parameters</li>
+     *   <li>Template variables using {@code {variableName}} syntax (defined by {@link SqlFragment} or
+     *       {@link SqlFragmentList}); set {@link #fragmentsContainNamedParameters()} to {@code true} if the replaced
+     *       fragments contain named parameters</li>
      *   <li>Standard SQL features like JOINs, subqueries, CTEs (Common Table Expressions), window functions, etc.</li>
      *   <li>Database-specific SQL extensions and functions</li>
      * </ul>
@@ -303,51 +313,21 @@ public @interface Query {
      * {@code value} entry matching a mapper id is dereferenced to SQL text, while mapper attributes are not
      * applied.</p>
      *
-     * <p>Note: On an abstract method exactly one of {@code value} or {@link #id()} must be non-empty; specifying both
-     * or neither causes initialization to fail with an {@code IllegalArgumentException}. The only exception is
-     * a {@code default} method whose last parameter is a {@code String[]} (see above), which collects every
-     * entry from both {@code value} and {@link #id()} at runtime.</p>
-     *
-     * @return inline SQL statement lines; empty by default when using {@link #id()}
+     * @return the inline SQL statement(s); empty by default when using {@link #id()}
      */
     String[] value() default {};
 
     /**
-     * Specifies SQL statement identifier lines referencing SQL defined in an external SQL mapper
-     * (see {@link SqlSource}) or in a {@link SqlScript} field on the DAO.
-     * Referencing SQL by id keeps complex or reused statements out of the annotated method,
-     * enabling better organization and reusability.
-     * Each id entry must be a valid Java identifier as per {@link RegExUtil#JAVA_IDENTIFIER_MATCHER}, and
-     * must resolve to a non-empty SQL statement; an id that is not a Java identifier, or that no
-     * {@link SqlSource} entry, no {@link SqlScript} field and no SQL mapper supplied when the DAO is created defines, fails DAO
-     * initialization with
-     * {@code IllegalArgumentException}.
+     * Specifies the id(s) of SQL defined in an external SQL mapper (see {@link SqlSource}), in a {@link SqlScript}
+     * field on the DAO, or in the SQL mapper supplied when the DAO is created. This keeps complex or reused
+     * statements out of the annotated method.
      *
-     * <p>An ordinary abstract DAO method must specify exactly one entry; supplying more than one entry
-     * (in {@link #value()} or {@code id}) fails DAO initialization with {@code UnsupportedOperationException}
-     * (checked before blank-entry filtering and {@code id} resolution), while supplying one entry in both
-     * {@link #value()} and {@code id} fails with {@link IllegalArgumentException}.
-     * When the annotated method is a {@code default} method whose last parameter is a {@code String[]}, all
-     * non-blank entries from {@link #value()} and all entries from {@code id} are collected, dereferenced through
-     * the SQL mapper if applicable, and passed to that {@code String[]} parameter at runtime. Blank {@code value}
-     * entries are dropped; if no entries remain, the argument check and injection are skipped and caller-supplied
-     * {@code String[]} values pass through. Otherwise, the caller must leave that
-     * parameter empty; passing any SQL in it fails the call with {@code IllegalArgumentException}. SQL
-     * resolved from an id is passed in its parameterized form ({@code ?} markers in place of named
-     * parameters), so the body must bind it positionally.</p>
+     * <p>Each id must be a valid Java identifier as per {@link RegExUtil#JAVA_IDENTIFIER_MATCHER} and
+     * must resolve to a non-empty SQL statement; otherwise DAO initialization fails with
+     * {@code IllegalArgumentException}.</p>
      *
-     * <p>The SQL mapper can be specified at the DAO interface level using the {@link SqlSource} annotation,
-     * which points to XML files or other configuration sources containing SQL definitions.</p>
-     *
-     * <p>Benefits of using external SQL mappers:</p>
-     * <ul>
-     *   <li>Better separation of concerns (SQL separate from Java)</li>
-     *   <li>Easier maintenance of complex multi-line SQL statements</li>
-     *   <li>SQL reusability across multiple DAO methods or interfaces</li>
-     *   <li>Simplified SQL formatting and readability</li>
-     *   <li>Support for SQL variants based on database type</li>
-     *   <li>Centralized SQL management and version control</li>
-     * </ul>
+     * <p>{@link #value()} describes how many entries the two elements accept together, and how a {@code default}
+     * method ending in a {@code String[]} parameter receives the resolved SQL.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -374,32 +354,18 @@ public @interface Query {
      * // </sql>
      * }</pre>
      *
-     * <p>Note: On an abstract method exactly one of {@link #value()} or {@code id} must be non-empty; specifying both
-     * or neither causes initialization to fail with an {@code IllegalArgumentException}. The only exception is
-     * a {@code default} method whose last parameter is a {@code String[]} (see above), which collects every
-     * entry from both {@link #value()} and {@code id} at runtime.</p>
-     *
-     * @return SQL statement id lines resolved through the SQL mapper or a {@link SqlScript} field;
-     *         empty by default when using {@link #value()}
+     * @return the SQL statement id(s); empty by default when using {@link #value()}
      * @see RegExUtil#JAVA_IDENTIFIER_MATCHER
      */
     String[] id() default {};
 
     /**
-     * Specifies the operation type for this query.
-     * This determines how the SQL statement is executed and how results are processed.
-     *
-     * <p>The operation type influences:</p>
-     * <ul>
-     *   <li>Result set processing strategy</li>
-     *   <li>Return type handling and conversion</li>
-     *   <li>Performance optimizations applied by the framework</li>
-     *   <li>Expected behavior for edge cases (e.g., empty results)</li>
-     * </ul>
+     * Specifies how the SQL statement is executed and how its results are processed. The default lets the
+     * framework decide from the SQL, the method name and the return type, which is sufficient in most cases.
      *
      * <p>Common operation types:</p>
      * <ul>
-     *   <li>{@link QueryOperation#DEFAULT} - Framework determines operation based on SQL and return type (recommended for most cases)</li>
+     *   <li>{@link QueryOperation#DEFAULT} - Framework determines the operation (recommended for most cases)</li>
      *   <li>{@link QueryOperation#list} - Returns all results as a List</li>
      *   <li>{@link QueryOperation#stream} - (Deprecated) Returns results as an Abacus
      *       {@link com.landawn.abacus.util.stream.Stream}; prefer {@link QueryOperation#DEFAULT} with that return type</li>
@@ -407,8 +373,8 @@ public @interface Query {
      *       {@link com.landawn.abacus.util.u.Optional} when the method has that return type, otherwise the bare value or the return
      *       type's empty/default value when none)</li>
      *   <li>{@link QueryOperation#findOnlyOne} - Returns at most one result (wrapped in an Abacus
-     *       {@link com.landawn.abacus.util.u.Optional} when the method has that return type, otherwise the bare value or the return type's default value when none);
-     *       throws {@code DuplicateResultException} if more than one is found</li>
+     *       {@link com.landawn.abacus.util.u.Optional} when the method has that return type, otherwise the bare value or the return
+     *       type's default value when none); throws {@code DuplicateResultException} if more than one is found</li>
      *   <li>{@link QueryOperation#exists} - Returns boolean indicating if any results exist</li>
      *   <li>{@link QueryOperation#queryForSingle} - Returns a single scalar value</li>
      *   <li>{@link QueryOperation#queryForUnique} - Returns at most one scalar value using the declared optional/nullable wrapper,
@@ -447,18 +413,6 @@ public @interface Query {
      * int purgeOldLogs(@Bind("cutoff") Date cutoff) throws SQLException;
      * }</pre>
      *
-     * <p>When to specify explicitly:</p>
-     * <ul>
-     *   <li>For existence checks: use {@code QueryOperation.exists} for performance</li>
-     *   <li>For scalar aggregates: use {@code QueryOperation.queryForSingle}</li>
-     *   <li>When you need strict validation: use {@code QueryOperation.findOnlyOne}</li>
-     *   <li>For large result sets: return an Abacus {@link com.landawn.abacus.util.stream.Stream}
-     *       with an appropriate fetch size (the framework streams automatically)</li>
-     * </ul>
-     *
-     * <p>Note: In most cases, {@link QueryOperation#DEFAULT} is sufficient as the framework intelligently
-     * determines the appropriate operation based on the SQL statement type and method return type.</p>
-     *
      * @return the operation type, defaults to {@link QueryOperation#DEFAULT}
      * @see QueryOperation
      */
@@ -467,29 +421,33 @@ public @interface Query {
     /**
      * Indicates whether the SQL statement is a stored procedure call.
      * When {@code true}, the framework treats the SQL as a callable statement
-     * and handles input/output parameters accordingly.
-     * A single unannotated {@link java.util.Map} parameter supplies callable parameter names as its keys
-     * (unless {@link #collectionAsSingleParameter()} is {@code true}, in which case it is bound as one value).
-     * Both these keys and {@link Bind @Bind} names use the JDBC driver's named setters.
-     * Even with {@code ?} markers, each {@code @Bind} must resolve to a distinct, nonblank name.
-     * A single bean, record or {@link com.landawn.abacus.util.EntityId} parameter cannot supply procedure
-     * parameters in positional {@code ?} SQL and causes DAO initialization to throw {@link UnsupportedOperationException}
-     * even when {@link #collectionAsSingleParameter()} is {@code true} or {@code @Bind} is present; in named-parameter
-     * procedure SQL it can be bound as one value via {@code @Bind} or {@link #collectionAsSingleParameter()}, and
-     * without either of them it also causes DAO initialization to throw {@link UnsupportedOperationException}.
-     * Otherwise (no {@code @Bind}, no {@code Map}) the IN values are bound to positions {@code 1..n} in
-     * method-parameter order, regardless of the positions declared by {@link OutParameter#position()}, so
-     * OUT-only positions must follow every IN position. Likewise, with {@link #injectCurrentTimeParameters()} the
-     * system-time markers ({@code :now}, {@code :sysTime}, {@code :sysDate}) of named procedure SQL must follow every
-     * position filled this way (or bind the IN values with {@code @Bind}); a system-time marker among those positions
-     * causes DAO initialization to throw {@link UnsupportedOperationException}. When the number of those positions is
+     * and handles input/output parameters accordingly. The arguments supply the IN values as follows:
+     *
+     * <ul>
+     *   <li><b>By name:</b> through {@link Bind @Bind}, or through a single unannotated {@link java.util.Map} parameter
+     *       whose keys are the callable parameter names (unless {@link #collectionAsSingleParameter()} is {@code true},
+     *       in which case it is bound as one value). Both use the JDBC driver's named setters. Even with {@code ?}
+     *       markers, each {@code @Bind} must resolve to a distinct, nonblank name.</li>
+     *   <li><b>By position:</b> otherwise, the IN values are bound to positions {@code 1..n} in
+     *       method-parameter order, regardless of the positions declared by {@link OutParameter#position()}, so
+     *       OUT-only positions must follow every IN position.</li>
+     *   <li><b>A single bean, record or {@link com.landawn.abacus.util.EntityId}</b> never supplies parameters from its
+     *       properties. In named-parameter procedure SQL it can be bound as one value via {@code @Bind} or
+     *       {@link #collectionAsSingleParameter()}. Without either of them, and always in positional {@code ?} SQL, it
+     *       fails DAO initialization with {@link UnsupportedOperationException}.</li>
+     * </ul>
+     *
+     * <p>With {@link #injectCurrentTimeParameters()}, the system-time markers ({@code :now}, {@code :sysTime},
+     * {@code :sysDate}) of named procedure SQL must follow every IN value bound by position (see above); a system-time marker
+     * among those positions fails DAO initialization with {@link UnsupportedOperationException}. Bind the IN values with
+     * {@code @Bind} to avoid this restriction. When the number of those positions is
      * only known per call (a single {@code Collection} or reference array argument without {@link #collectionAsSingleParameter()},
      * or the rows of a variable-width {@link #batch()} call, which are always bound by position), only other
      * system-time markers and registered OUT parameters may follow the first system-time marker.
-     * {@code collectionAsSingleParameter} binds only one fixed position, so another input marker may follow a clock
+     * {@code collectionAsSingleParameter} binds only one fixed position, so another input marker may follow a system-time
      * marker in that layout. An argument or batch row that reaches a system-time position
      * causes {@link IllegalArgumentException} before statement preparation. Layouts determined by SQL fragments
-     * are also checked at invocation time.
+     * are also checked at invocation time.</p>
      *
      * <p>Inline callable SQL retains its marker spelling. For a call loaded by SQL id, the mapper
      * supplies JDBC {@code ?} markers. With {@link #fragmentsContainNamedParameters()} enabled,
@@ -510,13 +468,6 @@ public @interface Query {
      *
      * // BigDecimal bonus = dao.calculateBonus(1L, 95).getOutParamValue(3);
      * }</pre>
-     *
-     * <p>When to use:</p>
-     * <ul>
-     *   <li>Calling stored procedures or functions in the database</li>
-     *   <li>When the SQL syntax follows the callable statement format (e.g., {@code {call procedure_name(?, ?)}})</li>
-     *   <li>When using output parameters that need to be registered and retrieved</li>
-     * </ul>
      *
      * <p><b>Procedure-only features:</b> {@link OutParameter @OutParameter}/{@link OutParameters @OutParameters}
      * and the {@link QueryOperation#listAll}, {@link QueryOperation#queryAll}, {@link QueryOperation#streamAll}
@@ -644,23 +595,9 @@ public @interface Query {
      * <p>Choose a {@link #batchSize()} with the target driver and realistic input. Larger batches
      * can reduce network traffic at the cost of additional buffering.</p>
      *
-     * <p>Error handling:</p>
-     * <ul>
-     *   <li>If a batch item fails, the driver may report partial execution. The proxy starts or joins
-     *       a transaction for INSERT and UPDATE/DELETE batches of more than one element, so the batch is rolled back.</li>
-     *   <li>Use {@link Transactional} to include the batch in a larger unit of work</li>
-     *   <li>Validate data before batching to minimize mid-batch failures</li>
-     * </ul>
-     *
-     * <p>Best practices:</p>
-     * <ul>
-     *   <li>Use batch operations for bulk data loading and imports</li>
-     *   <li>Set appropriate {@link #batchSize()} based on your data and environment</li>
-     *   <li>Use {@link #queryTimeoutSeconds()} for long-running batch operations</li>
-     *   <li>Monitor memory usage with large batches</li>
-     *   <li>Consider using transactions to ensure all-or-nothing semantics</li>
-     *   <li>Validate that each batch row supplies every SQL parameter required by the statement</li>
-     * </ul>
+     * <p>If a batch item fails, the driver may report partial execution. The proxy starts or joins
+     * a transaction for INSERT and UPDATE/DELETE batches of more than one element, so the batch is rolled back.
+     * Use {@link Transactional} to include the batch in a larger unit of work.</p>
      *
      * @return {@code true} for batch operations; {@code false} (default) for single operations
      * @see #batchSize()
@@ -805,25 +742,15 @@ public @interface Query {
      * without requiring any of them to be passed as method parameters. This option applies only to
      * named-parameter SQL (including named stored-procedure calls); it is ignored on positional ({@code ?}) SQL.
      *
-     * <p>This feature is useful for:</p>
-     * <ul>
-     *   <li>Audit logging with automatic timestamp capture</li>
-     *   <li>Filtering by current time without manual parameter passing</li>
-     *   <li>Time-based record selection (e.g., active records, current events)</li>
-     *   <li>Consistency in timestamp usage across operations</li>
-     *   <li>Reducing boilerplate code for time-related queries</li>
-     * </ul>
-     *
      * <p><strong>Note:</strong> This feature is marked as {@link Beta} and may change in future versions.</p>
      *
-     * <p>Basic examples:</p>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Finding currently active records
      * @Query(value = "SELECT * FROM promotions " +
-     *               "WHERE start_date <= :sysTime AND end_date >= :sysDate",
+     *               "WHERE start_date <= :sysDate AND end_date >= :sysDate",
      *        injectCurrentTimeParameters = true)
      * List<Promotion> findActivePromotions() throws SQLException;
-     * // :sysTime and :sysDate are automatically set to current timestamp and date
      *
      * // Audit logging
      * @Query(value = "INSERT INTO audit_log (action, user_id, timestamp) " +
@@ -831,59 +758,11 @@ public @interface Query {
      *        injectCurrentTimeParameters = true)
      * void logAction(@Bind("action") String action, @Bind("userId") Long userId) throws SQLException;
      *
-     * // Updating with timestamp
-     * @Query(value = "UPDATE users SET last_login = :sysTime WHERE id = :id",
-     *        injectCurrentTimeParameters = true)
-     * int updateLastLogin(@Bind("id") Long id) throws SQLException;
-     * }</pre>
-     *
-     * <p>Advanced examples:</p>
-     * <pre>{@code
-     * // Complex time-based filtering
-     * @Query(value = "SELECT e.* FROM events e " +
-     *               "WHERE e.start_time <= :sysTime " +
-     *               "  AND e.end_time >= :sysTime " +
-     *               "  AND e.category = :category",
-     *        injectCurrentTimeParameters = true)
-     * List<Event> findCurrentEvents(@Bind("category") String category) throws SQLException;
-     *
-     * // Combining with other parameters
-     * @Query(value = "SELECT * FROM subscriptions " +
-     *               "WHERE user_id = :userId " +
-     *               "  AND start_date <= :sysTime " +
-     *               "  AND (end_date IS NULL OR end_date >= :sysTime)",
-     *        injectCurrentTimeParameters = true)
-     * List<Subscription> findActiveSubscriptions(@Bind("userId") Long userId) throws SQLException;
-     *
-     * // Data archival based on current time
-     * @Query(value = "INSERT INTO archive_logs " +
-     *               "SELECT *, :sysTime as archived_at FROM logs " +
-     *               "WHERE created_date < :cutoffDate",
-     *        injectCurrentTimeParameters = true)
-     * void archiveOldLogs(@Bind("cutoffDate") Date cutoffDate) throws SQLException;
-     *
-     * // Scheduled task execution tracking
-     * @Query(value = "UPDATE scheduled_tasks " +
-     *               "SET last_run = :sysTime, run_count = run_count + 1 " +
-     *               "WHERE task_id = :taskId",
-     *        injectCurrentTimeParameters = true)
-     * int updateTaskExecution(@Bind("taskId") String taskId) throws SQLException;
-     * }</pre>
-     *
-     * <p>Multiple timestamp usage:</p>
-     * <pre>{@code
-     * // Using :sysTime multiple times in the same query
+     * // Using :sysTime more than once in the same query
      * @Query(value = "INSERT INTO user_sessions (user_id, created_at, last_activity) " +
      *               "VALUES (:userId, :sysTime, :sysTime)",
      *        injectCurrentTimeParameters = true)
      * void createSession(@Bind("userId") Long userId) throws SQLException;
-     *
-     * // Combining automatic and manual timestamps
-     * @Query(value = "SELECT * FROM bookings " +
-     *               "WHERE booking_date >= :startDate " +
-     *               "  AND booking_date <= :sysDate",
-     *        injectCurrentTimeParameters = true)
-     * List<Booking> findBookingsSince(@Bind("startDate") Date startDate) throws SQLException;
      * }</pre>
      *
      * <p>Important considerations:</p>
@@ -891,24 +770,15 @@ public @interface Query {
      *   <li>The system-time parameters ({@code :now}, {@code :sysTime}, {@code :sysDate}) derive from
      *       one clock reading per execution. A batch captures a separate reading for each row,
      *       so timestamps may differ between rows.</li>
-     *   <li>The value is obtained from the application server's system time, not the database server</li>
-     *   <li>For database server time, use SQL functions like {@code CURRENT_TIMESTAMP} or {@code NOW()} instead</li>
-     *   <li>The timestamp format and precision depend on the database column type and JDBC driver</li>
-     *   <li>Applies only to named-parameter SQL (ignored on positional {@code ?} SQL)</li>
+     *   <li>The value is the application's system time. For database server time, use SQL functions
+     *       like {@code CURRENT_TIMESTAMP} or {@code NOW()} instead.</li>
+     *   <li>The stored precision depends on the database column type and JDBC driver</li>
      *   <li>Explicitly binding a reserved name with {@code @Bind("now")}, {@code @Bind("sysTime")}, or
      *       {@code @Bind("sysDate")} (or a Java parameter of those names when {@code @Bind} is empty) on a
      *       named query fails DAO creation with {@code UnsupportedOperationException}</li>
      *   <li>For an unannotated bean, record, {@code Map} or {@code EntityId}, the injected value
      *       takes precedence over a property or key named {@code now}, {@code sysTime} or {@code sysDate}
      *       when binding the statement. The proxy leaves the caller's object unchanged.</li>
-     * </ul>
-     *
-     * <p>When not to use this feature:</p>
-     * <ul>
-     *   <li>When you need explicit control over the timestamp value</li>
-     *   <li>When you need database server time instead of application time</li>
-     *   <li>When the timestamp should be passed in from external sources</li>
-     *   <li>When you need different timestamps for different parts of a complex operation</li>
      * </ul>
      *
      * @return {@code true} to automatically inject current timestamp as {@code :sysTime} or {@code :now},

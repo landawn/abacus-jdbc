@@ -73,15 +73,7 @@ public @interface Handlers {
 
     /**
      * Returns the array of {@link Handler} annotations contained in this list.
-     * The handlers will be processed in the order they appear in this array.
-     *
-     * <p>When multiple handlers are applied to a DAO or method, they form
-     * a chain of interceptors. Each handler may:</p>
-     * <ul>
-     *   <li>Inspect arguments and run custom logic in {@code beforeInvoke}.</li>
-     *   <li>Mutate mutable elements within the {@code args} array (e.g., entity fields).</li>
-     *   <li>Observe the return value and run custom logic in {@code afterInvoke}.</li>
-     * </ul>
+     * The handlers form a chain in the order they appear in this array, as described above.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -100,11 +92,8 @@ public @interface Handlers {
      * }
      * }</pre>
      *
-     * <p>This element is mandatory and has no default value. When the compiler synthesizes the
-     * container from repeated {@link Handler @Handler} annotations it populates this array. An
-     * explicit container must supply the array. An empty array installs no handlers. Declaring
-     * the container directly on a {@link NonDBOperation} method is rejected even if the array
-     * is empty.</p>
+     * <p>An empty array installs no handlers. Declaring the container directly on a
+     * {@link NonDBOperation} method is rejected even if the array is empty.</p>
      *
      * @return the array of {@link Handler} annotations contained in this list
      */

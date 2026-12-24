@@ -435,12 +435,11 @@ class JdbcCodeGenerationUtilD7FixesTest extends JdbcCodeGenerationUtilTestSuppor
 
     // F173
     @Test
-    void skipTypeAnnotationsBackwardHandlesParenthesesInsideStringAndCharLiterals() throws Exception {
-        final var method = JdbcCodeGenerationUtil.class.getDeclaredMethod("isGenericTypeArgumentStart", String.class, int.class);
+    void splitJavaDeclaratorsHandlesParenthesesInsideAnnotationStringAndCharLiterals() throws Exception {
+        final var method = JdbcCodeGenerationUtil.class.getDeclaredMethod("splitJavaDeclarators", String.class);
         method.setAccessible(true);
-        final String withStrParen = "new @Tag(\"(\") Pair<String, Integer>()";
-        assertTrue((boolean) method.invoke(null, withStrParen, withStrParen.lastIndexOf('<')), withStrParen);
-        final String withCharParen = "new @Tag('(') Pair<String, Integer>()";
-        assertTrue((boolean) method.invoke(null, withCharParen, withCharParen.lastIndexOf('<')), withCharParen);
+        assertEquals(List.of("Object a = new @Tag  Pair<String, Integer>()", "b"),
+                method.invoke(null, "Object a = new @Tag(\"(\") Pair<String, Integer>(), b"));
+        assertEquals(List.of("Object a = new @Tag  Pair<String, Integer>()", "b"), method.invoke(null, "Object a = new @Tag('(') Pair<String, Integer>(), b"));
     }
 }

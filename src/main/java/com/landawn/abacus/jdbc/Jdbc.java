@@ -21,6 +21,7 @@ import java.io.Reader;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.math.BigDecimal;
 import java.sql.Blob;
 import java.sql.CallableStatement;
@@ -82,9 +83,12 @@ import com.landawn.abacus.pool.PoolFactory;
 import com.landawn.abacus.pool.Poolable;
 import com.landawn.abacus.pool.PoolableAdapter;
 import com.landawn.abacus.query.ParsedSql;
+import com.landawn.abacus.type.BigDecimalType;
+import com.landawn.abacus.type.BigIntegerType;
 import com.landawn.abacus.type.BlobType;
 import com.landawn.abacus.type.CalendarType;
 import com.landawn.abacus.type.ClobType;
+import com.landawn.abacus.type.DateType;
 import com.landawn.abacus.type.GregorianCalendarType;
 import com.landawn.abacus.type.HolderType;
 import com.landawn.abacus.type.InstantType;
@@ -99,6 +103,8 @@ import com.landawn.abacus.type.OffsetDateTimeType;
 import com.landawn.abacus.type.OptionalType;
 import com.landawn.abacus.type.SQLArrayType;
 import com.landawn.abacus.type.SQLXMLType;
+import com.landawn.abacus.type.TimeType;
+import com.landawn.abacus.type.TimestampType;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.XMLGregorianCalendarType;
 import com.landawn.abacus.type.ZonedDateTimeType;
@@ -461,8 +467,11 @@ public final class Jdbc {
     // Protect borrowed identities before storing a value. Even the pending value can be rejected by an array or map,
     // and a later failure can otherwise release it through a different column or an earlier row.
     private static JdbcUtil.ResultCleanup protectBorrowed(final JdbcUtil.ResultCleanup cleanup, final ColumnGetter<?> getter, final Object value) {
+        if (getter == null || getter instanceof OwnedColumnGetter) {
+            return cleanup;
+        }
         final Object handle = unwrapHolders(value);
-        if (getter == null || getter instanceof OwnedColumnGetter || !JdbcUtil.isResultHandle(handle)) {
+        if (!JdbcUtil.isResultHandle(handle)) {
             return cleanup;
         }
         final JdbcUtil.ResultCleanup scope = cleanup == null ? new JdbcUtil.ResultCleanup(null) : cleanup;
@@ -511,61 +520,42 @@ public final class Jdbc {
         return ownedGetters ? (OwnedRowMapper<T>) reader::read : reader;
     }
 
-    // BiRowMapper.toRowMapper() of a single-column mapper that hands its value to the query (BiRowMapper.to(Blob.class)).
-    // Reads the labels once per result set and keeps the ownership of the original, like ColumnOne.GET_BLOB.
-    private static final class LabelledColumnReader<T> implements RowMapper<T>, OwnedColumnMapper {
+    // BiRowMapper.toRowMapper(): reads the labels once per result set.
+    private static class LabelledReader<T> implements RowMapper<T> {
         private final BiRowMapper<T> mapper;
         private final ResultSetLayout layout = new ResultSetLayout();
-        private List<String> labels = null;
 
-        LabelledColumnReader(final BiRowMapper<T> mapper) {
+        LabelledReader(final BiRowMapper<T> mapper) {
             this.mapper = mapper;
         }
 
         @Override
         public T apply(final ResultSet rs) throws SQLException {
-            if (!layout.isBoundTo(rs)) {
-                labels = ImmutableList.wrap(JdbcUtil.getColumnLabels(rs));
-                layout.bind(rs);
-            }
+            return mapper.apply(rs, layout.labels(rs));
+        }
 
-            return mapper.apply(rs, labels);
+        // A single-column mapper such as BiRowMapper.to(Blob.class) hands its value to the query, like ColumnOne.GET_BLOB.
+        private static final class OwnedColumn<T> extends LabelledReader<T> implements OwnedColumnMapper {
+            OwnedColumn(final BiRowMapper<T> mapper) {
+                super(mapper);
+            }
         }
     }
 
-    // BiRowMapper.toRowMapper() of a mixed single-column mapper. SingleColumn keeps its scalar value as one cell;
-    // MixedColumns keeps the collection-wide cleanup that tracks handles lent by custom getters.
-    private static final class LabelledMixedColumnReader<T> implements CollectionRowMapper<T>, OwnedCollectionRowMapper, MixedColumns, SingleColumn {
-        private final CollectingRowMapper<T> reader;
-        private final ResultSetLayout layout = new ResultSetLayout();
-        private List<String> labels = null;
-
-        LabelledMixedColumnReader(final BiRowMapper<T> mapper) {
-            reader = (CollectingRowMapper<T>) mapper;
-        }
-
-        @Override
-        public T read(final ResultSet rs, final JdbcUtil.ResultCleanup collection) throws SQLException {
-            if (!layout.isBoundTo(rs)) {
-                labels = ImmutableList.wrap(JdbcUtil.getColumnLabels(rs));
-                layout.bind(rs);
-            }
-
-            return reader.read(rs, labels, collection);
-        }
-    }
-
-    // BiRowMapper.toRowMapper() of a collecting mapper: reads the labels once per result set and keeps the collection scope.
+    // BiRowMapper.toRowMapper() of a collecting mapper (TO_MAP, TO_ARRAY, ...). A plain adapter would lose the collection-wide
+    // cleanup: a list could free a displaced handle an earlier row still holds, and keep completed rows on failure.
     private static class LabelledCollectionReader<T> implements CollectionRowMapper<T> {
         private final CollectingRowMapper<T> reader;
         private final ResultSetLayout layout = new ResultSetLayout();
-        private List<String> labels = null;
 
         LabelledCollectionReader(final CollectingRowMapper<T> reader) {
             this.reader = reader;
         }
 
         static <T> RowMapper<T> of(final CollectingRowMapper<T> reader) {
+            if (reader instanceof SingleColumn) {
+                return reader instanceof MixedColumns ? new MixedColumn<>(reader) : new LabelledReader.OwnedColumn<>(reader);
+            }
             if (reader instanceof MixedColumns) {
                 return reader instanceof OwnedRowMapper<?> ? (MixedReader<T>) new LabelledCollectionReader<>(reader)::read
                         : (MixedSuppliedReader<T>) new LabelledCollectionReader<>(reader)::read;
@@ -575,16 +565,18 @@ public final class Jdbc {
 
         @Override
         public T read(final ResultSet rs, final JdbcUtil.ResultCleanup collection) throws SQLException {
-            if (!layout.isBoundTo(rs)) {
-                labels = ImmutableList.wrap(JdbcUtil.getColumnLabels(rs));
-                layout.bind(rs);
-            }
-
-            return reader.read(rs, labels, collection);
+            return reader.read(rs, layout.labels(rs), collection);
         }
 
         private static final class Owned<T> extends LabelledCollectionReader<T> implements OwnedCollectionRowMapper {
             Owned(final CollectingRowMapper<T> reader) {
+                super(reader);
+            }
+        }
+
+        // SingleColumn keeps the scalar value as one cell. MixedColumns keeps the cleanup that tracks handles lent by custom getters.
+        private static final class MixedColumn<T> extends LabelledCollectionReader<T> implements OwnedCollectionRowMapper, MixedColumns, SingleColumn {
+            MixedColumn(final CollectingRowMapper<T> reader) {
                 super(reader);
             }
         }
@@ -598,8 +590,8 @@ public final class Jdbc {
     interface OwnedRowExtractor extends RowExtractor {
     }
 
-    // Built-in typed extractor whose column types may mix owned JDBC readers with custom application Types.
-    // Records borrowed handles in cleanup so cleanup frees only handles read by owned column types.
+    // Typed and builder extractors track borrowed identities per column so a custom reader can
+    // lend a handle without disabling cleanup of handles from the other columns.
     @FunctionalInterface
     interface MixedRowExtractor extends RowExtractor {
         JdbcUtil.ResultCleanup accept(ResultSet rs, Object[] outputRow, JdbcUtil.ResultCleanup cleanup) throws SQLException;
@@ -648,8 +640,7 @@ public final class Jdbc {
         }
 
         static ResultShape forExtractor(final Object extractor, final boolean multiple) {
-            if (extractor instanceof OwnedDatasetExtractor || extractor instanceof OwnedBiDatasetExtractor || extractor == BiResultExtractor.TO_DATASET
-                    || extractor instanceof SingleColumn) {
+            if (extractor instanceof OwnedDatasetExtractor || extractor instanceof OwnedBiDatasetExtractor || extractor instanceof SingleColumn) {
                 return multiple ? ROWS : CELLS;
             }
             if (extractor instanceof OwnedResultExtractor<?> || extractor instanceof OwnedBiResultExtractor<?>) {
@@ -837,11 +828,28 @@ public final class Jdbc {
         return getters;
     }
 
-    // A getter can map another result set and replace the cached getters. Keep the current
-    // array for the entire row, including its width, without copying it on each invocation.
-    private static void readColumns(final ResultSet rs, final ColumnGetter<?>[] getters, final Object[] row) throws SQLException {
-        for (int i = 0; i < getters.length; i++) {
-            row[i] = getters[i].get(rs, i + 1);
+    // The getters a RowMapper builder configured, resolved once per column count. A getter can map another result set and replace
+    // the cached array, so callers use the returned one for the entire row, including its width.
+    private static final class ResolvedGetters {
+        private final Map<Integer, ColumnGetter<?>> configured;
+        private final ResultSetLayout layout = new ResultSetLayout();
+        private ColumnGetter<?>[] getters;
+
+        ResolvedGetters(final Map<Integer, ColumnGetter<?>> configured) {
+            this.configured = configured;
+        }
+
+        ColumnGetter<?>[] get(final ResultSet rs) throws SQLException {
+            if (!layout.isBoundTo(rs)) {
+                final int columnCount = JdbcUtil.getColumnCount(rs);
+
+                if (!layout.bindIfSameLayout(rs, columnCount)) {
+                    getters = initColumnGetter(columnCount, configured);
+                    layout.bind(rs, columnCount);
+                }
+            }
+
+            return getters;
         }
     }
 
@@ -979,10 +987,10 @@ public final class Jdbc {
         // WHY: Custom handlers may deliberately encode their wrapper differently, and each built-in holder Type
         // must only match its own wrapper class so mismatched values fall through to type.set(...) and fail with
         // the declared Type's ClassCastException rather than unwrapping a different holder or casting to Holder.
-        return (typeClass == com.landawn.abacus.type.JdkOptionalType.class && value instanceof java.util.Optional<?>)
-                || (typeClass == com.landawn.abacus.type.OptionalType.class && value instanceof com.landawn.abacus.util.u.Optional<?>)
-                || (typeClass == com.landawn.abacus.type.NullableType.class && value instanceof com.landawn.abacus.util.u.Nullable<?>)
-                || (typeClass == com.landawn.abacus.type.HolderType.class && value instanceof com.landawn.abacus.util.Holder<?>);
+        return (typeClass == JdkOptionalType.class && value instanceof java.util.Optional<?>)
+                || (typeClass == OptionalType.class && value instanceof com.landawn.abacus.util.u.Optional<?>)
+                || (typeClass == NullableType.class && value instanceof com.landawn.abacus.util.u.Nullable<?>)
+                || (typeClass == HolderType.class && value instanceof com.landawn.abacus.util.Holder<?>);
     }
 
     private static Object unwrapHolderValue(final Object value) {
@@ -1312,8 +1320,9 @@ public final class Jdbc {
         return match;
     }
 
-    // Matches RowDataset's prefix precedence (direct property, configured prefix map at root, unique @Table(alias),
-    // then plural inference) at every nesting level while preserving generic type arguments on nested beans.
+    // Resolves each prefix as RowDataset does (direct property, unique @Table(alias), then plural inference) while preserving
+    // the generic type arguments of nested beans. Like BiRowMapper, and unlike RowDataset, the configured prefix map applies
+    // to the first segment only, and only if that segment names no property.
     private static PropInfo resolveNestedPropertyPath(final BeanInfo currentInfo, final String label, final int start,
             final Map<String, String> configuredPrefixes, final List<String> columnLabelList) {
         final String segment = label.substring(start);
@@ -1385,32 +1394,56 @@ public final class Jdbc {
         return resolvedColumnTypes;
     }
 
-    private static boolean isOwnedColumnType(final Type<?> type) {
-        return type == null || ownsTypeHandles(type);
-    }
-
-    private static boolean allColumnTypesOwned(final Type<?>[] types) {
-        for (final Type<?> type : types) {
-            if (!isOwnedColumnType(type)) {
-                return false;
+    // Marks the columns whose Type can return a handle it still owns. Returns null if there is none, as for most entities.
+    private static boolean[] lendingColumns(final Type<?>[] types) {
+        boolean[] lending = null;
+        for (int i = 0; i < types.length; i++) {
+            if (canLendHandle(types[i])) {
+                if (lending == null) {
+                    lending = new boolean[types.length];
+                }
+                lending[i] = true;
             }
         }
-        return true;
+        return lending;
+    }
+
+    // The built-in readers of the common number and date classes that are not final. Compared by the exact class: an application
+    // Type can extend one of them, or declare the same Java type, and still return a subclass of it that is a JDBC handle.
+    private static final Set<Class<?>> PLAIN_VALUE_READERS = Set.of(BigDecimalType.class, BigIntegerType.class, DateType.class, TimeType.class,
+            TimestampType.class, JUDateType.class);
+
+    // A value of a final class such as String or Integer is no JDBC handle, and neither is what the readers above return, so rows
+    // need not be searched for one. Any other class can have a subclass that is one (oracle.sql.Datum has ARRAY, BLOB and CLOB).
+    private static boolean canLendHandle(final Type<?> type) {
+        if (type == null || ownsTypeHandles(type)) {
+            return false;
+        }
+        final Type<?> reader = builtInHolderElementReader(type);
+        if (reader != null && PLAIN_VALUE_READERS.contains(reader.getClass())) {
+            return false;
+        }
+        final Class<?> target = holderElementType(type).javaType();
+        if (!Modifier.isFinal(target.getModifiers())) {
+            return true;
+        }
+        return isHolderClass(target) || ResultSet.class.isAssignableFrom(target) || Blob.class.isAssignableFrom(target) || Clob.class.isAssignableFrom(target)
+                || java.sql.Array.class.isAssignableFrom(target) || java.sql.SQLXML.class.isAssignableFrom(target);
     }
 
     // Reads typed columns into outputRow, recording any borrowed handle returned by a custom Type in cleanup.
-    // If reading column i fails, releases only owned handles from slots 0..i-1 so caller-owned values and any
-    // previous row's untouched slots in a reused array are never freed.
-    private static JdbcUtil.ResultCleanup readTypedColumns(final ResultSet rs, final Type<?>[] types, final Object[] outputRow, JdbcUtil.ResultCleanup cleanup)
-            throws SQLException {
+    // Release owned handles of this row, including a value the output array rejected. Never free untouched
+    // slots of a reused array or handles lent by an application Type.
+    private static JdbcUtil.ResultCleanup readTypedColumns(final ResultSet rs, final Type<?>[] types, final boolean[] lending, final Object[] outputRow,
+            JdbcUtil.ResultCleanup cleanup) throws SQLException {
         int i = 0;
+        Object pending = null;
         try {
             for (; i < types.length; i++) {
                 final Type<?> type = types[i];
-                final Object value = type == null ? JdbcUtil.getColumnValue(rs, i + 1) : type.get(rs, i + 1);
-                outputRow[i] = value;
-                if (!isOwnedColumnType(type)) {
-                    final Object handle = unwrapHolders(value);
+                pending = type == null ? JdbcUtil.getColumnValue(rs, i + 1) : type.get(rs, i + 1);
+                if (lending != null && lending[i]) {
+                    final Object handle = unwrapHolders(pending);
                     if (JdbcUtil.isResultHandle(handle)) {
                         if (cleanup == null) {
                             cleanup = new JdbcUtil.ResultCleanup(null);
@@ -1418,22 +1451,34 @@ public final class Jdbc {
                         cleanup.borrowHandle(handle);
                     }
                 }
+                // A caller may pass a narrower array such as String[]. Keep the fetched handle until the store succeeds.
+                outputRow[i] = pending;
+                pending = null;
             }
             return cleanup;
-        } catch (final Throwable failure) { // NOSONAR - release only owned handles read into slots 0..i-1
-            if (i > 0) {
-                final JdbcUtil.ResultCleanup release = cleanup == null ? new JdbcUtil.ResultCleanup(failure) : cleanup;
-                if (cleanup != null) {
-                    release.setPrimaryFailure(failure);
-                }
-                for (int j = 0; j < i; j++) {
-                    if (isOwnedColumnType(types[j])) {
-                        release.releaseHandle(outputRow[j]);
-                    }
-                }
-                release.rethrowIfChanged(failure);
-            }
+        } catch (final Throwable failure) { // NOSONAR - do not touch unwritten slots of a reused array
+            releasePartialRow(outputRow, i, pending, lending, cleanup, failure);
             throw failure;
+        }
+    }
+
+    // The output array can be reused or oversized. Only this read's prefix and rejected value belong to us.
+    private static void releasePartialRow(final Object[] outputRow, final int i, final Object pending, final boolean[] lending,
+            final JdbcUtil.ResultCleanup cleanup, final Throwable failure) {
+        if (i > 0 || pending != null) {
+            final JdbcUtil.ResultCleanup release = cleanup == null ? new JdbcUtil.ResultCleanup(failure) : cleanup;
+            if (cleanup != null) {
+                release.setPrimaryFailure(failure);
+            }
+            for (int j = 0; j < i; j++) {
+                if (lending == null || !lending[j]) {
+                    release.releaseHandle(outputRow[j]);
+                }
+            }
+            if (pending != null && (lending == null || !lending[i])) {
+                release.releaseHandle(pending);
+            }
+            release.rethrowIfChanged(failure);
         }
     }
 
@@ -1445,33 +1490,24 @@ public final class Jdbc {
             // types eagerly and return a stateless extractor without retaining the labels or prefix map.
             final Type<?>[] resolvedColumnTypes = resolveRowExtractorColumnTypes(entityClassForFetch, entityInfo, columnLabels, configuredPrefixes);
             final int requiredColumnCount = resolvedColumnTypes.length;
+            final boolean[] lending = lendingColumns(resolvedColumnTypes);
 
-            if (allColumnTypesOwned(resolvedColumnTypes)) {
-                return (OwnedRowExtractor) (rs, outputRow) -> {
-                    N.checkArgNotNull(rs, cs.rs);
-                    N.checkArgNotNull(outputRow, cs.outputRow);
-                    N.checkArgument(outputRow.length >= requiredColumnCount, "The output array length (%s) must be at least the column count (%s)",
-                            outputRow.length, requiredColumnCount);
-
-                    for (int i = 0; i < requiredColumnCount; i++) {
-                        outputRow[i] = resolvedColumnTypes[i] == null ? JdbcUtil.getColumnValue(rs, i + 1) : resolvedColumnTypes[i].get(rs, i + 1);
-                    }
-                };
-            }
-
+            // Also without a lending column: an application can call accept() directly, and only readTypedColumns() then frees the
+            // handles of the columns read before the one that fails.
             return (MixedRowExtractor) (rs, outputRow, cleanup) -> {
                 N.checkArgNotNull(rs, cs.rs);
                 N.checkArgNotNull(outputRow, cs.outputRow);
                 N.checkArgument(outputRow.length >= requiredColumnCount, "The output array length (%s) must be at least the column count (%s)",
                         outputRow.length, requiredColumnCount);
 
-                return readTypedColumns(rs, resolvedColumnTypes, outputRow, cleanup);
+                return readTypedColumns(rs, resolvedColumnTypes, lending, outputRow, cleanup);
             };
         }
 
         return new MixedRowExtractor() {
             private final ResultSetLayout layout = new ResultSetLayout();
             private Type<?>[] columnTypes = null;
+            private boolean[] lending = null;
 
             /**
              * {@inheritDoc}
@@ -1494,10 +1530,11 @@ public final class Jdbc {
 
                 if (isNewResultSet && !layout.bindIfSameLayout(rs, columnLabelList)) {
                     columnTypes = resolveRowExtractorColumnTypes(entityClassForFetch, entityInfo, columnLabelList, configuredPrefixes);
+                    lending = lendingColumns(columnTypes);
                     layout.bind(rs, columnLabelList);
                 }
 
-                return readTypedColumns(rs, columnTypes, outputRow, cleanup);
+                return readTypedColumns(rs, columnTypes, lending, outputRow, cleanup);
             }
         };
     }
@@ -1527,6 +1564,7 @@ public final class Jdbc {
         // Original labels are a private, read-only snapshot. Unconverted map keys share this array.
         private String[] columnLabels;
         private int columnCount = -1; // layout recorded by bind(ResultSet, int)
+        private List<String> labels; // unmodifiable, read by labels(ResultSet)
 
         /**
          * Checks whether the callback was initialized for, or rebound to, this exact {@code ResultSet}.
@@ -1548,6 +1586,15 @@ public final class Jdbc {
                 bind(rs, JdbcUtil.getColumnCount(rs));
             }
             return columnCount;
+        }
+
+        // Adapters that only supply labels share one unmodifiable list among the rows of a result set.
+        List<String> labels(final ResultSet rs) throws SQLException {
+            if (!isBoundTo(rs)) {
+                labels = ImmutableList.wrap(JdbcUtil.getColumnLabels(rs));
+                bind(rs);
+            }
+            return labels;
         }
 
         /**
@@ -1683,7 +1730,7 @@ public final class Jdbc {
         private final Function<? super String, String> converter;
         private final IntFunction<? extends Map<String, Object>> mapSupplier;
         // Built-in extractors either own every column (OwnedRowExtractor) or track per-column ownership
-        // when custom Types may supply borrowed handles (MixedRowExtractor).
+        // when custom Types or getters may supply borrowed handles (MixedRowExtractor).
         private final boolean ownedValues;
         private final boolean mixedValues;
         private final ResultSetLayout layout;
@@ -1920,21 +1967,32 @@ public final class Jdbc {
         }
     }
 
-    // Mirrors BatchProjection.ownsHandles(PropInfo) for callers that only have the column Type.
-    private static boolean ownsTypeHandles(Type<?> reader) {
+    // The built-in holder readers delegate to the element's JDBC getter. A registered application Type can instead lend a locator,
+    // even when its Java type is Optional. Returns null if a holder reader reports no element type.
+    private static Type<?> builtInHolderElementReader(Type<?> reader) {
         Class<?> type = reader.getClass();
         while (type == JdkOptionalType.class || type == OptionalType.class || type == NullableType.class || type == HolderType.class) {
             reader = reader.elementType();
             if (reader == null) {
-                return false;
+                return null;
             }
             type = reader.getClass();
         }
+        return reader;
+    }
+
+    /** Returns whether values read with {@code type} can be JDBC handles that this library obtained and has to free. */
+    static boolean ownsTypeHandles(final Type<?> type) {
+        final Type<?> reader = builtInHolderElementReader(type);
+        return reader != null && ownsHandles(reader.getClass());
+    }
+
+    private static boolean ownsHandles(final Class<?> type) {
         return type == BlobType.class || type == ClobType.class || type == NClobType.class || type == SQLArrayType.class || type == SQLXMLType.class
                 || type == ObjectType.class;
     }
 
-    private static class BuiltRowExtractor implements RowExtractor {
+    private static final class BuiltRowExtractor implements MixedRowExtractor {
         private final Map<Integer, ColumnGetter<?>> configuredColumnGetters;
         private final ResultSetLayout layout = new ResultSetLayout();
         private ColumnGetter<?>[] rsColumnGetters = null;
@@ -1951,10 +2009,12 @@ public final class Jdbc {
          * @throws SQLException if reading result-set metadata or a requested column value fails.
          */
         @Override
-        public void accept(final ResultSet rs, final Object[] outputRow) throws IllegalArgumentException, SQLException {
+        public JdbcUtil.ResultCleanup accept(final ResultSet rs, final Object[] outputRow, final JdbcUtil.ResultCleanup cleanup)
+                throws IllegalArgumentException, SQLException {
             N.checkArgNotNull(rs, cs.rs);
             N.checkArgNotNull(outputRow, cs.outputRow);
 
+            // Unlike ResolvedGetters, validate the output array before binding: a rejected call must leave no layout behind.
             final boolean isNewResultSet = !layout.isBoundTo(rs);
             final int requiredColumnCount = isNewResultSet ? JdbcUtil.getColumnCount(rs) : rsColumnGetters.length;
             N.checkArgument(outputRow.length >= requiredColumnCount, "The output array length (%s) must be at least the column count (%s)", outputRow.length,
@@ -1965,13 +2025,8 @@ public final class Jdbc {
                 layout.bind(rs, requiredColumnCount);
             }
 
-            readColumns(rs, rsColumnGetters, outputRow);
-        }
-
-        private static final class Owned extends BuiltRowExtractor implements OwnedRowExtractor {
-            Owned(final Map<Integer, ColumnGetter<?>> configuredColumnGetters) {
-                super(configuredColumnGetters);
-            }
+            // Pass the current getter array by value. A reentrant getter can bind a different layout.
+            return RowMapper.readOwnedColumns(rs, rsColumnGetters, null, outputRow, cleanup);
         }
     }
 
@@ -2625,10 +2680,8 @@ public final class Jdbc {
          * Creates a {@code ResultExtractor} that groups rows into a custom {@code Map} where each key is
          * associated with a {@code List} of values.
          *
-         * <p>The map obtained from {@code supplier} is filled while the result set is read, and each row's key and value are
-         * extracted before its group is looked up or created. If the result set or an extractor fails, the failing row
-         * therefore adds nothing (no empty group either), and the map keeps the groups, with their values, of the rows read
-         * before it.</p>
+         * <p>The map obtained from {@code supplier} is filled while the result set is read. If the result set or an extractor
+         * fails, the map keeps the groups of the rows read before; the failing row adds nothing, not even an empty group.</p>
          *
          * @param <K> map key type
          * @param <V> map value type
@@ -2692,15 +2745,10 @@ public final class Jdbc {
          * Creates a {@code ResultExtractor} that groups rows into a custom {@code Map} and applies a
          * downstream {@code Collector} to the values associated with each key.
          *
-         * <p>The map obtained from {@code supplier} is filled while the result set is read: it holds the collector's
-         * intermediate containers until the last row has been read, and only then are they replaced by the finished results
-         * (they are kept as they are for a collector with the {@code IDENTITY_FINISH} characteristic). Each row's key and
-         * value are extracted before its group is looked up, and a new group's container is put into the map only after the
-         * collector has accumulated the row's value into it, so a row for which an extractor or the collector's supplier or
-         * accumulator fails adds no group to the map.
-         * If the result set, an extractor or the collector fails, the map is left with the intermediate containers of the
-         * groups of the rows read before the failure (some of them already finished when the collector's finisher is what
-         * failed), not with values of type {@code D}: do not read such a map through its declared type.</p>
+         * <p>While rows are read, the map obtained from {@code supplier} holds the collector's intermediate containers, which are
+         * replaced by the finished results after the last row. A row for which an extractor or the collector fails adds no new
+         * group. After a failure, the map can hold intermediate containers instead of values of type {@code D}: do not read such
+         * a map through its declared type.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2975,12 +3023,7 @@ public final class Jdbc {
                 final String prefix = label.substring(0, dot);
                 prop = info.getPropInfo(prefix);
                 if (prop == null) {
-                    for (final PropInfo candidate : info.propInfoList) {
-                        if (prefix.equals(candidate.tablePrefix.orElseNull())) {
-                            prop = candidate;
-                            break;
-                        }
-                    }
+                    prop = findUniqueTablePrefixProp(info, prefix); // the merge has already rejected an ambiguous prefix
                 }
                 if (prop == null) {
                     // Only plural inference needs sibling labels. Don't rescan the columns for ordinary join paths.
@@ -3196,8 +3239,8 @@ public final class Jdbc {
         /**
          * Creates a {@code ResultExtractor} that converts a {@code ResultSet} into a {@code Dataset}
          * using a custom {@code RowExtractor} for fine-grained control over value extraction.
-         * The built-in {@link RowExtractor#forType(Class)} extractor (and an extractor from
-         * {@link RowExtractor#builder()} whose configured getters all transfer ownership) releases owned JDBC
+         * Built-in extractors from {@link RowExtractor#forType(Class)} and {@link RowExtractor#builder()}
+         * track ownership per column and release owned JDBC
          * handles if a read fails. Custom types and callbacks retain ownership of handles they lend.
          *
          * <p>The same {@code rowExtractor} instance is used for every {@code ResultSet} this extractor processes, so the
@@ -3221,8 +3264,8 @@ public final class Jdbc {
         /**
          * Creates a {@code ResultExtractor} that converts a {@code ResultSet} into a {@code Dataset}
          * using both a filter and a custom row extractor.
-         * The built-in {@link RowExtractor#forType(Class)} extractor (and an extractor from
-         * {@link RowExtractor#builder()} whose configured getters all transfer ownership) releases owned JDBC
+         * Built-in extractors from {@link RowExtractor#forType(Class)} and {@link RowExtractor#builder()}
+         * track ownership per column and release owned JDBC
          * handles if filtering or reading fails. Custom types and callbacks retain ownership of handles they lend.
          *
          * <p>The same {@code rowFilter} and {@code rowExtractor} instances are used for every {@code ResultSet}
@@ -3317,7 +3360,7 @@ public final class Jdbc {
          * directly via {@link JdbcUtil#extractData(ResultSet)}.
          * Free any JDBC arrays and SQLXML handles in the returned dataset after use.
          */
-        BiResultExtractor<Dataset> TO_DATASET = (rs, columnLabels) -> {
+        BiResultExtractor<Dataset> TO_DATASET = (OwnedBiDatasetExtractor) (rs, columnLabels) -> {
             if (rs == null) {
                 return N.newEmptyDataset();
             }
@@ -3622,10 +3665,8 @@ public final class Jdbc {
          * associated with a {@code List} of values. The supplied map controls iteration order and concrete
          * map type (e.g., {@code LinkedHashMap} to preserve key insertion order, {@code TreeMap} to sort keys).
          *
-         * <p>The map obtained from {@code supplier} is filled while the result set is read, and each row's key and value are
-         * extracted before its group is looked up or created. If the result set or an extractor fails, the failing row
-         * therefore adds nothing (no empty group either), and the map keeps the groups, with their values, of the rows read
-         * before it.</p>
+         * <p>The map obtained from {@code supplier} is filled while the result set is read. If the result set or an extractor
+         * fails, the map keeps the groups of the rows read before; the failing row adds nothing, not even an empty group.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3697,15 +3738,10 @@ public final class Jdbc {
          * Creates a {@code BiResultExtractor} that groups rows into a custom {@code Map} and applies a
          * downstream {@code Collector} to the values associated with each key.
          *
-         * <p>The map obtained from {@code supplier} is filled while the result set is read: it holds the collector's
-         * intermediate containers until the last row has been read, and only then are they replaced by the finished results
-         * (they are kept as they are for a collector with the {@code IDENTITY_FINISH} characteristic). Each row's key and
-         * value are extracted before its group is looked up, and a new group's container is put into the map only after the
-         * collector has accumulated the row's value into it, so a row for which an extractor or the collector's supplier or
-         * accumulator fails adds no group to the map.
-         * If the result set, an extractor or the collector fails, the map is left with the intermediate containers of the
-         * groups of the rows read before the failure (some of them already finished when the collector's finisher is what
-         * failed), not with values of type {@code D}: do not read such a map through its declared type.</p>
+         * <p>While rows are read, the map obtained from {@code supplier} holds the collector's intermediate containers, which are
+         * replaced by the finished results after the last row. A row for which an extractor or the collector fails adds no new
+         * group. After a failure, the map can hold intermediate containers instead of values of type {@code D}: do not read such
+         * a map through its declared type.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4001,11 +4037,9 @@ public final class Jdbc {
          * Those handles remain with the getter, including when other columns of the same row are released.
          *
          * <p>
-         * <b>Warning:</b> The returned mapper is stateful because it caches the column count of the {@code ResultSet}
-         * it is applied to, so it must not be shared between threads or used in parallel streams.
-         * It can be reused with another {@code ResultSet}: the column count is re-read once per {@code ResultSet}.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * <b>Warning:</b> The returned mapper is stateful: do not share it between threads or use it in parallel streams.
+         * It can be reused with another {@code ResultSet}, but does not detect a changed column layout of the same
+         * {@code ResultSet} object (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p><b>Usage Examples:</b></p>
@@ -4043,11 +4077,9 @@ public final class Jdbc {
          * row it cannot deliver depends on the getter, as for {@link #toArray(ColumnGetter)}.
          *
          * <p>
-         * <b>Warning:</b> The returned mapper is stateful because it caches the column count of the {@code ResultSet}
-         * it is applied to, so it must not be shared between threads or used in parallel streams.
-         * It can be reused with another {@code ResultSet}: the column count is re-read once per {@code ResultSet}.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * <b>Warning:</b> The returned mapper is stateful: do not share it between threads or use it in parallel streams.
+         * It can be reused with another {@code ResultSet}, but does not detect a changed column layout of the same
+         * {@code ResultSet} object (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p><b>Usage Examples:</b></p>
@@ -4092,11 +4124,9 @@ public final class Jdbc {
          * rows. A supplied collection that is not empty keeps its values with its supplier.</p>
          *
          * <p>
-         * <b>Warning:</b> The returned mapper is stateful because it caches the column count of the {@code ResultSet}
-         * it is applied to, so it must not be shared between threads or used in parallel streams.
-         * It can be reused with another {@code ResultSet}: the column count is re-read once per {@code ResultSet}.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * <b>Warning:</b> The returned mapper is stateful: do not share it between threads or use it in parallel streams.
+         * It can be reused with another {@code ResultSet}, but does not detect a changed column layout of the same
+         * {@code ResultSet} object (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p><b>Usage Examples:</b></p>
@@ -4144,10 +4174,9 @@ public final class Jdbc {
          * <b>Warning:</b> The returned mapper is highly stateful. The returned {@code DisposableObjArray}
          * is a view of the current row. A failed metadata or column read clears the mapper's reusable buffer.
          * You must process or copy its contents before the next row is mapped. Do not share this mapper
-         * between threads or use it in parallel streams. It can be reused with another {@code ResultSet}: the
-         * column count is re-read once per {@code ResultSet}, and the internal array is re-created when it changes.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * between threads or use it in parallel streams.
+         * It can be reused with another {@code ResultSet}, but does not detect a changed column layout of the same
+         * {@code ResultSet} object (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p><b>Usage Examples:</b></p>
@@ -4171,14 +4200,12 @@ public final class Jdbc {
          * using type information from an entity class to perform appropriate type conversions for each column.
          *
          * <p>
-         * <b>Warning:</b> The returned mapper is highly stateful and caches type information and the output array.
+         * <b>Warning:</b> The returned mapper is highly stateful.
          * The returned {@code DisposableObjArray} is a view of the current row. A failed metadata or column
          * read clears the mapper's reusable buffer. Process or copy the values before mapping another row.
          * Do not share this mapper between threads or use it in parallel streams.
-         * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
-         * and the cached metadata is rebuilt when they differ.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * It can be reused with another {@code ResultSet}, but does not detect a changed column layout of the same
+         * {@code ResultSet} object (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>Columns whose label does not match any property of {@code entityClass} are read with
@@ -4209,20 +4236,23 @@ public final class Jdbc {
         }
 
         // Only handles from getters that transfer ownership can be released on a failed column read or array store.
-        private static void readOwnedColumns(final ResultSet rs, final ColumnGetter<?>[] getters, final ColumnGetter<?> getterForAll, final Object[] row,
-                final JdbcUtil.ResultCleanup collection) throws SQLException {
+        private static JdbcUtil.ResultCleanup readOwnedColumns(final ResultSet rs, final ColumnGetter<?>[] getters, final ColumnGetter<?> getterForAll,
+                final Object[] row, final JdbcUtil.ResultCleanup collection) throws SQLException {
             JdbcUtil.ResultCleanup cleanup = collection;
+            final int count = getters == null ? row.length : getters.length;
+            int i = 0;
             Object pending = null;
             try {
-                for (int i = 0; i < row.length; i++) {
+                for (; i < count; i++) {
                     final ColumnGetter<?> getter = getters == null ? getterForAll : getters[i];
                     pending = getter.get(rs, i + 1);
                     cleanup = protectBorrowed(cleanup, getter, pending);
                     row[i] = pending;
                     pending = null;
                 }
+                return cleanup;
             } catch (final Throwable failure) { // NOSONAR - includes undeclared driver failures and ArrayStoreException
-                JdbcUtil.releaseUndeliveredRow(row, pending, failure, cleanup);
+                releasePartialRow(row, i, pending, null, cleanup, failure);
                 throw failure;
             }
         }
@@ -4313,12 +4343,9 @@ public final class Jdbc {
          * (e.g., array, list, map).
          *
          * <p>
-         * <b>Warning:</b> All {@code RowMapper} instances created by this builder are stateful,
-         * as they cache metadata (like column count and getter configurations) for the {@code ResultSet} they are
-         * applied to, so they must not be shared between threads or used in parallel streams. They can be reused with
-         * other result sets: the metadata is read once per {@code ResultSet} and rebuilt when the layout differs.
-         * A {@code ResultSet} object that a driver reuses across executions of one {@code Statement} (as sqlite-jdbc does) counts as the
-         * same result set; create a new instance per query there (see the {@link Jdbc} class documentation).
+         * <b>Warning:</b> All mappers created by this builder are stateful: do not share them between threads or use them in
+         * parallel streams. They can be reused with another {@code ResultSet}, but do not detect a changed column layout of the
+         * same {@code ResultSet} object (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>Each terminal operation snapshots the builder's configured getters. The builder may therefore
@@ -4608,8 +4635,7 @@ public final class Jdbc {
                 final Map<Integer, ColumnGetter<?>> configuredColumnGetters = new HashMap<>(columnGetterMap);
 
                 return builderRow(configuredColumnGetters, new CollectionRowMapper<>() {
-                    private final ResultSetLayout layout = new ResultSetLayout();
-                    private ColumnGetter<?>[] rsColumnGetters = null;
+                    private final ResolvedGetters columns = new ResolvedGetters(configuredColumnGetters);
 
                     /**
                      * {@inheritDoc}
@@ -4619,17 +4645,9 @@ public final class Jdbc {
                      */
                     @Override
                     public Object[] read(final ResultSet rs, final JdbcUtil.ResultCleanup collection) throws SQLException, IllegalArgumentException {
-                        if (!layout.isBoundTo(rs)) {
-                            final int columnCount = JdbcUtil.getColumnCount(rs);
-
-                            if (!layout.bindIfSameLayout(rs, columnCount)) {
-                                rsColumnGetters = initColumnGetter(columnCount, configuredColumnGetters);
-                                layout.bind(rs, columnCount);
-                            }
-                        }
-
-                        final Object[] row = new Object[rsColumnGetters.length];
-                        readOwnedColumns(rs, rsColumnGetters, null, row, collection);
+                        final ColumnGetter<?>[] getters = columns.get(rs);
+                        final Object[] row = new Object[getters.length];
+                        readOwnedColumns(rs, getters, null, row, collection);
                         return row;
                     }
                 });
@@ -4662,21 +4680,11 @@ public final class Jdbc {
                 final Map<Integer, ColumnGetter<?>> configuredColumnGetters = new HashMap<>(columnGetterMap);
 
                 return builderRow(configuredColumnGetters, new CollectionRowMapper<>() {
-                    private final ResultSetLayout layout = new ResultSetLayout();
-                    private ColumnGetter<?>[] rsColumnGetters = null;
+                    private final ResolvedGetters columns = new ResolvedGetters(configuredColumnGetters);
 
                     @Override
                     public List<Object> read(final ResultSet rs, final JdbcUtil.ResultCleanup collection) throws SQLException, IllegalArgumentException {
-                        if (!layout.isBoundTo(rs)) {
-                            final int columnCount = JdbcUtil.getColumnCount(rs);
-
-                            if (!layout.bindIfSameLayout(rs, columnCount)) {
-                                rsColumnGetters = initColumnGetter(columnCount, configuredColumnGetters);
-                                layout.bind(rs, columnCount);
-                            }
-                        }
-
-                        final ColumnGetter<?>[] getters = rsColumnGetters;
+                        final ColumnGetter<?>[] getters = columns.get(rs);
                         final List<Object> row = new ArrayList<>(getters.length);
                         addOwnedColumns(rs, getters, null, getters.length, row, collection);
                         return row;
@@ -4713,8 +4721,7 @@ public final class Jdbc {
                 final Map<Integer, ColumnGetter<?>> configuredColumnGetters = new HashMap<>(columnGetterMap);
 
                 return new CollectionRowMapper<>() {
-                    private final ResultSetLayout layout = new ResultSetLayout();
-                    private ColumnGetter<?>[] rsColumnGetters = null;
+                    private final ResolvedGetters columns = new ResolvedGetters(configuredColumnGetters);
 
                     /**
                      * {@inheritDoc}
@@ -4724,16 +4731,7 @@ public final class Jdbc {
                      */
                     @Override
                     public C read(final ResultSet rs, final JdbcUtil.ResultCleanup collection) throws SQLException, IllegalArgumentException {
-                        if (!layout.isBoundTo(rs)) {
-                            final int columnCount = JdbcUtil.getColumnCount(rs);
-
-                            if (!layout.bindIfSameLayout(rs, columnCount)) {
-                                rsColumnGetters = initColumnGetter(columnCount, configuredColumnGetters);
-                                layout.bind(rs, columnCount);
-                            }
-                        }
-
-                        final ColumnGetter<?>[] getters = rsColumnGetters;
+                        final ColumnGetter<?>[] getters = columns.get(rs);
                         final C row = supplier.apply(getters.length);
                         addOwnedColumns(rs, getters, null, getters.length, writableColumns(row), collection);
                         return row;
@@ -5158,38 +5156,7 @@ public final class Jdbc {
         @SequentialOnly
         @Stateful
         default RowMapper<T> toRowMapper() {
-            final BiRowMapper<T> biRowMapper = this;
-
-            // WHY: a collecting mapper (TO_MAP, TO_ARRAY, ...) keeps its collection-wide cleanup through the adapter; a plain
-            // adapter lost it, so a list could free a displaced handle an earlier row still held and kept completed rows on failure.
-            // A single-column mapper keeps the plain adapter: its value is one cell, not a row of cells.
-            if (biRowMapper instanceof final CollectingRowMapper<T> reader && !(biRowMapper instanceof SingleColumn)) {
-                return LabelledCollectionReader.of(reader);
-            }
-
-            // A built-in single-column mapper (BiRowMapper.to(Blob.class)) hands its value to the query until delivery.
-            // Keep that through the adapter, as ColumnOne.GET_BLOB does, so a failed cursor advance still frees the handle.
-            if (biRowMapper instanceof SingleColumn && biRowMapper instanceof OwnedRowMapper<?>) {
-                if (biRowMapper instanceof MixedColumns) {
-                    return new LabelledMixedColumnReader<>(biRowMapper);
-                }
-                return new LabelledColumnReader<>(biRowMapper);
-            }
-
-            return new RowMapper<>() {
-                private final ResultSetLayout layout = new ResultSetLayout();
-                private List<String> cls = null;
-
-                @Override
-                public T apply(final ResultSet rs) throws SQLException {
-                    if (!layout.isBoundTo(rs)) {
-                        cls = ImmutableList.wrap(JdbcUtil.getColumnLabels(rs));
-                        layout.bind(rs);
-                    }
-
-                    return biRowMapper.apply(rs, cls);
-                }
-            };
+            return this instanceof final CollectingRowMapper<T> reader ? LabelledCollectionReader.of(reader) : new LabelledReader<>(this);
         }
 
         /**
@@ -5255,31 +5222,28 @@ public final class Jdbc {
          * This factory supports mapping to beans, {@code Map}s, {@code List}s, reference arrays, and (for single-column results)
          * scalar/value types such as {@code String}, {@code Integer}, or {@code LocalDate}.
          *
-         * <p>Free JDBC arrays, LOBs and SQLXML returned in scalar, array, list and map rows after use, and close
-         * returned result sets. List and map rows read every value with {@link JdbcUtil#getColumnValue(ResultSet, int)},
-         * which materializes {@code Blob} and {@code Clob} values. A scalar or array target reads through the {@code Type}
-         * of the target or its component, so {@code to(Blob.class)}, {@code to(Clob[].class)} or {@code to(Object.class)}
-         * (the raw {@code ResultSet.getObject} value) can return LOB handles. The array, list and map mappers release
-         * handles in an incomplete row. A map uses the same rules for displaced handles as {@link #TO_MAP}.
-         * A bean target normally leaves handle management to the caller. During multi-batch {@code batchGet}
-         * matching, the DAO tracks directly mapped JDBC handles to release those on discarded duplicates.
-         * The mapper releases an owned temporary locator when converting it to a materialized value
-         * such as a number, text, binary data or a collection, including when conversion fails.
-         * A locator wrapped by a built-in holder reader or converted to a single-element collection
-         * or array stays with the row. The DAO also tracks these locators when discarding duplicates.
-         * Close a returned LOB reader or stream after use so it can release its owned locator.
-         * Custom getters retain ownership of their locators unless marked with
-         * {@link ColumnGetter#owned(ColumnGetter)}. The mapper does not claim handles inside
-         * application-supplied collections or arrays.</p>
+         * <p>List and map rows read every value with {@link JdbcUtil#getColumnValue(ResultSet, int)}, which materializes
+         * {@code Blob} and {@code Clob} values, as does an {@code Object[]} target. Other array targets and scalar targets read
+         * through the {@code Type} of the component or target, so {@code to(Blob.class)}, {@code to(Clob[].class)} or
+         * {@code to(Object.class)} (the raw {@code ResultSet.getObject} value) can return LOB handles.</p>
+         *
+         * <p>Resource ownership:</p>
+         * <ul>
+         *   <li>Free the JDBC arrays, LOBs and SQLXML in returned scalar, array, list and map rows after use, and close returned
+         *       result sets. The array, list and map mappers release the handles of a row they cannot complete. A map treats
+         *       displaced handles like {@link #TO_MAP}.</li>
+         *   <li>Handles stored in a bean belong to the caller, also inside a holder such as {@code Optional} or a single-element
+         *       collection or array. Close a LOB reader or stream stored in a bean: that also releases its owned locator.</li>
+         *   <li>A handle converted to a materialized property value, such as a number, text, {@code byte[]} or the elements of a
+         *       JDBC array, is released by the mapper, also when the conversion fails.</li>
+         *   <li>Custom getters keep ownership of the handles they return unless marked with
+         *       {@link ColumnGetter#owned(ColumnGetter)}. Handles inside application-supplied collections or arrays are
+         *       never released.</li>
+         * </ul>
          *
          * <p>
-         * <b>Warning:</b> The returned mapper is stateful. It caches metadata (like property and column mappings)
-         * for the {@code ResultSet} it is applied to, so it must not be shared between threads or used in parallel
-         * streams.
-         * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
-         * and the cached metadata is rebuilt when they differ.
-         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
-         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
+         * <b>Warning:</b> The returned mapper is stateful: do not share it between threads or use it in parallel streams.
+         * It can be reused with another {@code ResultSet} or label list (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>This is equivalent to {@code to(targetClass, false)}: for a bean target, the returned mapper's
@@ -5315,12 +5279,8 @@ public final class Jdbc {
          * with an option to ignore columns in the {@code ResultSet} that do not have a matching property in the class.
          *
          * <p>
-         * <b>Warning:</b> The returned mapper is stateful and caches metadata for the {@code ResultSet} it is applied to,
-         * so it must not be shared between threads or used in parallel streams.
-         * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
-         * and the cached metadata is rebuilt when they differ.
-         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
-         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
+         * <b>Warning:</b> The returned mapper is stateful: do not share it between threads or use it in parallel streams.
+         * It can be reused with another {@code ResultSet} or label list (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>For a reference-array target such as {@code String[]}, each included column is read through
@@ -5351,12 +5311,8 @@ public final class Jdbc {
          * them to object properties.
          *
          * <p>
-         * <b>Warning:</b> The returned mapper is stateful and caches metadata for the {@code ResultSet} it is applied to,
-         * so it must not be shared between threads or used in parallel streams.
-         * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
-         * and the cached metadata is rebuilt when they differ.
-         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
-         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
+         * <b>Warning:</b> The returned mapper is stateful: do not share it between threads or use it in parallel streams.
+         * It can be reused with another {@code ResultSet} or label list (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>This is equivalent to {@code to(targetClass, columnNameFilter, columnNameConverter, false)}: for a bean
@@ -5401,12 +5357,8 @@ public final class Jdbc {
          * and handling of non-matched columns.
          *
          * <p>
-         * <b>Warning:</b> The returned mapper is stateful and caches metadata for the {@code ResultSet} it is applied to,
-         * so it must not be shared between threads or used in parallel streams.
-         * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
-         * and the cached metadata is rebuilt when they differ.
-         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
-         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
+         * <b>Warning:</b> The returned mapper is stateful: do not share it between threads or use it in parallel streams.
+         * It can be reused with another {@code ResultSet} or label list (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>Positional targets represent a filtered-out column differently: for an array target the
@@ -5431,22 +5383,15 @@ public final class Jdbc {
          *
          * @param <T> target type
          * @param targetClass the class to map rows to (bean, array, {@code Map}, {@code List}, or single-column scalar type)
-         * @param columnNameFilter a predicate to filter which columns should be considered for mapping;
-         *                         may be {@code null}, in which case all columns are considered. It must accept {@code null},
-         *                         with which a column without a label is tested (except for a bean target with
-         *                         {@code ignoreUnmatchedColumns}, which skips such a column untested)
-         * @param columnNameConverter a function to transform column names before matching them to properties;
-         *                            may be {@code null}, in which case the original column name is used. For an array,
-         *                            {@code List} or {@code Map} target it must accept {@code null} too, with which a column
-         *                            without a label that the filter accepts is converted (for a bean target it is never
-         *                            called with {@code null})
-         * @param ignoreUnmatchedColumns if {@code true}, columns that pass the filter but cannot be matched
-         * to a property of {@code targetClass} are silently skipped (a column without a label, i.e. a {@code null} element of the
-         * column label list, is skipped without being passed to the filter);
-         * if {@code false}, an {@code IllegalArgumentException} is thrown by the returned mapper whenever
-         * initialization encounters an unmatched column, also a column without a label that a custom {@code columnNameFilter}
-         * accepts when tested with {@code null} (or any such column when there is no custom filter); a column without a label
-         * that the filter rejects is skipped (only relevant for bean targets).
+         * @param columnNameFilter selects the columns to map by name; {@code null} selects all. It is called with {@code null}
+         *        for a column without a label (a {@code null} element of the column label list), except for a bean target with
+         *        {@code ignoreUnmatchedColumns}, which skips such a column
+         * @param columnNameConverter transforms column names before they are matched to properties; {@code null} keeps them.
+         *        For an array, {@code List} or {@code Map} target it is called with {@code null} for a column without a label that
+         *        the filter accepts; for a bean target never
+         * @param ignoreUnmatchedColumns only relevant for a bean target, for a column that passes the filter but matches no
+         *        property or has no label: if {@code true}, it is silently skipped; if {@code false}, the returned mapper throws
+         *        an {@code IllegalArgumentException} when it reads the first row with new column labels
          * @return a new {@code BiRowMapper}: stateful (do not share it between threads or use it in parallel streams), except for a
          *         single-column scalar {@code targetClass}, whose mapper is stateless, as is that of an array or {@code List} target
          *         without column-name filtering or conversion.
@@ -5766,12 +5711,9 @@ public final class Jdbc {
          * queries where column labels use dot-separated prefixes (e.g., {@code "u.id"}, {@code "a.street"}).
          *
          * <p>
-         * <b>Warning:</b> With a non-empty {@code prefixAndPropNameMap} the returned mapper is stateful and caches metadata for the {@code ResultSet} it is applied to,
-         * so it must not be shared between threads or used in parallel streams.
-         * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
-         * and the cached metadata is rebuilt when they differ.
-         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
-         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
+         * <b>Warning:</b> With a non-empty {@code prefixAndPropNameMap} the returned mapper is stateful: do not share it between
+         * threads or use it in parallel streams.
+         * It can be reused with another {@code ResultSet} or label list (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>This is equivalent to {@code to(entityClass, prefixAndPropNameMap, false)}: for a bean target, the
@@ -5808,12 +5750,9 @@ public final class Jdbc {
          * non-matched columns.
          *
          * <p>
-         * <b>Warning:</b> With a non-empty {@code prefixAndPropNameMap} the returned mapper is stateful and caches metadata for the {@code ResultSet} it is applied to,
-         * so it must not be shared between threads or used in parallel streams.
-         * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
-         * and the cached metadata is rebuilt when they differ.
-         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
-         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
+         * <b>Warning:</b> With a non-empty {@code prefixAndPropNameMap} the returned mapper is stateful: do not share it between
+         * threads or use it in parallel streams.
+         * It can be reused with another {@code ResultSet} or label list (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>The mapper takes a snapshot of the prefix map. A {@link SortedMap} retains its comparator,
@@ -6097,20 +6036,16 @@ public final class Jdbc {
          * custom value extraction logic (via {@code RowExtractor}) combined with filtering.
          *
          * <p>
-         * <b>Warning:</b> The returned mapper is stateful because it reuses an internal array for the extractor.
-         * It must not be shared between threads or used in parallel streams. It can be reused with another
-         * {@code ResultSet}; the array is sized by the column labels passed to each call, so the mapper itself keeps no
-         * per-{@code ResultSet} layout. A stateful {@code rowExtractor} (such as one from {@link RowExtractor#forType(Class)}) may keep
-         * one: its own documentation tells how it can be reused, also with a {@code ResultSet} object that a driver reuses across
-         * executions of one {@code Statement} (as sqlite-jdbc does).
+         * <b>Warning:</b> The returned mapper is stateful: it reuses an internal array for the extracted values. Do not share it
+         * between threads or use it in parallel streams. It can be reused with another {@code ResultSet}, but a stateful
+         * {@code rowExtractor} (such as one from {@link RowExtractor#forType(Class)}) keeps its own reuse rules.
          * </p>
          *
          * <p>With an extractor from {@link RowExtractor#forType(Class)}, built-in column readers follow the JDBC handle
          * ownership rules of {@link #toMap(BiPredicate, IntFunction)}, including for a rejected entry and for an
          * extraction that fails, while columns read by custom {@link com.landawn.abacus.type.Type} implementations stay
-         * with those types. An extractor from {@link RowExtractor#builder()} whose configured getters (including the
-         * default getter) all transfer ownership follows the same rules. Values supplied by any other extractor stay
-         * with that extractor.</p>
+         * with those types. {@link RowExtractor#builder()} applies the same rules per getter, protecting handles
+         * lent by custom getters. Values supplied by any other extractor stay with that extractor.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -6147,13 +6082,10 @@ public final class Jdbc {
          * conversion function to each column name to generate the map keys.
          *
          * <p>
-         * <b>Warning:</b> The returned mapper is stateful as it caches the converted key names.
-         * It must not be shared between threads or used in parallel streams.
-         * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
-         * and the cached metadata is rebuilt when they differ.
-         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
-         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
-         * Failed name conversion is retried on the next invocation; partially converted keys are not cached.
+         * <b>Warning:</b> The returned mapper is stateful: it caches the converted key names. Do not share it between threads
+         * or use it in parallel streams.
+         * It can be reused with another {@code ResultSet} or label list (see the {@link Jdbc} class documentation).
+         * A failed name conversion is retried on the next call.
          * </p>
          * <p>Repeated keys follow the last-value and JDBC handle ownership rules of {@link #TO_MAP}.</p>
          *
@@ -6185,13 +6117,10 @@ public final class Jdbc {
          * transforming column names (e.g., from SNAKE_CASE to camelCase) while using a custom map type.
          *
          * <p>
-         * <b>Warning:</b> The returned mapper is stateful as it caches the converted key names.
-         * It must not be shared between threads or used in parallel streams.
-         * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
-         * and the cached metadata is rebuilt when they differ.
-         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
-         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
-         * Failed name conversion is retried on the next invocation; partially converted keys are not cached.
+         * <b>Warning:</b> The returned mapper is stateful: it caches the converted key names. Do not share it between threads
+         * or use it in parallel streams.
+         * It can be reused with another {@code ResultSet} or label list (see the {@link Jdbc} class documentation).
+         * A failed name conversion is retried on the next call.
          * </p>
          *
          * <p>A supplied map that is empty follows the JDBC handle ownership rules of {@link #TO_MAP}: a direct call
@@ -6298,19 +6227,15 @@ public final class Jdbc {
          * with original column names as keys.
          *
          * <p>
-         * <b>Warning:</b> The returned mapper is stateful as it reuses an internal array.
-         * It must not be shared between threads or used in parallel streams. It can be reused with another
-         * {@code ResultSet}; the array is sized by the column labels passed to each call, so the mapper itself keeps no
-         * per-{@code ResultSet} layout. A stateful {@code rowExtractor} (such as one from {@link RowExtractor#forType(Class)}) may keep
-         * one: its own documentation tells how it can be reused, also with a {@code ResultSet} object that a driver reuses across
-         * executions of one {@code Statement} (as sqlite-jdbc does).
+         * <b>Warning:</b> The returned mapper is stateful: it reuses an internal array for the extracted values. Do not share it
+         * between threads or use it in parallel streams. It can be reused with another {@code ResultSet}, but a stateful
+         * {@code rowExtractor} (such as one from {@link RowExtractor#forType(Class)}) keeps its own reuse rules.
          * </p>
          *
          * <p>With an extractor from {@link RowExtractor#forType(Class)}, built-in column readers follow the JDBC handle
          * ownership rules of {@link #TO_MAP}, while columns read by custom {@link com.landawn.abacus.type.Type}
-         * implementations stay with those types. An extractor from {@link RowExtractor#builder()} whose configured
-         * getters (including the default getter) all transfer ownership also follows {@link #TO_MAP}. Values supplied
-         * by any other extractor stay with that extractor.</p>
+         * implementations stay with those types. {@link RowExtractor#builder()} applies the same rules per getter,
+         * protecting handles lent by custom getters. Values supplied by any other extractor stay with that extractor.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -6351,23 +6276,18 @@ public final class Jdbc {
          * flexible toMap variant, combining custom value extraction, key name transformation, and custom map type.
          *
          * <p>
-         * <b>Warning:</b> The returned mapper is stateful as it caches converted key names and reuses an internal array.
-         * It must not be shared between threads or used in parallel streams.
-         * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
-         * and the cached metadata is rebuilt when they differ.
-         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
-         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
-         * A stateful {@code rowExtractor} (such as one from {@link RowExtractor#forType(Class)}) still follows its own
-         * per-{@code ResultSet} layout reuse rules, including for a {@code ResultSet} object reused across executions of one
-         * {@code Statement} (as sqlite-jdbc does).
-         * Failed name conversion is retried on the next invocation; partially converted keys are not cached.
+         * <b>Warning:</b> The returned mapper is stateful: it caches the converted key names and reuses an internal array.
+         * Do not share it between threads or use it in parallel streams.
+         * It can be reused with another {@code ResultSet} or label list (see the {@link Jdbc} class documentation).
+         * A stateful {@code rowExtractor} (such as one from {@link RowExtractor#forType(Class)}) keeps its own reuse rules.
+         * A failed name conversion is retried on the next call.
          * </p>
          *
          * <p>With an extractor from {@link RowExtractor#forType(Class)}, built-in column readers follow the JDBC handle
          * ownership rules of {@link #TO_MAP} for a map supplied empty (also when converted keys collide), while columns
          * read by custom {@link com.landawn.abacus.type.Type} implementations stay with those types. An extractor from
-         * {@link RowExtractor#builder()} whose configured getters (including the default getter) all transfer ownership
-         * follows the same rules. A map that already holds entries keeps them, and the values put into it, with its
+         * {@link RowExtractor#builder()} applies the same rules per getter, protecting handles lent by custom getters.
+         * A map that already holds entries keeps them, and the values put into it, with its
          * supplier. Values supplied by any other extractor stay with that extractor.</p>
          *
          * <p><b>Usage Examples:</b></p>
@@ -6558,10 +6478,7 @@ public final class Jdbc {
          * is a view of the current row. A failed label or column read clears the reusable buffer.
          * You must process or copy its contents before the next row is mapped. Do not share this mapper
          * between threads or use it in parallel streams.
-         * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
-         * and the cached metadata is rebuilt when they differ.
-         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
-         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
+         * It can be reused with another {@code ResultSet} or label list (see the {@link Jdbc} class documentation).
          * </p>
          *
          * <p>Columns that cannot be matched to a property of {@code entityClass} are not skipped; they are
@@ -6636,21 +6553,17 @@ public final class Jdbc {
          * and provides a terminal method to create a mapper for a target class.
          *
          * <p>
-         * <b>Warning:</b> All {@code BiRowMapper} instances created by this builder are stateful,
-         * as they cache metadata for the {@code ResultSet} they are applied to, so they must not be shared between
-         * threads or used in parallel streams. They can be reused with other result sets: the column labels are
-         * compared once per {@code ResultSet}, and the cached metadata is rebuilt when they differ.
-         * They also track the supplied column-label list identity and size, so passing a new or resized label list detects
-         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
+         * <b>Warning:</b> All mappers created by this builder are stateful: do not share them between threads or use them in
+         * parallel streams. They can be reused with another {@code ResultSet} or label list (see the {@link Jdbc} class
+         * documentation).
          * </p>
          *
          * <p>Calling a terminal {@code to(...)} operation snapshots the configured getters. Later changes
          * to this builder affect only mappers built afterward.</p>
          *
-         * <p>Every mapper built here resolves the snapshotted getters against the {@code ResultSet}'s column labels
-         * on the first row of each result set with new labels, matching a configured name case-insensitively when no exact-case match exists, so the
-         * mapper's {@code apply} method throws an {@link IllegalArgumentException} if a configured column name is not
-         * among the result columns.</p>
+         * <p>A mapper matches the configured names with the column labels on the first row of each result set with new labels:
+         * exactly, or else ignoring case (see {@link #get(String, ColumnGetter)}). Its {@code apply} method throws an
+         * {@link IllegalArgumentException} if a configured name matches no result column.</p>
          *
          * <p>A bean target matches each column label only to a property of the bean class itself (by property name or
          * declared column name). Unlike {@link BiRowMapper#to(Class)}, a dot-qualified label such as {@code "user.id"} is
@@ -6892,10 +6805,8 @@ public final class Jdbc {
                 N.checkArgNotNull(columnName, cs.columnName);
                 N.checkArgNotNull(columnGetter, cs.columnGetter);
 
-                // WHY: names differing only in case are each kept, by exact name (a result set may have labels "id" and
-                // "ID"). For a label matching none of them exactly, initColumnGetter's case-insensitive fallback is built in
-                // map order; with 4.10.0's HashMap that order decided which of them applied. Removing before putting moves a
-                // re-configured name to the end of this insertion-ordered map, so the getter configured last applies.
+                // The map is in insertion order and initColumnGetter lets the last of the names equal ignoring case win.
+                // Removing first moves a re-configured name to the end.
                 columnGetterMap.remove(columnName);
                 columnGetterMap.put(columnName, columnGetter);
 
@@ -6919,8 +6830,6 @@ public final class Jdbc {
                 final int rsColumnCount = columnLabels.length;
                 final ColumnGetter<?>[] rsColumnGetters = new ColumnGetter<?>[rsColumnCount];
 
-                // WHY: without configured getters there is nothing to match or to report as unmatched; every column
-                // (a wide result set has hundreds) would only be compared and collected for nothing.
                 if (configuredColumnGetters.isEmpty()) {
                     N.fill(rsColumnGetters, defaultColumnGetter);
                     return rsColumnGetters;
@@ -6945,25 +6854,14 @@ public final class Jdbc {
                     return rsColumnGetters;
                 }
 
-                // Match configured column names case-insensitively (falling back from an exact match),
-                // consistent with the column/property resolution elsewhere in this class: drivers may
-                // report labels in a different case than the one used to configure the builder.
-                // WHY: configuredColumnGetters is in configuration order (get(...) re-inserts a re-configured name at
-                // the end), so a later put wins: among names equal ignoring case, the last configured one applies.
-                // WHY: String.CASE_INSENSITIVE_ORDER compares as String.equalsIgnoreCase does (per character, upper then
-                // lower case), which is what get(...) documents. 4.10.0 compared the names lower-cased as whole strings,
-                // which tells apart names equal ignoring case: Greek capital sigma (U+03A3) lower-cases to U+03C3, but
-                // to the final sigma U+03C2 at the end of a word, and U+03C2 stays as it is. A getter configured for an
-                // upper-case name was thus rejected as "not found" for the label in lower case, or the reverse.
+                // Drivers may report labels in a different case than the builder was configured with, so fall back from an
+                // exact match to one ignoring case. Copying in configuration order lets the last of several equal names win.
+                // CASE_INSENSITIVE_ORDER compares like String.equalsIgnoreCase. Lower-casing the names instead would tell some
+                // of them apart: a Greek capital sigma lower-cases differently at the end of a word.
                 final Map<String, ColumnGetter<?>> caseInsensitiveColumnGetterMap = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+                caseInsensitiveColumnGetterMap.putAll(configuredColumnGetters);
 
-                for (final Map.Entry<String, ColumnGetter<?>> entry : configuredColumnGetters.entrySet()) {
-                    caseInsensitiveColumnGetterMap.put(entry.getKey(), entry.getValue());
-                }
-
-                // WHY the configured names, not the labels: a name is unmatched if no label equals it ignoring case. Tracking
-                // the few configured names (removing each label from them) costs nothing per column once all are found,
-                // where collecting every label in a sorted set cost a case-insensitive insertion per column.
+                // Remove matched names from the few configured ones, rather than collect the labels of every column.
                 final Set<String> unmatchedConfiguredNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
                 unmatchedConfiguredNames.addAll(configuredColumnGetters.keySet());
                 int index = 0;
@@ -7008,10 +6906,8 @@ public final class Jdbc {
              * It uses the configured column getters for specific columns and the default getter for others.
              *
              * <p>
-             * <b>Warning:</b> The returned mapper is stateful. Do not share it between threads or use it in parallel streams.
-             * It can be reused with another {@code ResultSet}; it re-initializes when the column labels differ.
-             * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
-             * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
+             * <b>Warning:</b> The returned mapper is stateful: do not share it between threads or use it in parallel streams.
+             * It can be reused with another {@code ResultSet} or label list (see the {@link Jdbc} class documentation).
              * </p>
              *
              * <p>The configured getters are snapshotted when this method is called. A column whose resolved getter is
@@ -7055,10 +6951,8 @@ public final class Jdbc {
              * with an option to ignore columns that don't match any property.
              *
              * <p>
-             * <b>Warning:</b> The returned mapper is stateful. Do not share it between threads or use it in parallel streams.
-             * It can be reused with another {@code ResultSet}; it re-initializes when the column labels differ.
-             * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
-             * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).
+             * <b>Warning:</b> The returned mapper is stateful: do not share it between threads or use it in parallel streams.
+             * It can be reused with another {@code ResultSet} or label list (see the {@link Jdbc} class documentation).
              * </p>
              *
              * <p>Getters are resolved as in {@link #to(Class)}. A custom getter for a scalar must return a value
@@ -7639,10 +7533,7 @@ public final class Jdbc {
          * The buffer's references are cleared after each row is processed, including when reading a column or invoking the consumer fails.
          * Within the callback, copy any values that must be retained after it returns; do not store the reusable view.
          * This consumer must not be shared between threads or used in parallel streams.
-         * It can be reused with another {@code ResultSet}: the column labels are compared once per {@code ResultSet},
-         * and the cached metadata is rebuilt when they differ.
-         * It also tracks the supplied column-label list identity and size, so passing a new or resized label list detects
-         * changed column layouts even on a reused {@code ResultSet} (see the {@link Jdbc} class documentation).</p>
+         * It can be reused with another {@code ResultSet} or label list (see the {@link Jdbc} class documentation).</p>
          *
          * <p>Columns whose label does not match any property of {@code entityClass} are not skipped; they are read
          * with {@link JdbcUtil#getColumnValue(ResultSet, int)} instead of a property type.</p>
@@ -7918,6 +7809,10 @@ public final class Jdbc {
          * intends to write; an implementation may throw {@link IllegalArgumentException} if the array is
          * too short. The implementation must not advance the cursor (e.g., by calling {@code rs.next()}).</p>
          *
+         * <p>On failure, extractors from {@link #forType(Class)} and {@link #builder()} release undelivered JDBC
+         * handles they own, including a value rejected by the array. They leave unwritten slots and handles lent
+         * by custom readers alone. On success the recipient is responsible for the transferred handles.</p>
+         *
          * @param rs the {@code ResultSet} positioned at a valid row; must not be {@code null}
          * @param outputRow the array to be populated with data from the current row; must not be {@code null}
          * @throws IllegalArgumentException if a built-in extractor receives a {@code null} result set or a {@code null} or undersized output array,
@@ -8011,7 +7906,9 @@ public final class Jdbc {
          * <p>The returned extractor writes column values into positions {@code 0..columnCount-1} of the
          * {@code outputRow} passed to {@code accept}, so that array must be at least as long as the number of
          * mapped columns. A {@code null} result set or a {@code null} or undersized output array is rejected with
-         * {@link IllegalArgumentException} before any values are written.</p>
+         * {@link IllegalArgumentException} before any values are written. If reading a column fails or the array's runtime
+         * component type rejects a value, the extractor releases the owned JDBC handles fetched for this row, including
+         * the rejected value. Handles lent by custom types remain with their owners.</p>
          *
          * <p>A column that matches a property is read with that property's type; a column that matches no property (or has
          * no label: a {@code null} label) is not rejected but read with {@link JdbcUtil#getColumnValue(ResultSet, int)}.</p>
@@ -8332,20 +8229,17 @@ public final class Jdbc {
              * or a configured column index exceeds that count. SQL errors occur when {@code accept} reads
              * the metadata or column values, rather than when this builder method is called.</p>
              *
-             * <p>When every configured getter (including the default getter) transfers handle ownership (predefined getters,
-             * {@link ColumnGetter#forType(Class)}, or {@link ColumnGetter#owned(ColumnGetter)}), the returned extractor
-             * transfers ownership as well so callers release undelivered handles on failure or filtering. If any getter
-             * may lend a handle, handles remain with that getter.</p>
+             * <p>Predefined getters, {@link ColumnGetter#forType(Class)} and {@link ColumnGetter#owned(ColumnGetter)}
+             * transfer handle ownership. If a read or array store fails, the extractor releases undelivered handles
+             * from those getters. Built-in dataset and map readers also release owned handles they discard.
+             * Handles lent by custom getters stay with their owner, even when another column reads the same handle.</p>
              *
              * @return a new stateful {@code RowExtractor}
              */
             @SequentialOnly
             @Stateful
             public RowExtractor build() {
-                final Map<Integer, ColumnGetter<?>> configuredColumnGetters = new HashMap<>(columnGetterMap);
-
-                return allOwned(configuredColumnGetters.values()) ? new BuiltRowExtractor.Owned(configuredColumnGetters)
-                        : new BuiltRowExtractor(configuredColumnGetters);
+                return new BuiltRowExtractor(new HashMap<>(columnGetterMap));
             }
         }
     }
@@ -8498,9 +8392,9 @@ public final class Jdbc {
          * @param <V> the column value type
          * @param getter the getter that transfers ownership
          * @return a getter with the same reads and explicit handle ownership
-         * @throws IllegalArgumentException if {@code getter} is null
+         * @throws IllegalArgumentException if {@code getter} is {@code null}
          */
-        static <V> ColumnGetter<V> owned(final ColumnGetter<V> getter) {
+        static <V> ColumnGetter<V> owned(final ColumnGetter<V> getter) throws IllegalArgumentException {
             N.checkArgNotNull(getter, "getter");
             return getter instanceof OwnedColumnGetter ? getter : (OwnedColumnGetter<V>) getter::get;
         }
@@ -8752,9 +8646,6 @@ public final class Jdbc {
              * after use. Handle ownership follows {@link #GET_BLOB}.
              */
             public static final RowMapper<Object> GET_OBJECT = (RowMapper<Object> & OwnedColumnMapper) rs -> JdbcUtil.getColumnValue(rs, 1);
-
-            // The SET_* setters check the query as the setters of set(Class|Type) do: they threw NullPointerException for a
-            // null query where those threw IllegalArgumentException.
 
             /**
              * A {@code BiParametersSetter} for setting a {@code boolean} value for the first parameter.
@@ -9856,26 +9747,12 @@ public final class Jdbc {
                 result = ((SpringApplicationContext) springAppContext).getBean(handlerClass);
             } catch (final Exception | LinkageError e) {
                 JdbcFailures.restoreInterruptIfInterrupted(e);
-                // Fall back to lookup by qualifier, then recheck the registry.
+                // Fall back to lookup by qualifier.
             }
 
             if (result == null) {
-                // Check the registry before falling back by qualifier so a concurrent registration avoids instantiating a Spring bean.
-                result = handlerPool.get(qualifier);
-                if (result != null) {
-                    return result;
-                }
-
-                try {
-                    final Object bean = ((SpringApplicationContext) springAppContext).getBean(qualifier);
-
-                    if (bean instanceof Handler) {
-                        result = (Handler<?>) bean;
-                    }
-                } catch (final Exception | LinkageError e) {
-                    JdbcFailures.restoreInterruptIfInterrupted(e);
-                    // The registry is rechecked below in case registration raced with Spring lookup.
-                }
+                // Rechecks the registry before and after looking for a bean of that name.
+                return get(qualifier);
             }
 
             // Recheck after Spring lookup for the same race covered by get(String).
@@ -10198,8 +10075,8 @@ public final class Jdbc {
          *
          * @param defaultCacheKey the default cache key (fullMethodName#tableName#daoId#serializedParameters).
          * @param daoProxy the DAO proxy instance on which the method was called.
-         * @param args the arguments used for the read. Built-in reads can supply shallow snapshots
-         *        of collection parameters so lookup and storage use the same selection.
+         * @param args the arguments used for the read. These can include shallow snapshots of collection
+         *        and array parameters, including {@code @BindList} values, to keep cache keys and binding consistent.
          * @param methodSignature a tuple containing method metadata.
          * @return the cached result, or {@code null} if not found.
          */
@@ -10740,29 +10617,15 @@ public final class Jdbc {
 
         N.checkArgNotNull(methodSignature._3, "methodSignature must specify the return type of a built-in update method");
 
-        // A built-in batch method (batchUpdate, batchDelete, batchDeleteByIds) returns the sum of the positive update counts of
-        // its batches: a driver that reports Statement.SUCCESS_NO_INFO for them (Oracle before 12c, for every statement of a
-        // prepared batch) makes it 0 although rows were changed, and skipping the invalidation kept their old values cached.
-        // Only a call of a batch method (also batchInsert, batchSave, batchUpsert) with a null or empty collection of entities or
-        // IDs is known to have run no SQL: invalidating for it made a loop of empty batches scan and clear the table's entries every
-        // time. Inspect the declared parameter types rather than args[0] instanceof String so batchInsert((String) null, nonEmpty)
-        // does not mistake a null SQL argument for an empty entity collection. Without args (an invalidation after a commit,
-        // standing for every write of the transaction), never skipped.
+        // The count of a batch method is no proof that no row changed: it leaves out statements reported as
+        // Statement.SUCCESS_NO_INFO (by Oracle before 12c, all of them). Only a null or empty collection of entities or IDs is
+        // known to run no SQL. Without args (an invalidation after a commit, standing for every write of the transaction),
+        // never skip.
         if (method.getName().startsWith("batch")) {
-            if (args == null || args.length == 0) {
-                return false;
-            }
+            // The collection follows the SQL of a named-SQL overload. Go by the declared type: a null SQL argument is no empty batch.
+            final int collectionIndex = method.getParameterTypes()[0] == String.class ? 1 : 0;
 
-            final List<Class<?>> paramTypes = methodSignature._2;
-            final int collectionIndex;
-
-            if (paramTypes != null && !paramTypes.isEmpty()) {
-                collectionIndex = paramTypes.size() > 1 && String.class.equals(paramTypes.get(0)) ? 1 : 0;
-            } else {
-                collectionIndex = method.getParameterCount() > 1 && String.class.equals(method.getParameterTypes()[0]) ? 1 : 0;
-            }
-
-            if (collectionIndex >= args.length) {
+            if (args == null || collectionIndex >= args.length) {
                 return false;
             }
 

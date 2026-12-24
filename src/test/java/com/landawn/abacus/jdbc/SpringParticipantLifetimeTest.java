@@ -166,6 +166,22 @@ class SpringParticipantLifetimeTest extends TestBase {
         });
     }
 
+    @ParameterizedTest(name = "rollbackOnly={0}")
+    @ValueSource(booleans = { false, true })
+    void commitAfterTheOwnerCompletedFailsWithTheStatusOfWhatItAttempted(final boolean rollbackOnly) {
+        final SqlTransaction[] participant = new SqlTransaction[1];
+        new TransactionTemplate(manager).executeWithoutResult(status -> {
+            participant[0] = JdbcUtil.beginTransaction(database);
+            if (rollbackOnly) {
+                JdbcUtil.beginTransaction(database).close();
+            }
+        });
+
+        assertThrows(IllegalStateException.class, participant[0]::commit);
+
+        assertEquals(rollbackOnly ? SqlTransaction.Status.FAILED_ROLLBACK : SqlTransaction.Status.FAILED_COMMIT, participant[0].status());
+    }
+
     private static void closeAfterSpring(final SqlTransaction participant) {
         if (participant != null) {
             try {

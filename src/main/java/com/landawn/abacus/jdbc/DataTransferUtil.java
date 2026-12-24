@@ -115,6 +115,12 @@ import com.landawn.abacus.util.Throwables;
  * Exact metadata column labels must also retain their spelling under the database's unquoted-identifier case folding.
  * Database-specific naming restrictions still apply. Caller-supplied SQL and CSV field quoting are unaffected.</p>
  *
+ * <p><b>Bind parameters:</b> The {@code selectSql} of an export or copy runs without any parameter values, so it must not
+ * contain bind parameters, named or positional. They are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends
+ * an Oracle q-quoted literal at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in
+ * {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression
+ * there.</p>
+ *
  * <p><b>Supported Operations:</b></p>
  * <table border="1" style="border-collapse: collapse;">
  *   <caption><b>Data Operation Types and Methods</b></caption>
@@ -1032,40 +1038,12 @@ public final class DataTransferUtil {
             return null;
         }
 
-        // Resolve entries through a single iterator so a concurrently resizing map cannot drop entries
-        // or throw NoSuchElementException between size() and iterator().next().
-        final Iterator<? extends Map.Entry<String, ? extends Type>> iterator = columnTypeMap.entrySet().iterator();
-        if (!iterator.hasNext()) {
-            return null;
-        }
-
-        final Map.Entry<String, ? extends Type> first = iterator.next();
-
         // Resolve entries by exact name. Looking up each dataset column in the caller's map can apply
         // a case-insensitive override to two distinct columns, or miss an equal key in an identity map.
-        if (!iterator.hasNext()) {
-            final String key = first.getKey();
-            final Type<?> type = first.getValue();
-            final List<String> names = dataset.columnNames();
-            final int index = key == null ? -1 : names.indexOf(key);
-
-            if (index < 0) {
-                throw new IllegalArgumentException("[" + key + "] are not columns of the dataset: " + N.toString(names));
-            }
-
-            final Type<?>[] types = new Type<?>[names.size()];
-            types[index] = requireColumnType(key, type);
-            return types;
-        }
-
-        // Index only the requested overrides. The remaining names also give the diagnostic in request order.
-        // A null type is reported only after every key is known to be a column, as for a single entry:
-        // checking it first called a misspelled key that maps to null a "dataset column".
+        // The remaining names also give the diagnostic in request order.
         final Map<String, Type<?>> remaining = new LinkedHashMap<>();
         String untypedKey = null;
-        boolean untyped = false;
-        Map.Entry<String, ? extends Type> entry = first;
-        while (true) {
+        for (final Map.Entry<String, ? extends Type> entry : columnTypeMap.entrySet()) {
             final String key = entry.getKey();
             final Type<?> type = entry.getValue();
             if (remaining.containsKey(key)) {
@@ -1074,15 +1052,13 @@ public final class DataTransferUtil {
 
             remaining.put(key, type);
 
-            if (type == null && !untyped) {
-                untyped = true;
+            if (type == null && untypedKey == null) {
                 untypedKey = key;
             }
+        }
 
-            if (!iterator.hasNext()) {
-                break;
-            }
-            entry = iterator.next();
+        if (remaining.isEmpty()) {
+            return null;
         }
 
         final List<String> names = dataset.columnNames();
@@ -1099,19 +1075,13 @@ public final class DataTransferUtil {
             throw new IllegalArgumentException(remaining.keySet() + " are not columns of the dataset: " + N.toString(names));
         }
 
-        if (untyped) {
-            requireColumnType(untypedKey, null);
+        // Checked last, when every key is known to name a column: a misspelled key that maps to null
+        // must be reported as unknown, not as a dataset column without a type.
+        if (untypedKey != null) {
+            throw new IllegalArgumentException("No Type is specified for dataset column '" + untypedKey + "'");
         }
 
         return types;
-    }
-
-    private static Type<?> requireColumnType(final String name, final Type<?> type) {
-        if (type == null) {
-            throw new IllegalArgumentException("No Type is specified for dataset column '" + name + "'");
-        }
-
-        return type;
     }
 
     // An empty selection means all columns. A changing view must not turn a restriction
@@ -1159,30 +1129,15 @@ public final class DataTransferUtil {
             return null;
         }
 
-        // A shrinking view would leave zeroes in the index array and bind the first dataset
-        // column in place of missing selections. Check the width before touching the statement.
-        final Iterator<String> names = columnNames.iterator();
-        N.checkArgument(names.hasNext(), COLUMN_COUNT_CHANGED);
-        final String firstName = names.next();
-
-        if (count == 1) {
-            N.checkArgument(!names.hasNext(), COLUMN_COUNT_CHANGED);
-            final List<String> allColumnNames = dataset.columnNames();
-            // WHY: Guard null before indexOf() because Dataset.columnNames() may be a null-hostile list (e.g. List.of).
-            final int columnIndex = firstName == null ? -1 : allColumnNames.indexOf(firstName);
-            if (columnIndex < 0) {
-                throw new IllegalArgumentException("Column '" + firstName + "' is not found in dataset columns: " + allColumnNames);
-            }
-            return new int[] { columnIndex };
-        }
-
         // Index only the requested names before calling into the dataset. A repeated position
         // points back to its first binding. Using ~position keeps even a reference to slot zero
         // distinct from every valid dataset index without a second array for ordinary projections.
         final int[] selectedColumnIndices = new int[count];
         final Map<String, Integer> positions = LinkedHashMap.newLinkedHashMap(count);
-        positions.put(firstName, 0);
-        for (int position = 1; position < count; position++) {
+        final Iterator<String> names = columnNames.iterator();
+        for (int position = 0; position < count; position++) {
+            // A shrinking view would leave zeroes in the index array and bind the first dataset
+            // column in place of missing selections.
             N.checkArgument(names.hasNext(), COLUMN_COUNT_CHANGED);
             final Integer first = positions.putIfAbsent(names.next(), position);
             if (first != null) {
@@ -1478,24 +1433,11 @@ public final class DataTransferUtil {
         final Type<?>[] types = repeats ? new Type<?>[parameterCount] : null;
         final TransferBatch batch = new TransferBatch(stmt, batchSize, batchIntervalInMillis);
         final PositionalBindings bindings = parameterSetter == null ? new PositionalBindings(stmt) : null;
-        boolean needsRuntimeTypeCache = false;
-        if (rowCount > 0 && parameterSetter == null) {
-            if (repeats || columnTypes == null) {
-                needsRuntimeTypeCache = true;
-            } else {
-                for (int j = 0; j < parameterCount; j++) {
-                    final int column = selectedColumnIndices == null ? j : selectedColumnIndices[j];
-                    if (column >= 0 && columnTypes[column] == null) {
-                        needsRuntimeTypeCache = true;
-                        break;
-                    }
-                }
-            }
-        }
-        // Cache runtime Type per parameter slot so heterogeneous rows across adjacent columns avoid thrashing
-        // PositionalBindings' single-slot cache and repeated-column imports avoid per-cell TypeFactory lookups.
-        final Class<?>[] lastValueClasses = needsRuntimeTypeCache ? new Class<?>[parameterCount] : null;
-        final Type<?>[] lastValueTypes = needsRuntimeTypeCache ? new Type<?>[parameterCount] : null;
+        // Cache the runtime Type per parameter: values of one column usually share a class while adjacent columns
+        // often differ, which would defeat the single-slot cache in PositionalBindings.
+        // Allocate only when an accepted row actually needs runtime type inference.
+        Class<?>[] lastValueClasses = null;
+        Type<?>[] lastValueTypes = null;
 
         JdbcUtil.logSafely(() -> logger.debug("Importing Dataset(rows={}, columns={}, batchSize={}, batchIntervalInMillis={})", rowCount, columnCount,
                 batchSize, batchIntervalInMillis));
@@ -1528,15 +1470,22 @@ public final class DataTransferUtil {
                             continue;
                         }
                         final Object value = row == null ? dataset.get(i, column) : row[column];
+                        if (columnTypes != null && columnTypes[column] != null) {
+                            bindings.add(value, columnTypes[column]);
+                            continue;
+                        }
+                        if (lastValueClasses == null && value != null) {
+                            lastValueClasses = new Class<?>[parameterCount];
+                            lastValueTypes = new Type<?>[parameterCount];
+                        }
+                        final Type<?> type = resolveCachedRuntimeType(value, lastValueClasses, lastValueTypes, j);
                         if (repeats) {
                             values[j] = value;
-                            types[j] = resolveCachedRuntimeType(value, lastValueClasses, lastValueTypes, j);
+                            types[j] = type;
                             JdbcUtil.unwrapParameterAt(values, types, j);
                             bindings.addUnwrapped(values[j], types[j]);
-                        } else if (columnTypes == null || columnTypes[column] == null) {
-                            bindings.add(value, resolveCachedRuntimeType(value, lastValueClasses, lastValueTypes, j));
                         } else {
-                            bindings.add(value, columnTypes[column]);
+                            bindings.add(value, type);
                         }
                     }
                     bindings.finishRow();
@@ -2289,24 +2238,18 @@ public final class DataTransferUtil {
             final String[] titles = readCsvHeader(records, headerParser);
 
             if (titles == null) {
-                batch.finish();
                 JdbcUtil.logSafely(() -> logger.info("Imported CSV data rows(imported=0, columns=0)"));
                 return 0;
             }
 
             final int columnCount = titles.length;
             final String[] output = new String[columnCount];
-            String line;
 
-            while ((line = nextCsvRecord(records, lineParser)) != null) {
-                parseCsvRow(lineParser, line, output);
-
+            while (nextCsvRow(records, lineParser, output)) {
                 if (filter == ACCEPT_ALL_CSV_ROWS || filter.test(output)) {
                     parameterSetter.accept(batch.query(), output);
                     batch.add();
                 }
-
-                N.fill(output, null);
             }
 
             batch.finish();
@@ -2461,14 +2404,43 @@ public final class DataTransferUtil {
         return titles;
     }
 
-    private static String nextCsvRecord(final CsvRecordReader records, final BiConsumer<String, String[]> lineParser) throws UncheckedIOException {
+    /**
+     * Reads the next data record into {@code output}, clearing the slots the record does not fill.
+     *
+     * @param records the record source
+     * @param lineParser the current CSV line parser
+     * @param output the reused row array, sized to the header's column count
+     * @return {@code false} at end of input
+     * @throws IllegalArgumentException if the record contains more fields than the header has columns
+     * @throws ParsingException if the record cannot be parsed
+     * @throws UncheckedIOException if reading the source fails
+     */
+    private static boolean nextCsvRow(final CsvRecordReader records, final BiConsumer<String, String[]> lineParser, final String[] output)
+            throws IllegalArgumentException, ParsingException, UncheckedIOException {
+        // Release the previous row first, so that a huge one isn't kept while the next record is read.
+        N.fill(output, null);
+
         try {
-            // Keep parsing separate. parseRecordInto reports extra columns as ParsingException and embeds
-            // the entire record, whereas importCsv reports IllegalArgumentException with a bounded preview.
-            return records.nextRecordText(lineParser);
+            if (!records.nextRecord(lineParser)) {
+                return false;
+            }
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
+
+        if (lineParser == CsvUtil.CSV_LINE_PARSER) {
+            try {
+                // Splits the buffered characters in place, without a String per record.
+                records.parseRecordInto(output);
+                return true;
+            } catch (final ParsingException ignored) {
+                // Also thrown for extra fields, and its message embeds the entire record. Parse the record
+                // text again below for the failure importCsv documents, with a bounded preview.
+            }
+        }
+
+        records.parseRecordInto((line, row) -> parseCsvRow(lineParser, line, row), output);
+        return true;
     }
 
     /**
@@ -2490,10 +2462,7 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the DataSource to obtain database connections from
-     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (named or positional), because no parameters are bound.
-     *        Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal at its first apostrophe:
-     *        a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular
-     *        literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (see the class description)
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
      * @throws IllegalArgumentException if {@code sourceDataSource} is {@code null}, or if {@code selectSql} is {@code null} or blank,
@@ -2536,10 +2505,7 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param conn the Connection to the database (will not be closed by this method)
-     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (named or positional), because no parameters are bound.
-     *        Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal at its first apostrophe:
-     *        a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular
-     *        literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (see the class description)
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
      * @return the total number of rows exported to the CSV file
      * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or blank, contains bind
@@ -2579,10 +2545,7 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param conn the Connection to the database (will not be closed by this method)
-     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (named or positional), because no parameters are bound.
-     *        Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal at its first apostrophe:
-     *        a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular
-     *        literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (see the class description)
      * @param columnNames case-sensitive labels to export in result order, selecting the first occurrence of each requested label.
      *        A {@code null} or empty selection exports all columns, including duplicate labels
      * @param output the File to write the CSV data to (created if it doesn't exist; an existing file is truncated; its parent directory must already exist)
@@ -2825,10 +2788,7 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the DataSource to obtain database connections from
-     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (named or positional), because no parameters are bound.
-     *        Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal at its first apostrophe:
-     *        a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular
-     *        literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (see the class description)
      * @param output the Writer to write the CSV data to (will be flushed but not closed by this method)
      * @return the total number of rows exported
      * @throws IllegalArgumentException if {@code sourceDataSource} is {@code null}, or if {@code selectSql} is {@code null} or blank,
@@ -2869,10 +2829,7 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param conn the Connection to the database (will not be closed by this method)
-     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (named or positional), because no parameters are bound.
-     *        Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal at its first apostrophe:
-     *        a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular
-     *        literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query to execute for retrieving data; it must not contain bind parameters (see the class description)
      * @param output the Writer to write the CSV data to (will be flushed but not closed by this method)
      * @return the total number of rows exported
      * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or blank, contains bind
@@ -3118,7 +3075,7 @@ public final class DataTransferUtil {
      * @param output the Writer to write the CSV data to (will be flushed but not closed by this method)
      * @return the number of rows exported
      * @throws IllegalArgumentException if {@code rs} or {@code output} is {@code null}, or if any specified column name is {@code null} or not found
-     *         in the ResultSet
+     *         in the ResultSet, or {@code columnNames} changes size while it is read
      * @throws SQLException if reading result-set metadata, advancing the cursor, or extracting a column value fails
      * @throws UncheckedIOException if writing or flushing CSV data to {@code output} fails;
      *         also if reading or formatting a column value fails with abacus-common's {@link com.landawn.abacus.exception.UncheckedIOException}
@@ -3576,10 +3533,7 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the data source from which to copy data
-     * @param selectSql the SQL query to select data from the source data source; it must not contain bind parameters (named or positional), because no
-     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
-     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
-     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query to select data from the source data source; it must not contain bind parameters (see the class description)
      * @param targetDataSource the data source to which to copy data
      * @param insertSql the SQL query to insert data into the target data source (must have matching parameter placeholders)
      * @return the number of rows copied
@@ -3614,10 +3568,7 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the data source from which to copy data
-     * @param selectSql the SQL query to select data from the source data source; it must not contain bind parameters (named or positional), because no
-     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
-     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
-     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query to select data from the source data source; it must not contain bind parameters (see the class description)
      * @param fetchSize the nonnegative JDBC fetch-size hint, passed unchanged even for zero. When MySQL or MariaDB
      *        uses separate connections, the source uses {@link Integer#MIN_VALUE} for streaming instead
      * @param targetDataSource the data source to which to copy data
@@ -3659,10 +3610,7 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the data source from which to copy data
-     * @param selectSql the SQL query to select data from the source data source; it must not contain bind parameters (named or positional), because no
-     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
-     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
-     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query to select data from the source data source; it must not contain bind parameters (see the class description)
      * @param targetDataSource the data source to which to copy data
      * @param insertSql the SQL query to insert data into the target data source
      * @param parameterSetter a bi-consumer to set parameters on the prepared statement from the result set; must not be {@code null}
@@ -3713,10 +3661,7 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the data source from which to copy data
-     * @param selectSql the SQL query to select data from the source data source; it must not contain bind parameters (named or positional), because no
-     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
-     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
-     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query to select data from the source data source; it must not contain bind parameters (see the class description)
      * @param fetchSize the nonnegative JDBC fetch-size hint, passed unchanged even for zero. When MySQL or MariaDB
      *        uses separate connections, the source uses {@link Integer#MIN_VALUE} for streaming instead
      * @param targetDataSource the data source to which to copy data
@@ -3902,7 +3847,7 @@ public final class DataTransferUtil {
     private static String[] generateTableCopySql(final Connection sourceConn, final String sourceTableName, final Connection targetConn,
             final String targetTableName) throws IllegalArgumentException, UncheckedSQLException {
         final boolean identifierQuotingEnabled = SqlIdentifierUtil.isIdentifierQuotingEnabled();
-        final String sourceQuote = identifierQuotingEnabled ? SqlIdentifierUtil.quoteString(sourceConn, JdbcUtil.getDBProductInfo(sourceConn)) : null;
+        final String sourceQuote = identifierQuote(sourceConn);
         final String renderedSourceTable = SqlIdentifierUtil.renderTableNameWithQuote(sourceTableName, sourceQuote);
         final String probeSql = "SELECT * FROM " + renderedSourceTable + " WHERE 1 > 2";
 
@@ -3919,7 +3864,7 @@ public final class DataTransferUtil {
 
             final int sourceIdentifierCase = JdbcCodeGenerationUtil.getUnquotedIdentifierCase(sourceConn);
             final int targetIdentifierCase = sourceConn == targetConn ? sourceIdentifierCase : JdbcCodeGenerationUtil.getUnquotedIdentifierCase(targetConn);
-            final String targetQuote = identifierQuotingEnabled ? SqlIdentifierUtil.quoteString(targetConn, JdbcUtil.getDBProductInfo(targetConn)) : null;
+            final String targetQuote = identifierQuote(targetConn);
             final String renderedTargetTable = SqlIdentifierUtil.renderTableNameWithQuote(targetTableName, targetQuote);
             final List<String> selectColumns = new ArrayList<>(columnLabels.size());
             final List<String> insertColumns = new ArrayList<>(columnLabels.size());
@@ -4103,20 +4048,9 @@ public final class DataTransferUtil {
             return;
         }
 
-        final SqlIdentifierUtil.QualifiedName name = SqlIdentifierUtil.parseQualifiedName(tableName, argName);
-
-        if (!SqlIdentifierUtil.isIdentifierQuotingEnabled()) {
-            // These rules need no connection metadata. Without this check, a delimited name such as "Users" or a reserved
-            // name such as order was rejected only after both connections were acquired and the source table was probed.
-            final String[] parts = name.parts();
-            final boolean[] exact = name.exact();
-            for (int i = 0; i < parts.length; i++) {
-                SqlIdentifierUtil.checkExplicitDelimiters(parts[i], exact[i]);
-                if (!SqlIdentifierUtil.isUnquotedIdentifier(parts[i])) {
-                    throw new IllegalArgumentException("Identifier quoting is disabled; cannot render identifier: " + parts[i]);
-                }
-            }
-        }
+        // Without this check, a delimited name such as "Users" or a reserved name such as order would be rejected only
+        // after both connections were acquired and the source table was probed.
+        JdbcUtil.validateUnquotedPolicy(SqlIdentifierUtil.parseQualifiedName(tableName, argName));
     }
 
     /**
@@ -4133,6 +4067,11 @@ public final class DataTransferUtil {
         }
     }
 
+    /** Returns the connection's identifier delimiter, or {@code null} without accessing the connection while quoting is disabled. */
+    private static String identifierQuote(final Connection conn) throws UncheckedSQLException {
+        return SqlIdentifierUtil.isIdentifierQuotingEnabled() ? SqlIdentifierUtil.quoteString(conn, JdbcUtil.getDBProductInfo(conn)) : null;
+    }
+
     /**
      * Builds the {@code SELECT} statement reading {@code columnNames} from {@code tableName}.
      * Identifier quoting is disabled, so only validated undelimited names are emitted.
@@ -4147,8 +4086,7 @@ public final class DataTransferUtil {
      */
     private static String generateSelectSql(final Connection conn, final String tableName, final Collection<String> columnNames)
             throws IllegalArgumentException, UncheckedSQLException {
-        final String identifierQuote = SqlIdentifierUtil.isIdentifierQuotingEnabled() ? SqlIdentifierUtil.quoteString(conn, JdbcUtil.getDBProductInfo(conn))
-                : null;
+        final String identifierQuote = identifierQuote(conn);
         // Rendered first: it validates tableName (IllegalArgumentException for null) before its length sizes the buffer.
         final String renderedTableName = SqlIdentifierUtil.renderTableNameWithQuote(tableName, identifierQuote);
         N.checkArgNotEmpty(columnNames, cs.columnNames);
@@ -4186,8 +4124,7 @@ public final class DataTransferUtil {
      */
     private static String generateInsertSql(final Connection conn, final String tableName, final Collection<String> columnNames)
             throws IllegalArgumentException, UncheckedSQLException {
-        final String identifierQuote = SqlIdentifierUtil.isIdentifierQuotingEnabled() ? SqlIdentifierUtil.quoteString(conn, JdbcUtil.getDBProductInfo(conn))
-                : null;
+        final String identifierQuote = identifierQuote(conn);
         // Rendered first: it validates tableName (IllegalArgumentException for null) before its length sizes the buffer.
         final String renderedTableName = SqlIdentifierUtil.renderTableNameWithQuote(tableName, identifierQuote);
         N.checkArgNotEmpty(columnNames, cs.columnNames);
@@ -4239,10 +4176,7 @@ public final class DataTransferUtil {
      * memory.</p>
      *
      * @param sourceConn the connection to the source database
-     * @param selectSql the SQL query to select data from the source database; it must not contain bind parameters (named or positional), because no
-     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
-     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
-     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query to select data from the source database; it must not contain bind parameters (see the class description)
      * @param targetConn the connection to the target database
      * @param insertSql the SQL query to insert data into the target database
      * @return the number of rows copied
@@ -4280,10 +4214,7 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceConn the connection to the source database
-     * @param selectSql the SQL query to select data from the source database; it must not contain bind parameters (named or positional), because no
-     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
-     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
-     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query to select data from the source database; it must not contain bind parameters (see the class description)
      * @param fetchSize the nonnegative JDBC fetch-size hint, passed unchanged even for zero. When MySQL or MariaDB
      *        uses separate connections, the source uses {@link Integer#MIN_VALUE} for streaming instead
      * @param targetConn the connection to the target database
@@ -4324,10 +4255,7 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceConn the connection to the source database
-     * @param selectSql the SQL query to select data from the source database; it must not contain bind parameters (named or positional), because no
-     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
-     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
-     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query to select data from the source database; it must not contain bind parameters (see the class description)
      * @param targetConn the connection to the target database
      * @param insertSql the SQL query to insert data into the target database
      * @param parameterSetter the custom statement setter to set the parameters of the prepared statement; must not be {@code null}
@@ -4381,10 +4309,7 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceConn the connection to the source database
-     * @param selectSql the SQL query to select data from the source database; it must not contain bind parameters (named or positional), because no
-     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted literal
-     *        at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for a bind
-     *        parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query to select data from the source database; it must not contain bind parameters (see the class description)
      * @param fetchSize the nonnegative JDBC fetch-size hint, passed unchanged even for zero. When MySQL or MariaDB
      *        uses separate connections, the source uses {@link Integer#MIN_VALUE} for streaming instead
      * @param targetConn the connection to the target database
@@ -4436,7 +4361,7 @@ public final class DataTransferUtil {
             // arguments or uses one DataSource for both sides inside a Spring transaction, where a
             // TransactionAwareDataSourceProxy hands out a distinct proxy around the transaction's connection on every
             // acquisition, so the comparison unwraps Spring's proxies instead of relying on identity alone.
-            setFetchForLargeResult(sourceConn, selectStmt, fetchSize, !isSameConnection(sourceConn, targetConn));
+            setFetchForLargeResult(sourceConn, selectStmt, fetchSize, !isSameConnection(sourceConn, targetConn), null);
 
             return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(targetConn, insertSql),
                     insertStmt -> copy(selectStmt, insertStmt, batchSize, batchIntervalInMillis, parameterSetter));
@@ -4646,22 +4571,16 @@ public final class DataTransferUtil {
      *
      * @param conn the connection used to determine the database product
      * @param stmt the statement to configure
-     * @param fetchSize the fetch size hint; must not be negative
+     * @param fetchSize the fetch size hint, already checked to be nonnegative
      * @param allowStreaming whether MySQL/MariaDB row-by-row streaming may be enabled; {@code false} when the
      *        connection must run other statements while the result set is open
-     * @throws IllegalArgumentException if {@code conn} is {@code null}, or the database reports a blank product name, or {@code fetchSize} is
-     *         negative.
+     * @param cachedProduct the product already read from {@code conn}, or {@code null} to read it if needed
+     * @throws IllegalArgumentException if the database reports a {@code null} or blank product name
      * @throws SQLException if the JDBC driver rejects the requested statement operation
      * @throws UncheckedSQLException if the database product metadata lookup fails.
      */
-    private static void setFetchForLargeResult(final Connection conn, final PreparedStatement stmt, final SourceFetch fetchSize, final boolean allowStreaming)
-            throws IllegalArgumentException, SQLException, UncheckedSQLException {
-        setFetchForLargeResult(conn, stmt, fetchSize, allowStreaming, null);
-    }
-
     private static void setFetchForLargeResult(final Connection conn, final PreparedStatement stmt, final SourceFetch fetchSize, final boolean allowStreaming,
             final ExportDbProduct cachedProduct) throws IllegalArgumentException, SQLException, UncheckedSQLException {
-        N.checkArgNotNegative(fetchSize.size(), cs.fetchSize);
         try {
             stmt.setFetchDirection(ResultSet.FETCH_FORWARD);
         } catch (final SQLException | UnsupportedOperationException | AbstractMethodError e) {
@@ -4688,25 +4607,16 @@ public final class DataTransferUtil {
     }
 
     private static boolean isMySqlOrMariaDb(final Connection conn, final ExportDbProduct cachedProduct) {
-        if (cachedProduct != null) {
-            if (Strings.containsAnyIgnoreCase(cachedProduct.productInfo().name(), "MySQL", "MariaDB")) {
-                return true;
-            }
-            try {
-                return Strings.containsIgnoreCase(cachedProduct.metaData().getDatabaseProductVersion(), "MariaDB");
-            } catch (final SQLException e) {
-                JdbcFailures.logBeforeThrowing(() -> logger.warn(e, "Failed to read database product metadata"), e);
-                throw new UncheckedSQLException(e);
-            }
+        final ProductInfo productInfo = cachedProduct == null ? JdbcUtil.getDBProductInfo(conn) : cachedProduct.productInfo();
+
+        if (Strings.containsAnyIgnoreCase(productInfo.name(), "MySQL", "MariaDB")) {
+            return true;
         }
 
         try {
-            final DatabaseMetaData metaData = conn.getMetaData();
-            if (metaData == null) {
-                throw new SQLException("Database metadata is not available");
-            }
-            final ProductInfo productInfo = ProductInfo.of(metaData.getDatabaseProductName(), metaData.getDatabaseProductVersion());
-            return Strings.containsAnyIgnoreCase(productInfo.name(), "MySQL", "MariaDB") || Strings.containsIgnoreCase(productInfo.version(), "MariaDB");
+            // An export that had to strip a trailing semicolon has read the product name only.
+            final String version = cachedProduct == null ? productInfo.version() : cachedProduct.metaData().getDatabaseProductVersion();
+            return Strings.containsIgnoreCase(version, "MariaDB");
         } catch (final SQLException e) {
             JdbcFailures.logBeforeThrowing(() -> logger.warn(e, "Failed to read database product metadata"), e);
             throw new UncheckedSQLException(e);
@@ -4911,14 +4821,13 @@ public final class DataTransferUtil {
          * Restricts the import to the specified columns, in the given order. The order must match the
          * parameter placeholders of the insert SQL. A repeated name binds the same value at each position.
          * The built-in binding buffers a repeated stream or reader once per row for independent reads.
-         * Mutually exclusive with {@link #columnTypes(Map)}
-         * and {@link #parameterSetter(Throwables.BiConsumer)}.
+         * Mutually exclusive with {@link #columnTypes(Map)} and {@link #parameterSetter(Throwables.BiConsumer)}.
          *
          * @param columns the column names to import; {@code null} or empty imports all columns. The supplied collection is copied.
          * @return this builder
          * @throws IllegalArgumentException if the size of the column selection changes while it is copied
          */
-        public DatasetImportBuilder columns(final Collection<String> columns) {
+        public DatasetImportBuilder columns(final Collection<String> columns) throws IllegalArgumentException {
             columnNames = snapshotColumns(columns, ArrayList::new);
 
             return this;
@@ -4977,28 +4886,18 @@ public final class DataTransferUtil {
          * @param columnTypes the JDBC type handlers keyed by exact, case-sensitive dataset column name.
          *        The builder copies the map. A {@code null} or empty map clears any previous overrides.
          * @return this builder
-         * @throws IllegalArgumentException if the map contains more than one key with the same column name
+         * @throws IllegalArgumentException if the map contains more than one key with the same column name, or changes size while it is copied
          */
         @SuppressWarnings("rawtypes")
-        public DatasetImportBuilder columnTypes(final Map<String, ? extends Type> columnTypes) {
+        public DatasetImportBuilder columnTypes(final Map<String, ? extends Type> columnTypes) throws IllegalArgumentException {
             if (columnTypes == null) {
                 columnTypeMap = null;
                 return this;
             }
 
             final int initialSize = columnTypes.size();
-            final Iterator<? extends Map.Entry<String, ? extends Type>> iterator = columnTypes.entrySet().iterator();
-            if (!iterator.hasNext()) {
-                if (initialSize != 0) {
-                    throw new IllegalArgumentException("The size of 'columnTypes' changed while it was copied");
-                }
-                columnTypeMap = null;
-                return this;
-            }
-
-            final Map<String, Type<?>> copy = LinkedHashMap.newLinkedHashMap(Math.max(initialSize, 1));
-            while (iterator.hasNext()) {
-                final Map.Entry<String, ? extends Type> entry = iterator.next();
+            final Map<String, Type<?>> copy = LinkedHashMap.newLinkedHashMap(initialSize);
+            for (final Map.Entry<String, ? extends Type> entry : columnTypes.entrySet()) {
                 final String key = entry.getKey();
                 // An identity map can hold equal names. Never silently choose a handler by iteration order.
                 if (copy.containsKey(key)) {
@@ -5011,7 +4910,7 @@ public final class DataTransferUtil {
                 throw new IllegalArgumentException("The size of 'columnTypes' changed while it was copied");
             }
 
-            columnTypeMap = copy;
+            columnTypeMap = copy.isEmpty() ? null : copy;
             return this;
         }
 
@@ -5460,10 +5359,7 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the DataSource to obtain a connection from (must not be {@code null})
-     * @param selectSql the SQL query to execute (must not be {@code null} or blank); it must not contain bind parameters (named or positional), because no
-     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted
-     *        literal at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for
-     *        a bind parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query to execute (must not be {@code null} or blank); it must not contain bind parameters (see the class description)
      * @return a {@link CsvExportBuilder}
      * @throws IllegalArgumentException if {@code sourceDataSource} is {@code null}, or {@code selectSql} is {@code null} or blank
      * @see #exportCsvFrom(Connection, String)
@@ -5481,10 +5377,7 @@ public final class DataTransferUtil {
      * CSV. The connection is NOT closed by the builder.
      *
      * @param conn the Connection to run the query against (must not be {@code null}; not closed by the builder)
-     * @param selectSql the SQL query to execute (must not be {@code null} or blank); it must not contain bind parameters (named or positional), because no
-     *        parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends an Oracle q-quoted
-     *        literal at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in {@code q'[it's ?]'}) is taken for
-     *        a bind parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query to execute (must not be {@code null} or blank); it must not contain bind parameters (see the class description)
      * @return a {@link CsvExportBuilder}
      * @throws IllegalArgumentException if {@code conn} is {@code null}, or {@code selectSql} is {@code null} or blank
      * @see #exportCsvFrom(javax.sql.DataSource, String)
@@ -5697,25 +5590,9 @@ public final class DataTransferUtil {
          * @throws IllegalStateException if no source or more than one source is configured
          */
         private void assertSingleSource() throws IllegalStateException {
-            int configuredSources = 0;
+            final int sources = (dataSource == null ? 0 : 1) + (conn == null ? 0 : 1) + (stmt == null ? 0 : 1) + (rs == null ? 0 : 1);
 
-            if (dataSource != null) {
-                configuredSources++;
-            }
-
-            if (conn != null) {
-                configuredSources++;
-            }
-
-            if (stmt != null) {
-                configuredSources++;
-            }
-
-            if (rs != null) {
-                configuredSources++;
-            }
-
-            if (configuredSources != 1) {
+            if (sources != 1) {
                 throw new IllegalStateException("Exactly one of 'dataSource', 'conn', 'stmt' or 'rs' must be configured for a single export");
             }
         }
@@ -5740,10 +5617,7 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceDataSource the data source to read from (must not be {@code null})
-     * @param selectSql the SQL query selecting the rows to copy (must not be {@code null} or blank); it must not contain bind parameters (named or
-     *        positional), because no parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends
-     *        an Oracle q-quoted literal at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in
-     *        {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query selecting the rows to copy (must not be {@code null} or blank); it must not contain bind parameters (see the class description)
      * @return a {@link CopyFromDataSource} for configuring and running the copy
      * @throws IllegalArgumentException if {@code sourceDataSource} is {@code null}, or {@code selectSql} is {@code null} or blank
      * @see CopyFromDataSource
@@ -5770,10 +5644,7 @@ public final class DataTransferUtil {
      * }</pre>
      *
      * @param sourceConn the connection to read from (must not be {@code null})
-     * @param selectSql the SQL query selecting the rows to copy (must not be {@code null} or blank); it must not contain bind parameters (named or
-     *        positional), because no parameters are bound. Bind parameters are found as abacus-query's {@code ParsedSql} lexes the SQL, which ends
-     *        an Oracle q-quoted literal at its first apostrophe: a {@code ?} or {@code :name} after an apostrophe inside one (as in
-     *        {@code q'[it's ?]'}) is taken for a bind parameter, so use a regular literal ({@code 'it''s ?'}) or a bind-free expression there
+     * @param selectSql the SQL query selecting the rows to copy (must not be {@code null} or blank); it must not contain bind parameters (see the class description)
      * @return a {@link CopyFromConnection} for configuring and running the copy
      * @throws IllegalArgumentException if {@code sourceConn} is {@code null}, or {@code selectSql} is {@code null} or blank
      * @see CopyFromConnection

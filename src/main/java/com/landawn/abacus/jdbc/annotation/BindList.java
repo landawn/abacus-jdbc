@@ -24,29 +24,24 @@ import java.lang.annotation.Target;
 import com.landawn.abacus.annotation.Beta;
 
 /**
- * Binds a collection or array parameter to a SQL query, automatically expanding it
- * into the appropriate number of parameter placeholders.
+ * Binds a collection or array parameter to a SQL query, expanding its {@code {name}} token into one JDBC
+ * placeholder per element. This is particularly useful for {@code IN} clauses with a variable number of values.
  *
- * <p>This annotation is particularly useful for {@code IN} clauses where you need to
- * bind a variable number of values. The framework automatically handles the expansion
- * of the collection into individual parameter bindings.</p>
- *
- * <p><b>Note on the name:</b> despite the {@code List} suffix, {@code @BindList} is <em>not</em> a
- * {@code @Repeatable} container (unlike {@code Handlers} or {@code OutParameters}, which hold
- * multiple {@code @Handler}/{@code @OutParameter} instances). It is an independent parameter
- * annotation applied to a single collection/array parameter, which it expands into the appropriate
- * number of JDBC placeholders.</p>
+ * <p>Despite the {@code List} suffix in its name, this is <em>not</em> a {@code @Repeatable}
+ * container like {@code Handlers} or {@code OutParameters}.</p>
  *
  * <p><b>Restriction:</b> {@code @BindList} is <em>not</em> supported for named or callable queries —
- * DAO initialization fails with {@code UnsupportedOperationException}
- * ("@BindList ... is not supported for named or callable query"). Consequently, mixing a
+ * DAO initialization fails with {@code UnsupportedOperationException}. Consequently, mixing a
  * {@code {ids}}-style {@code @BindList} placeholder with any {@code :param} named parameter in the
  * same SQL fails at DAO creation, because the named parameter makes it a named query. Use positional
  * {@code ?} parameters (with plain method parameters, not {@link Bind @Bind}) alongside
  * {@code @BindList} instead.</p>
  *
- * <p>The annotated parameter must be a collection or array. It supplies one JDBC value per element.
- * A {@link Query#batch() batch} collection already supplies the batch rows, and
+ * <p>The annotated parameter must be a collection or array. Its elements are captured in encounter order after
+ * {@code beforeInvoke} handlers and before routing or cache lookup. SQL expansion, cache keys and binding
+ * use the same shallow snapshot. Changes to the collection or array after capture do not affect this call.</p>
+ *
+ * <p>A {@link Query#batch() batch} collection already supplies the batch rows, and
  * {@link Query#collectionAsSingleParameter() collectionAsSingleParameter = true} requires one value
  * for the entire collection. Combining either option with {@code @BindList} fails DAO creation with
  * {@code UnsupportedOperationException}.</p>

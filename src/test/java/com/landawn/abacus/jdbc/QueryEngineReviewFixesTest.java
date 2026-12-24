@@ -1167,9 +1167,7 @@ class QueryEngineReviewFixesTest extends TestBase {
         assertEquals("EmptyResultSetHandler", handlerClass.getSimpleName());
 
         final Field stmtField = handlerClass.getDeclaredField("producingStatement");
-        final Field closedField = handlerClass.getDeclaredField("closed");
         assertTrue(Modifier.isVolatile(stmtField.getModifiers()), "producingStatement must be volatile");
-        assertTrue(Modifier.isVolatile(closedField.getModifiers()), "closed must be volatile");
         stmtField.setAccessible(true);
         assertSame(cs, stmtField.get(handler));
 

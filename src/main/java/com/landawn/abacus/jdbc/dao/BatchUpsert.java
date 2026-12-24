@@ -68,10 +68,7 @@ final class BatchUpsert<T> {
         final Set<String> seen = matchPropNames.size() > 1 ? HashSet.newHashSet(matchPropNames.size()) : null;
         matchNames = new ArrayList<>(matchPropNames.size());
         for (final String name : matchPropNames) {
-            final PropInfo property = DaoUtil.mappedProperty(entityInfo, name);
-            if (property == null) {
-                throw new IllegalArgumentException("No property found with name: '" + name + "' in class: " + type.getName());
-            }
+            final PropInfo property = matchProperty(entityInfo, name);
 
             // Match, bind, and exclude from the merge by the same canonical name. Different spellings of
             // one property (e.g. EMAIL and email) must also read a single value from the input.
@@ -81,6 +78,14 @@ final class BatchUpsert<T> {
             }
         }
         matchProperties = properties.toArray(PropInfo[]::new);
+    }
+
+    private static PropInfo matchProperty(final BeanInfo entityInfo, final String name) {
+        final PropInfo property = DaoUtil.mappedProperty(entityInfo, name);
+        if (property == null) {
+            throw new IllegalArgumentException("No property found with name: '" + name + "' in class: " + entityInfo.clazz.getName());
+        }
+        return property;
     }
 
     /**
@@ -278,9 +283,7 @@ final class BatchUpsert<T> {
             } else {
                 final BeanInfo entityInfo = ParserUtil.getBeanInfo(target);
                 for (final String name : names) {
-                    if (DaoUtil.mappedProperty(entityInfo, name) == null) {
-                        throw new IllegalArgumentException("No property found with name: '" + name + "' in class: " + target.getName());
-                    }
+                    matchProperty(entityInfo, name);
                 }
             }
 

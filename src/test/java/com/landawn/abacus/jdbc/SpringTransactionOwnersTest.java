@@ -29,6 +29,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.ConnectionHandle;
 import org.springframework.jdbc.datasource.ConnectionHolder;
 import org.springframework.jdbc.datasource.JdbcTransactionObjectSupport;
+import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.DefaultTransactionStatus;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -795,17 +796,16 @@ class SpringTransactionOwnersTest extends TestBase {
     }
 
     @Test
-    void failedNestedCommitKeepsTheSynchronizedSavepointUntilRollback() {
+    void failedNestedCommitLeavesItsActionsToTheEnclosingTransaction() {
         final var tracker = new SpringTransactionTracker();
         final var holder = new ConnectionHolder(mock(Connection.class), true);
         final var transaction = transactionObject(holder);
         final var outer = newStatus(transaction, true);
         final Object held = new Object();
-        final boolean[] savepointHeld = { true };
         final var nested = new DefaultTransactionStatus("nested", transaction, false, false, true, false, false, null) {
             @Override
             public boolean hasSavepoint() {
-                return savepointHeld[0];
+                return true;
             }
 
             @Override
@@ -826,12 +826,9 @@ class SpringTransactionOwnersTest extends TestBase {
             tracker.afterBegin(nested, null);
             assertTrue(JdbcUtil.SpringRollbackActions.register(source, () -> calls.add("inner")));
 
-            tracker.afterCommit(nested, new IllegalStateException("release failed"));
+            // Spring's last report about a scope whose savepoint release failed.
+            tracker.afterCommit(nested, new TransactionSystemException("release failed"));
             assertTrue(calls.isEmpty());
-            // A successful rollback to the held savepoint clears it before Spring reports afterRollback.
-            savepointHeld[0] = false;
-            tracker.afterRollback(nested, null);
-            assertEquals(List.of("inner"), calls);
             actions.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK);
             assertEquals(List.of("inner", "outer"), calls);
         } finally {
@@ -903,9 +900,6 @@ class SpringTransactionOwnersTest extends TestBase {
             assertEquals(List.of(nested), owner.activeUnsynchronizedNestedEntries());
             participant.context.addRollbackAction(() -> calls.add("inner"));
 
-            tracker.afterCommit(nested, new IllegalStateException("release failed"));
-            assertEquals(List.of(nested), owner.activeUnsynchronizedNestedEntries());
-            assertTrue(calls.isEmpty());
             // A successful rollback to the held savepoint clears it before Spring reports afterRollback.
             savepointHeld[0] = false;
             tracker.afterRollback(nested, null);

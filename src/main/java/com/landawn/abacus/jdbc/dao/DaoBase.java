@@ -46,76 +46,60 @@ import com.landawn.abacus.util.Throwables;
  * can throw {@link UncheckedSQLException}, and Spring can throw {@code CannotGetJdbcConnectionException}.
  * Unchecked DAOs translate SQL failures, including SQL causes of Spring acquisition failures.</p>
  *
- * <p>Literal predicates, projections and update values must use the target database's quoting
- * and comment syntax. This includes expressions in comparisons, ranges and membership lists.
- * Keep comments out of column expressions, join sources and {@code USING} column names.
- * A clause constructor may reject ambiguous comment markers before the DAO can apply the
- * database's syntax. An unterminated comment or an unbalanced expression that could hide
- * part of the statement can cause an {@link IllegalArgumentException} during SQL construction.</p>
+ * <p><b>Literals and comments.</b> Write literal predicates, projections, update values and raw subqueries
+ * in the target database's quoting and comment syntax. Keep comments out of column expressions, join
+ * sources and {@code USING} column names. An ambiguous comment marker, an unterminated comment or an
+ * unbalanced expression that could hide part of the statement can cause an {@link IllegalArgumentException}
+ * during SQL construction.</p>
  *
- * <p>The SQL builder may discard comments. On MySQL and MariaDB the DAO rejects
- * executable comments beginning with {@code /*!} or {@code /*M!} in the expressions
- * it processes because removing one can change which rows a statement affects.
- * On these databases and Oracle, an optimizer hint containing a second block
- * comment opener is ambiguous and is also rejected.
- * Use a complete SQL statement if you need the server to interpret these directives.</p>
+ * <p>The SQL builder may discard comments. On MySQL and MariaDB the DAO therefore rejects executable
+ * comments ({@code /*!} or {@code /*M!}) in the expressions it processes, since removing one can change
+ * which rows a statement affects. On these databases and Oracle, it also rejects an optimizer hint that
+ * contains a second block comment opener. Use a complete SQL statement if you need the server to
+ * interpret these directives.</p>
  *
- * <p>Generated statements may render a dollar-quoted string or an Oracle alternative
- * literal using equivalent single quotes. This keeps whitespace, comment markers and
- * parameter-like text inside the value when preparing a named query. The same rule
- * applies to raw subqueries supplied as conditions. In H2, HSQLDB, SQLite, PostgreSQL and
- * Oracle, for example, a backslash immediately before an apostrophe can require an
- * equivalent expression so the parser recognizes the closing quote. H2 rejects
- * a pair of string literals separated by a nonbreaking space or a {@code --} comment.
- * The DAO can reject such a pair with {@link IllegalArgumentException} before the
- * builder turns the separator into an ordinary space and joins the values. These rules
- * assume standard-conforming ordinary strings in PostgreSQL. The DAO preserves
- * the original binding order and leaves the caller's expression unchanged.
- * A dollar-quoted or alternative literal directly next to another string literal is left
- * unchanged for the database to reject. A PostgreSQL string continued on the next line is
- * rewritten as a whole, keeping the character type of a national ({@code N'...'}) string.
- * In Oracle the equivalent expression for a string with a backslash before an apostrophe
- * is a {@code REPLACE} call, cast back to {@code CHAR} or
- * {@code NCHAR} of the literal's length so that comparisons keep blank-padded semantics.
- * The cast is omitted when the length in the database cannot be known for certain: an
- * ordinary string with non-ASCII characters, a national string with supplementary
- * characters or more than 666 characters, or a string longer than 2000 characters.
- * In these cases {@code REPLACE} returns {@code VARCHAR2}, so trailing blanks matter
- * when comparing the result with a {@code CHAR} column. A shorter value bound with
- * {@link java.sql.PreparedStatement#setString(int, String) PreparedStatement.setString}
- * can also fail to match a blank-padded column value. To account for padding, cast the
- * parameter to the column's declared type and width (for example, {@code CAST(? AS CHAR(10))}
- * for a {@code CHAR(10)} column) or use {@code OraclePreparedStatement.setFixedCHAR}
- * where supported.</p>
+ * <p><b>Rewritten literals.</b> A generated statement may replace a literal with an equivalent expression so
+ * that its content survives SQL parsing. The caller's expression and the binding order do not change.</p>
+ * <ul>
+ *   <li>A dollar-quoted string or an Oracle alternative literal may be rendered with single quotes. One placed
+ *       directly next to another string literal is left for the database to reject.</li>
+ *   <li>A string with a backslash immediately before an apostrophe may be rewritten, for example in H2, HSQLDB,
+ *       SQLite, PostgreSQL and Oracle. In PostgreSQL this assumes standard-conforming ordinary strings.</li>
+ *   <li>A PostgreSQL string continued on the next line is rewritten as a whole, keeping the character type of a
+ *       national ({@code N'...'}) string.</li>
+ *   <li>H2 rejects two string literals separated by a nonbreaking space or a {@code --} comment. The DAO can
+ *       reject such a pair with {@link IllegalArgumentException} rather than let the builder join the values.</li>
+ * </ul>
  *
- * <p>Use an explicit, unquoted alias such as {@code AS item_label} when reading an
- * expression by its column label. The SQL builder can derive a label from the rendered
- * expression, for example when the text contains a period. Rewriting a literal can
- * therefore change an automatically generated label. For a single rewritten H2 or
- * HSQLDB string followed by a simple alias, the DAO makes the alias explicit so that
- * the naming policy does not rename it as a property. For HSQLDB, the DAO also
- * normalizes separators around {@code AS} that the driver accepts as whitespace,
- * such as the next-line character (U+0085).</p>
+ * <p>In Oracle, a string with a backslash before an apostrophe becomes a {@code REPLACE} call, cast back to
+ * {@code CHAR} or {@code NCHAR} of the literal's length to keep blank-padded comparison. The cast is omitted
+ * when that length cannot be known for certain: an ordinary string with non-ASCII characters, a national string
+ * with supplementary characters or more than 666 characters, or a string longer than 2000 characters. The result
+ * is then a {@code VARCHAR2}, so trailing blanks matter when it is compared with a {@code CHAR} column. The same
+ * applies to a shorter value bound with
+ * {@link java.sql.PreparedStatement#setString(int, String) PreparedStatement.setString}. To account for padding,
+ * cast the parameter to the column's type and width (for example, {@code CAST(? AS CHAR(10))}) or use
+ * {@code OraclePreparedStatement.setFixedCHAR} where supported.</p>
  *
- * <p>If no database product was specified, the DAO may consult JDBC metadata to
+ * <p><b>Column labels.</b> Use an explicit, unquoted alias such as {@code AS item_label} when reading an
+ * expression by its label. The SQL builder can derive a label from the rendered expression, so rewriting a
+ * literal can change it. For a single rewritten H2 or HSQLDB string followed by a simple alias, the DAO makes the
+ * alias explicit so that the naming policy does not rename it as a property. For HSQLDB, it also normalizes
+ * separators around {@code AS} that the driver accepts as whitespace, such as the next-line character (U+0085).</p>
+ *
+ * <p><b>Syntax detection.</b> If no database product was specified, the DAO may consult JDBC metadata to
  * resolve a quote or comment boundary. For example, H2 treats {@code //} as a line comment
  * while DuckDB uses it for division. The operation uses the same data source for this lookup
  * and for its statement. The DAO reuses the detected syntax for later calls, including calls
  * routed to another source of the same product and version.</p>
  *
- * <p>The DAO inspects built-in conditions before rendering a statement. It takes a snapshot
- * of a custom {@code Where}, {@code Junction} or {@code SqlExpression} when adapting a
- * predicate, so validation and rendering use the same children and SQL. The DAO
- * copies a custom junction's child list before visiting any child, even when the
- * list is a live view. Shared expressions and junctions in a logical predicate
- * are captured once by identity.
- * Each clause and each call has its own snapshot. Cycles, an invalid expression
- * operator or a {@code Where} reporting an operator other than {@code WHERE}
- * cause an {@link IllegalArgumentException}. The same applies to a clause, join
- * constraint, subquery or quantifier used in place of a predicate inside a logical
- * condition or {@code WHERE}. Other custom conditions supply their
- * own values to the SQL builder. Keep accessors stable when reusing a condition
- * or using result caching.</p>
+ * <p><b>Custom conditions.</b> When adapting a predicate, the DAO takes a snapshot of a custom {@code Where},
+ * {@code Junction} or {@code SqlExpression}, so validation and rendering use the same children and SQL. Each
+ * clause and each call has its own snapshot. An {@link IllegalArgumentException} is thrown for a cycle, an invalid
+ * expression operator, a {@code Where} whose operator is not {@code WHERE}, and a clause, join constraint,
+ * subquery or quantifier used in place of a predicate inside a logical condition or {@code WHERE}. Other custom
+ * conditions supply their own values to the SQL builder. Keep accessors stable when reusing a condition or using
+ * result caching.</p>
  *
  * <p>{@link #callAsync(Throwables.Function)} and {@link #runAsync(Throwables.Consumer)} submit work to
  * the configured executor. Observe the returned futures to detect failures. A transaction belongs to the

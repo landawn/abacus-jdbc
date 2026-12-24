@@ -157,6 +157,31 @@ class JdbcUtilSpringCloseHandlerTest extends TestBase {
         }
     }
 
+    // Without synchronization Spring binds nothing for the proxy itself: only the target's binding shows the suspension.
+    @ParameterizedTest(name = "requiresNew={0}, proxies={1}")
+    @CsvSource({ "true,1", "false,1", "true,2", "false,2" })
+    void closingThroughAProxyWithoutSynchronizationPreservesTheSuspendedConnection(final boolean requiresNew, final int proxies) throws SQLException {
+        final DataSourceTransactionManager manager = new DataSourceTransactionManager(dataSource);
+        manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+        final TransactionTemplate inner = new TransactionTemplate(manager);
+        inner.setPropagationBehavior(requiresNew ? TransactionDefinition.PROPAGATION_REQUIRES_NEW : TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+        final TransactionAwareDataSourceProxy proxy = new TransactionAwareDataSourceProxy(dataSource);
+        final javax.sql.DataSource querySource = proxies == 1 ? proxy : new TransactionAwareDataSourceProxy(proxy);
+
+        new TransactionTemplate(manager).executeWithoutResult(status -> {
+            final Connection original = ((ConnectionHolder) TransactionSynchronizationManager.getResource(dataSource)).getConnection();
+            try (PreparedQuery query = JdbcUtil.prepareQuery(querySource, "SELECT 1")) {
+                inner.executeWithoutResult(innerStatus -> query.close());
+                assertFalse(original.isClosed(), "closing the query must not close a suspended transaction's connection");
+                insert(original, "outer");
+            } catch (final SQLException e) {
+                throw new AssertionError(e);
+            }
+        });
+
+        assertEquals(1, countItems());
+    }
+
     @Test
     void queryOutsideSpringTransaction_closesItsOwnConnection() throws SQLException {
         final PreparedQuery query = JdbcUtil.prepareQuery(dataSource, "SELECT COUNT(*) FROM close_item").closeAfterExecution(false);

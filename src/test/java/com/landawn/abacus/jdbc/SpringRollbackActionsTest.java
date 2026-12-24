@@ -299,15 +299,12 @@ class SpringRollbackActionsTest extends TestBase {
 
     @Test
     void onlyAnActualCompletingSynchronizationReportsCompletion() {
-        assertFalse(JdbcUtil.hasSpringSynchronizationCompletionStarted(null));
-        assertFalse(JdbcUtil.hasSpringSynchronizationCompletionStarted(new TransactionSynchronization() {
-        }));
-        assertFalse(JdbcUtil.hasSpringSynchronizationCompletionStarted(actions));
+        assertFalse(actions.completing);
 
         actions.afterCommit();
-        assertTrue(JdbcUtil.hasSpringSynchronizationCompletionStarted(actions));
+        assertTrue(actions.completing);
         actions.afterCompletion(TransactionSynchronization.STATUS_COMMITTED);
-        assertTrue(JdbcUtil.hasSpringSynchronizationCompletionStarted(actions));
+        assertTrue(actions.completing);
     }
 
     @Test

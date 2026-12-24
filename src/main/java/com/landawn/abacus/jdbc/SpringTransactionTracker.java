@@ -25,7 +25,6 @@ import java.util.List;
 import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.jdbc.datasource.JdbcTransactionObjectSupport;
 import org.springframework.transaction.ConfigurableTransactionManager;
-import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.TransactionExecution;
 import org.springframework.transaction.TransactionExecutionListener;
 import org.springframework.transaction.support.DefaultTransactionStatus;
@@ -61,11 +60,9 @@ import org.springframework.transaction.support.DefaultTransactionStatus;
  * Avoid mixing these calls when that package is closed to reflection. Otherwise callbacks can remain
  * associated with the manager dispatching them. A listener that aborts a nested begin can
  * prevent Spring from reporting the failure. While the failed status is reachable, savepoints
- * on another manager can then delay ID restoration until that manager completes. A nested scope whose commit
- * fails (whether savepoint release throws a {@code TransactionException} reported via {@code afterCommit}
- * with default {@code rollbackOnCommitFailure == false}, or a failure triggers {@code afterRollback} without
- * rolling back to the savepoint) or whose savepoint rollback fails releases its savepoint mark and keeps its
- * generated IDs until the enclosing transaction completes.</p>
+ * on another manager can then delay ID restoration until that manager completes. If the commit of a nested
+ * scope, or its rollback to the savepoint, fails, its generated IDs follow the outcome of the enclosing
+ * transaction.</p>
  *
  * <p>For a manual {@code TransactionStatus.createSavepoint()}, create the savepoint while its own
  * manager controls synchronization. The creation callback supplies only the savepoint object, so
@@ -402,6 +399,13 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
 
     @Override
     public void afterCommit(final TransactionExecution transaction, final Throwable commitFailure) {
+        final SpringTransactionOwners.Owner nestedOwner = ownerOfNestedScope(transaction);
+        if (nestedOwner != null) {
+            // Also after a failed savepoint release: Spring reports nothing more about the scope.
+            releaseNestedScope(nestedOwner, transaction);
+            return;
+        }
+
         completed(transaction, commitFailure);
     }
 
@@ -427,14 +431,12 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
                     nestedOwner.forEachParticipantLog(false,
                             log -> log.completeNestedRollback(transaction, JdbcUtil.SpringRollbackActions::logSavepointFailure));
                 }
-            } else if (rollbackFailure == null || rollbackFailure instanceof TransactionException) {
-                // WHY: a nested scope that reaches afterRollback with hasSavepoint() still true (e.g., a RuntimeException
-                // from beforeCommit or failed savepoint release with rollbackOnCommitFailure == true) or with a
-                // TransactionException (e.g., failed rollbackToHeldSavepoint() or doSetRollbackOnly()) has permanently ended
-                // via cleanupAfterCompletion() without a confirmed rollback to the savepoint. Release its mark so subsequent
-                // participating rollbacks are not blocked, while keeping its generated IDs for the enclosing transaction.
-                // Raw non-TransactionException failures (synthetic SQLException in SpringTransactionParticipationTest) keep
-                // the mark while the savepoint is treated as still held.
+            } else {
+                // WHY: the scope has ended without a confirmed rollback to its savepoint, which clears the held savepoint.
+                // Its commit failed before the savepoint was released (Spring then reports a clean rollback), or its rollback
+                // failed, with a TransactionException or with whatever a synchronization's savepointRollback callback threw.
+                // Spring reports nothing more about it, so a mark kept here would hold back the ID restoration of later
+                // participating rollbacks. Its own IDs follow the enclosing transaction's outcome.
                 releaseNestedScope(nestedOwner, transaction);
             }
             return;
@@ -456,26 +458,13 @@ public final class SpringTransactionTracker implements TransactionExecutionListe
     }
 
     /**
-     * Reports the completion of {@code transaction}. WHY a failure apart: a failed commit or rollback proves nothing about the
-     * work on the connection. Spring's cleanup may still commit it (restoring auto-commit), or leave it pending (on a
+     * Reports the completion of {@code transaction}, not a nested scope. WHY a failure apart: a failed commit or rollback
+     * proves nothing about the work on the connection. Spring's cleanup may still commit it (restoring auto-commit), or leave it pending (on a
      * connection bound before the transaction with auto-commit already off, which the cleanup neither resets nor releases, or
      * on one an entity manager keeps after the transaction), so the outcome stays unresolved until a clean report or a
      * confirmation of its settlement; reported as completed, the caches stored rows that the pending work then changed.
      */
     private static void completed(final TransactionExecution transaction, final Throwable failure) {
-        final SpringTransactionOwners.Owner nestedOwner = ownerOfNestedScope(transaction);
-        if (nestedOwner != null) {
-            // Release on clean commit or when Spring reports a TransactionException via afterCommit (which
-            // AbstractPlatformTransactionManager.processCommit() does only when rollbackOnCommitFailure == false,
-            // never calling afterRollback before cleanupAfterCompletion() marks the nested status completed).
-            // Non-TransactionException failures keep the mark until afterRollback (as exercised by SpringTransactionOwnersTest
-            // and SpringTransactionParticipationTest).
-            if (failure == null || failure instanceof TransactionException) {
-                releaseNestedScope(nestedOwner, transaction);
-            }
-            return;
-        }
-
         if (transaction == null || !transaction.isNewTransaction()) {
             return;
         }

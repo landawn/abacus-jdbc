@@ -789,7 +789,10 @@ class JdbcWorkerFactoryTest {
             assertEquals(Thread.NORM_PRIORITY, worker.getPriority());
             assertSame(JdbcUtil.class.getClassLoader(), worker.getContextClassLoader());
             assertSame(JdbcUtil.class.getClassLoader(), hook(pool).getContextClassLoader());
+            // A result is available just before its worker becomes idle; a task submitted in between gets a new thread.
+            awaitIdle(pool);
             assertSame(worker, executor.execute((Callable<Thread>) Thread::currentThread).get(10, TimeUnit.SECONDS));
+            awaitIdle(pool);
             assertNull(executor.execute((Callable<String>) request::get).get(10, TimeUnit.SECONDS));
         } finally {
             pool.shutdownNow();

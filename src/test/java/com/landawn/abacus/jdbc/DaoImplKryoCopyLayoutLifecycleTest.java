@@ -83,6 +83,9 @@ class DaoImplKryoCopyLayoutLifecycleTest {
     @Test
     @SuppressWarnings("unchecked")
     void layoutOf_cachesByClassLoaderRelation() throws Exception {
+        // Initialize Kryo's Util before UnsafeUtil, as the production code does: their static initializers are circular, and in
+        // the other order Util.unsafe stays false for this JVM, which fails every later test copying a container with Kryo.
+        assertTrue(com.esotericsoftware.kryo.util.Util.unsafe);
         final Class<?> serializerClass = Class.forName(DaoImpl.class.getName() + "$ImmutableContainerCopySerializer");
         final Constructor<?> constructor = serializerClass.getDeclaredConstructor();
         constructor.setAccessible(true);

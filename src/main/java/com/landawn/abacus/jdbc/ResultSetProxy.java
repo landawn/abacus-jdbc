@@ -400,16 +400,13 @@ final class ResultSetProxy implements ResultSet {
     /**
      * Returns whether {@link #close()} can report an error of the statement: a MySQL streaming wrapper reads its unread rows
      * (see {@link #wrap(ResultSet, boolean)}), and a wrapper with a close handler (see {@link #wrap(ResultSet, boolean, Throwables.Runnable)})
-     * reads the statement's remaining results. WHY: closed quietly when only the MySQL streaming flag was tested, the
-     * error a stored procedure raised after its first result (a SQL Server {@code RAISERROR} met while draining a reusable
-     * {@code CallableQuery}) failed {@code list(...)} but was only logged by {@code stream(...)}. A plain wrapper (see
-     * {@link #wrap(ResultSet)}) of such a wrapper reports it as well, since its {@code close()} closes that wrapper.
+     * reads the statement's remaining results, where a stored procedure can raise an error after its first result (a SQL Server
+     * {@code RAISERROR}, for example). Such a wrapper must not be closed quietly. A plain wrapper (see {@link #wrap(ResultSet)})
+     * of one reports it as well, since its {@code close()} closes that wrapper.
      *
      * @return {@code true} if closing this wrapper may throw an error raised by its statement
      */
     boolean reportsStatementErrorOnClose() {
-        // WHY the delegate: wrap(rs) and wrap(rs, false) never reuse a reading or close-handler wrapper but wrap it in a plain
-        // one, whose close() runs the inner wrapper's read or handler; reporting false would make it be closed quietly.
         return readToEndOnClose || closeHandler != null || (delegate instanceof final ResultSetProxy inner && inner.reportsStatementErrorOnClose());
     }
 
@@ -1003,12 +1000,9 @@ final class ResultSetProxy implements ResultSet {
             final ResultSetMetaData metadata = cachedMetaData();
 
             if (metadata == null) {
-                // WHY: a driver returning null metadata (a JDBC violation the label form and the type checks below already
-                // tolerate) failed every read here with a NullPointerException. Without a column count no getter strategy
-                // can be cached, so every read goes to the driver. A Blob/Clob is still materialized (and freed), as the
-                // label form and the cached strategy do: the same column must not be a byte[] by label and an unfreed
-                // driver LOB by index. Oracle date/timestamp values are converted without caching a getter.
-                return readWithoutMetadata(columnIndex);
+                // Some drivers violate JDBC by returning null metadata. Without a column count no getter can be cached,
+                // but LOB and Oracle values are still converted as in the label form.
+                return readValue(columnIndex, null, null, null, true);
             }
 
             final int columnCount = metadata.getColumnCount();
@@ -1098,6 +1092,13 @@ final class ResultSetProxy implements ResultSet {
 
     private Object readValue(final int columnIndex, final LabelGetter label, final ResultSetMetaData knownMetadata, final ColumnGetter<?> cachedGetter)
             throws SQLException {
+        return readValue(columnIndex, label, knownMetadata, cachedGetter, false);
+    }
+
+    // noMetadata: the driver has just returned null metadata for this read. Asking again for a date would double the driver calls,
+    // and a failure of the second one would lose a value that was already read.
+    private Object readValue(final int columnIndex, final LabelGetter label, final ResultSetMetaData knownMetadata, final ColumnGetter<?> cachedGetter,
+            final boolean noMetadata) throws SQLException {
         // GET_OBJECT and GENERIC_* mean the column can change type. Calling getObject directly on the delegate
         // preserves our metadata cache and Oracle/LOB handling across subsequent rows.
         if (cachedGetter != null && cachedGetter != ColumnGetter.GET_OBJECT && cachedGetter != GENERIC_NON_TIMESTAMP && cachedGetter != GENERIC_TIMESTAMP) {
@@ -1140,10 +1141,11 @@ final class ResultSetProxy implements ResultSet {
                     }
 
                     // The index lookup may already have metadata that a closed wrapper cannot retain.
-                    final ResultSetMetaData metadata = knownMetadata != null ? knownMetadata : cachedMetaData();
+                    final ResultSetMetaData metadata = knownMetadata != null || noMetadata ? knownMetadata : cachedMetaData();
 
                     if (metadata == null) {
-                        // Match the index fallback. A date in one row cannot establish the type of all later rows.
+                        // A date in one row cannot establish the type of all later rows, so cache no getter. An Oracle DATE
+                        // carries a time of day (Oracle reports such a column as java.sql.Timestamp), so read it as one.
                         return (oracleTimestamp || zonedTimestamp) ? oracleTimestampValue(value, columnIndex)
                                 : (oracleDate ? delegate.getTimestamp(columnIndex) : value);
                     }
@@ -1158,26 +1160,17 @@ final class ResultSetProxy implements ResultSet {
                         getter = timestampColumn ? ColumnGetter.GET_TIMESTAMP : GENERIC_NON_TIMESTAMP;
                     } else if (timestampColumn) {
                         value = delegate.getTimestamp(columnIndex);
-                        if (cachedGetter == null) {
-                            getter = ColumnGetter.GET_TIMESTAMP;
-                        } else {
-                            // Keep earlier non-date rows working by recording a generic timestamp sentinel.
-                            getter = GENERIC_TIMESTAMP;
-                            updateCache = true;
-                        }
+                        // An earlier non-date row proved the column polymorphic: keep reading it with getObject.
+                        getter = cachedGetter == null ? ColumnGetter.GET_TIMESTAMP : GENERIC_TIMESTAMP;
                     } else {
                         if (oracleDate) {
                             value = delegate.getDate(columnIndex);
                         }
 
-                        if (cachedGetter == null) {
-                            getter = ("java.sql.Date".equals(declaredType) || "oracle.sql.DATE".equals(declaredType)) ? ColumnGetter.GET_DATE
-                                    : GENERIC_NON_TIMESTAMP;
-                        } else {
-                            getter = GENERIC_NON_TIMESTAMP;
-                            updateCache = true;
-                        }
+                        final boolean dateColumn = "java.sql.Date".equals(declaredType) || "oracle.sql.DATE".equals(declaredType);
+                        getter = cachedGetter == null && dateColumn ? ColumnGetter.GET_DATE : GENERIC_NON_TIMESTAMP;
                     }
+                    updateCache = true;
                 }
             }
         }
@@ -1190,33 +1183,6 @@ final class ResultSetProxy implements ResultSet {
             if (columnGetters != null && columnIndex > 0 && columnIndex < columnGetters.length) {
                 columnGetters[columnIndex] = getter;
             }
-        }
-
-        return value;
-    }
-
-    // WHY: without metadata the raw oracle.sql.TIMESTAMP/TIMESTAMPTZ/TIMESTAMPLTZ was returned, while 4.10.0 converted
-    // it to a Timestamp by label. Those conversions need no metadata, so they still apply; only the getter is not cached.
-    // An Oracle DATE carries a time of day (Oracle reports such a column as java.sql.Timestamp), so it is read as one.
-    private Object readWithoutMetadata(final int columnIndex) throws SQLException {
-        final Object value = delegate.getObject(columnIndex);
-
-        if (value == null || value instanceof String || value instanceof Number || value instanceof Timestamp || value instanceof Boolean) {
-            return value;
-        }
-        if (value instanceof final Blob blob) {
-            return JdbcUtil.materializeBlob(blob);
-        }
-        if (value instanceof final Clob clob) {
-            return JdbcUtil.materializeClob(clob);
-        }
-
-        final String className = value.getClass().getName();
-
-        if ("oracle.sql.TIMESTAMP".equals(className) || "oracle.sql.TIMESTAMPTZ".equals(className) || "oracle.sql.TIMESTAMPLTZ".equals(className)) {
-            return oracleTimestampValue(value, columnIndex);
-        } else if (className.startsWith("oracle.sql.DATE")) {
-            return delegate.getTimestamp(columnIndex);
         }
 
         return value;

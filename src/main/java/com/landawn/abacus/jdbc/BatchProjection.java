@@ -16,9 +16,11 @@
 package com.landawn.abacus.jdbc;
 
 import java.lang.annotation.Annotation;
+import java.lang.ref.WeakReference;
 import java.sql.Blob;
 import java.sql.Clob;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.SQLXML;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -37,19 +39,10 @@ import com.landawn.abacus.jdbc.dao.DaoBase;
 import com.landawn.abacus.jdbc.dao.DaoUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
-import com.landawn.abacus.type.BlobType;
-import com.landawn.abacus.type.ClobType;
-import com.landawn.abacus.type.HolderType;
-import com.landawn.abacus.type.JdkOptionalType;
-import com.landawn.abacus.type.NClobType;
-import com.landawn.abacus.type.NullableType;
-import com.landawn.abacus.type.ObjectType;
-import com.landawn.abacus.type.OptionalType;
-import com.landawn.abacus.type.SQLArrayType;
-import com.landawn.abacus.type.SQLXMLType;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.Triple;
 import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple2;
@@ -87,27 +80,28 @@ public final class BatchProjection implements AutoCloseable {
      *
      * @param dao the DAO invoking the list method
      * @param bean the target entity metadata
-     * @param ids the entity's ID properties in declaration order
-     */
-    public BatchProjection(final DaoBase<?, ?> dao, final BeanInfo bean, final PropInfo[] ids) {
-        this(dao, bean, ids, null);
-    }
-
-    /**
-     * Starts tracking on this thread with an attached handle collector so failed queries inside this
-     * projection release only their own undelivered handles without retaining unrelated reads.
-     *
-     * @param dao the DAO invoking the list method
-     * @param bean the target entity metadata
-     * @param ids the entity's ID properties in declaration order
-     * @param handles the enclosing batch handle collector, or {@code null} when not collecting failed handles
+     * @param ids the entity's ID properties in declaration order. Empty if the caller needs no IDs: those of the
+     *        nearest enclosing projection of the same entity, if any, are then captured for that projection.
+     * @param handles the collector of this operation. It takes over the handles of failed reads, which are released
+     *        when it is closed. Must not be {@code null}.
      */
     public BatchProjection(final DaoBase<?, ?> dao, final BeanInfo bean, final PropInfo[] ids, final Handles handles) {
         this.dao = dao;
         this.bean = bean;
-        this.ids = ids;
+        this.ids = ids.length == 0 ? enclosingIds(bean, ids) : ids;
         this.handles = handles;
         CURRENT.set(this);
+    }
+
+    // Only the innermost projection of an entity observes the mapper. A single-batch batchGet or a refresh called by
+    // a list override tracks handles only, and would otherwise hide the IDs of the rows the enclosing batch compares.
+    private PropInfo[] enclosingIds(final BeanInfo entity, final PropInfo[] none) {
+        for (BatchProjection scope = previous; scope != null; scope = scope.previous) {
+            if (scope.bean == entity) {
+                return scope.ids;
+            }
+        }
+        return none;
     }
 
     /**
@@ -288,24 +282,60 @@ public final class BatchProjection implements AutoCloseable {
     }
 
     static boolean ownsHandles(final PropInfo property) {
-        // The built-in holder readers delegate to the element's JDBC getter. A registered
-        // application Type can instead lend a locator, even when its Java type is Optional.
-        Type<?> reader = property.dbType;
-        Class<?> type = reader.getClass();
-        while (type == JdkOptionalType.class || type == OptionalType.class || type == NullableType.class || type == HolderType.class) {
-            reader = reader.elementType();
-            if (reader == null) {
-                return false;
-            }
-            type = reader.getClass();
-        }
-        return type == BlobType.class || type == ClobType.class || type == NClobType.class || type == SQLArrayType.class || type == SQLXMLType.class
-                || type == ObjectType.class;
+        return Jdbc.ownsTypeHandles(property.dbType);
     }
 
     static boolean ownsHandle(final PropInfo property, final Jdbc.ColumnGetter<?> getter, final Object value) {
         // Check bound inputs before a nested proxy returns and pops its input scope.
         return (getter == null ? ownsHandles(property) : getter instanceof Jdbc.OwnedColumnGetter) && !DaoImpl.BoundInputs.isCurrentInput(value);
+    }
+
+    // Only completed batches that actually read handles need this marker. A cache must not copy or
+    // replay them. Weak references let removing a row also release the last reference to its handles.
+    static final class HandleRows<T> extends ArrayList<T> {
+        private static final long serialVersionUID = 1L;
+        private final transient List<WeakReference<Object>> owned = new ArrayList<>();
+
+        HandleRows(final List<T> rows) {
+            super(rows);
+        }
+
+        void remember(final Object handle) {
+            owned.add(new WeakReference<>(handle));
+        }
+    }
+
+    // Capture the mapped identities before an afterInvoke callback can replace a property or clear the list.
+    // If it fails, defer cleanup to the enclosing read so a handle shared across batches is released once.
+    static Runnable pendingDelivery(final Object result) {
+        final BatchProjection scope = CURRENT.get();
+        if (scope != null && scope.handlesByRow != null) {
+            final List<Handle> pending = new ArrayList<>();
+            if (result instanceof final List<?> rows) {
+                for (final Object row : rows) {
+                    final Handle chain = scope.handlesByRow.get(row);
+                    if (chain != null) {
+                        pending.add(chain);
+                    }
+                }
+            } else {
+                final Handle chain = scope.handlesByRow.get(result);
+                if (chain != null) {
+                    pending.add(chain);
+                }
+            }
+            if (!pending.isEmpty()) {
+                return () -> scope.handles.captureFailed(scope, pending);
+            }
+        }
+        if (result instanceof final HandleRows<?> rows && rows.owned != null && !rows.owned.isEmpty()) {
+            final JdbcUtil.ResultCleanup pending = new JdbcUtil.ResultCleanup(null);
+            for (final WeakReference<Object> handle : rows.owned) {
+                pending.discard(handle.get());
+            }
+            return () -> pending.finishRead(List.of(), null, Jdbc.ResultShape.CELLS, null);
+        }
+        return null;
     }
 
     /**
@@ -319,8 +349,20 @@ public final class BatchProjection implements AutoCloseable {
         private int rowCount;
         private boolean forceVerify;
 
-        /** Starts an empty collection of pending handles. */
-        public Handles() {
+        Handles() {
+        }
+
+        /**
+         * Runs a read with an empty collection of pending handles and releases what is left of them afterwards. Unlike
+         * try-with-resources, a {@link VirtualMachineError} thrown while releasing them takes precedence over the read's failure.
+         *
+         * @param <R> the result type
+         * @param read the read to run
+         * @return the result of {@code read}
+         * @throws SQLException if {@code read} throws it
+         */
+        public static <R> R use(final Throwables.Function<? super Handles, ? extends R, SQLException> read) throws SQLException {
+            return JdbcFailures.useAndClose(new Handles(), read);
         }
 
         /**
@@ -383,6 +425,24 @@ public final class BatchProjection implements AutoCloseable {
         }
 
         /**
+         * Completes a batch lookup. Mark results containing mapped JDBC handles so DAO caches skip them
+         * and an outer handler can release the original handles if it prevents delivery.
+         *
+         * @param <T> the row type
+         * @param rows rows retained after duplicate removal
+         * @return the rows to deliver to the caller
+         */
+        public <T> List<T> deliverBatch(final List<T> rows) {
+            if (cleanup == null || rows.isEmpty()) {
+                deliver(rows);
+                return rows;
+            }
+            final HandleRows<T> result = new HandleRows<>(rows);
+            deliver(result, false, result);
+            return result;
+        }
+
+        /**
          * Releases only handles absent from the final result, including any replacement entities.
          *
          * @param rows rows being delivered to the caller
@@ -400,9 +460,16 @@ public final class BatchProjection implements AutoCloseable {
          * @param forceCheck whether to bypass the {@code rowCount == rows.size()} fast path
          */
         public void deliver(final List<?> rows, final boolean forceCheck) {
+            deliver(rows, forceCheck, null);
+        }
+
+        private void deliver(final List<?> rows, final boolean forceCheck, final HandleRows<?> batch) {
             final JdbcUtil.ResultCleanup pending = cleanup;
             cleanup = null;
             if (pending == null || (!forceCheck && !forceVerify && rowCount == rows.size()) || properties.isEmpty()) {
+                if (batch != null && pending != null) {
+                    pending.forEachOwnedHandle(false, batch::remember);
+                }
                 return;
             }
             // Inspect possible direct destinations without traversing unrelated bean properties.
@@ -429,6 +496,9 @@ public final class BatchProjection implements AutoCloseable {
                 }
             } catch (final RuntimeException unreadable) { // NOSONAR - ownership cannot be established safely
                 return;
+            }
+            if (batch != null) {
+                pending.forEachOwnedHandle(true, batch::remember);
             }
             pending.finishRead(List.of(), null, Jdbc.ResultShape.CELLS, null);
         }
@@ -669,26 +739,7 @@ public final class BatchProjection implements AutoCloseable {
             if (failure == null || recorded == null) {
                 return;
             }
-            if (owner.handles != null) {
-                owner.handles.captureFailed(owner, recorded);
-            } else {
-                final JdbcUtil.ResultCleanup cleanup = new JdbcUtil.ResultCleanup(failure);
-                for (final Handle chain : recorded) {
-                    for (Handle h = chain; h != null; h = h.next) {
-                        if (!h.owned) {
-                            cleanup.borrowHandle(h.value);
-                        }
-                    }
-                }
-                for (final Handle chain : recorded) {
-                    for (Handle h = chain; h != null; h = h.next) {
-                        if (h.owned) {
-                            cleanup.releaseHandle(h.value);
-                        }
-                    }
-                }
-                cleanup.rethrowIfChanged(failure);
-            }
+            owner.handles.captureFailed(owner, recorded);
         }
     }
 
@@ -724,7 +775,7 @@ public final class BatchProjection implements AutoCloseable {
             if (handles != null) {
                 if (scope.activeRead != null) {
                     scope.activeRead.record(handles);
-                } else if (scope.handles != null) {
+                } else {
                     // A direct mapper can fail before any row is available to capture, even
                     // when the override catches that exception and successfully retries.
                     scope.handles.captureFailed(scope, List.of(handles));
@@ -796,7 +847,7 @@ public final class BatchProjection implements AutoCloseable {
             if (handles != null) {
                 if (scope.activeRead != null) {
                     scope.activeRead.record(handles);
-                } else if (scope.handles != null && scope == CURRENT.get()) {
+                } else if (scope == CURRENT.get()) {
                     // There is no query around a bare BiRowMapper.apply call. Keep its handles
                     // only until this override returns or fails, never on an enclosing projection.
                     if (scope.directRows == null) {

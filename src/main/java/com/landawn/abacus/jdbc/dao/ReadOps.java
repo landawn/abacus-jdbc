@@ -1456,11 +1456,11 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     /**
      * Returns a lazy stream of entities matching the condition. The generated DAO retains any data
      * source selected by an enclosing scope. Otherwise it selects a source during consumption.
-     * Even when a literal predicate needs JDBC metadata to resolve its comment syntax, creating
-     * and closing the stream without reading it opens no connection.
-     * In that case a projection ({@code selectPropNames} of the overloads that take one) that the query
-     * builder rejects still fails when the stream is created, unless one of its expressions itself
-     * needs the database's comment syntax; such a projection fails on the first read.
+     *
+     * <p>Creating and closing the stream without reading it opens no connection. If resolving the comment
+     * syntax of a literal predicate or a selected expression needs JDBC metadata, that lookup waits for the
+     * first read. In the overloads that take {@code selectPropNames}, names the query builder rejects fail
+     * when the stream is created, or on the first read if one of the names itself needs that lookup.</p>
      *
      * <p>During consumption, direct connection failures and SQL exceptions surface as
      * {@link UncheckedSQLException}. A checked DAO propagates Spring's {@code CannotGetJdbcConnectionException}.
@@ -1704,17 +1704,17 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
 
     /**
      * Returns a paginated Stream of query results as Dataset pages.
-     * Each element in the stream represents one page of results. The condition must include an outer {@code ORDER BY} for consistent pagination.
-     * In a literal predicate, only clauses in the outer query affect ordering and page size. Keywords in
-     * quoted values, comments or subqueries do not count. The same rules apply to a literal wrapped in
-     * {@code Where} or used as the {@code WHERE} of a {@code Criteria}. A standalone literal
-     * {@code ORDER BY} is also accepted. With the MySQL or MariaDB dialect, the check recognizes
-     * backslash escapes and {@code #} line comments. Two adjacent minus signs followed by a digit
-     * are arithmetic in these dialects.
      * The parameter setter must advance the query. No offset is added automatically. Each query is closed
      * before its page is delivered, and the first empty {@code Dataset} ends the stream without being emitted.
      * Closing the page stream from the setter skips that execution. Closing it during extraction
      * discards the page, and an iterator obtained earlier cannot fetch another page.
+     *
+     * <p>The condition must include an outer {@code ORDER BY} for consistent pagination.
+     * In a literal predicate, including one in {@code Where} or {@code Criteria.where}, only clauses in the
+     * outer query affect ordering and page size. Keywords in quoted values, comments or subqueries do not
+     * count. A standalone literal {@code ORDER BY} is also accepted. With the MySQL or MariaDB dialect, the
+     * check recognizes backslash escapes and {@code #} line comments, and reads two adjacent minus signs
+     * followed by a digit as arithmetic.</p>
      *
      * <p>A generated DAO reuses one data source for all pages in this stream. It keeps any source
      * already selected by an enclosing scope or by dialect detection. Checking a literal's ordering
@@ -1732,14 +1732,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * }
      * }</pre>
      *
-     * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
-     * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
-     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. However, when the database product is
-     * unspecified and dialect detection on {@code cond} opens a metadata connection before returning the stream, a direct
-     * connection or metadata failure throws {@link UncheckedSQLException} eagerly from this method. A Spring connection
-     * acquisition failure (whether eager or during consumption) propagates as {@code CannotGetJdbcConnectionException}
-     * from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao}) translates one caused by an
-     * {@link SQLException} to {@link UncheckedSQLException}.</p>
+     * <p>Page queries and callbacks run during stream consumption. A direct (non-Spring) connection failure, or an
+     * {@link SQLException} from preparing or executing a page, setting parameters or extracting results, surfaces
+     * then as {@link UncheckedSQLException}. If checking the condition needs a metadata connection, a direct
+     * connection or metadata failure is thrown as {@link UncheckedSQLException} by this method itself. In both
+     * cases, a checked DAO propagates Spring's {@code CannotGetJdbcConnectionException}, while an unchecked DAO
+     * (such as an {@link UncheckedDao}) translates one caused by an {@link SQLException} to
+     * {@link UncheckedSQLException}.</p>
      *
      * @param cond the condition, which must include an outer {@code ORDER BY} for consistent pagination
      * @param pageSize the number of records per page, applied unless {@code cond} already has an outer {@code LIMIT}, {@code OFFSET} or {@code FETCH} clause.
@@ -1749,14 +1748,14 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *                   (the second argument is {@code null} when fetching the first page)
      * @return stream of Dataset pages
      * @throws IllegalArgumentException if {@code cond} or {@code paramSetter} is {@code null}, {@code pageSize} is not positive,
-     *                                  or {@code cond} does not include an {@code orderBy} clause
+     *                                  or {@code cond} does not include an outer {@code ORDER BY}
      * @throws UncheckedSQLException if eager dialect detection on {@code cond} opens a metadata connection and fails directly
      *                               (or, on an unchecked DAO, with a SQL-caused Spring acquisition failure)
      */
     @Beta
     @LazyEvaluation
     Stream<Dataset> paginate(final Condition cond, final int pageSize, final Jdbc.BiParametersSetter<? super PreparedQuery, ? super Dataset> paramSetter)
-            throws IllegalArgumentException;
+            throws IllegalArgumentException, UncheckedSQLException;
 
     /**
      * Returns a paginated Stream with custom result extraction.
@@ -1769,14 +1768,8 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * when no rows remain. The setter receives the same page instance as the caller. Keep cursor state
      * separately if the caller may consume or change that page, for example by exhausting an iterator.
      *
-     * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
-     * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
-     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. However, when the database product is
-     * unspecified and dialect detection on {@code cond} opens a metadata connection before returning the stream, a direct
-     * connection or metadata failure throws {@link UncheckedSQLException} eagerly from this method. A Spring connection
-     * acquisition failure (whether eager or during consumption) propagates as {@code CannotGetJdbcConnectionException}
-     * from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao}) translates one caused by an
-     * {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
+     * <p>Page queries and callbacks run during stream consumption. Connection and SQL failures are reported
+     * as described for {@link #paginate(Condition, int, Jdbc.BiParametersSetter)}. An extractor that returns a
      * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
      *
      * @param <R> the result type
@@ -1789,36 +1782,19 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param resultExtractor function to process each page's ResultSet
      * @return stream of processed page results
      * @throws IllegalArgumentException if {@code cond}, {@code paramSetter}, or {@code resultExtractor} is {@code null}, {@code pageSize} is not positive,
-     *                                  or {@code cond} does not include an {@code orderBy} clause
+     *                                  or {@code cond} does not include an outer {@code ORDER BY}
      * @throws UncheckedSQLException if eager dialect detection on {@code cond} opens a metadata connection and fails directly
      *                               (or, on an unchecked DAO, with a SQL-caused Spring acquisition failure)
      */
     @Beta
     @LazyEvaluation
     <R> Stream<R> paginate(final Condition cond, final int pageSize, final Jdbc.BiParametersSetter<? super PreparedQuery, ? super R> paramSetter,
-            final Jdbc.ResultExtractor<? extends R> resultExtractor) throws IllegalArgumentException;
+            final Jdbc.ResultExtractor<? extends R> resultExtractor) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
      * Returns a paginated Stream with bi-function result extraction.
-     * Uses the same ordering, literal-predicate and data source selection rules as
-     * {@link #paginate(Condition, int, Jdbc.BiParametersSetter)}.
-     * The extractor receives both ResultSet and column labels for each page.
-     * The parameter setter must advance the query. Each query is closed before its page is delivered,
-     * so extracted results must be usable after the result set closes. The first {@code null}, empty array
-     * (including a primitive array), or empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}
-     * or {@code Iterator} ends the stream without being emitted. For other result types, return {@code null}
-     * when no rows remain. The setter receives the same page instance as the caller. Keep cursor state
-     * separately if the caller may consume or change that page, for example by exhausting an iterator.
-     *
-     * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
-     * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
-     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. However, when the database product is
-     * unspecified and dialect detection on {@code cond} opens a metadata connection before returning the stream, a direct
-     * connection or metadata failure throws {@link UncheckedSQLException} eagerly from this method. A Spring connection
-     * acquisition failure (whether eager or during consumption) propagates as {@code CannotGetJdbcConnectionException}
-     * from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao}) translates one caused by an
-     * {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
-     * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
+     * The extractor receives both ResultSet and column labels for each page. The paging, end-of-stream and
+     * failure rules of {@link #paginate(Condition, int, Jdbc.BiParametersSetter, Jdbc.ResultExtractor)} apply.
      *
      * @param <R> the result type
      * @param cond the condition, which must include an outer {@code ORDER BY} for consistent pagination
@@ -1830,31 +1806,20 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param resultExtractor bi-function to process each page
      * @return stream of processed page results
      * @throws IllegalArgumentException if {@code cond}, {@code paramSetter}, or {@code resultExtractor} is {@code null}, {@code pageSize} is not positive,
-     *                                  or {@code cond} does not include an {@code orderBy} clause
+     *                                  or {@code cond} does not include an outer {@code ORDER BY}
      * @throws UncheckedSQLException if eager dialect detection on {@code cond} opens a metadata connection and fails directly
      *                               (or, on an unchecked DAO, with a SQL-caused Spring acquisition failure)
      */
     @Beta
     @LazyEvaluation
     <R> Stream<R> paginate(final Condition cond, final int pageSize, final Jdbc.BiParametersSetter<? super PreparedQuery, ? super R> paramSetter,
-            final Jdbc.BiResultExtractor<? extends R> resultExtractor) throws IllegalArgumentException;
+            final Jdbc.BiResultExtractor<? extends R> resultExtractor) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
      * Returns a paginated Stream with selected properties as Dataset pages.
-     * Uses the same ordering, literal-predicate and data source selection rules as
-     * {@link #paginate(Condition, int, Jdbc.BiParametersSetter)}.
-     * Only specified properties are included in each page.
-     * The parameter setter must advance the query. No offset is added automatically. Each query is closed
-     * before its page is delivered, and the first empty {@code Dataset} ends the stream without being emitted.
-     *
-     * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
-     * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
-     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. However, when the database product is
-     * unspecified and dialect detection on {@code cond} or {@code selectPropNames} opens a metadata connection before
-     * returning the stream, a direct connection or metadata failure throws {@link UncheckedSQLException} eagerly from
-     * this method. A Spring connection acquisition failure (whether eager or during consumption) propagates as
-     * {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao})
-     * translates one caused by an {@link SQLException} to {@link UncheckedSQLException}.</p>
+     * Only specified properties are included in each page. The paging, end-of-stream and failure rules of
+     * {@link #paginate(Condition, int, Jdbc.BiParametersSetter)} apply. Checking {@code selectPropNames}
+     * can also need the metadata connection described there.
      *
      * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
      *                        (must not contain {@code null} or blank elements)
@@ -1866,7 +1831,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      *                   (the second argument is {@code null} when fetching the first page)
      * @return stream of Dataset pages with selected properties
      * @throws IllegalArgumentException if {@code cond} or {@code paramSetter} is {@code null}, {@code pageSize} is not positive,
-     *                                  or {@code cond} does not include an {@code orderBy} clause,
+     *                                  or {@code cond} does not include an outer {@code ORDER BY},
      *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if eager dialect detection on {@code cond} or {@code selectPropNames} opens a metadata
      *                               connection and fails directly (or, on an unchecked DAO, with a SQL-caused Spring acquisition failure)
@@ -1874,28 +1839,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     @Beta
     @LazyEvaluation
     Stream<Dataset> paginate(final Collection<String> selectPropNames, final Condition cond, final int pageSize,
-            final Jdbc.BiParametersSetter<? super PreparedQuery, ? super Dataset> paramSetter) throws IllegalArgumentException;
+            final Jdbc.BiParametersSetter<? super PreparedQuery, ? super Dataset> paramSetter) throws IllegalArgumentException, UncheckedSQLException;
 
     /**
      * Returns a paginated Stream of selected properties with custom extraction.
-     * Uses the same ordering, literal-predicate and data source selection rules as
-     * {@link #paginate(Condition, int, Jdbc.BiParametersSetter)}.
-     * The parameter setter must advance the query. Each query is closed before its page is delivered,
-     * so extracted results must be usable after the result set closes. The first {@code null}, empty array
-     * (including a primitive array), or empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}
-     * or {@code Iterator} ends the stream without being emitted. For other result types, return {@code null}
-     * when no rows remain. The setter receives the same page instance as the caller. Keep cursor state
-     * separately if the caller may consume or change that page, for example by exhausting an iterator.
-     *
-     * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
-     * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
-     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. However, when the database product is
-     * unspecified and dialect detection on {@code cond} or {@code selectPropNames} opens a metadata connection before
-     * returning the stream, a direct connection or metadata failure throws {@link UncheckedSQLException} eagerly from
-     * this method. A Spring connection acquisition failure (whether eager or during consumption) propagates as
-     * {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao})
-     * translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
-     * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
+     * The paging, end-of-stream and failure rules of
+     * {@link #paginate(Condition, int, Jdbc.BiParametersSetter, Jdbc.ResultExtractor)} apply. Checking
+     * {@code selectPropNames} can also need a metadata connection before this method returns.
      *
      * @param <R> the result type
      * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
@@ -1909,7 +1859,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param resultExtractor function to process each page
      * @return stream of processed page results
      * @throws IllegalArgumentException if {@code cond}, {@code paramSetter}, or {@code resultExtractor} is {@code null}, {@code pageSize} is not positive,
-     *                                  or {@code cond} does not include an {@code orderBy} clause,
+     *                                  or {@code cond} does not include an outer {@code ORDER BY},
      *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if eager dialect detection on {@code cond} or {@code selectPropNames} opens a metadata
      *                               connection and fails directly (or, on an unchecked DAO, with a SQL-caused Spring acquisition failure)
@@ -1918,28 +1868,13 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     @LazyEvaluation
     <R> Stream<R> paginate(final Collection<String> selectPropNames, final Condition cond, final int pageSize,
             final Jdbc.BiParametersSetter<? super PreparedQuery, ? super R> paramSetter, final Jdbc.ResultExtractor<? extends R> resultExtractor)
-            throws IllegalArgumentException;
+            throws IllegalArgumentException, UncheckedSQLException;
 
     /**
      * Returns a paginated Stream with bi-function extraction for selected properties.
-     * Uses the same ordering, literal-predicate and data source selection rules as
-     * {@link #paginate(Condition, int, Jdbc.BiParametersSetter)}.
-     * The parameter setter must advance the query. Each query is closed before its page is delivered,
-     * so extracted results must be usable after the result set closes. The first {@code null}, empty array
-     * (including a primitive array), or empty {@code Dataset}, {@code Collection}, {@code Map}, {@code Iterable}
-     * or {@code Iterator} ends the stream without being emitted. For other result types, return {@code null}
-     * when no rows remain. The setter receives the same page instance as the caller. Keep cursor state
-     * separately if the caller may consume or change that page, for example by exhausting an iterator.
-     *
-     * <p>Page queries and callbacks run during stream consumption. Direct (non-Spring) connection acquisition failures
-     * and any {@link SQLException} from preparing or executing a page, setting parameters, or extracting results are
-     * thrown/wrapped as {@link UncheckedSQLException} when the stream is consumed. However, when the database product is
-     * unspecified and dialect detection on {@code cond} or {@code selectPropNames} opens a metadata connection before
-     * returning the stream, a direct connection or metadata failure throws {@link UncheckedSQLException} eagerly from
-     * this method. A Spring connection acquisition failure (whether eager or during consumption) propagates as
-     * {@code CannotGetJdbcConnectionException} from a checked DAO; an unchecked DAO (such as an {@link UncheckedDao})
-     * translates one caused by an {@link SQLException} to {@link UncheckedSQLException}. An extractor that returns a
-     * {@link java.sql.ResultSet} causes {@link UnsupportedOperationException} during consumption.</p>
+     * The extractor receives both ResultSet and column labels for each page. The paging, end-of-stream and
+     * failure rules of {@link #paginate(Condition, int, Jdbc.BiParametersSetter, Jdbc.ResultExtractor)} apply.
+     * Checking {@code selectPropNames} can also need a metadata connection before this method returns.
      *
      * @param <R> the result type
      * @param selectPropNames the properties to select, or {@code null} or empty to select the default mapped columns
@@ -1953,7 +1888,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
      * @param resultExtractor bi-function to process each page
      * @return stream of processed page results
      * @throws IllegalArgumentException if {@code cond}, {@code paramSetter}, or {@code resultExtractor} is {@code null}, {@code pageSize} is not positive,
-     *                                  or {@code cond} does not include an {@code orderBy} clause,
+     *                                  or {@code cond} does not include an outer {@code ORDER BY},
      *                                  or if {@code selectPropNames} contains a {@code null}, empty or blank element
      * @throws UncheckedSQLException if eager dialect detection on {@code cond} or {@code selectPropNames} opens a metadata
      *                               connection and fails directly (or, on an unchecked DAO, with a SQL-caused Spring acquisition failure)
@@ -1962,7 +1897,7 @@ sealed interface ReadOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> pe
     @LazyEvaluation
     <R> Stream<R> paginate(final Collection<String> selectPropNames, final Condition cond, final int pageSize,
             final Jdbc.BiParametersSetter<? super PreparedQuery, ? super R> paramSetter, final Jdbc.BiResultExtractor<? extends R> resultExtractor)
-            throws IllegalArgumentException;
+            throws IllegalArgumentException, UncheckedSQLException;
 
     /**
      * Iterates over query results, applying the row consumer to each row.

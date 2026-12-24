@@ -97,7 +97,6 @@ import com.landawn.abacus.jdbc.dao.Dao;
 import com.landawn.abacus.jdbc.dao.DaoBase;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
-import com.landawn.abacus.parser.JsonParser;
 import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
@@ -392,11 +391,6 @@ public final class JdbcUtil {
     };
 
     /**
-     * Shared {@link JsonParser} instance available for JSON (de)serialization within the JDBC module.
-     */
-    static final JsonParser jsonParser = ParserFactory.createJsonParser();
-
-    /**
      * Reserved named parameter ({@code "now"}) that is automatically bound to the current timestamp at execution time.
      */
     static final String PN_NOW = "now";
@@ -416,12 +410,6 @@ public final class JdbcUtil {
      * and therefore are not required to be supplied by the caller.
      */
     static final Set<String> SYS_DATE_TIME_NAME_SET = Set.of(PN_NOW, PN_SYS_TIME, PN_SYS_DATE);
-
-    /**
-     * The zero character, used as a "no quotation" marker in serialization configurations
-     * (a character that never occurs in the serialized text).
-     */
-    static final char CHAR_ZERO = 0;
 
     /** Shared by asynchronous queries and DAOs. Workers and their shutdown hook start on first submission. */
     static final AsyncExecutor asyncExecutor = JdbcWorkerFactory.newAsyncExecutor();
@@ -717,7 +705,7 @@ public final class JdbcUtil {
             return true;
         } catch (final Exception | LinkageError e) {
             logSafely(() -> logger.warn(
-                    "Spring JDBC is on the class path, but its transaction support cannot be loaded ({}): " + "Spring-managed transactions are ignored",
+                    "Spring JDBC is on the class path, but its transaction support cannot be loaded ({}): Spring-managed transactions are ignored",
                     e.toString()));
 
             return false;
@@ -1416,11 +1404,8 @@ public final class JdbcUtil {
 
         if (isSpringTransactionalUsed(ds)) {
             // A LinkageError is not caught: DataSourceUtils was initialized with this class (isInSpring), so it comes from ds or
-            // its driver (a native library or a driver class that fails to load), which DataSourceUtils passes on. Caught, it
-            // turned Spring support off for the whole JVM, and the connection was taken from ds directly: from then on, on every
-            // thread and for every data source, JdbcUtil work in a Spring transaction ran on connections of its own, a transaction
-            // begun through a TransactionAwareDataSourceProxy committed the Spring transaction's connection, and work meant to
-            // run outside the Spring transaction ran in it.
+            // its driver (a native library or a driver class that fails to load) and does not mean that Spring is unusable.
+            // Taking the connection from ds directly instead would silently leave the Spring transaction.
             final Connection conn = org.springframework.jdbc.datasource.DataSourceUtils.getConnection(ds);
 
             try {
@@ -1665,16 +1650,16 @@ public final class JdbcUtil {
             }
         } catch (final Throwable e) { //NOSONAR - ensure already-detached connections are still closed if an Error escapes
             primary = e;
-        } finally {
-            // Close detached connections after detaching every proxy layer so an Error from closing an outer proxy
-            // cannot leave inner holders bound to the aborted physical connection.
-            if (detached != null) {
-                for (int i = 0, size = detached.size(); i < size; i++) {
-                    try {
-                        closeQuietly(detached.get(i));
-                    } catch (final Throwable closeError) { //NOSONAR - close every detached connection and preserve VM errors
-                        primary = mergePreservingVmError(primary, closeError);
-                    }
+        }
+
+        // Close detached connections after detaching every proxy layer so an Error from closing an outer proxy
+        // cannot leave inner holders bound to the aborted physical connection.
+        if (detached != null) {
+            for (final Connection detachedConn : detached) {
+                try {
+                    closeQuietly(detachedConn);
+                } catch (final Throwable closeError) { //NOSONAR - close every detached connection and preserve VM errors
+                    primary = mergePreservingVmError(primary, closeError);
                 }
             }
         }
@@ -1708,45 +1693,15 @@ public final class JdbcUtil {
             // close (e.g. REQUIRES_NEW or NOT_SUPPORTED), DataSourceUtils.releaseConnection(conn, ds) would close the
             // suspended outer Spring transaction's connection prematurely.
             final Object directResource = getDirectSpringResource(ds);
-            final List<javax.sql.DataSource> layerSources;
-            final List<Object> layerResources;
-            List<javax.sql.DataSource> extraSources = null;
-            List<Object> extraResources = null;
-
-            if (isInSpring) {
-                try {
-                    javax.sql.DataSource target = springTransactionAwareTarget(ds);
-                    if (target != null && target != ds) {
-                        final IdentityHashMap<javax.sql.DataSource, Boolean> visited = new IdentityHashMap<>(4);
-                        visited.put(ds, Boolean.TRUE);
-                        extraSources = new ArrayList<>(2);
-                        extraResources = new ArrayList<>(2);
-                        while (target != null && visited.put(target, Boolean.TRUE) == null) {
-                            extraSources.add(target);
-                            extraResources.add(getDirectSpringResource(target));
-                            target = springTransactionAwareTarget(target);
-                        }
-                    }
-                } catch (final LinkageError e) {
-                    // Partial Spring installation: fall back to checking the direct binding on ds alone.
-                }
-            }
-
-            layerSources = extraSources;
-            layerResources = extraResources;
+            final Map<javax.sql.DataSource, Object> targetResources = getSpringTargetResources(ds);
 
             return () -> {
                 if (Thread.currentThread() == acquiringThread) {
                     // Not releaseConnection: that re-reads the thread's Spring setting at close time and, inside a
                     // runIgnoringSpringTransaction scope, closed the Spring transaction's connection mid-transaction.
                     boolean bindingsUnchanged = getDirectSpringResource(ds) == directResource;
-                    if (bindingsUnchanged && layerSources != null) {
-                        for (int i = 0, size = layerSources.size(); i < size; i++) {
-                            if (getDirectSpringResource(layerSources.get(i)) != layerResources.get(i)) {
-                                bindingsUnchanged = false;
-                                break;
-                            }
-                        }
+                    for (final Map.Entry<javax.sql.DataSource, Object> target : targetResources.entrySet()) {
+                        bindingsUnchanged &= getDirectSpringResource(target.getKey()) == target.getValue();
                     }
 
                     if (bindingsUnchanged) {
@@ -1767,6 +1722,34 @@ public final class JdbcUtil {
         }
 
         return () -> JdbcUtil.releaseConnection(conn, ds);
+    }
+
+    /**
+     * Returns the resource Spring binds now to each target data source behind the {@code TransactionAwareDataSourceProxy}
+     * layers of {@code ds}, keyed by identity; {@code ds} itself is not included.
+     *
+     * @param ds the data source
+     * @return the resources ({@code null} values for unbound targets), or an empty map if {@code ds} is not such a proxy
+     */
+    private static Map<javax.sql.DataSource, Object> getSpringTargetResources(final javax.sql.DataSource ds) {
+        Map<javax.sql.DataSource, Object> resources = null;
+
+        try {
+            javax.sql.DataSource target = springTransactionAwareTarget(ds);
+
+            while (target != null && target != ds && (resources == null || !resources.containsKey(target))) {
+                if (resources == null) {
+                    resources = new IdentityHashMap<>(4);
+                }
+
+                resources.put(target, getDirectSpringResource(target));
+                target = springTransactionAwareTarget(target);
+            }
+        } catch (final LinkageError e) {
+            // Partial Spring installation: only the direct binding on ds can be checked.
+        }
+
+        return resources == null ? Map.of() : resources;
     }
 
     /**
@@ -2004,7 +1987,7 @@ public final class JdbcUtil {
      *
      * @param failure The failure to throw; must not be {@code null}.
      * @throws UncheckedSQLException if {@code failure} is a {@link SQLException}.
-     * @throws IllegalStateException if {@code failure} is {@code null} or is neither an SQL exception, a runtime exception, nor an error.
+     * @throws IllegalStateException if {@code failure} is neither an SQL exception, a runtime exception, nor an error.
      */
     private static void throwCloseFailure(final Throwable failure) throws UncheckedSQLException, IllegalStateException {
         if (failure instanceof final SQLException sqlException) {
@@ -2687,7 +2670,11 @@ public final class JdbcUtil {
                 return 0;
             }
         } catch (final SQLException | UnsupportedOperationException | AbstractMethodError e) {
-            logSafely(() -> logger.warn(e, "Failed to call ResultSet.getRow()/isAfterLast(); falling back to manual iteration"));
+            // A forward-only cursor is iterated anyway, and some drivers never report its position (Connector/J's streaming results):
+            // a warning with a stack trace on every skip of such a result would be noise.
+            if (!rowsReleased(owner) && !isForwardOnly(rs)) {
+                logSafely(() -> logger.warn(e, "Failed to call ResultSet.getRow()/isAfterLast(); falling back to manual iteration"));
+            }
             return skipForward(rs, rowsToSkip, owner);
         }
 
@@ -2821,7 +2808,12 @@ public final class JdbcUtil {
     private static boolean isForwardOnly(final ResultSet rs) {
         try {
             return rs.getType() == ResultSet.TYPE_FORWARD_ONLY;
-        } catch (final SQLException | UnsupportedOperationException | AbstractMethodError e) {
+        } catch (final VirtualMachineError e) {
+            throw e;
+        } catch (final Throwable e) { //NOSONAR - only a probe: whatever the driver throws, next() still works on every result set, and
+            // reports a failure of the result set itself.
+            restoreInterruptIfInterrupted(e);
+
             return true;
         }
     }
@@ -3525,6 +3517,10 @@ public final class JdbcUtil {
             }
         };
 
+        static ColumnConversion of(final Class<?> cls) {
+            return ALL[BY_CLASS.get(cls)];
+        }
+
         private static boolean isOracleDatumVisibleHere(final Class<?> cls) {
             try {
                 return oracle.sql.Datum.class.isAssignableFrom(cls);
@@ -3536,7 +3532,7 @@ public final class JdbcUtil {
 
     /** Selects the shared index and label converters for the runtime class of a column value. */
     static Tuple2<ColumnConverterByIndex, ColumnConverterByLabel> columnConvertersOf(final Class<?> cls) {
-        return ColumnConversion.ALL[ColumnConversion.BY_CLASS.get(cls)].converters;
+        return ColumnConversion.of(cls).converters;
     }
 
     /**
@@ -3839,48 +3835,34 @@ public final class JdbcUtil {
         final List<T> result = new ArrayList<>();
         if (rs.next()) {
             final boolean checkDateType = !(rs instanceof ResultSetProxy) && checkDateType(rs);
-            // Cache the column's declared class check once per column when checkDateType is active, avoiding O(rows)
-            // ResultSetMetaData.getColumnClassName() calls for columns producing java.sql.Date / oracle.sql.DATE.
-            // 0 = unresolved, 1 = no metadata, 2 = timestamp, 3 = non-timestamp.
-            int dateColumnState = 0;
+            // How dateConverters reads a date depends on the declared class of the column: ask the driver once, not on every row.
+            boolean dateClassResolved = false;
+            String declaredDateClass = null; // null without metadata
             // Runtime types can differ across rows, even within one column. Keep converting each value.
             try {
                 do {
-                    final Object value;
-                    if (!checkDateType) {
-                        value = getColumnValue(rs, columnIndex, false);
-                    } else {
-                        final Object ret = rs.getObject(columnIndex);
-                        if (ret == null || ret instanceof String || ret instanceof Number || ret instanceof java.sql.Timestamp || ret instanceof Boolean) {
-                            value = ret;
-                        } else if (ret instanceof final Blob blob) {
-                            value = materializeBlob(blob);
-                        } else if (ret instanceof final Clob clob) {
-                            value = materializeClob(clob);
-                        } else {
-                            final int conversionOrdinal = ColumnConversion.BY_CLASS.get(ret.getClass());
-                            if (conversionOrdinal == ColumnConversion.SQL_DATE.ordinal() || conversionOrdinal == ColumnConversion.ORACLE_DATE.ordinal()) {
-                                if (dateColumnState == 0) {
-                                    final ResultSetMetaData metadata = rs.getMetaData();
-                                    if (metadata == null) {
-                                        dateColumnState = 1;
-                                    } else {
-                                        final String className = declaredColumnClassName(metadata, columnIndex);
-                                        dateColumnState = isTimestampColumnClassName(className) ? 2 : 3;
-                                    }
-                                }
-                                if (dateColumnState == 2) {
-                                    value = rs.getTimestamp(columnIndex);
-                                } else if (dateColumnState == 3 && conversionOrdinal == ColumnConversion.ORACLE_DATE.ordinal()) {
-                                    value = rs.getDate(columnIndex);
-                                } else {
-                                    value = ret;
-                                }
-                            } else {
-                                value = ColumnConversion.ALL[conversionOrdinal].converters._1.apply(rs, columnIndex, ret);
+                    Object value = getColumnValue(rs, columnIndex, false);
+
+                    if (checkDateType && value != null) {
+                        final ColumnConversion conversion = ColumnConversion.of(value.getClass());
+
+                        if (conversion == ColumnConversion.SQL_DATE || conversion == ColumnConversion.ORACLE_DATE) {
+                            if (!dateClassResolved) {
+                                final ResultSetMetaData metadata = rs.getMetaData();
+                                declaredDateClass = metadata == null ? null : declaredColumnClassName(metadata, columnIndex);
+                                dateClassResolved = true;
                             }
+
+                            if (isTimestampColumnClassName(declaredDateClass)) {
+                                value = rs.getTimestamp(columnIndex);
+                            } else if (declaredDateClass != null && conversion == ColumnConversion.ORACLE_DATE) {
+                                value = rs.getDate(columnIndex);
+                            }
+                        } else {
+                            value = conversion.converters._1.apply(rs, columnIndex, value);
                         }
                     }
+
                     try {
                         result.add((T) value);
                     } catch (final Throwable addFailure) { // NOSONAR - free a newly fetched handle if buffering fails
@@ -5377,9 +5359,6 @@ public final class JdbcUtil {
      * <p>The supplied connection remains open. Its lifecycle stays with the caller or transaction manager,
      * which must close or release it when the owning scope completes.</p>
      *
-     * <p>This is the {@link ParsedSql} counterpart of {@link #prepareNamedQueryForLargeResult(Connection, String)}, completing
-     * the {@code {DataSource, Connection} x {String, ParsedSql}} factory matrix that the non-large {@code prepareNamedQuery} already offers.</p>
-     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ParsedSql sql = ParsedSql.parse("SELECT * FROM event_logs WHERE level = :level");
@@ -5644,24 +5623,6 @@ public final class JdbcUtil {
     }
 
     /**
-     * Creates a {@link PreparedStatement} for the given SQL with the specified result set type, concurrency, and holdability, logging the SQL first.
-     *
-     * @param conn The database {@link Connection} to use.
-     * @param sql The SQL statement to prepare.
-     * @param resultSetType A result set type; one of {@code ResultSet.TYPE_FORWARD_ONLY}, {@code ResultSet.TYPE_SCROLL_INSENSITIVE}, or {@code ResultSet.TYPE_SCROLL_SENSITIVE}.
-     * @param resultSetConcurrency A concurrency type; one of {@code ResultSet.CONCUR_READ_ONLY} or {@code ResultSet.CONCUR_UPDATABLE}.
-     * @param resultSetHoldability A holdability type; one of {@code ResultSet.HOLD_CURSORS_OVER_COMMIT} or {@code ResultSet.CLOSE_CURSORS_AT_COMMIT}.
-     * @return A new {@link PreparedStatement}.
-     * @throws SQLException if the connection is closed or the driver cannot prepare the SQL with the requested statement options.
-     */
-    static PreparedStatement prepareStatement(final Connection conn, final String sql, final int resultSetType, final int resultSetConcurrency,
-            final int resultSetHoldability) throws SQLException {
-        JdbcUtil.logSql(sql);
-
-        return conn.prepareStatement(sql, resultSetType, resultSetConcurrency, resultSetHoldability);
-    }
-
-    /**
      * Creates a {@link PreparedStatement} for the given SQL using the specified statement creator, logging the SQL first.
      *
      * @param conn The database {@link Connection} to use.
@@ -5733,41 +5694,6 @@ public final class JdbcUtil {
     }
 
     /**
-     * Creates a {@link PreparedStatement} for the given parsed SQL with the specified result set type and concurrency, logging the original SQL first.
-     *
-     * @param conn The database {@link Connection} to use.
-     * @param parsedSql The parsed SQL to prepare.
-     * @param resultSetType A result set type; one of {@code ResultSet.TYPE_FORWARD_ONLY}, {@code ResultSet.TYPE_SCROLL_INSENSITIVE}, or {@code ResultSet.TYPE_SCROLL_SENSITIVE}.
-     * @param resultSetConcurrency A concurrency type; one of {@code ResultSet.CONCUR_READ_ONLY} or {@code ResultSet.CONCUR_UPDATABLE}.
-     * @return A new {@link PreparedStatement}.
-     * @throws SQLException if the connection is closed or the driver cannot prepare the SQL with the requested statement options.
-     */
-    static PreparedStatement prepareStatement(final Connection conn, final ParsedSql parsedSql, final int resultSetType, final int resultSetConcurrency)
-            throws SQLException {
-        JdbcUtil.logSql(parsedSql.originalSql());
-
-        return conn.prepareStatement(parsedSql.parameterizedSql(), resultSetType, resultSetConcurrency);
-    }
-
-    /**
-     * Creates a {@link PreparedStatement} for the given parsed SQL with the specified result set type, concurrency, and holdability, logging the original SQL first.
-     *
-     * @param conn The database {@link Connection} to use.
-     * @param parsedSql The parsed SQL to prepare.
-     * @param resultSetType A result set type; one of {@code ResultSet.TYPE_FORWARD_ONLY}, {@code ResultSet.TYPE_SCROLL_INSENSITIVE}, or {@code ResultSet.TYPE_SCROLL_SENSITIVE}.
-     * @param resultSetConcurrency A concurrency type; one of {@code ResultSet.CONCUR_READ_ONLY} or {@code ResultSet.CONCUR_UPDATABLE}.
-     * @param resultSetHoldability A holdability type; one of {@code ResultSet.HOLD_CURSORS_OVER_COMMIT} or {@code ResultSet.CLOSE_CURSORS_AT_COMMIT}.
-     * @return A new {@link PreparedStatement}.
-     * @throws SQLException if the connection is closed or the driver cannot prepare the SQL with the requested statement options.
-     */
-    static PreparedStatement prepareStatement(final Connection conn, final ParsedSql parsedSql, final int resultSetType, final int resultSetConcurrency,
-            final int resultSetHoldability) throws SQLException {
-        JdbcUtil.logSql(parsedSql.originalSql());
-
-        return conn.prepareStatement(parsedSql.parameterizedSql(), resultSetType, resultSetConcurrency, resultSetHoldability);
-    }
-
-    /**
      * Creates a {@link PreparedStatement} for the given parsed SQL using the specified statement creator, logging the original SQL first.
      *
      * @param conn The database {@link Connection} to use.
@@ -5828,22 +5754,6 @@ public final class JdbcUtil {
     }
 
     /**
-     * Creates a {@link CallableStatement} for the given parsed SQL using the specified statement creator, logging the original SQL first.
-     *
-     * @param conn The database {@link Connection} to use.
-     * @param parsedSql The parsed SQL to prepare.
-     * @param stmtCreator A function that takes a {@link Connection} and a SQL string and returns a new {@link CallableStatement}.
-     * @return A new {@link CallableStatement}.
-     * @throws SQLException if the supplied statement creator throws while preparing the requested statement.
-     */
-    static CallableStatement prepareCallable(final Connection conn, final ParsedSql parsedSql,
-            final Throwables.BiFunction<Connection, String, CallableStatement, SQLException> stmtCreator) throws SQLException {
-        JdbcUtil.logSql(parsedSql.originalSql());
-
-        return stmtCreator.apply(conn, parsedSql.parameterizedSql());
-    }
-
-    /**
      * Prepares a PreparedStatement for the given SQL query and sets the provided parameters.
      * The SQL string can contain either positional (?) or named parameters (:paramName).
      * If binding fails, the new statement is closed. A close failure is suppressed on the binding
@@ -5881,13 +5791,11 @@ public final class JdbcUtil {
         final PreparedStatement stmt = prepareStatement(conn, parsedSql);
 
         try {
-            // Always validate the parameter count. Skipping this call for a null/empty array
-            // lets SQL containing placeholders reach the driver with unbound parameters,
-            // even though setParameters has a deterministic validation error for that case.
+            // Also for a null/empty array: it rejects SQL whose placeholders would be left unbound.
             setParameters(parsedSql, stmt, parameters);
         } catch (final Throwable e) { //NOSONAR
             // Throwable: a Type, getter or driver may throw a checked exception it does not declare (Kotlin, Lombok
-            // @SneakyThrows), which left the statement open (the caller never receives it to close).
+            // @SneakyThrows), and the caller never receives the statement to close it.
             closeAfterPreparationFailure(stmt, e);
             throw e;
         }
@@ -6054,10 +5962,9 @@ public final class JdbcUtil {
 
     /**
      * Parses {@code sql} and checks that {@code parameters} can satisfy its parameters, as
-     * {@link #setParameters(ParsedSql, PreparedStatement, Object[])} checks them when it binds them. Used by the
-     * {@code executeQuery}/{@code executeUpdate}/{@code execute} methods so that SQL or parameters that can't be bound are
-     * rejected before a connection is acquired or a statement is prepared: found only when binding, the failure of a data
-     * source that could not hand out a connection (or of a closed connection) was reported instead. As
+     * {@link #setParameters(ParsedSql, PreparedStatement, Object[])} checks them when it binds them. The
+     * {@code executeQuery}/{@code executeUpdate}/{@code execute} methods call it before acquiring a connection or preparing a
+     * statement, so an invalid argument is reported rather than a connection failure. As with
      * {@link #checkBatchParameters(ParsedSql, List)}, no bean property getter is invoked.
      *
      * @param sql the SQL; not {@code null} or empty
@@ -6184,7 +6091,7 @@ public final class JdbcUtil {
                 failure = e;
                 throw e;
             } finally {
-                JdbcUtil.releaseConnectionAfter(conn, ds, failure); // a close Error replaced the operation's failure
+                JdbcUtil.releaseConnectionAfter(conn, ds, failure); // keeps the operation's failure if the close throws an Error
             }
         }
     }
@@ -6193,9 +6100,9 @@ public final class JdbcUtil {
      * Executes a SQL SELECT statement on the supplied {@link Connection} and returns all rows as a
      * {@link Dataset}.
      *
-     * <p>The supplied connection remains open; its caller or transaction manager owns its lifecycle. A {@link PreparedStatement} is created, parameters are bound, the query is
-     * executed, the {@link ResultSet} is fully consumed into a {@link Dataset}, and both the statement
-     * and result set are closed before this method returns.</p>
+     * <p>The supplied connection remains open; its caller or transaction manager owns its lifecycle. The
+     * internally created {@link PreparedStatement} and its {@link ResultSet} are closed before this method
+     * returns.</p>
      *
      * <p>The SQL string may use either positional ({@code ?}) or named ({@code :paramName})
      * parameter placeholders. When named parameters are used, a single entity, {@link Map}, or
@@ -6355,7 +6262,7 @@ public final class JdbcUtil {
                 failure = e;
                 throw e;
             } finally {
-                JdbcUtil.releaseConnectionAfter(conn, ds, failure); // a close Error replaced the operation's failure
+                JdbcUtil.releaseConnectionAfter(conn, ds, failure); // keeps the operation's failure if the close throws an Error
             }
         }
     }
@@ -6364,8 +6271,8 @@ public final class JdbcUtil {
      * Executes a SQL update (INSERT, UPDATE, DELETE, or DDL) on the supplied {@link Connection} and
      * returns the number of affected rows.
      *
-     * <p>The supplied connection remains open; its caller or transaction manager owns its lifecycle. The internally created {@link PreparedStatement} is always closed before
-     * this method returns.</p>
+     * <p>The supplied connection remains open; its caller or transaction manager owns its lifecycle. The
+     * internally created {@link PreparedStatement} is closed before this method returns.</p>
      *
      * <p>The SQL string may use either positional ({@code ?}) or named ({@code :paramName})
      * parameter placeholders.</p>
@@ -6550,9 +6457,8 @@ public final class JdbcUtil {
             return 0;
         }
 
-        // Every parameter set is checked before a connection is taken or the scope begins. WHY: a set that can't satisfy the
-        // SQL was found only when it was bound, inside the scope of a batch of several sets, whose failure then marked the
-        // caller's transaction rollback-only although no statement had run (DAO batch operations check their entities first).
+        // Check every parameter set before taking a connection or beginning the scope: failing inside the scope would mark the
+        // caller's transaction rollback-only although no statement had run.
         final ParsedSql parsedSql = ParsedSql.parse(sql);
         final BatchBindingState batch = checkBatchParameters(parsedSql, listOfParameters);
 
@@ -6576,12 +6482,11 @@ public final class JdbcUtil {
                 failure = e;
                 throw e;
             } finally {
-                JdbcUtil.releaseConnectionAfter(conn, ds, failure); // a close Error replaced the operation's failure
+                JdbcUtil.releaseConnectionAfter(conn, ds, failure); // keeps the operation's failure if the close throws an Error
             }
         } else {
             // A nested scope of the thread's transaction, if there is one, as for DAO batch operations: its failure marks that
-            // transaction rollback-only. The batch used to run on the transaction's connection without a scope, so a caller that
-            // caught its failure went on to commit the rows of the statements that had run, and the commit returned normally.
+            // transaction rollback-only, so a caller that catches the failure cannot commit a partly executed batch.
             final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
             Throwable failure = null;
 
@@ -7009,30 +6914,18 @@ public final class JdbcUtil {
      * Executes a SQL statement of any kind using a connection obtained from the supplied DataSource,
      * returning the raw JDBC "first result" indicator of {@link PreparedStatement#execute()}.
      *
-     * <p><b>WARNING — the returned {@code boolean} is NOT a success/failure flag.</b> Despite sitting next
-     * to {@link #executeUpdate(javax.sql.DataSource, String, Object...) executeUpdate} (which returns an
-     * affected-row count) and {@link #executeQuery(javax.sql.DataSource, String, Object...) executeQuery}
-     * (which returns a {@link Dataset} of rows), this method's {@code boolean} carries the exact semantics
-     * of {@link java.sql.PreparedStatement#execute()}: it reports the <i>shape of the statement's first result</i>,
-     * not whether the statement "worked". A statement that completes without throwing has already
-     * succeeded — failure is reported by a thrown {@link SQLException}, <b>never</b> by a {@code false}
-     * return value.</p>
-     *
-     * <ul>
-     *   <li>{@code true}  &mdash; the first result is a {@link ResultSet} (e.g. a {@code SELECT}, or any
-     *       statement whose first result is a row set). Note: an empty result set still counts &mdash; a
-     *       {@code SELECT} matching zero rows returns {@code true}.</li>
-     *   <li>{@code false} &mdash; the first result is an update count, or there is no result at all (e.g. a
-     *       <i>successful</i> {@code INSERT}/{@code UPDATE}/{@code DELETE}, or DDL such as
-     *       {@code CREATE}/{@code DROP}).</li>
-     * </ul>
-     *
-     * <p>So a perfectly successful {@code INSERT INTO ...} returns {@code false} (meaning "the first result
-     * is not a ResultSet", <b>not</b> "the insert failed"). Never write
+     * <p><b>The returned {@code boolean} is not a success flag.</b> As for
+     * {@link java.sql.PreparedStatement#execute()}, it reports the kind of the statement's first result. A failed
+     * statement throws {@link SQLException}, so never write
      * {@code if (JdbcUtil.execute(ds, sql)) { ...succeeded... }}.</p>
      *
-     * <p><b>Choosing among the execute-family methods</b> (all share the same
-     * {@code (source, sql, parameters)} shape):</p>
+     * <ul>
+     *   <li>{@code true}: the first result is a {@link ResultSet}, even one without rows (e.g. a {@code SELECT}).</li>
+     *   <li>{@code false}: the first result is an update count, or there is no result (e.g. a <i>successful</i>
+     *       {@code INSERT}/{@code UPDATE}/{@code DELETE}, or DDL such as {@code CREATE}/{@code DROP}).</li>
+     * </ul>
+     *
+     * <p><b>Choosing among the execute-family methods:</b></p>
      * <table border="1">
      *   <caption>JdbcUtil execute-family return values</caption>
      *   <tr><th>Method</th><th>Returns</th><th>Use when</th></tr>
@@ -7109,7 +7002,7 @@ public final class JdbcUtil {
                 failure = e;
                 throw e;
             } finally {
-                JdbcUtil.releaseConnectionAfter(conn, ds, failure); // a close Error replaced the operation's failure
+                JdbcUtil.releaseConnectionAfter(conn, ds, failure); // keeps the operation's failure if the close throws an Error
             }
         }
     }
@@ -7118,42 +7011,10 @@ public final class JdbcUtil {
      * Executes a SQL statement of any kind on the supplied {@link Connection}, returning the raw JDBC
      * "first result" indicator of {@link PreparedStatement#execute()}.
      *
-     * <p><b>WARNING — the returned {@code boolean} is NOT a success/failure flag.</b> Despite sitting next
-     * to {@link #executeUpdate(Connection, String, Object...) executeUpdate} (which returns an affected-row
-     * count) and {@link #executeQuery(Connection, String, Object...) executeQuery} (which returns a
-     * {@link Dataset} of rows), this method's {@code boolean} carries the exact semantics of
-     * {@link java.sql.PreparedStatement#execute()}: it reports the <i>shape of the statement's first result</i>, not
-     * whether the statement "worked". A statement that completes without throwing has already succeeded —
-     * failure is reported by a thrown {@link SQLException}, <b>never</b> by a {@code false} return value.</p>
-     *
-     * <ul>
-     *   <li>{@code true}  &mdash; the first result is a {@link ResultSet} (e.g. a {@code SELECT}). An empty
-     *       result set still counts: a {@code SELECT} matching zero rows returns {@code true}.</li>
-     *   <li>{@code false} &mdash; the first result is an update count, or there is no result at all (e.g. a
-     *       <i>successful</i> {@code INSERT}/{@code UPDATE}/{@code DELETE}, or DDL such as
-     *       {@code CREATE}/{@code DROP}).</li>
-     * </ul>
-     *
-     * <p>So a perfectly successful {@code INSERT INTO ...} returns {@code false} (meaning "the first result
-     * is not a ResultSet", <b>not</b> "the insert failed"). Never write
-     * {@code if (JdbcUtil.execute(conn, sql)) { ...succeeded... }}.</p>
-     *
-     * <p><b>Choosing among the execute-family methods</b> (all share the same
-     * {@code (source, sql, parameters)} shape):</p>
-     * <table border="1">
-     *   <caption>JdbcUtil execute-family return values</caption>
-     *   <tr><th>Method</th><th>Returns</th><th>Use when</th></tr>
-     *   <tr><td>{@link #executeQuery(Connection, String, Object...) executeQuery}</td>
-     *       <td>{@link Dataset} of the selected rows</td>
-     *       <td>the SQL is a query and you want the rows</td></tr>
-     *   <tr><td>{@link #executeUpdate(Connection, String, Object...) executeUpdate}</td>
-     *       <td>{@code int} affected-row count</td>
-     *       <td>the SQL is an INSERT/UPDATE/DELETE and you want the count</td></tr>
-     *   <tr><td>{@code execute} (this method)</td>
-     *       <td>{@code boolean}: first-result-is-a-{@code ResultSet}</td>
-     *       <td>you do not know the statement type in advance, or you specifically need the raw JDBC
-     *           dispatch flag</td></tr>
-     * </table>
+     * <p><b>The returned {@code boolean} is not a success flag:</b> a <i>successful</i> {@code INSERT}, {@code UPDATE},
+     * {@code DELETE} or DDL statement returns {@code false}, and a failed statement throws {@link SQLException}. See
+     * {@link #execute(javax.sql.DataSource, String, Object...)} for its meaning and for choosing among the
+     * execute-family methods.</p>
      *
      * <p>The supplied connection stays open. This method closes the statement before returning and reads
      * MySQL Connector/J streaming results to their end first so the connection can be used again.
@@ -7297,28 +7158,19 @@ public final class JdbcUtil {
      * @throws SQLException if the supplied statement is closed or its JDBC execution operation fails.
      */
     static int executeUpdate(final PreparedStatement stmt) throws SQLException {
-        return executeUpdate(stmt, null);
+        return executeUpdateWithCount(stmt, null);
     }
 
     /**
-     * Executes the given {@link PreparedStatement} as an update, as {@link #executeUpdate(PreparedStatement)} does, running
-     * {@code afterExecution} as soon as the statement's execution returned: before the SQL log handler runs and before the
-     * parameters are cleared, so that a failure of that cleanup (an {@link Error}, which {@link #clearParameters(PreparedStatement)}
-     * does not swallow) is reported after the hook ran. The cleanup still runs when the hook throws.
+     * Executes the given {@link PreparedStatement} as {@link #executeUpdate(PreparedStatement)} does, passing the
+     * driver's update count to {@code afterExecution} before logging and parameter cleanup. An auto-commit
+     * caller such as {@link DBLock} must distinguish a committed change from a successful no-op
+     * even if the cleanup fails or calls back into the caller. The cleanup still runs when the hook throws.
      *
      * @param stmt The {@link PreparedStatement} to execute.
-     * @param afterExecution run once the statement's execution returned; {@code null} for none.
+     * @param afterExecution receives the update count once the statement has executed; {@code null} for none.
      * @return The number of rows affected by the statement.
      * @throws SQLException if the supplied statement is closed or its JDBC execution operation fails.
-     */
-    static int executeUpdate(final PreparedStatement stmt, final Runnable afterExecution) throws SQLException {
-        return executeUpdateWithCount(stmt, afterExecution == null ? null : ignored -> afterExecution.run());
-    }
-
-    /**
-     * Reports the driver's update count before logging and parameter cleanup. An auto-commit
-     * caller such as DBLock must distinguish a committed change from a successful no-op
-     * even if the cleanup fails or calls back into the caller.
      */
     static int executeUpdateWithCount(final PreparedStatement stmt, final IntConsumer afterExecution) throws SQLException {
         final SqlLogConfig sqlLogConfig = JdbcUtil.sqlPerfLogConfig();
@@ -7340,18 +7192,6 @@ public final class JdbcUtil {
             throw e;
         } finally {
             finishExecution(stmt, false, logSql ? sqlLogConfig : null, startTimeMillis, startTimeNanos, executionFailure);
-        }
-    }
-
-    /**
-     * Runs the after-execution hook of {@link #executeBatch(Statement, Runnable)} ({@link #executeUpdate(PreparedStatement, Runnable)}
-     * runs its hook through {@link #executeUpdateWithCount(PreparedStatement, IntConsumer)}).
-     *
-     * @param afterExecution the hook; {@code null} for none
-     */
-    private static void runAfterExecution(final Runnable afterExecution) {
-        if (afterExecution != null) {
-            afterExecution.run();
         }
     }
 
@@ -7422,8 +7262,10 @@ public final class JdbcUtil {
             final int[] updateCounts = stmt.executeBatch();
 
             // Runs before the cleanup in the finally block: an insert's execution mark (see DaoImpl) has to be set once the
-            // batch executed, or a cleanup Error thrown below looked like a failure before the execution.
-            runAfterExecution(afterExecution);
+            // batch executed, or a cleanup Error would look like a failure before the execution.
+            if (afterExecution != null) {
+                afterExecution.run();
+            }
 
             return updateCounts;
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
@@ -7509,8 +7351,6 @@ public final class JdbcUtil {
      * @throws ArithmeticException if the total exceeds {@link Integer#MAX_VALUE}.
      */
     private static int sumUpdatedRows(final int[] updateCounts) throws ArithmeticException {
-        // WHY: a driver returning null from executeBatch() (instead of an empty array) failed the batch update with a
-        // NullPointerException here, after its statements had run.
         if (N.isEmpty(updateCounts)) {
             return 0;
         }
@@ -7552,7 +7392,6 @@ public final class JdbcUtil {
      * @throws ArithmeticException if the total exceeds {@link Long#MAX_VALUE}.
      */
     private static long sumUpdatedRows(final long[] updateCounts) throws ArithmeticException {
-        // WHY: as for executeBatch(), a null from executeLargeBatch() failed the batch update with a NullPointerException.
         if (N.isEmpty(updateCounts)) {
             return 0;
         }
@@ -7602,21 +7441,19 @@ public final class JdbcUtil {
         // Closing the statement alone can leave Connector/J unable to run another query on this connection.
         // A leading update count may precede streaming rows. A count of -1 already signals the end.
         if (usesMySqlStreamingResults(stmt) && (firstResultSet || hasUpdateCount(stmt, false, true))) {
-            ResultSetProxy current = null;
-            if (firstResultSet) {
-                final ResultSet raw = claimCurrentResult(stmt, false, true);
-                if (raw != null) {
-                    try {
-                        current = ResultSetProxy.wrap(raw, true);
-                    } catch (final Throwable wrapFailure) { //NOSONAR - close the raw streaming cursor if wrapping fails
-                        closeStreamingCursor(raw, wrapFailure);
-                        throw wrapFailure;
-                    }
-                }
-            }
-            discardRemainingResults(stmt, true, current);
+            discardRemainingResults(stmt, true, firstResultSet ? wrapStreamingCursor(claimCurrentResult(stmt, false, true)) : null);
         }
         return firstResultSet;
+    }
+
+    /** Wraps a claimed Connector/J streaming cursor ({@code null} stays {@code null}), closing it if wrapping fails. */
+    private static ResultSetProxy wrapStreamingCursor(final ResultSet raw) {
+        try {
+            return ResultSetProxy.wrap(raw, true);
+        } catch (final Throwable wrapFailure) { //NOSONAR
+            closeStreamingCursor(raw, wrapFailure);
+            throw wrapFailure;
+        }
     }
 
     /**
@@ -7665,19 +7502,8 @@ public final class JdbcUtil {
             if ((!streaming && !reusable) || (failedStep == DrainStep.COUNT && stmt.getUpdateCount() == -1)) {
                 return;
             }
-            ResultSetProxy current = null;
-            if (streaming && failedStep == DrainStep.CURRENT_CURSOR) {
-                final ResultSet raw = stmt.getResultSet();
-                if (raw != null) {
-                    try {
-                        current = ResultSetProxy.wrap(raw, true);
-                    } catch (final Throwable wrapFailure) { //NOSONAR - close the raw streaming cursor if wrapping fails
-                        closeStreamingCursor(raw, wrapFailure);
-                        throw wrapFailure;
-                    }
-                }
-            }
-            discardRemainingResults(stmt, streaming, current);
+            final boolean retryCursor = streaming && failedStep == DrainStep.CURRENT_CURSOR;
+            discardRemainingResults(stmt, streaming, retryCursor ? wrapStreamingCursor(stmt.getResultSet()) : null);
         } catch (final Throwable cleanup) { // NOSONAR
             propagateCleanupFailure(failure, cleanup);
         }
@@ -7741,8 +7567,8 @@ public final class JdbcUtil {
 
     /**
      * Clears the parameters of the given {@link PreparedStatement}, logging and ignoring any failure other than an
-     * {@link Error} (also a checked exception that a driver throws without declaring it). Errors still propagate. Does nothing for {@code null} statements and {@link CallableStatement}s
-     * (clearing parameters would also remove registered out parameters).
+     * {@link Error}, also a checked exception that a driver throws without declaring it. Does nothing for {@code null}
+     * and {@link CallableStatement}s (clearing parameters would also remove registered out parameters).
      *
      * @param stmt The {@link PreparedStatement} whose parameters to clear. Can be {@code null}.
      */
@@ -7933,10 +7759,8 @@ public final class JdbcUtil {
     /**
      * What the rows of one batch share when they are bound by
      * {@link #setParameters(ParsedSql, PositionalBindings, Object[], BatchBindingState)}: the repeated-name layout of the
-     * (immutable) SQL, analyzed once, and the resolved property plan of the last entity/map class bound. WHY: resolving every
-     * placeholder's property (and nested path) again for each row allocated two arrays per row and repeated the bean-info
-     * lookups, although the rows of a batch are in practice all of one class. It lives only as long as one batch call, so it
-     * pins no class loader.
+     * (immutable) SQL, analyzed once, and the resolved property plan of the last entity/map class bound, because the rows of
+     * a batch are in practice all of one class. It lives only as long as one batch call, so it pins no class loader.
      */
     static final class BatchBindingState {
         final int rowCount;
@@ -8412,8 +8236,7 @@ public final class JdbcUtil {
             // Some value classes pass Beans.isBeanClass only because they expose getter/setter pairs (GregorianCalendar,
             // MutableBoolean, a class with a registered Type). With exactly one named placeholder, bind such a value directly,
             // as '?' SQL and NamedQuery do, instead of failing to find a property named after the parameter. A placeholder
-            // naming a direct property or a nested property path binds that property, as in NamedQuery: a nested path such as
-            // "address.street" used to bind the whole bean.
+            // naming a direct property or a nested property path binds that property, as in NamedQuery.
             if (parsedSql.parameterCount() != 1 || N.typeOf(cls).isBean()) {
                 return true;
             }
@@ -8677,8 +8500,9 @@ public final class JdbcUtil {
      * @param rs The {@link ResultSet} to extract data from, must not be {@code null}.
      * @param rowExtractor The RowExtractor to apply while extracting data. This is a functional interface
      *                     that receives the current ResultSet and an output row array, allowing modification
-     *                     of the row data before it's added to the Dataset. The same array, one element per column, is passed for every row, so an element the extractor does not set keeps
-     *                     the previous row's value. Must not be {@code null}.
+     *                     of the row data before it's added to the Dataset. The same array, one element per column,
+     *                     is passed for every row, so an element the extractor does not set keeps the previous row's
+     *                     value. Must not be {@code null}.
      * @return A {@link Dataset} containing the extracted and transformed data.
      * @throws IllegalArgumentException if {@code rs} or {@code rowExtractor} is {@code null}.
      * @throws SQLException if the driver returns no result-set metadata, or reading metadata, advancing or reading rows, or invoking the supplied row extractor throws an SQL exception.
@@ -9062,7 +8886,7 @@ public final class JdbcUtil {
             // The public RowDataset constructors copy every column. These lists are private to this method and never
             // aliased, so the Dataset adopts them, as abacus-common's own importers do, instead of copying every cell.
             final Dataset dataset = RowDataset.fromOwnedColumns(columnNameList, columnList);
-            if (mixedExtractor != null && cleanup != null) {
+            if (cleanup != null) {
                 final Collection<Object> borrowed = cleanup.borrowedHandles();
                 if (borrowed != null) {
                     rememberMixedDatasetBorrowed(dataset, borrowed);
@@ -10039,8 +9863,8 @@ public final class JdbcUtil {
      * Each ResultSet is processed by the provided BiResultExtractor which also receives column labels.
      * The caller owns the statement. Closing the stream closes any prefetched result set, including
      * the current result if traversal never started. If a driver callback closes the stream while
-     * acquiring a result or reading its column labels, that cursor is released without extraction. If extraction fails, subsequent errors while
-     * draining the remaining results are suppressed on that failure.
+     * acquiring a result or reading its column labels, that cursor is released without extraction.
+     * If extraction fails, subsequent errors while draining the remaining results are suppressed on that failure.
      *
      * <p>When connection metadata identifies MySQL Connector/J and the statement uses forward-only, read-only
      * streaming with {@code fetchSize = Integer.MIN_VALUE}, each result is read to its end before the next one, and
@@ -10365,8 +10189,7 @@ public final class JdbcUtil {
                         // JDBC permits getResultSet() only once for each result.
                         final ResultSetProxy current = previouslyDelivered != null ? previouslyDelivered : prefetched;
 
-                        // WHY isStatementKnownClosed: a raw isClosed() that throws (an older driver or pool proxy without it)
-                        // skipped the read of the remaining results, leaving them unread on the connection.
+                        // An older driver or pool proxy can fail in isClosed(). That must not leave the results unread.
                         if (!isStatementKnownClosed(stmt)) {
                             try {
                                 discardStreamingResults(current);
@@ -10380,8 +10203,8 @@ public final class JdbcUtil {
                     } else if (prefetched != null) {
                         JdbcUtil.closeQuietly(prefetched);
                     } else if (isNextResultSet && !noMoreResult && !isStatementKnownClosed(stmt)) {
-                        // The current result has not been fetched/delivered, including a never-consumed iterator. Closing the
-                        // statement already closed it; asking a closed statement for it fails and only logged a bogus warning.
+                        // The current result has not been fetched/delivered, including a never-consumed iterator. A closed
+                        // statement has already closed it, and asking for it then fails.
                         JdbcUtil.closeQuietly(stmt.getResultSet());
                     }
                 } catch (final SQLException e) {
@@ -10695,18 +10518,26 @@ public final class JdbcUtil {
             final DatabaseMetaData metadata = conn == null ? null : conn.getMetaData();
 
             return metadata == null || metadata.supportsMultipleOpenResults();
-        } catch (final SQLException | RuntimeException | AbstractMethodError e) {
-            // A capability lookup is optional. A cancellation reported by the driver still belongs to this thread.
-            restoreInterruptIfInterrupted(e);
-            logSafely(() -> logger.debug(e, "Failed to read supportsMultipleOpenResults(); assuming KEEP_CURRENT_RESULT is supported"));
-            return true;
-        } catch (final Error e) {
-            throw e;
-        } catch (final Throwable e) { //NOSONAR - undeclared checked exception (Kotlin, sneaky throw) from a pool proxy
-            restoreInterruptIfInterrupted(e);
-            logSafely(() -> logger.debug(e, "Failed to read supportsMultipleOpenResults(); assuming KEEP_CURRENT_RESULT is supported"));
+        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw) from a pool proxy
+            ignoreOptionalCallFailure(e, "Failed to read supportsMultipleOpenResults(); assuming KEEP_CURRENT_RESULT is supported");
             return true;
         }
+    }
+
+    /**
+     * Ignores the failure of an optional driver call after logging it at debug level. An interruption it reports is restored
+     * on this thread. An {@code Error} is rethrown, except the {@link AbstractMethodError} of a driver lacking the method.
+     *
+     * @param failure the failure of the optional call
+     * @param message the log message
+     */
+    private static void ignoreOptionalCallFailure(final Throwable failure, final String message) {
+        if (failure instanceof final Error error && !(error instanceof AbstractMethodError)) {
+            throw error;
+        }
+
+        restoreInterruptIfInterrupted(failure);
+        logSafely(() -> logger.debug(failure, message));
     }
 
     /**
@@ -11150,14 +10981,9 @@ public final class JdbcUtil {
      * {@code null} for the first page. Each query is closed before its page is delivered to the caller.
      * A failure reading a page stays primary if its query also fails to close. Closing the stream, an
      * empty page or a failed page ends iteration, including for an iterator obtained before the close.
+     * The {@code shape} of a page tells which JDBC handles in an undelivered page this stream must release
+     * ({@link ResultShape#OTHER}: none).
      */
-    @SuppressWarnings("rawtypes")
-    static <R> Stream<R> queryPages(final Throwables.Supplier<? extends AbstractQuery<?, ?>, SQLException> prepare, final int pageSize,
-            final Jdbc.BiParametersSetter<? super AbstractQuery, ? super R> parametersSetter,
-            final Throwables.Function<? super AbstractQuery<?, ?>, ? extends R, SQLException> execute) {
-        return queryPages(prepare, pageSize, parametersSetter, execute, ResultShape.OTHER);
-    }
-
     @SuppressWarnings("rawtypes")
     static <R> Stream<R> queryPages(final Throwables.Supplier<? extends AbstractQuery<?, ?>, SQLException> prepare, final int pageSize,
             final Jdbc.BiParametersSetter<? super AbstractQuery, ? super R> parametersSetter,
@@ -11289,36 +11115,24 @@ public final class JdbcUtil {
             }
 
             R result = null;
-            boolean keep = false;
+            Throwable primaryFailure = null;
             try {
                 final R previous = page;
                 page = null; // The iterator need not retain both pages while the next one is materialized.
                 result = readPage.apply(this, previous);
-                if (!isOpen()) {
-                    return false;
-                }
-
-                // Checking emptiness can itself call user code, e.g. Iterable.iterator().
-                if (isNotEmptyResult(result) && isOpen()) {
+                // Checking emptiness can itself call user code, e.g. Iterable.iterator(), which can close the stream.
+                if (isOpen() && isNotEmptyResult(result) && isOpen()) {
                     page = result;
                     ready = true;
-                    keep = true;
                 }
                 return ready;
             } catch (final Throwable failure) { // NOSONAR - release owned handles if emptiness check throws
-                if (!keep) {
-                    final R undelivered = result;
-                    result = null;
-                    closeResource();
-                    releasePageIfOwned(undelivered, failure);
-                }
+                primaryFailure = failure;
                 throw failure;
             } finally {
                 if (!ready) {
                     closeResource();
-                }
-                if (!keep && result != null) {
-                    releasePageIfOwned(result, null);
+                    releasePageIfOwned(result, primaryFailure);
                 }
             }
         }
@@ -11456,45 +11270,8 @@ public final class JdbcUtil {
      * Checks whether a table exists in the database referenced by the given {@link javax.sql.DataSource}.
      * If the current thread has an active {@link SqlTransaction} for this data source, the lookup
      * uses its connection so it sees the same schema and session-local tables as queries in that
-     * transaction. Otherwise the usual Spring connection participation rules apply.
-     *
-     * <p>The lookup first consults {@link DatabaseMetaData#getTables} using the driver's canonical storage case for
-     * undelimited parts. Delimited parts, folded parts and case-sensitive unquoted identifiers normally
-     * require an exact metadata match. On H2 the lookup
-     * accounts for case variants of the current catalog and, with {@code CASE_INSENSITIVE_IDENTIFIERS}, of tables
-     * within the exact schema. An unqualified name is looked up only in the
-     * connection's current schema ({@link Connection#getSchema()}) and catalog, so a table that exists only in another schema,
-     * which the database would not resolve the unqualified name to (for example, one outside the PostgreSQL search path), is
-     * not reported. If the current schema cannot be determined on a database that supports schemas, the metadata lookup is
-     * skipped for an unqualified name and only the fallback query below, which follows the database's own name resolution,
-     * can find the table. A delimited or quote-dependent unqualified name, which that query cannot check, is also looked up in
-     * the other schemas of the database's search path, in search order (PostgreSQL-compatible databases and H2).
-     * Schema and table parts are treated as literal names, with metadata search-pattern characters escaped.
-     * If metadata lookup yields no match and all parts satisfy the unquoted identifier policy, the method falls back to
-     * executing {@code SELECT 1 FROM <table> WHERE 1 > 2}. Generated identifier quoting is disabled, so delimited names,
-     * non-simple names and common SQL keywords use JDBC metadata only. A SQL error from the fallback query
-     * that is recognized as a "table not found" error (by SQLState, vendor error code, or message) returns
-     * {@code false}; any other SQL error is propagated. On PostgreSQL and PostgreSQL-compatible databases (where a
-     * failed statement aborts the enclosing transaction), when the connection has auto-commit disabled, the fallback query
-     * runs under a savepoint that is rolled back if the query fails, so an expected "table not found" error does not
-     * abort the caller's transaction. If no savepoint can be set in that transaction, or rolling back to it fails, the
-     * transaction may be unusable, so the "table not found" error is propagated (with the rollback failure suppressed)
-     * instead of returning {@code false}. A database whose product name is {@code null} or blank may be
-     * PostgreSQL-compatible as well: there the fallback query also runs under a savepoint (handled as above) if one can be
-     * set, and without a savepoint otherwise, a "table not found" error then returning {@code false} (which leaves a
-     * transaction aborted if the database is PostgreSQL-compatible after all). A failure of the fallback query other than a {@link SQLException} (a runtime
-     * exception, an {@code Error} or an undeclared checked exception) is rethrown as it is, after rolling back to the
-     * savepoint. A {@link VirtualMachineError} thrown while rolling back to or releasing the savepoint, or reading the
-     * auto-commit mode, after a failed fallback query propagates instead, with the query's failure suppressed. After a
-     * successful fallback query, a failure to release the savepoint is only logged, except an {@code Error} other than
-     * {@link AbstractMethodError}, which is rethrown although the table exists. Likewise, when a "table not found" error
-     * (or a failed read of the schema search path) is answered after a successful rollback to the savepoint, a failure to
-     * release the savepoint is only logged, except an {@code Error} other than {@link AbstractMethodError}, which is
-     * rethrown instead of the answer.</p>
-     *
-     * <p>The {@code tableName} may be a simple identifier or a qualified name like {@code schema.table}
-     * or {@code catalog.schema.table}. On databases whose driver supports catalogs but not schemas in table definitions,
-     * a two-part name is interpreted as {@code catalog.table}.</p>
+     * transaction. Otherwise the usual Spring connection participation rules apply. See
+     * {@link #tableExists(Connection, String)} for how the name is resolved and how an open transaction is protected.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11525,42 +11302,37 @@ public final class JdbcUtil {
     /**
      * Checks whether a table exists on the given {@link Connection}.
      *
-     * <p>The lookup first consults {@link DatabaseMetaData#getTables} using the driver's canonical storage case
-     * for undelimited parts. Upper- and lower-case table variants are tried only for undelimited names when the
-     * driver reports neither a canonical case nor case-sensitive unquoted identifiers. On H2 the lookup also
-     * accounts for case variants of the current catalog and, with {@code CASE_INSENSITIVE_IDENTIFIERS}, of
-     * tables within the exact schema. An unqualified name is looked up only in the
-     * connection's current schema ({@link Connection#getSchema()}) and catalog, so a table that exists only in another schema,
-     * which the database would not resolve the unqualified name to (for example, one outside the PostgreSQL search path), is
-     * not reported. If the current schema cannot be determined on a database that supports schemas, the metadata lookup is
-     * skipped for an unqualified name and only the fallback query below, which follows the database's own name resolution,
-     * can find the table. A delimited or quote-dependent unqualified name, which that query cannot check, is also looked up in
-     * the other schemas of the database's search path, in search order (PostgreSQL-compatible databases and H2).
-     * If metadata lookup yields no match and all parts satisfy the unquoted identifier policy, the method falls back to
-     * executing {@code SELECT 1 FROM <table> WHERE 1 > 2}. Generated identifier quoting is disabled, so delimited names,
-     * non-simple names and common SQL keywords use JDBC metadata only. A SQL error from the fallback query
-     * that is recognized as a "table not found" error (by SQLState, vendor error code, or message) returns
-     * {@code false}; any other SQL error is propagated. On PostgreSQL and PostgreSQL-compatible databases (where a
-     * failed statement aborts the enclosing transaction), when the connection has auto-commit disabled, the fallback query
-     * runs under a savepoint that is rolled back if the query fails, so an expected "table not found" error does not
-     * abort the caller's transaction. If no savepoint can be set in that transaction, or rolling back to it fails, the
-     * transaction may be unusable, so the "table not found" error is propagated (with the rollback failure suppressed)
-     * instead of returning {@code false}. A database whose product name is {@code null} or blank may be
-     * PostgreSQL-compatible as well: there the fallback query also runs under a savepoint (handled as above) if one can be
-     * set, and without a savepoint otherwise, a "table not found" error then returning {@code false} (which leaves a
-     * transaction aborted if the database is PostgreSQL-compatible after all). A failure of the fallback query other than a {@link SQLException} (a runtime
-     * exception, an {@code Error} or an undeclared checked exception) is rethrown as it is, after rolling back to the
-     * savepoint. A {@link VirtualMachineError} thrown while rolling back to or releasing the savepoint, or reading the
-     * auto-commit mode, after a failed fallback query propagates instead, with the query's failure suppressed. After a
-     * successful fallback query, a failure to release the savepoint is only logged, except an {@code Error} other than
-     * {@link AbstractMethodError}, which is rethrown although the table exists. Likewise, when a "table not found" error
-     * (or a failed read of the schema search path) is answered after a successful rollback to the savepoint, a failure to
-     * release the savepoint is only logged, except an {@code Error} other than {@link AbstractMethodError}, which is
-     * rethrown instead of the answer.</p>
-     *
      * <p>The {@code tableName} may be a simple identifier or a qualified name like {@code schema.table}
      * or {@code catalog.schema.table}. On databases whose driver supports catalogs but not schemas in table definitions,
      * a two-part name is interpreted as {@code catalog.table}.</p>
+     *
+     * <p><b>Metadata lookup.</b> {@link DatabaseMetaData#getTables} is read first, with undelimited parts in the driver's
+     * canonical storage case and every part treated as a literal name, not a search pattern. Upper- and lower-case table
+     * variants are tried only for undelimited names when the driver reports neither a canonical case nor case-sensitive
+     * unquoted identifiers. On H2 the lookup also accounts for case variants of the current catalog and, with
+     * {@code CASE_INSENSITIVE_IDENTIFIERS}, of tables within the exact schema.</p>
+     *
+     * <p>An unqualified name is looked up in the connection's current catalog and schema ({@link Connection#getSchema()}), so
+     * a table the database would not resolve the name to (for example, one outside the PostgreSQL search path) is not
+     * reported. If the current schema is unknown on a database that supports schemas, only the fallback query can find the
+     * table.</p>
+     *
+     * <p><b>Fallback query.</b> Without a metadata match, {@code SELECT 1 FROM <table> WHERE 1 > 2} is executed, which follows
+     * the database's own name resolution. A "table not found" error (recognized by SQLState, vendor error code or message)
+     * returns {@code false}; any other failure is propagated. Delimited names, non-simple names and common SQL keywords would
+     * need quoting, which is disabled, so they are not queried: if unqualified, they are looked up in the metadata of the
+     * other schemas of the search path instead (PostgreSQL-compatible databases and H2).</p>
+     *
+     * <p><b>Open transactions.</b> On PostgreSQL and compatible databases a failed statement aborts the enclosing
+     * transaction. With auto-commit disabled, the fallback query therefore runs under a savepoint there, which is rolled back
+     * if the query fails. If no savepoint can be set or the rollback fails, the transaction may be unusable, so the "table not
+     * found" error is propagated (with the rollback failure suppressed) instead of returning {@code false}. A database
+     * reporting a {@code null} or blank product name gets a savepoint too, but if none can be set there, a "table not found"
+     * error still returns {@code false}.</p>
+     *
+     * <p>A failure to release the savepoint does not change the result and is only logged, except an {@code Error} other than
+     * {@link AbstractMethodError}, which is rethrown. After a failed fallback query, a {@link VirtualMachineError} raised while
+     * restoring the transaction propagates with the query's failure suppressed.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11612,14 +11384,8 @@ public final class JdbcUtil {
 
             if (safeQualifiedTableName != null) {
                 // On PostgreSQL (and compatible databases) any failed statement aborts the enclosing transaction, so an
-                // expected "table not found" from this probe would leave the caller's transaction unusable ("current
-                // transaction is aborted") even though this method just returns false. There, probe under a savepoint
-                // when the connection is in a transaction, and roll back to it on failure. Other databases (MySQL,
-                // Oracle, SQL Server, ...) roll back only the failed statement, so no savepoint is needed.
-                // WHY also a best-effort savepoint for a null or blank product name: such a database may be PostgreSQL-compatible;
-                // probed without one (as in 4.10.0), a missing table was answered false with the caller's transaction aborted,
-                // and the CREATE of createTableIfNotExists then failed. If no savepoint can be set there (the driver may support
-                // none), the failure is answered as in 4.10.0 instead of thrown: a missing table is the expected outcome.
+                // expected "table not found" from this probe would leave the caller's transaction unusable even though this
+                // method just returns false. See probeSavepointPolicy for when the probe needs a savepoint.
                 final int savepointPolicy = probeSavepointPolicy(metadata);
                 final java.sql.Savepoint savepoint = savepointPolicy == PROBE_SAVEPOINT_NONE ? null : setSavepointForTableProbe(conn);
                 final boolean probeAbortsTransaction = savepointPolicy == PROBE_SAVEPOINT_REQUIRED || savepoint != null;
@@ -11629,9 +11395,7 @@ public final class JdbcUtil {
                 } catch (final SQLException e) {
                     // A failed probe leaves the caller's transaction aborted unless the savepoint undoes it, or there is none to
                     // abort (auto-commit mode): report the failure rather than a plain "does not exist" result the caller would
-                    // take as a clean answer. With no savepoint in a transaction (none could be set), false used to be returned
-                    // while the transaction was left unusable; the same rule as getSearchPathSchemas applies now. (Not for a null
-                    // or blank product name without a savepoint: probeAbortsTransaction is false, the failure is answered.)
+                    // take as a clean answer.
                     final int restoreFailuresFrom = e.getSuppressed().length;
 
                     if ((!probeAbortsTransaction || isTransactionUsableAfterFailure(conn, savepoint, e)) && isTableNotExistsException(e)) {
@@ -11641,8 +11405,6 @@ public final class JdbcUtil {
 
                     throw e;
                 } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-                    // As in getColumnNames: a RuntimeException, Error or undeclared checked exception of the probe skipped the
-                    // rollback to the savepoint, leaving the caller's PostgreSQL transaction aborted.
                     if (savepoint != null) {
                         rollbackToProbeSavepoint(conn, savepoint, e);
                     }
@@ -11650,8 +11412,7 @@ public final class JdbcUtil {
                     throw e;
                 }
 
-                // WHY after the try: only a failure of the probe itself may roll back to the savepoint. An Error of the
-                // release used to reach the catch (Throwable) above, which rolled back to the released savepoint.
+                // After the try: only a failure of the probe itself may roll back to the savepoint, not an Error of its release.
                 if (savepoint != null) {
                     releaseSavepointQuietly(conn, savepoint);
                 }
@@ -11956,9 +11717,7 @@ public final class JdbcUtil {
             rethrowRestoreError(e, restoreFailuresFrom);
             return N.emptyList();
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-            // WHY: as in the getColumnNames/tableExists probes, an Error or undeclared checked exception of the PostgreSQL query
-            // (or of reading its array) skipped the rollback to the savepoint, leaving the caller's transaction aborted. It is
-            // no "search path can't be read" answer: it propagates, after the rollback.
+            // Unlike the failures above, this one is no "search path can't be read" answer: it propagates, after the rollback.
             if (savepoint != null) {
                 rollbackToProbeSavepoint(conn, savepoint, e);
             }
@@ -12054,9 +11813,8 @@ public final class JdbcUtil {
 
         for (int i = prefix.length(), len = command.length(); i < len;) {
             final char ch = command.charAt(i);
-            // WHY: H2 quotes a name containing a code point below ' ' or above 127 as U&"..." with \XXXX escapes
-            // (StringUtils.quoteIdentifier); read as a bare token, such a name came out as the bogus upper-cased U&"..." text
-            // and the schema was never searched.
+            // H2 quotes a name containing a code point below ' ' or above 127 as U&"..." with \XXXX escapes
+            // (StringUtils.quoteIdentifier).
             final boolean unicodeQuoted = (ch == 'U' || ch == 'u') && i + 2 < len && command.charAt(i + 1) == '&' && command.charAt(i + 2) == '"';
 
             if (ch == '"' || unicodeQuoted) {
@@ -12176,15 +11934,11 @@ public final class JdbcUtil {
      * Returns how the {@code tableExists} / {@code getColumnNames} fallback probe is guarded by a savepoint. On PostgreSQL
      * and PostgreSQL-compatible databases (identified by product name) a failed statement aborts the enclosing transaction
      * until it is rolled back (SQLState {@code 25P02} "current transaction is aborted"); most other databases (MySQL,
-     * Oracle, SQL Server, ...) roll back only the failed statement. The {@code CREATE} of {@code createTableIfNotExists}
-     * and the {@code DROP} of {@code dropTableIfExists} use {@link #abortsTransactionOnStatementError(Connection)}.
+     * Oracle, SQL Server, ...) roll back only the failed statement.
      *
-     * <p>WHY a {@code null} or blank product name is only {@link #PROBE_SAVEPOINT_BEST_EFFORT}: the database may be
-     * PostgreSQL-compatible, where the unguarded probe of a missing table (as run in 4.10.0) aborts the caller's
-     * transaction, so that the {@code CREATE} of {@code createTableIfNotExists} fails after {@code tableExists} answered
-     * {@code false}. But a missing table is the expected outcome of the probe, and a minimal driver reporting no product
-     * name may well support no savepoint: requiring one would make {@code tableExists} throw where it returns {@code false}
-     * on such a driver.</p>
+     * <p>A database with a {@code null} or blank product name may be PostgreSQL-compatible, so a savepoint is worth trying.
+     * But a minimal driver reporting no product name may well support no savepoint either, and a missing table is the expected
+     * outcome of the probe: requiring one would make {@code tableExists} throw instead of returning {@code false}.</p>
      *
      * @param metadata The database metadata to read the product name from.
      * @return {@link #PROBE_SAVEPOINT_REQUIRED} if the product is PostgreSQL-compatible, or if the product name cannot be
@@ -12259,8 +12013,7 @@ public final class JdbcUtil {
 
     private static <R> R runWithTableProbeSavepoint(final Connection conn, final int savepointPolicy, final boolean knownInTransaction,
             final Throwables.Callable<R, SQLException> action) throws SQLException {
-        final java.sql.Savepoint savepoint = savepointPolicy == PROBE_SAVEPOINT_NONE ? null
-                : knownInTransaction ? createTableProbeSavepoint(conn) : setSavepointForTableProbe(conn);
+        final java.sql.Savepoint savepoint = savepointPolicy == PROBE_SAVEPOINT_NONE ? null : setSavepointForTableProbe(conn, knownInTransaction);
         final R result;
 
         try {
@@ -12284,72 +12037,34 @@ public final class JdbcUtil {
 
     /**
      * Returns whether a failed {@code CREATE} of {@code createTableIfNotExists} or {@code DROP} of {@code dropTableIfExists}
-     * (including its retry) aborts {@code conn}'s enclosing transaction: PostgreSQL-compatible databases, identified by product
-     * name as by {@link #probeSavepointPolicy(DatabaseMetaData)}, and databases that cannot be identified.
+     * may abort {@code conn}'s enclosing transaction. Unlike the probe, whose failure is expected, these statements treat a
+     * database without a product name as PostgreSQL-compatible: their failure is unexpected and must not be answered while
+     * the transaction may be unusable.
      *
      * @param conn The connection.
-     * @return {@code true} if the database is PostgreSQL-compatible, or if it cannot be identified: reading the metadata or its
-     *         product name fails, the driver reports no metadata, or the product name is {@code null} or blank; {@code false} otherwise.
+     * @return {@code true} if the database is PostgreSQL-compatible or cannot be identified; {@code false} otherwise.
      */
     private static boolean abortsTransactionOnStatementError(final Connection conn) {
-        try {
-            final DatabaseMetaData metadata = conn.getMetaData();
+        return probeSavepointPolicy(conn) != PROBE_SAVEPOINT_NONE;
+    }
 
-            if (metadata == null) {
-                // WHY: no metadata identifies the product no more than a failing getMetaData(); answered false, it left a failed
-                // CREATE/DROP without a savepoint, aborting the caller's PostgreSQL transaction.
-                return true;
-            }
-
-            final String productName = metadata.getDatabaseProductName();
-
-            // WHY a null or blank product name counts as unidentified: a failed CREATE/DROP is unexpected, and protecting the
-            // caller's transaction with a savepoint is the safe answer, as for missing metadata. (The probe before it also
-            // tries a savepoint then, see probeSavepointPolicy, so a PostgreSQL-compatible transaction is still usable here.)
-            return Strings.isBlank(productName) || isPostgreSqlFamily(productName);
-        } catch (final SQLException | RuntimeException e) {
-            // As probeSavepointPolicy(DatabaseMetaData) answers PROBE_SAVEPOINT_REQUIRED when the product name cannot be read:
-            // assume PostgreSQL-like behavior so the statement stays protected by a savepoint (a failed DDL must not abort the
-            // caller's transaction). Unlike that policy (PROBE_SAVEPOINT_BEST_EFFORT), a null or blank name is treated the
-            // same way above.
-            restoreInterruptIfInterrupted(e);
-            logSafely(() -> logger.debug(e, "Failed to read database metadata for statement savepoint check; assuming PostgreSQL-like behavior"));
-            return true;
-        }
+    private static java.sql.Savepoint setSavepointForTableProbe(final Connection conn) {
+        return setSavepointForTableProbe(conn, false);
     }
 
     /**
-     * Sets a savepoint before a guarded statement when {@code conn} is in a transaction (auto-commit disabled), so a failure of
-     * that statement can be undone without aborting the caller's transaction. The guarded statements are the
-     * {@code tableExists} or {@code getColumnNames} fallback probe and the PostgreSQL search-path query (called for databases
-     * for which {@link #probeSavepointPolicy(DatabaseMetaData)} asks for a savepoint, or the product name says
-     * PostgreSQL-like), and the {@code CREATE} of {@code createTableIfNotExists} and the {@code DROP} of
-     * {@code dropTableIfExists}, including its retry (called for databases on which
-     * {@link #abortsTransactionOnStatementError(Connection)} is {@code true}).
+     * Sets a savepoint before a statement whose failure would abort the caller's transaction, so that the failure can be undone.
      *
      * @param conn The connection the guarded statement runs on.
-     * @return The savepoint, or {@code null} if the connection is in auto-commit mode or savepoints are unavailable (the
-     *         statement's failure is then reported to the caller when the connection is in a transaction, see
-     *         {@link #isTransactionUsableAfterFailure(Connection, java.sql.Savepoint, Throwable)}; not for the probe of a
-     *         database with a {@code null} or blank product name, whose failure is answered as without a transaction).
+     * @param knownInTransaction Whether the caller has already read that auto-commit is disabled.
+     * @return The savepoint, or {@code null} if the connection is in auto-commit mode or no savepoint can be set.
      */
-    private static java.sql.Savepoint setSavepointForTableProbe(final Connection conn) {
+    private static java.sql.Savepoint setSavepointForTableProbe(final Connection conn, final boolean knownInTransaction) {
         try {
-            return conn.getAutoCommit() ? null : conn.setSavepoint();
+            return !knownInTransaction && conn.getAutoCommit() ? null : conn.setSavepoint();
         } catch (final SQLException | RuntimeException | AbstractMethodError e) {
-            // Savepoints are optional (JDBC 3.0) and not allowed in every state: run the statement without one. In a transaction,
-            // its failure is then propagated (the transaction may be aborted) instead of being answered as if nothing had happened.
-            restoreInterruptIfInterrupted(e);
-            logSafely(() -> logger.debug(e, "Failed to set a savepoint for the guarded statement; running it without one"));
-            return null;
-        }
-    }
-
-    /** Calls {@link Connection#setSavepoint()} directly when the caller already confirmed auto-commit is disabled. */
-    private static java.sql.Savepoint createTableProbeSavepoint(final Connection conn) {
-        try {
-            return conn.setSavepoint();
-        } catch (final SQLException | RuntimeException | AbstractMethodError e) {
+            // Savepoints are optional (JDBC 3.0) and not allowed in every state: run the statement without one. The caller
+            // decides whether its failure can then still be answered, see isTransactionUsableAfterFailure.
             restoreInterruptIfInterrupted(e);
             logSafely(() -> logger.debug(e, "Failed to set a savepoint for the guarded statement; running it without one"));
             return null;
@@ -12368,14 +12083,8 @@ public final class JdbcUtil {
     private static void releaseSavepointQuietly(final Connection conn, final java.sql.Savepoint savepoint) {
         try {
             conn.releaseSavepoint(savepoint);
-        } catch (final SQLException | RuntimeException | AbstractMethodError e) {
-            restoreInterruptIfInterrupted(e);
-            logSafely(() -> logger.debug(e, "Failed to release the table probe savepoint"));
-        } catch (final Error e) {
-            throw e;
-        } catch (final Throwable e) { //NOSONAR - an undeclared checked exception (Kotlin, sneaky throw): as quiet as a SQLException
-            restoreInterruptIfInterrupted(e);
-            logSafely(() -> logger.debug(e, "Failed to release the table probe savepoint"));
+        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
+            ignoreOptionalCallFailure(e, "Failed to release the table probe savepoint");
         }
     }
 
@@ -12394,8 +12103,6 @@ public final class JdbcUtil {
         try {
             conn.releaseSavepoint(savepoint);
         } catch (final Throwable e) { //NOSONAR
-            // WHY Throwable: this runs while the CREATE/DROP or probe failure propagates; an Error or undeclared checked exception
-            // of the release replaced it (and an undeclared InterruptedException took the interrupt request with it).
             propagateCleanupFailure(primaryFailure, e);
         }
     }
@@ -12405,18 +12112,15 @@ public final class JdbcUtil {
      * not found", a concurrent {@code CREATE}/{@code DROP}): if failures were attached to {@code failure} as suppressed while
      * the transaction was restored (a failed savepoint release, see
      * {@link #isTransactionUsableAfterFailure(Connection, java.sql.Savepoint, Throwable)}), {@code failure} is logged at debug
-     * level with them, and an {@code Error} among them (other than an {@link AbstractMethodError} of a driver without savepoint
-     * release, see {@link #rethrowRestoreError(Throwable, int)}) is rethrown. Failures attached before the restore (such as an
-     * {@code Error} from closing the statement) are discarded with {@code failure}, as before 4.10.1.
+     * level with them, and an {@code Error} among them is rethrown (see {@link #rethrowRestoreError(Throwable, int)}), as after
+     * a successful statement. Failures attached before the restore (such as an {@code Error} from closing the statement) are
+     * discarded with {@code failure}.
      *
      * @param failure The statement failure being discarded.
      * @param restoreFailuresFrom The number of suppressed failures {@code failure} had before the transaction was restored: only
      *        those attached after them came from the restore.
      */
     private static void discardAnsweredStatementFailure(final Throwable failure, final int restoreFailuresFrom) {
-        // WHY: isTransactionUsableAfterFailure attaches a release failure (even an Error) to the statement failure so it can't
-        // replace that failure when it is thrown; where the failure is answered (false) instead, the release failure was lost
-        // with it, neither logged nor thrown. Before 4.10.1 such a failure was debug-logged and an Error propagated: keep that.
         if (failure.getSuppressed().length <= restoreFailuresFrom) {
             return;
         }
@@ -12437,12 +12141,9 @@ public final class JdbcUtil {
     private static void rethrowRestoreError(final Throwable failure, final int restoreFailuresFrom) {
         final Throwable[] suppressed = failure.getSuppressed();
 
-        // WHY from restoreFailuresFrom: an earlier suppressed Error is no restore failure (e.g. one from closing the failed
-        // statement, attached by runExecute, or from closing the search-path query's statement/result set); 4.10.0 discarded
-        // it with the answered failure, and rethrowing it turned "table not found" into a failure on every database.
+        // An Error suppressed earlier is no restore failure (e.g. one from closing the failed statement): rethrowing it would
+        // turn an answered "table not found" into a failure.
         for (int i = restoreFailuresFrom; i < suppressed.length; i++) {
-            // WHY skip AbstractMethodError: releaseSavepointQuietly(conn, savepoint) ignores it after a successful statement
-            // (a JDBC 3.0 driver without releaseSavepoint); an answered failure (false) must not fail on it either.
             if (suppressed[i] instanceof final Error error && !(error instanceof AbstractMethodError)) {
                 throw error;
             }
@@ -12458,14 +12159,8 @@ public final class JdbcUtil {
     private static void freeQuietly(final java.sql.Array array) {
         try {
             array.free();
-        } catch (final SQLException | RuntimeException | AbstractMethodError e) {
-            restoreInterruptIfInterrupted(e);
-            logSafely(() -> logger.debug(e, "Failed to free the SQL array"));
-        } catch (final Error e) {
-            throw e;
-        } catch (final Throwable e) { //NOSONAR - an undeclared checked exception (Kotlin, sneaky throw): as quiet as a SQLException
-            restoreInterruptIfInterrupted(e);
-            logSafely(() -> logger.debug(e, "Failed to free the SQL array"));
+        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
+            ignoreOptionalCallFailure(e, "Failed to free the SQL array");
         }
     }
 
@@ -12566,9 +12261,9 @@ public final class JdbcUtil {
     }
 
     /**
-     * Assembles a dotted {@code catalog.schema.table} name from the non-empty parts, optionally wrapping each part in
-     * {@code identifierQuote} when identifier quoting is enabled. With quoting disabled, common keywords and names
-     * outside the simple identifier grammar cause this optional SQL probe to be skipped.
+     * Assembles a dotted {@code catalog.schema.table} name from the non-empty parts, wrapping each part in
+     * {@code identifierQuote} if one is given. Without one, common keywords and names outside the simple identifier
+     * grammar cause this optional SQL probe to be skipped.
      *
      * @param catalog The catalog part, or {@code null}/empty to omit.
      * @param schema The schema part, or {@code null}/empty to omit.
@@ -12579,40 +12274,33 @@ public final class JdbcUtil {
      *         (so callers skip the SQL-based existence probe).
      */
     private static String buildSimpleQualifiedTableName(final String catalog, final String schema, final String tableName, final String identifierQuote) {
-        // A probe must not reinterpret a keyword as a value expression (for example FROM USER). Skip it when the
-        // unquoted rendering policy cannot preserve identifier semantics; JDBC metadata lookup remains available.
-        if (!SqlIdentifierUtil.isIdentifierQuotingEnabled()
-                && (!SqlIdentifierUtil.isUnquotedIdentifier(tableName) || (Strings.isNotEmpty(catalog) && !SqlIdentifierUtil.isUnquotedIdentifier(catalog))
-                        || (Strings.isNotEmpty(schema) && !SqlIdentifierUtil.isUnquotedIdentifier(schema)))) {
-            return null;
-        }
-        final String quote = SqlIdentifierUtil.isIdentifierQuotingEnabled() ? identifierQuote : null;
-
-        if (quote == null ? !SqlIdentifierUtil.isUnquotedIdentifier(tableName) : !isUnquotedSafeIdentifier(tableName)) {
-            return null;
-        }
-
         final StringBuilder sb = new StringBuilder(64);
 
-        if (Strings.isNotEmpty(catalog)) {
-            if (quote == null ? !SqlIdentifierUtil.isUnquotedIdentifier(catalog) : !isUnquotedSafeIdentifier(catalog)) {
-                return null;
-            }
+        for (final String qualifier : new String[] { catalog, schema }) {
+            if (Strings.isNotEmpty(qualifier)) {
+                final String rendered = renderProbeIdentifier(qualifier, identifierQuote);
 
-            sb.append(quote == null ? catalog : SqlIdentifierUtil.quoteIdentifier(catalog, quote)).append('.');
+                if (rendered == null) {
+                    return null;
+                }
+
+                sb.append(rendered).append('.');
+            }
         }
 
-        if (Strings.isNotEmpty(schema)) {
-            if (quote == null ? !SqlIdentifierUtil.isUnquotedIdentifier(schema) : !isUnquotedSafeIdentifier(schema)) {
-                return null;
-            }
+        final String rendered = renderProbeIdentifier(tableName, identifierQuote);
 
-            sb.append(quote == null ? schema : SqlIdentifierUtil.quoteIdentifier(schema, quote)).append('.');
+        return rendered == null ? null : sb.append(rendered).toString();
+    }
+
+    /** Returns the part as rendered in a table probe, or {@code null} if it cannot be embedded safely. */
+    private static String renderProbeIdentifier(final String identifier, final String identifierQuote) {
+        if (identifierQuote == null) {
+            // A probe must not reinterpret a keyword as a value expression (for example FROM USER).
+            return SqlIdentifierUtil.isUnquotedIdentifier(identifier) ? identifier : null;
         }
 
-        sb.append(quote == null ? tableName : SqlIdentifierUtil.quoteIdentifier(tableName, quote));
-
-        return sb.toString();
+        return isUnquotedSafeIdentifier(identifier) ? SqlIdentifierUtil.quoteIdentifier(identifier, identifierQuote) : null;
     }
 
     /**
@@ -12680,7 +12368,8 @@ public final class JdbcUtil {
         return toQualifiedSqlIdentifier(name, metadata, storageCase, qualifiedName, argName);
     }
 
-    private static void validateUnquotedPolicy(final SqlIdentifierUtil.QualifiedName name) {
+    /** Rejects a name that the disabled quoting policy cannot render; needs no connection, so callers can check before acquiring one. */
+    static void validateUnquotedPolicy(final SqlIdentifierUtil.QualifiedName name) throws IllegalArgumentException {
         if (!SqlIdentifierUtil.isIdentifierQuotingEnabled()) {
             final String[] rawNameParts = name.parts();
             final boolean[] explicitlyDelimited = name.exact();
@@ -12752,25 +12441,16 @@ public final class JdbcUtil {
      * A failure other than a {@link SQLException} (a runtime exception, an {@code Error} or an undeclared checked
      * exception) is rethrown as it is.</p>
      *
-     * <p>On PostgreSQL and PostgreSQL-compatible databases (where a failed statement aborts the enclosing transaction,
-     * also assumed when the database product cannot be identified: its metadata or product name cannot be read, or the name
-     * is {@code null} or blank), when the connection has auto-commit disabled, the
-     * {@code CREATE} runs under a savepoint that is released if it succeeds and rolled back if it fails, so a failed
-     * {@code CREATE} does not abort the caller's transaction. If no savepoint can be set in that transaction (savepoints
-     * are unsupported or refused), or rolling back to it fails, the transaction may be unusable: the {@code CREATE}
-     * failure is then thrown as {@link UncheckedSQLException} (with the rollback failure suppressed) without checking
-     * whether the table was created concurrently, also when it was. A {@link VirtualMachineError} thrown while rolling back
-     * to or releasing the savepoint, or reading the auto-commit mode, after a failed {@code CREATE} propagates instead, with
-     * the {@code CREATE} failure suppressed. After a successful {@code CREATE}, a failure to release the savepoint is only
-     * logged, except an {@code Error} other than {@link AbstractMethodError}, which is rethrown although the table was
-     * created (in the caller's still uncommitted transaction). Likewise, when the failed {@code CREATE} of a concurrently
-     * created table is answered with {@code false} after a successful rollback to the savepoint, a failure to release the
-     * savepoint is only logged, except an {@code Error} other than {@link AbstractMethodError}, which is rethrown instead
-     * of returning {@code false}. For a database whose product name is {@code null} or blank, the existence check before
-     * the {@code CREATE} runs its fallback query under a savepoint too if one can be set (see
-     * {@link #tableExists(Connection, String)}), so that a missing table leaves the transaction usable for the
-     * {@code CREATE} on a PostgreSQL-compatible database; if none can be set there, the {@code CREATE} fails as described
-     * above.</p>
+     * <p><b>Open transactions.</b> On PostgreSQL and compatible databases, and on databases that cannot be identified, a
+     * failed statement may abort the enclosing transaction. With auto-commit disabled, the {@code CREATE} therefore runs
+     * under a savepoint there, which is rolled back if the {@code CREATE} fails. If no savepoint can be set or the rollback
+     * fails, the transaction may be unusable, so the {@code CREATE} failure is thrown (with the rollback failure suppressed)
+     * without checking whether the table was created concurrently.</p>
+     *
+     * <p>A failure to release the savepoint does not change the result and is only logged, except an {@code Error} other than
+     * {@link AbstractMethodError}, which is rethrown (even if the table was created, in the still uncommitted transaction).
+     * After a failed {@code CREATE}, a {@link VirtualMachineError} raised while restoring the transaction propagates with the
+     * {@code CREATE} failure suppressed.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -12848,9 +12528,8 @@ public final class JdbcUtil {
             throw e;
         }
 
-        // WHY after the try: only a failure of the CREATE itself may roll back to the savepoint. An Error of the release or
-        // of the log below used to reach the catch (Throwable) above, which undid the successful CREATE (and, on PostgreSQL,
-        // a rollback to the released savepoint aborted the caller's transaction).
+        // After the try: only a failure of the CREATE itself may roll back to the savepoint. An Error of the release or of the
+        // log below must not undo the successful CREATE.
         if (savepoint != null) {
             releaseSavepointQuietly(conn, savepoint);
         }
@@ -12872,20 +12551,16 @@ public final class JdbcUtil {
      * A failure of the {@code DROP} other than a {@link SQLException} (a runtime exception, an {@code Error} or an
      * undeclared checked exception) is rethrown as it is.</p>
      *
-     * <p>On PostgreSQL and PostgreSQL-compatible databases (where a failed statement aborts the enclosing transaction,
-     * also assumed when the database product cannot be identified: its metadata or product name cannot be read, or the name
-     * is {@code null} or blank), when the connection has auto-commit disabled, the
-     * {@code DROP} runs under a savepoint that is released if it succeeds and rolled back if it fails, so a failed
-     * {@code DROP} does not abort the caller's transaction. If no savepoint can be set in that transaction (savepoints
-     * are unsupported or refused), or rolling back to it fails, the transaction may be unusable: the {@code DROP} failure
-     * is then thrown as {@link UncheckedSQLException} (with the rollback failure suppressed), also a "table not found"
-     * error of a concurrent drop. A {@link VirtualMachineError} thrown while rolling back to or releasing the savepoint, or
-     * reading the auto-commit mode, after a failed {@code DROP} (or its retry) propagates instead, with the {@code DROP}
-     * failure suppressed. After a successful {@code DROP}, a failure to release the savepoint is only logged, except an
-     * {@code Error} other than {@link AbstractMethodError}, which is rethrown although the table was dropped (in the
-     * caller's still uncommitted transaction). Likewise, when the "table not found" error of a concurrent drop is
-     * answered after a successful rollback to the savepoint, a failure to release the savepoint is only logged, except an
-     * {@code Error} other than {@link AbstractMethodError}, which is rethrown instead of the answer.</p>
+     * <p><b>Open transactions.</b> On PostgreSQL and compatible databases, and on databases that cannot be identified, a
+     * failed statement may abort the enclosing transaction. With auto-commit disabled, the {@code DROP} therefore runs under
+     * a savepoint there, which is rolled back if the {@code DROP} fails. If no savepoint can be set or the rollback fails,
+     * the transaction may be unusable, so any {@code DROP} failure is thrown (with the rollback failure suppressed), also
+     * the "table not found" error of a concurrent drop.</p>
+     *
+     * <p>A failure to release the savepoint does not change the result and is only logged, except an {@code Error} other than
+     * {@link AbstractMethodError}, which is rethrown (even if the table was dropped, in the still uncommitted transaction).
+     * After a failed {@code DROP}, a {@link VirtualMachineError} raised while restoring the transaction propagates with the
+     * {@code DROP} failure suppressed.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -12998,9 +12673,8 @@ public final class JdbcUtil {
             throw e;
         }
 
-        // WHY after the try: only a failure of the DROP itself may roll back to the savepoint. An Error of the release or of the
-        // log below used to reach the catch (Throwable) above, which undid the successful DROP (and, on PostgreSQL, a rollback
-        // to the released savepoint aborted the caller's transaction).
+        // After the try: only a failure of the DROP itself may roll back to the savepoint. An Error of the release or of the
+        // log below must not undo the successful DROP.
         if (savepoint != null) {
             releaseSavepointQuietly(conn, savepoint);
         }
@@ -13126,9 +12800,7 @@ public final class JdbcUtil {
                 return false;
             }
 
-            // Locale-independent lowercase to avoid Turkish-locale `I` ambiguity.
-            // SQLite reports a missing table only in its message ("no such table: t"), with no SQLState and the generic
-            // SQLITE_ERROR code 1 (sqlite-jdbc): unmatched, tableExists threw for a table that does not exist.
+            // Some drivers report a missing table only in the message, e.g. sqlite-jdbc ("no such table: t").
             final String msg = N.defaultIfNull(e.getMessage(), "").toLowerCase(Locale.ROOT);
             if (msg.isEmpty() || msg.contains("permission denied")) {
                 return false;
@@ -13694,19 +13366,11 @@ public final class JdbcUtil {
     static final RowMapper<Object> SINGLE_GENERATED_KEY_EXTRACTOR = rs -> getColumnValue(rs, 1);
 
     /**
-     * {@link BiRowMapper} that extracts no generated key and always returns {@code null};
-     * used for entities without an id property.
-     */
-    static final BiRowMapper<Object> NO_BI_GENERATED_KEY_EXTRACTOR = (rs, columnLabels) -> null;
-
-    // Must be declared after NO_BI_GENERATED_KEY_EXTRACTOR: a qualified forward reference to it would
-    // compile but read null while this class is still being initialized.
-    /**
      * Placeholder (key extractor, id getter, id setter) triple for entities without an id property:
      * no key extraction, a {@code null}-returning id getter, and a no-op id setter.
      */
     private static final Tuple3<BiRowMapper<Object>, Function<Object, Object>, BiConsumer<Object, Object>> noIdGeneratorGetterSetter = Tuple
-            .of(NO_BI_GENERATED_KEY_EXTRACTOR, entity -> null, BiConsumers.doNothing());
+            .of((rs, columnLabels) -> null, entity -> null, BiConsumers.doNothing());
 
     // Even valid labels have unbounded length and count: a self-reference such as parent.parent.name
     // can repeat indefinitely, and each segment has case aliases. Limit the retained strings, never lookup.
@@ -14197,6 +13861,17 @@ public final class JdbcUtil {
             }
         }
 
+        // Batch lookup transfers only retained, mapper-owned handles across the final proxy boundary.
+        void forEachOwnedHandle(final boolean retainedOnly, final Consumer<Object> action) {
+            if (discarded != null) {
+                discarded.forEach((handle, retained) -> {
+                    if ((!retainedOnly || retained) && (borrowedHandles == null || !borrowedHandles.containsKey(handle))) {
+                        action.accept(handle);
+                    }
+                });
+            }
+        }
+
         void discardRow(final Object row, final ResultShape shape) {
             if (borrowedRows != null && borrowedRows.containsKey(row)) {
                 return;
@@ -14632,9 +14307,9 @@ public final class JdbcUtil {
             return propNames.apply(joins);
         }
 
-        // WHY filter afterwards instead of merging the two sets: a merged set applies one matching rule to all names. A
-        // copy into a plain set ignored the comparator of a SortedSet (e.g. String.CASE_INSENSITIVE_ORDER), and a copy into
-        // a set with that comparator made a "status" relationship exclude a persistent "STATUS" property as well.
+        // Filter afterwards instead of merging the two sets, which would apply one matching rule to all names: a plain set
+        // loses the comparator of a SortedSet (e.g. String.CASE_INSENSITIVE_ORDER), and with that comparator a "status"
+        // relationship would exclude a persistent "STATUS" property as well.
         final ImmutableList<String> names = propNames.apply(excludedPropNames);
         List<String> result = null;
 
@@ -15196,12 +14871,10 @@ public final class JdbcUtil {
      * @param sqlLogConfig The per-thread perf-log configuration captured before execution.
      * @param startTimeMillis Wall-clock time ({@link System#currentTimeMillis()}) captured just before execution; reported to the SQL log handler.
      * @param startTimeNanos Monotonic time ({@link System#nanoTime()}) captured just before execution; used to compute the elapsed duration.
+     * @param executionFailure The failure already propagating to the caller, or {@code null} if the statement succeeded. A
+     *        failure of the SQL extractor or the handler is reported without replacing it.
      */
-    static void handleSqlLog(final Statement stmt, final SqlLogConfig sqlLogConfig, final long startTimeMillis, final long startTimeNanos) {
-        handleSqlLog(stmt, sqlLogConfig, startTimeMillis, startTimeNanos, null);
-    }
-
-    private static void handleSqlLog(final Statement stmt, final SqlLogConfig sqlLogConfig, final long startTimeMillis, final long startTimeNanos,
+    static void handleSqlLog(final Statement stmt, final SqlLogConfig sqlLogConfig, final long startTimeMillis, final long startTimeNanos,
             final Throwable executionFailure) {
         final long elapsedTime = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startTimeNanos);
         final long endTimeMillis = startTimeMillis + elapsedTime;
@@ -15629,58 +15302,54 @@ public final class JdbcUtil {
      * {@code commit()} only exits the scope; the connection is committed when the outermost scope commits.</p>
      *
      * <p><b>Spring Integration:</b></p>
-     * <p>Connection acquisition uses {@link #getConnection(javax.sql.DataSource)}, which can return a
-     * Spring-bound connection. If no {@code JdbcUtil} transaction exists for {@code ds} on the current thread and a
-     * Spring-managed transaction owns the connection bound to {@code ds} (the rule is described on
-     * {@link #isInTransaction(javax.sql.DataSource)}; Spring participation must be neither disabled on this thread, see
-     * {@link #runIgnoringSpringTransaction(Throwables.Runnable)}, nor suspended for {@code ds}, see
-     * {@link #callOutsideTransaction(javax.sql.DataSource, Throwables.Callable)}), the returned transaction participates in the Spring
-     * transaction: it runs on Spring's connection without changing its auto-commit mode or isolation level (a requested
-     * isolation level is ignored), its outermost {@code commit()} does not commit the connection (Spring commits the work
-     * when its transaction completes), and its rollback - including a failed scope - does not roll back the connection but
-     * marks the Spring transaction rollback-only, so Spring rolls everything back when it completes. Inside a
-     * {@code PROPAGATION_NESTED} scope the mark applies to the whole Spring transaction, not only to the nested savepoint
-     * scope (as for a Spring participating scope that fails inside a nested one): the nested scope's commit then rolls
-     * back to its savepoint and fails with {@code UnexpectedRollbackException}, which rolls the enclosing transaction back
-     * too unless its code handles it (with {@code DataSourceTransactionManager} or {@code JdbcTransactionManager}, the rollback
-     * to the savepoint clears the mark, so the enclosing transaction can still commit then; with {@code JpaTransactionManager}
-     * it can't, as the mark set on the JPA transaction stays and its commit rolls back). The rollback actions of the work on {@code ds} since the newest open savepoint (the innermost nested
-     * scope, which can only roll back) run when the mark is set: the IDs of its inserts are put back right away, while those
-     * of the enclosing transaction's earlier inserts follow the transaction's outcome - kept if it commits their rows, put
-     * back when it completes rolled back. Outside any savepoint scope, the actions of all work on {@code ds} run when the
-     * mark is set. The {@link SpringTransactionTracker} retires a nested scope's savepoint when Spring reports its
-     * successful completion. Spring does not report the release of a manual savepoint. Retaining a released manual
-     * savepoint can delay restoration of earlier IDs until the transaction completes. The rollback-only mark is set on the
-     * connection holder ({@code DataSourceTransactionManager}, {@code JdbcTransactionManager}) and on the JPA transaction
-     * identified as the owner of the connection ({@code JpaTransactionManager}: by its entity manager factory's data source,
-     * or by the entity manager the connection's handle keeps; if the JPA provider fails to mark it, which can't be checked in
-     * advance, the rollback fails with an {@code IllegalStateException} and the Spring transaction decides the outcome, see
-     * {@link SqlTransaction#rollbackIfNotCommitted()}); a Spring transaction that neither mark
-     * would reach (its transaction manager exposes the connection through a handle of its own, and no such JPA transaction can
-     * be identified) is refused with an {@code IllegalStateException} before any work runs. Nested scopes and
-     * queries on {@code ds} on this thread join the participating transaction as usual. A connection Spring binds merely
-     * for synchronization (for example in a {@code SUPPORTS} scope without a transaction) is not a transaction: the
-     * returned transaction then commits and rolls back that connection itself. Use the same
-     * data source instance to join it. A different wrapper that resolves to this synchronization-only
-     * holder gets a separate connection while the local transaction is active.</p>
+     * <p>If no {@code JdbcUtil} transaction exists for {@code ds} on the current thread and a Spring-managed transaction owns
+     * the connection bound to {@code ds} (see {@link #isInTransaction(javax.sql.DataSource)} for the rule), the returned
+     * transaction participates in the Spring transaction, unless Spring participation is disabled on this thread
+     * ({@link #runIgnoringSpringTransaction(Throwables.Runnable)}) or suspended for {@code ds}
+     * ({@link #callOutsideTransaction(javax.sql.DataSource, Throwables.Callable)}):</p>
+     * <ul>
+     *   <li>It runs on Spring's connection without changing its auto-commit mode or isolation level (a requested isolation
+     *       level is ignored).</li>
+     *   <li>Its outermost {@code commit()} does not commit the connection. Spring commits the work when its transaction
+     *       completes.</li>
+     *   <li>Its rollback, including that of a failed scope, does not roll back the connection. It marks the Spring
+     *       transaction rollback-only, so Spring rolls everything back when it completes. If the mark fails, the rollback
+     *       throws an {@code IllegalStateException}, or the mark's own failure, and the Spring transaction decides the outcome
+     *       (see {@link SqlTransaction#rollbackIfNotCommitted()}).</li>
+     *   <li>A Spring transaction that such a mark would not reach is refused with an {@code IllegalStateException} before any
+     *       work runs: its transaction manager exposes the connection through a handle of its own, and no active JPA
+     *       transaction owning the connection can be identified.</li>
+     * </ul>
      *
-     * <p>Opening a scope on a transaction-owned Spring connection requires {@link SpringTransactionTracker}, registered
-     * with its manager before the transaction begins. The recorded owner identifies whether this scope participates or
-     * starts independently after completion begins. Missing tracking is rejected before acquiring another connection;
-     * synchronization-only bindings and connections outside Spring do not require it. This requirement applies to scopes,
-     * including DAO methods that open them, not ordinary SQL execution or scope-free query creation.</p>
+     * <p>Inside a {@code PROPAGATION_NESTED} scope the mark applies to the whole Spring transaction, not only to the nested
+     * savepoint scope. Committing the nested scope then rolls back to its savepoint and fails with
+     * {@code UnexpectedRollbackException}, which rolls the enclosing transaction back too unless its code handles it. If it
+     * does, the enclosing transaction can still commit with {@code DataSourceTransactionManager} or
+     * {@code JdbcTransactionManager} (the rollback to the savepoint clears the mark), but not with
+     * {@code JpaTransactionManager}. When the mark is set, generated IDs written to entities since the newest open savepoint
+     * (or all, if none is open) are put back; earlier ones follow the transaction's outcome. Spring reports the completion of
+     * a nested scope but not the release of a manual savepoint, so a released manual savepoint can delay putting back earlier
+     * IDs until the transaction completes. See the rollback actions section of {@link SqlTransaction}.</p>
      *
-     * <p>Participating scopes and their associated queries follow their captured owner's lifetime, including disabled
-     * synchronization, late first use during {@code beforeCompletion}, and another manager's inner transaction. Once the
-     * owner starts completion, a new scope uses an independent connection outside Spring; an existing participating scope
-     * cannot commit, roll back or execute its queries. Spring {@code PROPAGATION_REQUIRES_NEW} and
-     * {@link #callOutsideTransaction(javax.sql.DataSource, Throwables.Callable)} also provide independent callback work.</p>
+     * <p>A connection Spring binds merely for synchronization (for example in a {@code SUPPORTS} scope without a transaction)
+     * is not a transaction: the returned transaction commits and rolls back that connection itself. Use the same data source
+     * instance to join it. A different wrapper that resolves to this synchronization-only holder gets a separate connection
+     * while the local transaction is active.</p>
+     *
+     * <p>Opening a scope on a transaction-owned Spring connection requires a {@link SpringTransactionTracker}, registered
+     * with its transaction manager before the transaction begins; without one, the scope is refused before another connection
+     * is acquired. This applies to every scope, including those DAO methods open, but not to ordinary SQL execution or to
+     * queries prepared without a scope. Synchronization-only bindings and connections outside Spring need no tracker.</p>
+     *
+     * <p>Once the owning transaction starts to complete, a new scope uses an independent connection outside Spring, and an
+     * existing participating scope can no longer commit, roll back or execute its queries. Spring
+     * {@code PROPAGATION_REQUIRES_NEW} and {@link #callOutsideTransaction(javax.sql.DataSource, Throwables.Callable)} also
+     * provide independent work in completion callbacks.</p>
      *
      * <p>While a participating transaction is open, Spring may bind another transaction to {@code ds} (a
-     * {@code REQUIRES_NEW} scope) or none (it suspends its transaction for a {@code NOT_SUPPORTED} scope):
-     * until Spring binds the participated transaction again, operations and {@code beginTransaction} calls on {@code ds}
-     * follow Spring's binding instead of joining the participating transaction (a transaction begun then is a transaction of
-     * its own, which participates in the new Spring transaction if one owns {@code ds}). See {@link SqlTransaction}.</p>
+     * {@code REQUIRES_NEW} scope) or none (a {@code NOT_SUPPORTED} scope). Until Spring binds the participated transaction
+     * again, operations and {@code beginTransaction} calls on {@code ds} follow Spring's binding instead of joining the
+     * participating transaction. See {@link SqlTransaction}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -15795,7 +15464,7 @@ public final class JdbcUtil {
             final boolean afterSpringCompletion = springOwner != null && springOwner.isDeciding();
             final boolean springParticipating = springHolder != null && !afterSpringCompletion && isConnectionAutoCommitDisabled(springHolder);
 
-            if (springParticipating && !SpringRollbackActions.canMarkRollbackOnlyForHolder(springKey, springHolder)) {
+            if (springParticipating && !SpringRollbackActions.canMarkRollbackOnly(springKey, springHolder)) {
                 // A rollback of this scope reaches the Spring transaction only through a rollback-only mark it consults: without
                 // one, Spring would commit the work rolled back here. Refused before any work runs.
                 throw new IllegalStateException("Cannot begin a transaction that participates in the Spring-managed transaction holding the connection"
@@ -15861,22 +15530,6 @@ public final class JdbcUtil {
         }
 
         return scope;
-    }
-
-    /**
-     * Returns whether a transaction begun on {@code ds} now has to participate in a Spring-managed transaction that owns
-     * {@code ds}, instead of completing the connection itself: Spring participation is enabled for {@code ds} on this thread
-     * (see {@link #runIgnoringSpringTransaction(Throwables.Runnable)} and
-     * {@link #callOutsideTransaction(javax.sql.DataSource, Throwables.Callable)}), no {@code JdbcUtil} transaction is active for {@code ds},
-     * and a Spring-managed transaction owns the connection bound to {@code ds} (see {@link #isInTransaction(javax.sql.DataSource)}).
-     *
-     * @param ds the data source the work runs on
-     * @return {@code true} if a Spring-managed transaction owns the connection bound to {@code ds}
-     * @throws IllegalStateException if the ownership of a Spring connection holder bound to {@code ds} cannot be determined
-     * @throws UncheckedSQLException if the auto-commit mode of the bound connection cannot be read
-     */
-    static boolean isInSpringManagedTransaction(final javax.sql.DataSource ds) throws IllegalStateException, UncheckedSQLException {
-        return isSpringTransactionalUsed(ds) && TransactionContext.getTransaction(ds, CreatedBy.JDBC_UTIL) == null && isOwnedBySpringTransaction(ds);
     }
 
     /**
@@ -16147,33 +15800,6 @@ public final class JdbcUtil {
     }
 
     /**
-     * Returns the synchronization for Spring's current callback list, registering it if needed. Used to observe
-     * completion even when no transaction owner is tracked (see {@link #hasSpringSynchronizationCompletionStarted(Object)}).
-     *
-     * @return the synchronization, as an {@code Object} (no Spring type in the members of the caller), or {@code null} if
-     *         Spring's transaction synchronization is not active
-     */
-    static Object participationSynchronization() {
-        try {
-            return SpringRollbackActions.current();
-        } catch (final LinkageError e) {
-            return null;
-        }
-    }
-
-    /**
-     * Returns whether an action synchronization has observed completion. Scope lifecycle checks use the recorded owner;
-     * this observation does not impose any statement-level SQL restriction.
-     *
-     * @param synchronization a synchronization from {@link #participationSynchronization()}, or {@code null}
-     * @return whether its completion callback has started
-     */
-    static boolean hasSpringSynchronizationCompletionStarted(final Object synchronization) {
-        // Null checked first: the instanceof would load SpringRollbackActions, which needs Spring.
-        return synchronization != null && synchronization instanceof final SpringRollbackActions actions && actions.completing;
-    }
-
-    /**
      * Returns the connection holder Spring binds to {@code ds} (to the target of a {@code TransactionAwareDataSourceProxy}) for
      * the Spring-managed transaction that owns its connection, if that transaction records its completion on it: the holder of
      * a {@code DataSourceTransactionManager} or {@code JdbcTransactionManager} transaction, which is no longer
@@ -16354,14 +15980,8 @@ public final class JdbcUtil {
             implements org.springframework.transaction.support.TransactionSynchronization, org.springframework.core.PriorityOrdered {
         private static final String ENTITY_MANAGER_HOLDER_CLASS_NAME = "org.springframework.orm.jpa.EntityManagerHolder";
 
-        // The JPA accessors are resolved reflectively (spring-orm and the JPA API are optional). A Method is a per-class
-        // constant, so each is looked up once per class, as SpringConnectionHolderAccess.IS_TRANSACTION_ACTIVE is: looking
-        // them up on every participating beginTransaction/rollback (getMethod plus, for setRollbackOnly, an interface walk)
-        // was needless work on the JPA path. A class without the method is remembered as absent. Each is a ClassValue, not a
-        // static map keyed by class: the keys are application and provider classes (entityTransaction.getClass(),
-        // entityManagerFactory.getClass()) and Spring's holder class, which a static map, and the cached Method through its
-        // declaring class, pinned for the JVM's life (unbounded) in a shared-classloader container; a ClassValue entry is
-        // released with its class.
+        // The JPA accessors are resolved reflectively (spring-orm and the JPA API are optional), once per class: every
+        // participating beginTransaction and rollback uses them. See MethodValue for why these are not maps keyed by class.
         private static final MethodValue GET_ENTITY_MANAGER_BY_HOLDER_CLASS = new MethodValue("getEntityManager");
         private static final MethodValue GET_TRANSACTION_BY_ENTITY_MANAGER_TYPE = new MethodValue("getTransaction");
         private static final MethodValue IS_ACTIVE_BY_TRANSACTION_TYPE = new MethodValue("isActive");
@@ -16449,10 +16069,10 @@ public final class JdbcUtil {
 
         /**
          * Whether the transaction's completion has started: it has committed and Spring runs its {@code afterCommit} callbacks,
-         * or it has completed and Spring runs its {@code afterCompletion} callbacks. Volatile: read on any thread (see
-         * {@link JdbcUtil#hasSpringSynchronizationCompletionStarted(Object)}).
+         * or it has completed and Spring runs its {@code afterCompletion} callbacks. Volatile: a JTA provider may run them on
+         * another thread.
          */
-        private volatile boolean completing;
+        volatile boolean completing;
 
         /**
          * The actions to run once the transaction has committed, in registration order, by key; {@code null} until the first.
@@ -16464,7 +16084,7 @@ public final class JdbcUtil {
          * Not volatile, as the commit actions are not: Spring calls a synchronization's {@code afterCommit} and then its
          * {@code afterCompletion} in one call chain, on one thread ({@code AbstractPlatformTransactionManager.processCommit};
          * for a JTA transaction, whose {@code afterCompletion} may come from another thread, {@code JtaAfterCompletionSynchronization}
-         * calls both from it). Only {@link #completing} is read on other threads.
+         * calls both from it).
          */
         private Error deferredCommitActionError;
 
@@ -16836,7 +16456,7 @@ public final class JdbcUtil {
          * as Spring's JPA factory beans do), or else the one whose entity manager the connection's handle refers to (the handles
          * of Spring's Hibernate and EclipseLink dialects keep the entity manager, or its session, whose JDBC connection they
          * expose). If neither identifies it, none is marked, and other JPA transactions are left alone ({@code beginTransaction}
-         * refuses to participate in such a transaction, see {@link #canMarkRollbackOnly(Object)}). spring-orm and the JPA API are
+         * refuses to participate in such a transaction, see {@link #canMarkRollbackOnly(Object, Object)}). spring-orm and the JPA API are
          * optional, so they are only used reflectively.
          *
          * @param dataSourceKey the (unwrapped) data source of the participating transaction
@@ -16906,14 +16526,10 @@ public final class JdbcUtil {
          * Spring transaction decides the outcome.
          *
          * @param dataSourceKey the (unwrapped) data source of the participating transaction
+         * @param resource the resource Spring binds to {@code dataSourceKey}
          * @return {@code true} if a rollback can be made to reach the Spring-managed transaction
          */
-        static boolean canMarkRollbackOnly(final Object dataSourceKey) {
-            return canMarkRollbackOnlyForHolder(dataSourceKey,
-                    org.springframework.transaction.support.TransactionSynchronizationManager.getResource(dataSourceKey));
-        }
-
-        static boolean canMarkRollbackOnlyForHolder(final Object dataSourceKey, final Object resource) {
+        static boolean canMarkRollbackOnly(final Object dataSourceKey, final Object resource) {
             return !(resource instanceof final org.springframework.jdbc.datasource.ConnectionHolder holder)
                     || holder.getConnectionHandle() instanceof org.springframework.jdbc.datasource.SimpleConnectionHandle
                     || !jpaOwnerTransactions(dataSourceKey, holder.getConnectionHandle()).isEmpty();
@@ -17497,7 +17113,7 @@ public final class JdbcUtil {
          */
         @Override
         public void afterCompletion(final int status) {
-            // Also after a rollback, which calls no afterCommit (see JdbcUtil.hasSpringSynchronizationCompletionStarted).
+            // Also after a rollback, which calls no afterCommit.
             completing = true;
 
             stopWatching();
@@ -17616,7 +17232,7 @@ public final class JdbcUtil {
             final A action = actionSupplier.get();
             tran.addRollbackAction(action);
             return action;
-        } else if (isInSpringManagedTransaction(ds)) {
+        } else if (isSpringTransactionalUsed(ds) && isOwnedBySpringTransaction(ds)) {
             final A action = actionSupplier.get();
 
             return action != null && registerSpringRollbackAction(ds, action) ? action : null;
@@ -18615,7 +18231,7 @@ public final class JdbcUtil {
                 isSpringTransactionalDisabled_TL.remove();
             }
 
-            // WHY stored before logging (as in setSqlLogEnabled): a failing logger (or appender) in the finally block of
+            // WHY stored before logging (as in setSqlLogConfig): a failing logger (or appender) in the finally block of
             // runIgnoringSpringTransaction/callIgnoringSpringTransaction left the thread with Spring participation disabled.
             // DEBUG, not WARN: toggling is the intended behavior of the public
             // runIgnoringSpringTransaction/callIgnoringSpringTransaction API, invoked per call.
@@ -18947,35 +18563,35 @@ public final class JdbcUtil {
      * Returns the tuple of (generated-key extractor, ID getter, ID setter) used to populate entity IDs
      * from JDBC generated keys for the given DAO interface and entity class.
      *
-     * <p>When invoked, an ID getter for an entity with ID properties rejects a {@code null} entity with
-     * {@link IllegalArgumentException}. An ID setter does the same when the supplied ID would assign
-     * an entity property. Callbacks for entities without ID properties remain no-ops, and composite-ID
-     * setters still ignore {@code null} or unsupported IDs. Only declared ID properties are assigned; known non-ID
-     * properties in generated-key results are ignored. A composite {@link EntityId} with no entries matching
-     * ID properties also leaves the entity untouched, except that a single entry with an unknown name (a generated key returned under a
-     * driver-specific label such as {@code GENERATED_KEY}) is assigned to the ID property declared as database-generated
-     * ({@code @ReadOnlyId}, {@code @Id} with {@code @ReadOnly}, or JPA {@code @GeneratedValue}), if exactly one is declared;
-     * otherwise it is left unassigned and a warning is logged.</p>
+     * <p>The callbacks use {@code Object} because the extracted key and the full ID need not have the same type. For an
+     * entity class without ID properties they are no-ops.</p>
      *
-     * <p>Column labels match mapped column names ignoring case unless several mapped names differ
-     * only by case. Such names require an exact match. An ambiguous spelling is ignored even if it
-     * is the only column returned.</p>
+     * <p><b>Getter and setter.</b> The getter rejects a {@code null} entity with {@link IllegalArgumentException}; so does the
+     * setter when the supplied ID would assign a property. The setter assigns declared ID properties only and leaves
+     * components missing from a composite ID untouched, so callers return the entity's full ID after assignment. It ignores a
+     * {@code null} or unsupported composite ID. If the only entry of a composite {@link EntityId} names no entity property
+     * (a driver-specific label such as {@code GENERATED_KEY}), its value goes to the ID property declared as
+     * database-generated ({@code @ReadOnlyId}, {@code @Id} with {@code @ReadOnly}, or JPA {@code @GeneratedValue}) if exactly
+     * one is declared; otherwise it is left unassigned and a warning is logged.</p>
      *
-     * <p>For a single ID, a multi-column result is matched by the mapped ID column or property name.
-     * A lone driver-specific label such as {@code GENERATED_KEY} is also accepted. If no metadata is
-     * available, column one is used as before. No ID is extracted when only known non-ID columns
-     * or several unrecognized columns are returned.</p>
+     * <p><b>Column matching.</b> Column labels match mapped column names ignoring case, unless several mapped names differ
+     * only by case: these require an exact match, and an ambiguous spelling is ignored even if it is the only column.</p>
      *
-     * <p>For a composite ID, a single generated-key column is extracted as an {@link EntityId} (keyed by the ID property
-     * the column maps to, or by the column label). For a multi-column result when {@code idType} is an {@code EntityId}
-     * and at least one ID component matches, unrecognized/unmapped column labels are also read via {@link #getColumnValue(ResultSet, int)}
-     * and added to the returned {@code EntityId} (keeping the first value for duplicate labels, while mapped non-ID properties
-     * are skipped). For a bean or record ID, a multi-column result that lacks any ID component is also extracted as an
-     * {@code EntityId} containing only the returned ID properties; bean and record IDs ignore unrecognized columns entirely,
-     * and extra columns or duplicate labels do not supply missing components. Without metadata the number of generated
-     * columns is unknown, so no composite ID component is inferred. The setter preserves missing components on the entity and
-     * callers return the entity's full ID after assignment. The callbacks use {@code Object} because the
-     * extracted key and the full ID need not have the same type.</p>
+     * <p><b>Extractor for a single ID.</b> It reads the column matching the mapped ID column, or else the ID property name. A
+     * lone column with an unrecognized label is accepted too, and column one is read if no metadata is available. No ID is
+     * extracted when only known non-ID columns or several unrecognized columns are returned.</p>
+     *
+     * <p><b>Extractor for a composite ID:</b></p>
+     * <ul>
+     *   <li>A single column gives an {@link EntityId}, keyed by the ID property the column maps to or by its label; it is
+     *       empty if the column maps to a non-ID property.</li>
+     *   <li>Several columns give an {@code EntityId} if {@code idType} is one. If at least one ID component matches, columns
+     *       with unrecognized labels are added to it under their labels (the first of duplicate labels wins). Mapped non-ID
+     *       columns are skipped.</li>
+     *   <li>For a bean or record {@code idType}, several columns give an instance of it only if they supply every component;
+     *       otherwise an {@code EntityId} with the ID properties found. Unrecognized columns are ignored.</li>
+     *   <li>Without metadata the number of columns is unknown, and no component is inferred.</li>
+     * </ul>
      *
      * @param daoInterface The DAO interface class.
      * @param entityClass The entity class.
@@ -19022,11 +18638,14 @@ public final class JdbcUtil {
         final BeanInfo idBeanInfo = Beans.isBeanClass(idType) ? ParserUtil.getBeanInfo(idType) : null;
         N.checkArgument(isEntityId || idBeanInfo != null, "Unsupported composite ID type '{}' for entity '{}'", idType, entityClass);
 
+        // Resolved once: the callbacks run for every inserted entity or returned key.
+        final String entityName = ClassUtil.getSimpleClassName(entityClass);
+
         final Function<Object, Object> idGetter = entity -> {
             N.checkArgNotNull(entity, cs.entity);
 
             if (isEntityId) {
-                final Seid result = Seid.of(ClassUtil.getSimpleClassName(entityClass));
+                final Seid result = Seid.of(entityName);
                 for (final PropInfo propInfo : idPropInfoList) {
                     result.set(propInfo.name, propInfo.getPropValue(entity));
                 }
@@ -19086,7 +18705,7 @@ public final class JdbcUtil {
                 // the id setter resolves it against the entity (setSingleUnlabeledGeneratedKey).
                 final String columnLabel = columnLabels.get(0);
                 final String propName = columnProperty.apply(columnLabel);
-                final Seid id = Seid.of(ClassUtil.getSimpleClassName(entityClass));
+                final Seid id = Seid.of(entityName);
 
                 if (AMBIGUOUS_COLUMN_PROPERTY.equals(propName)) {
                     return id;
@@ -19159,7 +18778,7 @@ public final class JdbcUtil {
 
             // A partial bean or record would overwrite missing components, such as a tenant ID, with defaults.
             if (isEntityId || matched < positions.length) {
-                final Seid id = Seid.of(ClassUtil.getSimpleClassName(entityClass));
+                final Seid id = Seid.of(entityName);
                 if (matched > 0) {
                     for (int i = 0; i < properties.length; i++) {
                         final PropInfo property = properties[i];
@@ -19813,10 +19432,10 @@ public final class JdbcUtil {
      * The same bypass applies to default methods overriding those lookup-and-write operations.
      * Their writes still invalidate cached results.</p>
      *
-     * <p>When a multi-batch {@code batchGet} needs the original mapped IDs or JDBC handles, reads on that
+     * <p>When a {@code batchGet} needs the original mapped IDs or JDBC handles, reads on that
      * DAO and delegated reads targeting or returning the same entity class bypass the cache during capture.
      * This includes rows declared through supertypes, optional values and nested result containers.
-     * The completed {@code batchGet} result remains eligible for caching.</p>
+     * A completed {@code batchGet} that read JDBC handles or LOB streams also bypasses the cache.</p>
      *
      * <p><b>Usage Example:</b></p>
      * <pre>{@code

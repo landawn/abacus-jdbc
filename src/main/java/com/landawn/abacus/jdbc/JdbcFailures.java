@@ -49,8 +49,6 @@ final class JdbcFailures {
             JdbcUtil.logSafely(diagnostic);
             return earlierFailure;
         } catch (final Throwable logError) { //NOSONAR - appender Error must not skip state cleanup or replace earlierFailure
-            // WHY: an OutOfMemoryError/StackOverflowError of the appender was suppressed under an earlier appender Error,
-            // which the caller then reported, or attached to an ordinary failure, as the primary failure.
             return mergePreservingVmError(earlierFailure, logError);
         }
     }

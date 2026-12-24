@@ -136,7 +136,7 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
             JdbcUtil.setSqlLogHandler((text, start, end) -> handled.add(text));
 
             JdbcUtil.logSql(sql);
-            JdbcUtil.handleSqlLog(mockStatement, new SqlLogConfig(0L, 16), 1L, System.nanoTime());
+            JdbcUtil.handleSqlLog(mockStatement, new SqlLogConfig(0L, 16), 1L, System.nanoTime(), null);
 
             assertEquals(2, messages.size());
             assertEquals("[SQL]: SELECT...", messages.get(0));
@@ -170,7 +170,7 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
             });
 
             JdbcUtil.logSql("SELECT 42");
-            JdbcUtil.handleSqlLog(mockStatement, new SqlLogConfig(Long.MAX_VALUE, 16), 1L, System.nanoTime());
+            JdbcUtil.handleSqlLog(mockStatement, new SqlLogConfig(Long.MAX_VALUE, 16), 1L, System.nanoTime(), null);
 
             assertTrue(messages.isEmpty());
         });
@@ -343,7 +343,7 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
         });
 
         try {
-            JdbcUtil.handleSqlLog(mockStatement, new SqlLogConfig(-1L, 128), startTimeMillis, startTimeNanos);
+            JdbcUtil.handleSqlLog(mockStatement, new SqlLogConfig(-1L, 128), startTimeMillis, startTimeNanos, null);
         } finally {
             JdbcUtil.clearSqlLogHandler();
         }
@@ -486,7 +486,7 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
         };
         TransactionSynchronizationManager.initSynchronization();
         try {
-            final TransactionSynchronization synchronization = (TransactionSynchronization) JdbcUtil.participationSynchronization();
+            final TransactionSynchronization synchronization = JdbcUtil.SpringRollbackActions.registerFirst(null);
             final Object savepoint = new Object();
 
             if ("commit".equals(mode)) {

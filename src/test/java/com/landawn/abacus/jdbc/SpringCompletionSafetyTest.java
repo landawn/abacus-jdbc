@@ -614,7 +614,7 @@ class SpringCompletionSafetyTest extends TestBase {
     @ValueSource(booleans = { false, true })
     void aLateSynchronizationKeepsItsCompletionObservation(final boolean rollback) {
         final JdbcDataSource ds = dataSource();
-        final AtomicReference<Object> synchronization = new AtomicReference<>();
+        final AtomicReference<JdbcUtil.SpringRollbackActions> synchronization = new AtomicReference<>();
         final AtomicReference<Throwable> failure = new AtomicReference<>();
         final PreparedQuery[] query = new PreparedQuery[1];
         try {
@@ -625,7 +625,7 @@ class SpringCompletionSafetyTest extends TestBase {
                         capture(failure, () -> {
                             try (SqlTransaction scope = JdbcUtil.beginTransaction(ds)) {
                                 query[0] = JdbcUtil.prepareQuery(ds, "SELECT 1").closeAfterExecution(false);
-                                synchronization.set(JdbcUtil.participationSynchronization());
+                                synchronization.set(JdbcUtil.SpringRollbackActions.registerFirst(null));
                                 scope.commit();
                             }
                         });
@@ -634,7 +634,7 @@ class SpringCompletionSafetyTest extends TestBase {
                     @Override
                     public void afterCompletion(final int outcome) {
                         capture(failure, () -> {
-                            assertTrue(JdbcUtil.hasSpringSynchronizationCompletionStarted(synchronization.get()));
+                            assertTrue(synchronization.get().completing);
                             assertThrows(IllegalStateException.class, () -> query[0].queryForInt());
                         });
                     }
@@ -644,7 +644,7 @@ class SpringCompletionSafetyTest extends TestBase {
                 }
             });
             assertNull(failure.get(), () -> String.valueOf(failure.get()));
-            assertTrue(JdbcUtil.hasSpringSynchronizationCompletionStarted(synchronization.get()));
+            assertTrue(synchronization.get().completing);
             assertThrows(IllegalStateException.class, () -> query[0].queryForInt());
         } finally {
             if (query[0] != null) {
@@ -658,7 +658,7 @@ class SpringCompletionSafetyTest extends TestBase {
     @ParameterizedTest(name = "rollback={0}, error={1}")
     @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
     void aThrowingBeforeCompletionDoesNotHideCompletion(final boolean rollback, final boolean error) {
-        final AtomicReference<Object> synchronization = new AtomicReference<>();
+        final AtomicReference<JdbcUtil.SpringRollbackActions> synchronization = new AtomicReference<>();
         final AtomicReference<Throwable> failure = new AtomicReference<>();
         new TransactionTemplate(new DataSourceTransactionManager(dataSource())).executeWithoutResult(status -> {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
@@ -675,11 +675,11 @@ class SpringCompletionSafetyTest extends TestBase {
                     throw new IllegalStateException("beforeCompletion failed");
                 }
             });
-            synchronization.set(JdbcUtil.participationSynchronization());
+            synchronization.set(JdbcUtil.SpringRollbackActions.registerFirst(null));
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCompletion(final int outcome) {
-                    capture(failure, () -> assertTrue(JdbcUtil.hasSpringSynchronizationCompletionStarted(synchronization.get())));
+                    capture(failure, () -> assertTrue(synchronization.get().completing));
                 }
             });
             if (rollback) {
@@ -687,7 +687,7 @@ class SpringCompletionSafetyTest extends TestBase {
             }
         });
         assertNull(failure.get(), () -> String.valueOf(failure.get()));
-        assertTrue(JdbcUtil.hasSpringSynchronizationCompletionStarted(synchronization.get()));
+        assertTrue(synchronization.get().completing);
     }
 
     // A logger can block or reenter a DAO. Assert in the actual appender, not just outside Owner's own synchronized block.

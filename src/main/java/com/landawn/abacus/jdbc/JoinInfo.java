@@ -370,6 +370,9 @@ public final class JoinInfo {
                 .map(it -> it.substring(0, it.indexOf('.')).trim())
                 .anyMatch(it -> !(it.equalsIgnoreCase(entityInfo.simpleClassName) || it.equalsIgnoreCase(referencedBeanInfo.simpleClassName)));
 
+        final Jdbc.BiParametersSetter<PreparedStatement, Object> paramSetter = (stmt, entity) -> bindJoinKeys(stmt, 1, entity);
+        final Jdbc.BiParametersSetter<PreparedStatement, Collection<?>> batchParaSetter = this::bindAllJoinKeys;
+
         // Many to many joined by third table
         if (isManyToManyJoin) {
             if (splitJoinPairs.length != 2) {
@@ -427,10 +430,9 @@ public final class JoinInfo {
             final String middleEntityClassName = Strings.isEmpty(entityPackageName) ? middleEntity : entityPackageName + "." + middleEntity;
 
             // The intermediate class lives in the entity's package, so it is resolved through the entity's class loader.
-            // ClassUtil.forName used abacus-common's loader, which cannot see application classes when the library is
-            // deployed in a parent class loader (e.g. a server's shared library), and caches the class by name in a
-            // static pool. Loading does not initialize it, but parsing its bean metadata below instantiates it, which runs
-            // its initializers. Only a missing class is reported as not found; any other loading failure (e.g. a
+            // ClassUtil.forName would use abacus-common's loader, which cannot see application classes when the library is
+            // deployed in a parent class loader (e.g. a server's shared library), and would cache the class by name in a
+            // static pool. Only a missing class is reported as not found; any other loading failure (e.g. a
             // LinkageError) propagates as itself.
             try {
                 middleEntityClass = Class.forName(middleEntityClassName, false, entityClass.getClassLoader());
@@ -475,19 +477,6 @@ public final class JoinInfo {
             final List<String> middleSelectPropNames = N.asList(rightMiddlePropInfo.name);
             final Condition middleEntityCond = Filters.eq(leftMiddlePropInfo.name);
 
-            final Jdbc.BiParametersSetter<PreparedStatement, Object> paramSetter = (stmt, entity) -> Jdbc.setTypedParameter(stmt, 1, srcPropInfos[0].dbType,
-                    getJoinPropValue(srcPropInfos[0], entity));
-
-            final Jdbc.BiParametersSetter<PreparedStatement, Collection<?>> batchParaSetter = (stmt, entities) -> {
-                N.checkArgNotNull(entities, cs.entities);
-
-                int index = 1;
-
-                for (final Object entity : entities) {
-                    Jdbc.setTypedParameter(stmt, index++, srcPropInfos[0].dbType, getJoinPropValue(srcPropInfos[0], entity));
-                }
-            };
-
             planBuilder = dsl -> {
                 final String middleSelectSql = dsl.select(middleSelectPropNames).from(middleEntityClass).where(middleEntityCond).build().query();
                 final String leftSelectSql = dsl.selectFrom(referencedEntityClass).where(cond).build().query();
@@ -507,15 +496,11 @@ public final class JoinInfo {
                 };
 
                 final List<String> middleSelectWords = templateTokens(middleSelectSql);
-                // Anchor token extraction on SELECT/FROM/WHERE keywords rather than fixed offsets.
-                // The pre-fix code used .get(2)/.get(10)/.get(14), which assumed every column slot
-                // emits ` AS "alias"`. SqlBuilder omits AS when the column name already equals the
-                // property name — true for PLC (LOWER_CAMEL_CASE) and for PSC props that are single
-                // lowercase words like "id" or "code". When AS was omitted, the magic indices read
-                // the wrong tokens; e.g., middleTableName resolved to "employeeId" instead of
-                // "employeeProject", producing batch SQL that the driver rejected at runtime. Keep
-                // dotted references and the exact FROM text as well: @Table aliases render columns as
-                // alias.column and must remain attached to the physical table in the synthesized JOIN.
+                // Anchor token extraction on the SELECT/FROM/WHERE keywords rather than fixed offsets: SqlBuilder omits
+                // ` AS "alias"` when the column name equals the property name (always for PLC, and for single
+                // lowercase words like "id" elsewhere), which shifts the later tokens. Keep dotted references and the
+                // exact FROM text as well: @Table aliases render columns as alias.column and must remain attached
+                // to the physical table in the synthesized JOIN.
                 final String middleSelectPropNameRaw = nextNonBlankToken(middleSelectWords, indexOfKeyword(middleSelectWords, "SELECT"));
                 final String middleCondPropNameRaw = nextNonBlankToken(middleSelectWords, indexOfKeyword(middleSelectWords, "WHERE"));
                 final int middleFromIndex = clauseOffset(middleSelectSql, "FROM");
@@ -678,46 +663,6 @@ public final class JoinInfo {
 
             final Condition cond = splitJoinPairs.length == 1 ? conds.get(0) : Filters.and(conds);
 
-            final Jdbc.BiParametersSetter<PreparedStatement, Object> paramSetter = srcPropInfos.length == 1
-                    ? (stmt, entity) -> Jdbc.setTypedParameter(stmt, 1, srcPropInfos[0].dbType, getJoinPropValue(srcPropInfos[0], entity))
-                    : (srcPropInfos.length == 2 ? (stmt, entity) -> {
-                        Jdbc.setTypedParameter(stmt, 1, srcPropInfos[0].dbType, getJoinPropValue(srcPropInfos[0], entity));
-                        Jdbc.setTypedParameter(stmt, 2, srcPropInfos[1].dbType, getJoinPropValue(srcPropInfos[1], entity));
-                    } : (stmt, entity) -> {
-                        for (int i = 0, len = srcPropInfos.length; i < len; i++) {
-                            Jdbc.setTypedParameter(stmt, i + 1, srcPropInfos[i].dbType, getJoinPropValue(srcPropInfos[i], entity));
-                        }
-                    });
-
-            final Jdbc.BiParametersSetter<PreparedStatement, Collection<?>> batchParaSetter = srcPropInfos.length == 1 ? (stmt, entities) -> {
-                N.checkArgNotNull(entities, cs.entities);
-
-                int index = 1;
-
-                for (final Object entity : entities) {
-                    Jdbc.setTypedParameter(stmt, index++, srcPropInfos[0].dbType, getJoinPropValue(srcPropInfos[0], entity));
-                }
-            } : (srcPropInfos.length == 2 ? (stmt, entities) -> {
-                N.checkArgNotNull(entities, cs.entities);
-
-                int index = 1;
-
-                for (final Object entity : entities) {
-                    Jdbc.setTypedParameter(stmt, index++, srcPropInfos[0].dbType, getJoinPropValue(srcPropInfos[0], entity));
-                    Jdbc.setTypedParameter(stmt, index++, srcPropInfos[1].dbType, getJoinPropValue(srcPropInfos[1], entity));
-                }
-            } : (stmt, entities) -> {
-                N.checkArgNotNull(entities, cs.entities);
-
-                int index = 1;
-
-                for (final Object entity : entities) {
-                    for (final PropInfo element : srcPropInfos) {
-                        Jdbc.setTypedParameter(stmt, index++, element.dbType, getJoinPropValue(element, entity));
-                    }
-                }
-            });
-
             planBuilder = dsl -> {
                 final String selectSql = dsl.selectFrom(referencedEntityClass).where(cond).build().query();
                 final String deleteSql = dsl.deleteFrom(referencedEntityClass).where(cond).build().query();
@@ -726,10 +671,8 @@ public final class JoinInfo {
                     if (N.isEmpty(selectPropNames)) {
                         return selectSql;
                     } else {
-                        // WHY the missing join keys are added here too, as in the batch plan and the many-to-many plans: a
-                        // partial selection left the referenced join key (order.userId) null on the join entities loaded for
-                        // ONE source entity, while the same selection loaded for several source entities filled it, so the
-                        // shape of the loaded entities depended on how many sources (still) needed loading.
+                        // Loading one owner needs no referenced join key, but partialSelect adds a missing one here too, so
+                        // the loaded entities look the same however many owners a load covers.
                         return partialSelect(dsl, selectPropNames, null, sb -> sb.where(cond).build());
                     }
                 };
@@ -877,6 +820,31 @@ public final class JoinInfo {
         normalizeJoinKeys = normalize;
         verifyKeyAliases = verifyAliases;
         checkUnmatchedKeys = checkUnmatched;
+    }
+
+    /**
+     * Binds the join keys of one owner, in {@code @JoinedBy} order.
+     *
+     * @return the parameter index after the last key
+     */
+    private int bindJoinKeys(final PreparedStatement stmt, final int startIndex, final Object entity) throws SQLException {
+        int index = startIndex;
+
+        for (final PropInfo srcPropInfo : srcPropInfos) {
+            Jdbc.setTypedParameter(stmt, index++, srcPropInfo.dbType, getJoinPropValue(srcPropInfo, entity));
+        }
+
+        return index;
+    }
+
+    private void bindAllJoinKeys(final PreparedStatement stmt, final Collection<?> entities) throws SQLException {
+        N.checkArgNotNull(entities, cs.entities);
+
+        int index = 1;
+
+        for (final Object entity : entities) {
+            index = bindJoinKeys(stmt, index, entity);
+        }
     }
 
     /**

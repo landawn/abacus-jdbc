@@ -505,13 +505,17 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      *
      * <p>When a record is found, the non-{@code null} non-ID properties of {@code entity} are copied into
      * the loaded record before it is updated; a {@code null} property keeps the existing value, so an
-    * upsert cannot clear a column to {@code NULL}. A mapped, updatable primitive property is never {@code null}, so its
-    * value, including a default such as {@code 0}, replaces the stored one. When the target entity class has no ID properties, properties absent from the
-     * loaded entity are ignored, and the update addresses the row by {@code cond}. With ID properties, an unmatched non-ID
-     * property is rejected, and the update never assigns the ID columns: it addresses the row by its loaded ID values, or, if
-     * one of them is {@code null}, by {@code cond}, since a nullable ID need not be unique. When the class has no property
-     * the update can assign (every non-ID property is read-only, non-updatable or transient), no UPDATE statement runs: the
-     * row is left unchanged, and the loaded record is returned holding the values copied from {@code entity}.</p>
+     * upsert cannot clear a column to {@code NULL}. A mapped, updatable primitive property is never {@code null}, so its
+     * value, including a default such as {@code 0}, replaces the stored one.</p>
+     *
+     * <p>If the target entity class has ID properties, a non-ID property of {@code entity} that the loaded entity lacks is
+     * rejected. The update never assigns the ID columns: it addresses the row by its loaded ID values, or, if one of them is
+     * {@code null}, by {@code cond}, since a nullable ID need not be unique. If the class has no ID properties, properties
+     * absent from the loaded entity are ignored, and the update addresses the row by {@code cond}.</p>
+     *
+     * <p>When the class has no property the update can assign (every non-ID property is read-only, non-updatable or
+     * transient), no UPDATE statement runs: the row is left unchanged, and the loaded record is returned holding the values
+     * copied from {@code entity}.</p>
      *
      * <p>Within a transaction on this data source, a nested or participating scope covers both the lookup
      * and the write. A failure in either step marks the transaction rollback-only. Outside a transaction
@@ -577,52 +581,30 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
         final Class<T> target = targetEntityClass();
         final Class<?> type = target != null ? target : row.getClass();
         final List<String> ids = QueryUtil.idPropNames(type);
-        if (ids.isEmpty()) {
-            if (N.notEmpty(matchPropNames)) {
-                // WHY: preserve stored match column values while keeping ignoreUnmatchedProperty=true for no-ID entities.
-                Beans.mergeInto(entity, row, true, DaoUtil.mergeIgnoredPropNames(row.getClass(), null, matchPropNames));
-            } else {
-                Beans.mergeInto(entity, row);
-            }
-            if (crud != null) {
-                // WHY: a concurrent insert or missing unique constraint can cause >1 row to match between findOnlyOne and update.
-                if (crud.update(row) > 1) {
-                    throw new DuplicateResultException("More than one record updated for condition: " + cond);
-                }
-            } else if (N.notEmpty(JdbcUtil.getUpdatePropNames(type))) {
-                if (update(row, cond) > 1) {
-                    throw new DuplicateResultException("More than one record updated for condition: " + cond);
-                }
-            }
-            return;
-        }
+        final boolean noId = ids.isEmpty();
 
-        Beans.mergeInto(entity, row, false, DaoUtil.mergeIgnoredPropNames(row.getClass(), ids, matchPropNames));
+        // Preserve the stored ID and match values. Only an entity without ID properties may hold a property the row lacks.
+        Beans.mergeInto(entity, row, noId, DaoUtil.mergeIgnoredPropNames(row.getClass(), ids, matchPropNames));
+
         final BeanInfo rowBeanInfo = ParserUtil.getBeanInfo(row.getClass());
-        boolean hasNullId = false;
-        for (final String id : ids) {
-            if (rowBeanInfo.getPropValue(row, id) == null) {
-                hasNullId = true;
-                break;
-            }
-        }
-        if (crud != null && !hasNullId) {
+        // A nullable ID need not be unique, so a row with a null ID component is addressed by the condition that selected it.
+        final boolean updateByCond = noId || N.anyMatch(ids, id -> rowBeanInfo.getPropValue(row, id) == null);
+        final int updated;
+
+        if (crud != null && (noId || !updateByCond)) {
             // Use the by-ID binder, including the property's declared JDBC conversion.
-            // WHY: a concurrent insert or missing unique constraint can cause >1 row to match the ID between findOnlyOne and update.
-            if (crud.update(row) > 1) {
-                throw new DuplicateResultException("More than one record updated for ID properties " + ids);
-            }
-            return;
+            updated = crud.update(row);
+        } else if (noId) {
+            updated = N.isEmpty(JdbcUtil.getUpdatePropNames(type)) ? 0 : update(row, cond);
+        } else {
+            // Never assign ID columns, since a generated identity can reject even a write of its current value.
+            final Collection<String> columns = JdbcUtil.getUpdatePropNames(type, N.newHashSet(ids));
+            updated = N.isEmpty(columns) ? 0 : update(row, columns, updateByCond ? cond : DaoUtil.typedAllEqual(row, ids, type));
         }
 
-        // A nullable ID need not be unique. Reuse the condition that selected this row and never
-        // assign ID columns, since a generated identity can reject even a write of its current value.
-        final Collection<String> columns = JdbcUtil.getUpdatePropNames(type, N.newHashSet(ids));
-        if (N.notEmpty(columns)) {
-            final Condition updateCond = hasNullId ? cond : DaoUtil.typedAllEqual(row, ids, type);
-            if (update(row, columns, updateCond) > 1) {
-                throw new DuplicateResultException("More than one record updated for condition: " + updateCond);
-            }
+        // WHY: a concurrent insert or a missing unique constraint can make more rows match the update than findOnlyOne saw.
+        if (updated > 1) {
+            throw new DuplicateResultException("More than one record updated for " + (updateByCond ? "condition: " + cond : "ID properties " + ids));
         }
     }
 

@@ -27,24 +27,18 @@ import java.lang.annotation.Target;
  * {@link SqlFragment}.
  *
  * <p>Despite the {@code List} suffix in its name, this is <em>not</em> a {@code @Repeatable}
- * container (unlike {@code Handlers} or {@code OutParameters}, which hold multiple
- * {@code @Handler}/{@code @OutParameter} instances). It is an independent parameter annotation
- * applied to a single collection/array parameter whose elements are joined into one SQL fragment.</p>
+ * container like {@code Handlers} or {@code OutParameters}.</p>
  *
  * <p>Each element is rendered verbatim with {@code N.stringOf} (no quoting or escaping) and the elements are joined
- * with {@code ", "}; a {@code null} element renders as {@code null}, and a {@code null} or empty collection/array
- * renders as an empty string. Only tokens in the original SQL template are replaced.
- * Token-like text within an element remains unchanged.</p>
+ * with {@code ", "}; a {@code null} element renders as {@code null}. A {@code null} or empty collection/array
+ * renders as an empty string, which is usually a SQL syntax error, so guard against it at the call site. Only tokens in
+ * the original SQL template are replaced. Token-like text within an element remains unchanged.</p>
  *
  * <p>Unlike {@link BindList} — which expands a collection into a comma-separated list of JDBC
  * placeholders (with parentheses supplied by the SQL template) — {@code @SqlFragmentList} rewrites the SQL text itself
  * with the comma-joined elements (with no surrounding parentheses and no value binding). Use it
  * for trusted, whitelisted tokens such as column lists, table names, sort keys, or other
  * pre-approved SQL fragments; do not use it for caller-supplied data.</p>
- *
- * <p>The DAO proxy ({@code DaoImpl}) performs these substitutions while assembling the SQL.
- * A {@code null} or empty collection/array produces an empty string in place of the token (which is usually a SQL syntax
- * error — callers should guard against that case).</p>
  *
  * <p>Use this annotation on a collection or array. Applying it to another type or combining it with
  * {@link Bind}, {@link SqlFragment} or {@link BindList} on the same parameter fails DAO creation with
@@ -118,9 +112,7 @@ public @interface SqlFragmentList {
      *
      * <p>The resolved name must correspond to a {@code {name}} token in the surrounding
      * {@link Query @Query} SQL; a name with no matching token fails DAO initialization with
-     * {@code IllegalArgumentException}. The collection/array elements are comma-joined (with no surrounding
-     * parentheses) and rewritten into that token; a {@code null} or empty collection/array yields an empty fragment,
-     * which is usually a SQL syntax error, so guard against it at the call site.</p>
+     * {@code IllegalArgumentException}.</p>
      *
      * @return the template-variable name; empty means use the method parameter name (requires {@code -parameters})
      */

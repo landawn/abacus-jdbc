@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -174,7 +175,7 @@ public class BatchProjectionReviewFixesTest extends TestBase {
         dropped.original = discardedBlob;
 
         final BatchProjection.Handles handles = new BatchProjection.Handles();
-        try (BatchProjection scope = new BatchProjection(dao, info, new PropInfo[] { idProp })) {
+        try (BatchProjection scope = new BatchProjection(dao, info, new PropInfo[] { idProp }, new BatchProjection.Handles())) {
             final PropInfo[] layout = { idProp, originalProp };
             final BatchProjection.Row r1 = BatchProjection.beginRow(info, layout, null);
             assertNotNull(r1);
@@ -213,7 +214,7 @@ public class BatchProjectionReviewFixesTest extends TestBase {
         final Blob blob = mock(Blob.class);
         final Document doc = new Document(null, blob);
 
-        final BatchProjection scope = new BatchProjection(dao, docBean, new PropInfo[] { idProp });
+        final BatchProjection scope = new BatchProjection(dao, docBean, new PropInfo[] { idProp }, new BatchProjection.Handles());
         try (BatchProjection.Handles handles = new BatchProjection.Handles()) {
             try (scope) {
                 final BatchProjection.Row row = BatchProjection.beginRow(docBean, new PropInfo[] { contentProp }, null);
@@ -228,6 +229,32 @@ public class BatchProjectionReviewFixesTest extends TestBase {
         verify(blob, times(1)).free();
     }
 
+    // A read that fails before delivery frees the captured handles. Only a VM error raised by that replaces the read's failure.
+    @Test
+    public void testHandlesUse_ReleasesAfterAFailedReadAndPrefersAVmError() throws SQLException {
+        for (final boolean vmError : new boolean[] { false, true }) {
+            final BeanInfo docBean = ParserUtil.getBeanInfo(Document.class);
+            final Blob blob = mock(Blob.class);
+            final Throwable releaseFailure = vmError ? new InternalError("release") : new SQLException("release");
+            doThrow(releaseFailure).when(blob).free();
+            final SQLException readFailure = new SQLException("read");
+
+            final Throwable thrown = assertThrows(Throwable.class, () -> BatchProjection.Handles.use(handles -> {
+                try (var scope = new BatchProjection(mock(ItemDao.class), docBean, new PropInfo[] { docBean.getPropInfo("id") }, handles)) {
+                    final BatchProjection.Row row = BatchProjection.beginRow(docBean, new PropInfo[] { docBean.getPropInfo("content") }, null);
+                    row.read(0, blob);
+                    final Document doc = new Document("a", blob);
+                    row.finish(doc);
+                    handles.capture(scope, List.of(doc));
+                }
+                throw readFailure;
+            }));
+
+            assertSame(vmError ? releaseFailure : readFailure, thrown);
+            verify(blob, times(1)).free();
+        }
+    }
+
     // F072: Nested scopes with the same BeanInfo but different ID layouts must not cross-publish IDs.
     @Test
     public void testNestedScopesWithDifferentIdsDoNotLeakIdArrayToOuter() {
@@ -237,8 +264,8 @@ public class BatchProjectionReviewFixesTest extends TestBase {
         final PropInfo line = bean.getPropInfo("line");
         final Item item = new Item(new byte[] { 1, 2 }, 7, "x");
 
-        final BatchProjection outer = new BatchProjection(dao, bean, new PropInfo[] { key, line });
-        final BatchProjection inner = new BatchProjection(dao, bean, new PropInfo[] { line, key });
+        final BatchProjection outer = new BatchProjection(dao, bean, new PropInfo[] { key, line }, new BatchProjection.Handles());
+        final BatchProjection inner = new BatchProjection(dao, bean, new PropInfo[] { line, key }, new BatchProjection.Handles());
         try (outer;
              inner) {
             final BatchProjection.Row row = BatchProjection.beginRow(bean, new PropInfo[] { line, key }, null);
@@ -263,8 +290,8 @@ public class BatchProjectionReviewFixesTest extends TestBase {
         final PropInfo line = bean.getPropInfo("line");
         final Item item = new Item(new byte[] { 3 }, 9, "y");
 
-        final BatchProjection outer = new BatchProjection(dao, bean, new PropInfo[] { key, line });
-        final BatchProjection inner = new BatchProjection(dao, bean, new PropInfo[] { key });
+        final BatchProjection outer = new BatchProjection(dao, bean, new PropInfo[] { key, line }, new BatchProjection.Handles());
+        final BatchProjection inner = new BatchProjection(dao, bean, new PropInfo[] { key }, new BatchProjection.Handles());
         try (outer;
              inner) {
             final BatchProjection.Row row = BatchProjection.beginRow(bean, new PropInfo[] { key }, null);

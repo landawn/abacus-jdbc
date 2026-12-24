@@ -20,6 +20,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
+import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.DollarQuoteMode;
 import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.SqlCommentStyle;
 import com.landawn.abacus.util.function.QuadFunction;
 
@@ -37,7 +38,8 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
     void escapeStringContinuationsInsideSubscriptsPreserveBracketBalance() throws SQLException {
         final String expression = "items[length(e'first' -- continued\r\n 'it\\'s ] here')]";
         final int bracket = expression.indexOf('[');
-        assertTrue(JdbcCodeGenerationUtil.startsArrayExpression(expression, bracket, 0, bracket, SqlCommentStyle.NESTED_BLOCKS, false));
+        assertTrue(
+                JdbcCodeGenerationUtil.startsArrayExpression(expression, bracket, 0, bracket, SqlCommentStyle.NESTED_BLOCKS, false, -1, DollarQuoteMode.FULL));
         assertEquals("UPDATE records SET note = " + expression + ", score = 2 WHERE id = 7", JdbcCodeGenerationUtil
                 .convertInsertSqlToUpdateSql(dataSourceReporting("PostgreSQL"), "INSERT INTO records(note, score) VALUES (" + expression + ", 2)", "id = 7"));
     }
@@ -54,15 +56,15 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
             "values_col[\"]\"]", "values_col['a]b']", "values_col[`odd]`]", "values_col[$1]" })
     void startsArrayExpression_ignoresDelimitersInsideSubscriptTokens(final String sql) {
         final int bracket = sql.indexOf('[');
-        assertTrue(JdbcCodeGenerationUtil.startsArrayExpression(sql, bracket, 0, bracket, SqlCommentStyle.FLAT_BLOCKS, false));
-        assertFalse(JdbcCodeGenerationUtil.startsArrayExpression(sql, bracket, 0, bracket, SqlCommentStyle.FLAT_BLOCKS, true));
+        assertTrue(JdbcCodeGenerationUtil.startsArrayExpression(sql, bracket, 0, bracket, SqlCommentStyle.FLAT_BLOCKS, false, -1, DollarQuoteMode.FULL));
+        assertFalse(JdbcCodeGenerationUtil.startsArrayExpression(sql, bracket, 0, bracket, SqlCommentStyle.FLAT_BLOCKS, true, -1, DollarQuoteMode.FULL));
     }
 
     @ParameterizedTest
     @ValueSource(strings = { "col[", "col[1", "col[1)]", "col[fn(1]", "col[1 /* unterminated ]", "col[$tag$open]", "col[1]]", "col[1 -- ignored ]",
             "col['open]", "col[nested[1]", "col[#{a]" })
     void startsArrayExpression_requiresACompleteBalancedSubscript(final String sql) {
-        assertFalse(JdbcCodeGenerationUtil.startsArrayExpression(sql, 3, 0, 3, SqlCommentStyle.FLAT_BLOCKS, false));
+        assertFalse(JdbcCodeGenerationUtil.startsArrayExpression(sql, 3, 0, 3, SqlCommentStyle.FLAT_BLOCKS, false, -1, DollarQuoteMode.FULL));
     }
 
     @Test

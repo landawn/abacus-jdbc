@@ -169,8 +169,7 @@ abstract class DaoConditions {
             if (name == binary.propName() && next == value) {
                 return binary;
             }
-            // The constructor checks a quantified value again. Previously an application ALL, ANY or SOME
-            // was read once more here and again by the builder.
+            // The constructor and then the builder read a quantified value again. Capture an application one once.
             return new Binary(name, binary.operator(), next == value ? capturedQuantifier(value) : next);
         } else if (cond instanceof final AbstractBetween range) {
             return between(range);
@@ -516,8 +515,8 @@ abstract class DaoConditions {
                 // A custom junction is replaced by its snapshot even when no operand changed.
                 changed = new ArrayList<>(children);
             }
-            // The constructor checks every operand again. Previously it read an unchanged application
-            // operand, such as a custom NOT, once more here and the builder read it again to render.
+            // The constructor and then the builder read every operand again. Capture an unchanged
+            // application operand, such as a custom NOT, so both see the same value.
             for (int i = 0; i < size; i++) {
                 final Condition operand = changed.get(i);
                 if (operand == children.get(i)) {
@@ -695,8 +694,8 @@ abstract class DaoConditions {
         if (!exact && on.operator() != Operator.ON) {
             return on;
         }
-        // Previously an application ON was read again by the join and once more by the builder.
-        // Capture it through one read of its predicate, as the builder would.
+        // Capture an application ON through one read of its predicate, as the builder would,
+        // because the join and the builder each read it again.
         final Condition predicate = on.condition();
         if (predicate == null) {
             return on;
@@ -722,8 +721,7 @@ abstract class DaoConditions {
     }
 
     // Criteria checks the operand of each WHERE, GROUP BY, HAVING and ORDER BY again, and the builder
-    // reads it once more to render. Previously an unchanged clause, or an application operand inside it,
-    // was read again here. Capture it once instead, as the builder would.
+    // reads it once more to render. Capture an application clause or operand once, as the builder would.
     private static Condition capturedClause(final Clause clause, final Snapshots snapshots) {
         if (!isBuiltIn(clause)) {
             final Operator operator = clause.operator();

@@ -25,15 +25,13 @@ import com.landawn.abacus.jdbc.dao.CrudDao;
 
 /**
  * Provides DAO-level configuration options that affect query generation and execution behavior.
- * This annotation allows fine-tuning of various framework behaviors at the DAO interface level,
- * overriding global defaults for specific use cases.
  *
  * <p>Configuration options include:</p>
  * <ul>
  *   <li>Automatic LIMIT clause addition for single-result queries</li>
  *   <li>ID generation behavior for insert operations</li>
  *   <li>Join condition handling with {@code null} values</li>
- *   <li>Column fetching strategies for Dataset queries</li>
+ *   <li>Column-value typing for {@code Dataset} queries</li>
  * </ul>
  *
  * <p>Only one {@code @DaoConfig} applies to a DAO: the one on the DAO interface itself or, when it has
@@ -245,11 +243,6 @@ public @interface DaoConfig {
      * column-value mapping. In both cases the {@code Dataset} contains every column produced by the SQL
      * (including joined, calculated, or aggregated columns without a corresponding entity property), under its
      * SQL column label.</p>
-     *
-     * <p>This setting applies to every built-in <em>and</em> {@link Query @Query}-based method that returns a
-     * {@code Dataset} and does not carry a method-level {@link FetchColumnByEntityClass @FetchColumnByEntityClass}
-     * (which always wins over this default), and to the built-in {@code paginate(...)} overloads that stream
-     * {@code Dataset} pages. The SQL text declared by {@code @Query} is never rewritten.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
