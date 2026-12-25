@@ -44,8 +44,33 @@ class JdbcRowMapperDeclinedCollectionHandleTest extends TestBase {
         return rs;
     }
 
+    public static final class Prefixed extends ArrayList<Object> {
+        private static final long serialVersionUID = 1L;
+
+        public Prefixed() {
+            add("prefix");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void aConstructorPrefixDoesNotHideOwnedHandlesOnFailure(final boolean laterRow) throws SQLException {
+        final ResultSet rs = resultSet(2);
+        final java.sql.Array handle = mock(java.sql.Array.class);
+        when(rs.getObject(1)).thenReturn(handle);
+        when(rs.next()).thenReturn(true).thenThrow(new SQLException("cursor"));
+        if (!laterRow) {
+            when(rs.getObject(2)).thenThrow(new SQLException("column"));
+        }
+
+        final Jdbc.BiRowMapper<Prefixed> mapper = Jdbc.BiRowMapper.to(Prefixed.class);
+        final SQLException failure = assertThrows(SQLException.class, () -> Jdbc.BiResultExtractor.toList(mapper).apply(rs, List.of("a", "b")));
+        assertEquals(laterRow ? "cursor" : "column", failure.getMessage());
+        verify(handle).free();
+    }
+
     /** Declines every handle after the first. */
-    private static final class OneHandleOnly extends ArrayList<Object> {
+    public static final class OneHandleOnly extends ArrayList<Object> {
         private static final long serialVersionUID = 1L;
 
         @Override
@@ -55,6 +80,27 @@ class JdbcRowMapperDeclinedCollectionHandleTest extends TestBase {
             }
             return super.add(value);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void aClassMappedListReleasesOnlyTheHandlesNoRowAccepted(final boolean filtered) throws SQLException {
+        final ResultSet rs = resultSet(3);
+        final java.sql.Array first = mock(java.sql.Array.class);
+        final java.sql.Array next = mock(java.sql.Array.class);
+        final java.sql.Array dropped = mock(java.sql.Array.class);
+        when(rs.next()).thenReturn(true, true, false);
+        when(rs.getObject(1)).thenReturn(first, next);
+        when(rs.getObject(2)).thenReturn("text");
+        when(rs.getObject(3)).thenReturn(next, dropped);
+        final Jdbc.BiRowMapper<OneHandleOnly> mapper = filtered ? Jdbc.BiRowMapper.to(OneHandleOnly.class, name -> !"skip".equals(name), null)
+                : Jdbc.BiRowMapper.to(OneHandleOnly.class);
+
+        final List<OneHandleOnly> rows = Jdbc.BiResultExtractor.toList(mapper).apply(rs, List.of("a", "skip", "b"));
+        assertEquals(filtered ? List.of(List.of(first), List.of(next)) : List.of(List.of(first, "text"), List.of(next, "text")), rows);
+        verify(first, never()).free();
+        verify(next, never()).free();
+        verify(dropped).free();
     }
 
     private static <C extends Collection<?>> Collection<?> map(final String factory, final ResultSet rs, final IntFunction<C> supplier) throws SQLException {

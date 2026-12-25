@@ -49,7 +49,7 @@ import java.lang.annotation.Target;
  * public interface UserDao extends CrudDao<User, Long, UserDao> {
  *     // Read user columns with the User property types
  *     @Query("SELECT u.*, d.department_name FROM users u JOIN departments d ON u.dept_id = d.id")
- *     @FetchColumnByEntityClass(true)  // This is default, can be omitted
+ *     @FetchColumnByEntityClass(true)  // Optional if the DAO-level default is true
  *     Dataset queryUsersWithDepartment() throws SQLException;
  *
  *     // Read every column with the default column-value mapping

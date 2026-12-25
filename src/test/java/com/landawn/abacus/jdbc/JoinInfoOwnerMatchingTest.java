@@ -181,6 +181,21 @@ class JoinInfoOwnerMatchingTest extends TestBase {
     }
 
     @Test
+    void compositeKeyCanNormalizeATypedArrayWithoutWritingStringsIntoIt() {
+        final Owner owner = owner("X");
+        owner.setAlias(new StringBuilder("abc"));
+        owner.setTenant(new StringBuilder("X"));
+        final Item item = new Item();
+        final StringBuilder[] key = { new StringBuilder("abc"), new StringBuilder("X") };
+
+        join("byAliasTenant").setJoinPropEntities(List.of(owner), Map.of(key, List.of(item)));
+
+        assertSame(item, owner.getByAliasTenant().getFirst());
+        assertEquals("abc", key[0].toString());
+        assertEquals("X", key[1].toString());
+    }
+
+    @Test
     void setJoinPropEntities_mergesEqualMutableKeysAndSkipsMissingGroups() {
         final Owner first = owner("one");
         final Owner second = owner("two");
@@ -302,11 +317,15 @@ class JoinInfoOwnerMatchingTest extends TestBase {
         private List<Item> byAlias;
         @JoinedBy({ "alias", "price" })
         private List<Item> byAliasPrice;
+        private StringBuilder tenant;
+        @JoinedBy({ "alias", "tenant" })
+        private List<Item> byAliasTenant;
     }
 
     @Data
     public static class Item {
         private StringBuilder alias;
+        private StringBuilder tenant;
         private String code;
         private BigDecimal price;
         private String region;

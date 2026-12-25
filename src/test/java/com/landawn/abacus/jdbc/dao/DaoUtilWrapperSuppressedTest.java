@@ -36,6 +36,17 @@ class DaoUtilWrapperSuppressedTest extends TestBase {
     private static final int UNCHECKED_COMPLETE_SUM = 3;
 
     @Test
+    void workerFailureTranslationRetainsTheOriginalSqlFailureAndWrapperDiagnostics() {
+        final SQLException sql = new SQLException("worker query");
+        final IOException cleanup = new IOException("cleanup");
+        final InvocationTargetException carrier = wrapped(sql, cleanup);
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> DaoUtil.throwUncheckedSQLException.accept(carrier));
+        assertSame(sql, thrown.getCause());
+        assertSuppressed(thrown, cleanup);
+    }
+
+    @Test
     void carrierWithoutACauseRemainsTheReportedFailure() {
         final InvocationTargetException carrier = new InvocationTargetException(null);
         assertSame(carrier, DaoUtil.unwrapCarrier(carrier));

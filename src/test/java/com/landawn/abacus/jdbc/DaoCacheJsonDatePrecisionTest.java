@@ -38,6 +38,7 @@ import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.annotation.CacheSerialization;
 import com.landawn.abacus.jdbc.dao.NonUpdateCrudDao;
+import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.u;
 
@@ -96,6 +97,34 @@ class DaoCacheJsonDatePrecisionTest {
         }
     }
 
+    public static class SubSqlDate extends java.sql.Date {
+        private static final long serialVersionUID = 1L;
+
+        public SubSqlDate(final long time) {
+            super(time);
+        }
+    }
+
+    public static class SubTime extends java.sql.Time {
+        private static final long serialVersionUID = 1L;
+
+        public SubTime(final long time) {
+            super(time);
+        }
+    }
+
+    public static class DatedValue extends Value {
+        private Date when;
+
+        public Date getWhen() {
+            return when;
+        }
+
+        public void setWhen(final Date when) {
+            this.when = when;
+        }
+    }
+
     public static class ReverseDateMap extends TreeMap<Date, String> {
         private static final long serialVersionUID = 1L;
 
@@ -122,6 +151,21 @@ class DaoCacheJsonDatePrecisionTest {
         }
 
         @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default List<u.Optional<SubDate>> getNestedDates(final String key) {
+            return (List<u.Optional<SubDate>>) results.get(key);
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default List<SubDate> getDates(final String key) {
+            return (List<SubDate>) results.get(key);
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default Map<String, SubDate> getDateValues(final String key) {
+            return (Map<String, SubDate>) results.get(key);
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
         default <V> u.Nullable<V> getNullable(final String key) {
             return (u.Nullable<V>) results.get(key);
         }
@@ -144,6 +188,21 @@ class DaoCacheJsonDatePrecisionTest {
         @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
         default List<Map<Date, String>> getNested(final String key) {
             return (List<Map<Date, String>>) results.get(key);
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default List<Map<Object, String>> getNestedUntyped(final String key) {
+            return (List<Map<Object, String>>) results.get(key);
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default List<DatedValue> getDatedValues(final String key) {
+            return (List<DatedValue>) results.get(key);
+        }
+
+        @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+        default Dataset getDataset(final String key) {
+            return (Dataset) results.get(key);
         }
 
         @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
@@ -271,6 +330,67 @@ class DaoCacheJsonDatePrecisionTest {
         assertEquals(MILLIS, cached("optional", u.Optional.of(new Date(MILLIS)), () -> dao.getOptional("optional")).get().getTime());
         assertEquals(MILLIS, cached("nullable", u.Nullable.of(new Date(MILLIS)), () -> dao.<Date> getNullable("nullable")).get().getTime());
         assertEquals(MILLIS, cached("jdkOptional", java.util.Optional.of(new Date(MILLIS)), () -> dao.getJdkOptional("jdkOptional")).get().getTime());
+    }
+
+    @Test
+    void nestedHeldDateKeepsItsTypeAndMilliseconds() {
+        final SubDate source = new SubDate(MILLIS);
+        final List<u.Optional<SubDate>> result = cached("nestedDate", new ArrayList<>(List.of(u.Optional.of(source))), () -> dao.getNestedDates("nestedDate"));
+        final SubDate copy = result.getFirst().get();
+
+        assertNotSame(source, copy);
+        assertEquals(MILLIS, copy.getTime());
+    }
+
+    @Test
+    void dateSubclassSurvivesCollectionAndMapCopies() {
+        final SubDate source = new SubDate(MILLIS);
+        final List<SubDate> list = cached("dates", new ArrayList<>(List.of(source)), () -> dao.getDates("dates"));
+        final Map<String, SubDate> map = cached("dateValues", new HashMap<>(Map.of("date", source)), () -> dao.getDateValues("dateValues"));
+
+        assertNotSame(source, list.getFirst());
+        assertEquals(MILLIS, list.getFirst().getTime());
+        assertNotSame(source, map.get("date"));
+        assertEquals(MILLIS, map.get("date").getTime());
+    }
+
+    // A key keeps its class where the key type is a date, and otherwise becomes the parser's String, for every date base class.
+    @Test
+    void dateSubclassMapKeysFollowTheDeclaredKeyType() {
+        for (final Date source : List.of(new SubDate(MILLIS), new SubSqlDate(MILLIS), new SubTime(MILLIS))) {
+            final String name = source.getClass().getSimpleName();
+            final Date typed = cached("typed" + name, new ArrayList<>(List.of(new HashMap<>(Map.of(source, "a")))), () -> dao.getNested("typed" + name))
+                    .getFirst()
+                    .keySet()
+                    .iterator()
+                    .next();
+            assertNotSame(source, typed);
+            assertEquals(source.getClass(), typed.getClass());
+            assertEquals(MILLIS, typed.getTime());
+
+            final Map<Object, String> untypedKeys = new HashMap<>();
+            untypedKeys.put(source, "a");
+            final Object untyped = cached("untyped" + name, new ArrayList<>(List.of(untypedKeys)), () -> dao.getNestedUntyped("untyped" + name)).getFirst()
+                    .keySet()
+                    .iterator()
+                    .next();
+            assertEquals(String.class, untyped.getClass(), name);
+        }
+    }
+
+    // The JSON parser copies beans and datasets itself, so only the time of a custom date subclass survives there.
+    @Test
+    void dateSubclassInABeanPropertyOrDatasetBecomesAPlainDate() {
+        final DatedValue value = new DatedValue();
+        value.setWhen(new SubDate(MILLIS));
+        final Date property = cached("datedValues", new ArrayList<>(List.of(value)), () -> dao.getDatedValues("datedValues")).getFirst().getWhen();
+        assertEquals(Date.class, property.getClass());
+        assertEquals(MILLIS, property.getTime());
+
+        final Dataset dataset = Dataset.rows(List.of("d"), List.of(List.<Object> of(new SubDate(MILLIS))));
+        final Date cell = cached("dataset", dataset, () -> dao.getDataset("dataset")).get(0, 0);
+        assertEquals(Date.class, cell.getClass());
+        assertEquals(MILLIS, cell.getTime());
     }
 
     @Test

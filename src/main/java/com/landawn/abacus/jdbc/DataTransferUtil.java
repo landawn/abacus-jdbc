@@ -2447,8 +2447,10 @@ public final class DataTransferUtil {
      * Exports data from the database to a CSV file using the specified DataSource and SQL query.
      * This method executes the query and writes all results to the specified file.
      *
-     * <p>The output CSV file will include a header row with column names from the query result.
-     * Each value in the CSV will be properly quoted and escaped according to CSV standards.</p>
+     * <p>The first record contains the result-set column labels, including SQL aliases. The row count excludes
+     * this header. SQL {@code NULL} is written as unquoted {@code null}, which the default CSV parser
+     * reads as the string {@code "null"}. Choose a distinct representation in the SELECT if a later import
+     * must distinguish SQL {@code NULL} from the literal string.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2489,8 +2491,9 @@ public final class DataTransferUtil {
      * Exports data from the database to a CSV file using the provided Connection and SQL query.
      * This method provides direct control over the database connection used for export.
      *
-     * <p>The query is executed with optimal settings for large result sets, including
-     * forward-only, read-only cursor and appropriate fetch size for better performance.</p>
+     * <p>The export requests a forward-only, read-only result set and applies the fetch settings described
+     * in the class documentation. The driver may buffer the full result. For a PostgreSQL cursor, disable
+     * auto-commit on the supplied connection before the export and finish the transaction afterwards.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2814,8 +2817,9 @@ public final class DataTransferUtil {
      * Exports data from the database to a CSV Writer using the provided Connection and SQL query.
      * This method executes the query and streams results directly to the Writer.
      *
-     * <p>This method is optimized for large result sets with appropriate cursor and fetch size settings.
-     * The Writer is flushed (but not closed) by this method before it returns.</p>
+     * <p>A successful export flushes the writer and leaves it open. If the query or the writer fails after
+     * the header has been written, the destination can contain a partial CSV. The caller owns the connection
+     * and its transaction.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4626,7 +4630,7 @@ public final class DataTransferUtil {
     /**
      * Creates a parameter setter for a {@link PreparedQuery} using the provided {@link ColumnGetter}.
      *
-     * <p>The returned {@link Throwables.BiConsumer} caches the column count for each result set.
+     * <p>The returned {@link Throwables.BiConsumer} caches the column count for the last result set it saw.
      * When a result set is also its own metadata, as with SQLite JDBC, the setter reads the current
      * count on each call because the driver can reuse that object for a different query.
      * For each column index {@code 1..columnCount}, it calls

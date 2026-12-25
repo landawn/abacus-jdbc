@@ -231,7 +231,9 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * and the write. A failure in either step marks the transaction rollback-only. Outside a transaction
      * the statements run independently, including on externally managed connections, as they do on a DAO whose
      * {@code dataSource()} returns {@code null} (a custom or delegating implementation). Two concurrent calls
-     * can both see no match. A unique constraint on the match columns prevents duplicate rows.</p>
+     * can both see no match. Enforce uniqueness in the database using the same comparison rules as the
+     * lookup. A unique constraint that permits multiple {@code NULL} values can still allow duplicates
+     * for a predicate that matches {@code IS NULL}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -432,8 +434,10 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * when the driver converts using the JVM default time zone.</p>
      *
      * <p>Each update keeps the loaded match values and ID, copying non-null values
-     * from the other properties (a mapped, updatable primitive value is never {@code null}, so it is copied). A row with a null ID component is updated by the original match
-     * columns because a nullable ID need not be unique. If a batch lookup cannot establish that such
+     * from the other properties (a mapped, updatable primitive value is never {@code null}, so it is copied).
+     * A nullable ID need not be unique. When a row has a null ID component, the UPDATE uses the
+     * match values captured from the first input that selected that row and excludes match and ID columns
+     * from the assignments. It skips the update if no writable columns remain. If a batch lookup cannot establish that such
      * a match is unique, the DAO verifies it individually before writing. Enforce uniqueness on complete
      * IDs and on the match columns. The DAO rejects a reported update total larger than the number of
      * distinct by-ID updates, but drivers can omit counts or report {@code SUCCESS_NO_INFO}.</p>
@@ -447,10 +451,11 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * the database's comparison rules.</p>
      *
      * <p>For multiple inputs or within an existing transaction, one scope covers all lookups and writes.
-     * A failure marks an enclosing transaction rollback-only. A single input outside a transaction follows
-     * {@link #upsert(Object, Condition)}. A DAO whose {@code dataSource()} returns {@code null} (a custom or delegating
-     * implementation) cannot open that scope: a single input then runs without a transaction, and more than one input is rejected
-     * with an {@link IllegalStateException} before any statement runs. With auto-commit enabled, an excessive update count can
+     * A failure marks an enclosing transaction rollback-only. For a single input outside a transaction, the
+     * lookup and write run independently. The write can still open its own scope under the rules of
+     * {@link #batchInsert(Collection, int)}. If a custom DAO returns {@code null} from {@code dataSource()},
+     * an upsert of multiple inputs throws {@link IllegalStateException} before any statement runs.
+     * With auto-commit enabled, an excessive update count can
      * be detected only after the database has committed the update. Generated IDs follow the rollback rules of {@link CrudDao},
      * including the owning Spring transaction when tracking and synchronization are enabled.</p>
      *

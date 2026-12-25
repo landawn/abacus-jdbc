@@ -180,7 +180,9 @@ public enum CacheSerialization {
      * {@code Arrays.asList(...)}, a {@code Collections.unmodifiable*} view or {@code Collections.asLifoQueue(...)},
      * and public JDK classes without a no-argument constructor, such as {@code ArrayBlockingQueue}. A top-level
      * collection or map of such a class is rebuilt instead as the first of these default containers that the method's
-     * return type accepts, iterating like the source:</p>
+     * return type accepts, iterating like the source. The default containers also apply to
+     * {@code Collections.emptyList()}, {@code Collections.emptySet()} and {@code Collections.emptyMap()},
+     * even when the JVM opens {@code java.util} to reflection.</p>
      * <ul>
      *   <li>collection: {@code ArrayList}, else {@code LinkedList} (for a declared {@code Queue} or {@code Deque}), else
      *       {@code LinkedBlockingDeque} (for a declared {@code BlockingQueue} or {@code BlockingDeque})</li>
@@ -217,7 +219,12 @@ public enum CacheSerialization {
      * are read back with the JSON parser's default types (for example, a {@code Long} id may come back as an
      * {@code Integer}) unless the runtime-class fallback above applies to them.</p>
      *
-     * <p><b>Dates and times.</b> A {@code java.util.Date} keeps its milliseconds. One that is a map key inside a bean property, or a map
+     * <p><b>Dates and times.</b> A {@code java.util.Date} keeps its milliseconds. The cache clones custom date subclasses
+     * to preserve their runtime class, including in collections, map values and nested optional or nullable wrappers.
+     * Any extra fields follow the subclass's {@code clone()} behavior, and a {@code clone()} that throws fails the call.
+     * Beans and {@code Dataset} values are copied by the JSON parser, which reads a custom date subclass back as its
+     * standard date type. A bean property declared as such a subclass therefore fails the call; declare it as the
+     * standard type instead. A date that is a map key inside a bean property, or a map
      * key whose key type does not resolve to a date type (for example in a nested, unsorted {@code Map<Object, V>}:
      * only the top-level map and sorted maps fall back to the keys' common runtime class), is still copied through
      * its string form, which has whole seconds only (an untyped key comes back as that {@code String}).</p>

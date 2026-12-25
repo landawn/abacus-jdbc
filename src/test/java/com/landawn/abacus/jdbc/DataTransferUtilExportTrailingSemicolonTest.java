@@ -76,6 +76,8 @@ class DataTransferUtilExportTrailingSemicolonTest extends TestBase {
                 Arguments.of("PostgreSQL", "SELECT $q$a; /* $q$; /* cost $5 */", "SELECT $q$a; /* $q$ /* cost $5 */"), //
                 Arguments.of("H2", "SELECT id FROM t; /* a; b */", "SELECT id FROM t /* a; b */"), //
                 Arguments.of("MySQL", "SELECT id FROM t; # tail", "SELECT id FROM t # tail"), //
+                Arguments.of("SQLite", "SELECT @item(a;--b); -- tail", "SELECT @item(a;--b) -- tail"), //
+                Arguments.of("PostgreSQL", "SELECT cost$usd FROM prices; -- tail", "SELECT cost$usd FROM prices -- tail"), //
                 Arguments.of("H2", "SELECT ';' FROM t; -- c", "SELECT ';' FROM t -- c"), //
                 Arguments.of("H2", "SELECT \"a;\" FROM t; -- c", "SELECT \"a;\" FROM t -- c"), //
                 Arguments.of("MySQL", "SELECT `a;` FROM t; /* c */", "SELECT `a;` FROM t /* c */"), //

@@ -6,10 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.DynamicTest.dynamicTest;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -18,6 +22,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.SortedMap;
 import java.util.SortedSet;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import org.junit.jupiter.api.AfterAll;
@@ -26,6 +31,7 @@ import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
+import org.junit.jupiter.api.io.TempDir;
 
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.jdbc.annotation.CacheResult;
@@ -476,8 +482,8 @@ class DaoCacheJsonOuterContainersTest {
 
     @Test
     void untypedRootsRebuildUniformContainersTheParserCannotConstructFromTheirRuntimeShape() {
-        // Collections.emptyList()/emptyMap()/emptySet() have a no-argument constructor, but a private one of java.base that the
-        // parser cannot call; an anonymous container class it rejects. Naming such a class as the inferred element type failed
+        // Collections.emptyList()/emptyMap()/emptySet() have a private no-argument constructor in java.base.
+        // The parser also rejects anonymous containers. Naming such a class as the inferred element type failed
         // the copy, and so the call, after the method had returned its result.
         results.put("emptyLists", new ArrayList<>(List.of(java.util.Collections.emptyList(), java.util.Collections.emptyList())));
         assertEquals(List.of(List.of(), List.of()), dao.getUntypedList("emptyLists"));
@@ -650,6 +656,91 @@ class DaoCacheJsonOuterContainersTest {
             }
             copy.add(99L);
             assertEquals(expectedOrder, new ArrayList<>(dao.getSortedLongs(key)), key + ": the cached copy is isolated");
+        }
+    }
+
+    @Test
+    void privateJdkEmptySetUsesTheDefaultContainer() {
+        final Set<Long> source = java.util.Collections.emptySet();
+        results.put("emptySet", source);
+        assertSame(source, dao.getLongSet("emptySet"));
+        results.put("emptySet", null);
+
+        final Set<Long> copy = dao.getLongSet("emptySet");
+        assertSame(LinkedHashSet.class, copy.getClass());
+        copy.add(5L);
+        assertEquals(Set.of(), dao.getLongSet("emptySet"));
+    }
+
+    @Test
+    void privateJdkEmptySortedContainersUseMutableIsolatedCopies() {
+        for (final boolean navigable : new boolean[] { false, true }) {
+            final String setKey = navigable ? "emptyNavigableSet" : "emptySortedSet";
+            final SortedSet<Long> set = navigable ? Collections.emptyNavigableSet() : Collections.emptySortedSet();
+            results.put(setKey, set);
+            assertSame(set, dao.getSortedLongs(setKey));
+            results.remove(setKey);
+            final SortedSet<Long> setCopy = dao.getSortedLongs(setKey);
+            setCopy.add(2L);
+            setCopy.add(1L);
+            assertEquals(List.of(1L, 2L), new ArrayList<>(setCopy), setKey);
+            assertTrue(dao.getSortedLongs(setKey).isEmpty(), setKey);
+
+            final String mapKey = navigable ? "emptyNavigableMap" : "emptySortedMap";
+            final SortedMap<Long, Value> map = navigable ? Collections.emptyNavigableMap() : Collections.emptySortedMap();
+            results.put(mapKey, map);
+            assertSame(map, dao.getSortedValues(mapKey));
+            results.remove(mapKey);
+            final SortedMap<Long, Value> mapCopy = dao.getSortedValues(mapKey);
+            mapCopy.put(2L, new Value(2, "two"));
+            mapCopy.put(1L, new Value(1, "one"));
+            assertEquals(List.of(1L, 2L), new ArrayList<>(mapCopy.keySet()), mapKey);
+            assertTrue(dao.getSortedValues(mapKey).isEmpty(), mapKey);
+        }
+    }
+
+    // Opening java.util makes the JDK's private empty-container constructors accessible. Verify
+    // in a second JVM that this does not change the mutability of a cached copy.
+    @Test
+    void privateJdkEmptyContainersUseTheSameFallbackWhenJavaUtilIsOpen(@TempDir final Path directory) throws Exception {
+        final Path output = directory.resolve("probe.log");
+        final String executable = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
+        final Process process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", executable).toString(), "-Xmx256m", "-XX:+UseSerialGC",
+                "--add-opens", "java.base/java.util=ALL-UNNAMED", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-cp",
+                System.getProperty("java.class.path"), OpenJavaUtilProbe.class.getName()).redirectErrorStream(true).redirectOutput(output.toFile()).start();
+        try {
+            assertTrue(process.waitFor(120, TimeUnit.SECONDS), "The probe did not finish");
+            assertEquals(0, process.exitValue(), () -> readOutput(output));
+            assertTrue(readOutput(output).contains(OpenJavaUtilProbe.PASSED), () -> readOutput(output));
+        } finally {
+            process.destroyForcibly().waitFor();
+        }
+    }
+
+    private static String readOutput(final Path output) {
+        try {
+            return Files.readString(output);
+        } catch (final java.io.IOException e) {
+            return e.toString();
+        }
+    }
+
+    public static final class OpenJavaUtilProbe {
+        static final String PASSED = "OPEN JAVA.UTIL PASSED";
+
+        public static void main(final String[] args) {
+            assertTrue(List.class.getModule().isOpen("java.util", OpenJavaUtilProbe.class.getModule()));
+            setUp();
+            try {
+                final DaoCacheJsonOuterContainersTest test = new DaoCacheJsonOuterContainersTest();
+                test.privateJdkEmptySetUsesTheDefaultContainer();
+                test.privateJdkEmptySortedContainersUseMutableIsolatedCopies();
+                test.factoryAndEmptyRootsAreRebuiltAsDefaultContainers();
+                test.untypedRootsRebuildUniformContainersTheParserCannotConstructFromTheirRuntimeShape();
+            } finally {
+                tearDown();
+            }
+            System.out.println(PASSED);
         }
     }
 

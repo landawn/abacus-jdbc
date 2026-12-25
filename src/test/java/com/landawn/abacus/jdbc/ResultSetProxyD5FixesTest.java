@@ -172,7 +172,7 @@ class ResultSetProxyD5FixesTest extends TestBase {
         assertSame(ts2, proxy.getObject(1));
 
         verify(metadata, times(1)).getColumnClassName(1);
-        verify(delegate, times(1)).getObject(1);
+        verify(delegate, times(2)).getObject(1);
         verify(delegate, times(2)).getTimestamp(1);
     }
 

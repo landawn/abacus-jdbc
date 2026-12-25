@@ -48,7 +48,8 @@ import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple2;
 
 /**
- * Tracks mapped IDs, JDBC handles and streams opened from LOBs during one {@code batchGet} call to {@code list}.
+ * Tracks mapped IDs, JDBC handles and LOB streams for one read during {@code batchGet},
+ * {@code refresh} or {@code batchRefresh}.
  * An override or handler can omit a key, restore its input arguments or redact IDs before returning.
  * Only the mapper knows which values came from direct ID columns.
  */
@@ -78,7 +79,7 @@ public final class BatchProjection implements AutoCloseable {
     /**
      * Starts tracking on this thread. Close in reverse order, including on failure.
      *
-     * @param dao the DAO invoking the list method
+     * @param dao the DAO performing the read
      * @param bean the target entity metadata
      * @param ids the entity's ID properties in declaration order. Empty if the caller needs no IDs: those of the
      *        nearest enclosing projection of the same entity, if any, are then captured for that projection.
@@ -339,8 +340,9 @@ public final class BatchProjection implements AutoCloseable {
     }
 
     /**
-     * Defers releasing duplicate rows' JDBC handles until all batches have reported their retained rows.
-     * A later batch may return the very same locator. Only rows passed back to batchGet participate.
+     * Defers releasing discarded rows' JDBC handles until the operation has identified the retained
+     * rows or refreshed targets. A later query may return the same locator. On failure, the collector
+     * releases pending owned handles, including those captured before a mapper or handler failed.
      */
     @Internal
     public static final class Handles implements AutoCloseable {
@@ -366,11 +368,11 @@ public final class BatchProjection implements AutoCloseable {
         }
 
         /**
-         * Registers handles mapped into the actual list result, including locators wrapped by a
+         * Registers handles mapped into the returned rows, including locators wrapped by a
          * property conversion. Unrelated reads by the override do not participate.
          *
          * @param projection this batch's mapping scope, if any
-         * @param rows rows returned by the list call
+         * @param rows rows returned by this read
          */
         public void capture(final BatchProjection projection, final List<?> rows) {
             rowCount += rows.size();
@@ -425,7 +427,7 @@ public final class BatchProjection implements AutoCloseable {
         }
 
         /**
-         * Completes a batch lookup. Mark results containing mapped JDBC handles so DAO caches skip them
+         * Completes a batch lookup. Marks results containing mapped JDBC handles so DAO caches skip them
          * and an outer handler can release the original handles if it prevents delivery.
          *
          * @param <T> the row type

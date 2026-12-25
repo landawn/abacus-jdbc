@@ -108,6 +108,23 @@ class JdbcCodeGenerationNestedMemberTypeTest extends JdbcCodeGenerationUtilTestS
     }
 
     @Test
+    void sealedMemberInheritsEntryFromAnImportedMapBeforeThePermitsClause(@TempDir final Path directory) throws IOException {
+        final String type = "address.Entry<String, String>";
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                EntityCodeConfig.builder()
+                        .className("OrderHistory")
+                        .classNamesToImport(List.of("java.util.List", "java.util.SortedMap"))
+                        .fieldTypeConverter((entity, field, column, original) -> "status".equals(column) ? type : original)
+                        .additionalClassBodySource("""
+                                public sealed interface address extends SortedMap<String, /* value */ List<String>> permits LocalAddress { }
+                                public non-sealed interface LocalAddress extends address { }
+                                """)
+                        .build());
+
+        assertCompiles(type, code, directory);
+    }
+
+    @Test
     void qualifiedBaseCanUseTheSameInheritedMemberAlongTwoPaths(@TempDir final Path directory) throws IOException {
         final String type = "address.Kind.Code";
         assertCompiles(type, generate(type, """

@@ -1509,6 +1509,11 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * including repeated IDs across batches. Only requested properties are changed, so
      * selecting just non-ID properties preserves the original spelling of each ID.</p>
      *
+     * <p>The merge copies SQL {@code NULL} over a stale value. It can also copy the same JDBC
+     * handle or LOB stream into multiple targets that share an ID. Coordinate use and release of
+     * shared handles. Previously stored handles remain the caller's responsibility. If a setter
+     * fails, changes already made to Java objects are not rolled back.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * List<User> cachedUsers = getCachedUsers();   // 8000 cached entities

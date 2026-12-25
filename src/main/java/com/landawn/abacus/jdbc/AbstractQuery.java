@@ -40,7 +40,6 @@ import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -54,6 +53,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -127,6 +127,9 @@ import com.landawn.abacus.util.stream.Stream;
  * and individual JDBC setters do not generally close the query when they fail.</p>
  *
  * <p>Single-result reads and generated-key reads close their cursor even if the query is reusable.
+ * Generated-key reads follow the same ownership rules as ordinary queries. The default reader
+ * and built-in scalar, array, list and map readers release undelivered handles if reading the
+ * keys or closing the cursor or query fails. Custom key extractors manage their own handles.
  * A close failure after a successful read propagates on its own. When both an operation and cleanup
  * fail, the first failure propagates with later distinct failures suppressed. One rule overrides this
  * and every other description of suppressed cleanup failures: the first {@link VirtualMachineError} takes
@@ -321,11 +324,22 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
     // Set only while a generated DAO binds inputs whose ownership can matter during cleanup.
     Consumer<Object> bindingObserver;
+    private WeakIdentityConcurrentMap<Boolean> boundHandles;
 
     final void observeBinding(final Object value) {
         if (bindingObserver != null) {
             bindingObserver.accept(value);
+        } else {
+            // Direct queries have no DAO invocation scope. The driver can return the same
+            // handle from any row of a batch, even after clearing its parameter slots.
+            boundHandles = JdbcUtil.HandleProtection.remember(boundHandles, value);
         }
+    }
+
+    // Close the scope in the execution's finally block, after cursor and query cleanup.
+    // Either close can prevent delivery, even after close() has cleared the query fields.
+    final JdbcUtil.HandleProtection protectInputs() {
+        return JdbcUtil.HandleProtection.enter(boundHandles);
     }
 
     /** A transfer's binding query borrows a statement whose lifetime is managed by the transfer or its caller. */
@@ -2119,6 +2133,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         the driver fails to bind the {@code value}
      */
     public This setBlob(final int parameterIndex, final java.sql.Blob value) throws SQLException {
+        observeBinding(value);
         stmt.setBlob(parameterIndex, value);
 
         return self();
@@ -2192,6 +2207,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         the driver fails to bind the {@code value}
      */
     public This setClob(final int parameterIndex, final java.sql.Clob value) throws SQLException {
+        observeBinding(value);
         stmt.setClob(parameterIndex, value);
         return self();
     }
@@ -2262,6 +2278,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         the driver fails to bind the {@code value}
      */
     public This setNClob(final int parameterIndex, final java.sql.NClob value) throws SQLException {
+        observeBinding(value);
         stmt.setNClob(parameterIndex, value);
 
         return self();
@@ -2351,6 +2368,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         the driver fails to bind the {@code value}
      */
     public This setArray(final int parameterIndex, final java.sql.Array value) throws SQLException {
+        observeBinding(value);
         stmt.setArray(parameterIndex, value);
 
         return self();
@@ -2377,6 +2395,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         the driver fails to bind the {@code value}
      */
     public This setSQLXML(final int parameterIndex, final java.sql.SQLXML value) throws SQLException {
+        observeBinding(value);
         stmt.setSQLXML(parameterIndex, value);
 
         return self();
@@ -2457,18 +2476,22 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         if (value == null) {
             stmt.setObject(parameterIndex, value);
         } else {
-            final Type<Object> rawType = JdbcUtil.runtimeParameterType(value);
-            if (Jdbc.needsHolderUnwrap(value, rawType)) {
-                final Jdbc.UnwrappedParameter resolved = Jdbc.unwrapBuiltInHolder(value, rawType);
-                observeBinding(resolved.value());
-                Jdbc.setUnwrappedTypedParameter(stmt, parameterIndex, resolved.type(), resolved.value());
-            } else {
-                observeBinding(value);
-                Jdbc.setUnwrappedTypedParameter(stmt, parameterIndex, rawType, value);
-            }
+            bindTypedParameter(parameterIndex, JdbcUtil.runtimeParameterType(value), value);
         }
 
         return self();
+    }
+
+    // Resolve a mutable holder once so tracking and the driver see the same identity.
+    final void bindTypedParameter(final int index, final Type<?> type, final Object value) throws SQLException {
+        if (Jdbc.needsHolderUnwrap(value, type)) {
+            final Jdbc.UnwrappedParameter resolved = Jdbc.unwrapBuiltInHolder(value, type);
+            observeBinding(resolved.value());
+            Jdbc.setUnwrappedTypedParameter(stmt, index, resolved.type(), resolved.value());
+        } else {
+            observeBinding(value);
+            Jdbc.setUnwrappedTypedParameter(stmt, index, type, value);
+        }
     }
 
     /**
@@ -2497,6 +2520,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             // inconsistently, while setNull(i, sqlType) is the spec'd way to write a typed SQL NULL.
             stmt.setNull(parameterIndex, sqlType);
         } else {
+            observeBinding(value);
             stmt.setObject(parameterIndex, value, sqlType);
         }
 
@@ -2531,6 +2555,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             // scale/length is irrelevant for a SQL NULL, so route to the dedicated setNull path (see setObject(int, Object, int)).
             stmt.setNull(parameterIndex, sqlType);
         } else {
+            observeBinding(value);
             stmt.setObject(parameterIndex, value, sqlType, scaleOrLength);
         }
 
@@ -2561,6 +2586,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         // PreparedStatement has no setNull(int, SQLType), so a null value is passed through to
         // setObject(int, Object, SQLType). Supporting drivers handle the SQLType and SQL NULL;
         // the JDBC default implementation throws SQLFeatureNotSupportedException.
+        observeBinding(value);
         stmt.setObject(parameterIndex, value, sqlType);
 
         return self();
@@ -2591,6 +2617,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         // See setObject(int, Object, SQLType): there is no setNull(int, SQLType), so a null value is passed
         // through to the driver's implementation, which must support the JDBC 4.2 overload.
+        observeBinding(value);
         stmt.setObject(parameterIndex, value, sqlType, scaleOrLength);
 
         return self();
@@ -2619,7 +2646,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public <T> This setObject(final int parameterIndex, final T value, final Type<T> type) throws IllegalArgumentException, SQLException {
         checkArgNotNull(type, cs.type);
 
-        Jdbc.setTypedParameter(stmt, parameterIndex, type, value);
+        bindTypedParameter(parameterIndex, type, value);
 
         return self();
     }
@@ -4029,6 +4056,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             final Jdbc.UnwrappedParameter resolved = Jdbc.unwrapBuiltInHolder(value, JdbcUtil.runtimeParameterType(value));
             final Object effectiveValue = resolved.value();
             final Type<Object> effectiveType = resolved.type();
+            observeBinding(effectiveValue);
 
             if (parameterIndices.length > 1 && JdbcUtil.usesBuiltInStreamBinding(effectiveValue, effectiveType)) {
                 final Supplier<?> copies = bufferInput(effectiveValue);
@@ -4349,7 +4377,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                             lastClass = cls;
                         }
 
-                        Jdbc.setTypedParameter(stmt, 1, lastType, val);
+                        bindTypedParameter(1, lastType, val);
                     }
 
                     addBatch();
@@ -4408,7 +4436,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     private <T> This addBatchParameters(final Iterator<? extends T> batchParameters, final Type<T> setter) throws SQLException {
         try {
             while (batchParameters.hasNext()) {
-                Jdbc.setTypedParameter(stmt, 1, setter, batchParameters.next());
+                bindTypedParameter(1, setter, batchParameters.next());
                 addBatch();
             }
         } catch (final Throwable e) { // NOSONAR - the iterator or a custom Type may throw an undeclared checked exception
@@ -6114,6 +6142,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         ResultSet rs = null;
         V value = null;
         Throwable failure = null;
+        final var protection = protectInputs();
         try {
             rs = executeQuery();
             if (!rs.next()) {
@@ -6131,7 +6160,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             throw e;
         } finally {
             // An explicitly supplied Type can return a borrowed handle.
-            closeAfterSingleRead(rs, failure, classMapped ? value : null, true, null);
+            try (protection) {
+                closeAfterSingleRead(rs, failure, classMapped ? value : null, true, null);
+            }
         }
     }
 
@@ -6223,6 +6254,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         R result = null;
         Throwable primaryFailure = null;
 
+        final var protection = protectInputs();
         try {
             final ResultSet rs = executeQuery();
             batchRead = shape == ResultShape.OTHER ? BatchProjection.beginRead(rs) : null;
@@ -6233,7 +6265,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             throw failure;
         } finally {
             Throwable finalFailure = primaryFailure;
-            try {
+            try (protection) {
                 closeAfterExtraction(null, null, primaryFailure, result, shape);
             } catch (final Throwable closeFailure) { // NOSONAR - closeAfterExtraction already merged primaryFailure
                 finalFailure = closeFailure;
@@ -6449,6 +6481,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         final List<Object> owned = JdbcUtil.ownsQueryResult(resultExtractor1) || JdbcUtil.ownsQueryResult(resultExtractor2) ? new ArrayList<>(2) : null;
         Throwable primaryFailure = null;
 
+        final var protection = protectInputs();
         try {
             iter = executeForResultSets();
 
@@ -6468,7 +6501,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             primaryFailure = e;
             throw e;
         } finally {
-            closeAfterExtraction(iter, null, primaryFailure, owned, ResultShape.RESULT_SETS);
+            try (protection) {
+                closeAfterExtraction(iter, null, primaryFailure, owned, ResultShape.RESULT_SETS);
+            }
         }
     }
 
@@ -6528,6 +6563,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                 || JdbcUtil.ownsQueryResult(resultExtractor3) ? new ArrayList<>(3) : null;
         Throwable primaryFailure = null;
 
+        final var protection = protectInputs();
         try {
             iter = executeForResultSets();
 
@@ -6552,7 +6588,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             primaryFailure = e;
             throw e;
         } finally {
-            closeAfterExtraction(iter, null, primaryFailure, owned, ResultShape.RESULT_SETS);
+            try (protection) {
+                closeAfterExtraction(iter, null, primaryFailure, owned, ResultShape.RESULT_SETS);
+            }
         }
     }
 
@@ -6672,6 +6710,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         List<R> result = null;
         Throwable primaryFailure = null;
 
+        final var protection = protectInputs();
         try {
             iter = executeForResultSets();
             result = new ArrayList<>();
@@ -6685,7 +6724,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             primaryFailure = e;
             throw e;
         } finally {
-            closeAfterExtraction(iter, null, primaryFailure, result, ResultShape.forExtractor(extractor, true));
+            try (protection) {
+                closeAfterExtraction(iter, null, primaryFailure, result, ResultShape.forExtractor(extractor, true));
+            }
         }
     }
 
@@ -6758,6 +6799,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         }
         if (extractor instanceof Jdbc.OwnedBiResultExtractor<?>) {
             return (Jdbc.OwnedResultExtractor<R>) rs -> extractor.apply(rs, JdbcUtil.getColumnLabels(rs));
+        }
+        if (extractor instanceof final Jdbc.SkippableBiResultExtractor<? extends R> reader) {
+            return (Jdbc.SkippableResultExtractor<R>) (rs, skip) -> reader.read(rs, JdbcUtil.getColumnLabels(rs), skip);
         }
         return rs -> extractor.apply(rs, JdbcUtil.getColumnLabels(rs));
     }
@@ -7595,6 +7639,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         ResultSet rs = null;
         T row = null;
         Throwable failure = null;
+        final var protection = protectInputs();
         try {
             rs = executeQuery();
             batchRead = mapper instanceof Jdbc.OwnedRowMapper<?> ? null : BatchProjection.beginRead(rs);
@@ -7619,7 +7664,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             throw e;
         } finally {
             Throwable finalFailure = failure;
-            try {
+            try (protection) {
                 closeAfterSingleRead(rs, failure, mapper instanceof Jdbc.OwnedRowMapper<?> ? row : null, mapper instanceof Jdbc.SingleColumn, mixed);
             } catch (final Throwable closeFailure) { // NOSONAR - closeAfterSingleRead already merged failure
                 finalFailure = closeFailure;
@@ -7641,6 +7686,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         ResultSet rs = null;
         T row = null;
         Throwable failure = null;
+        final var protection = protectInputs();
         try {
             rs = executeQuery();
             batchRead = mapper instanceof Jdbc.OwnedColumnMapper || ownedRow ? null : BatchProjection.beginRead(rs);
@@ -7659,7 +7705,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             throw e;
         } finally {
             Throwable finalFailure = failure;
-            try {
+            try (protection) {
                 closeAfterSingleRead(rs, failure, mapper instanceof Jdbc.OwnedColumnMapper || ownedRow ? row : null, !ownedRow, mixed);
             } catch (final Throwable closeFailure) { // NOSONAR - closeAfterSingleRead already merged failure
                 finalFailure = closeFailure;
@@ -8588,6 +8634,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * Repeated labels and JDBC array or SQLXML handles follow the rules of {@link #list()}.
      * You are responsible for handles in each row once the stream has delivered it.
      *
+     * <p>On single-result streams, a direct {@code count()} still invokes custom row mappers but can
+     * bypass built-in mappers that acquire JDBC handles. This includes bean, disposable and
+     * builder mappers, so their column getters, even custom ones, may not run for a row that is only
+     * counted. Do not rely on side effects in a getter. Downstream operations such as
+     * {@code skip} and {@code filter} can discard already mapped rows without
+     * freeing their handles. When mapping live JDBC handles, apply offsets and filters in SQL or
+     * use a row filter before mapping.</p>
+     *
      * <p>All single-result {@code stream} overloads defer execution until traversal begins.
      * Checking for another row past the end closes the cursor and can report a trailing
      * statement error. Always close the stream to release the query's remaining resources,
@@ -8721,7 +8775,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
     /**
      * Streams the rows in the first ResultSet using the provided RowMapper.
-     * Provides custom row mapping with lazy evaluation for efficient processing.
+     * The mapper runs lazily. See {@link #stream()} for how counting and discarding rows affect mapping.
      * <p>With {@link Jdbc.Columns.ColumnOne#GET_BLOB}, {@link Jdbc.Columns.ColumnOne#GET_CLOB},
      * {@link Jdbc.Columns.ColumnOne#GET_OBJECT} or {@link Jdbc.Columns.ColumnOne#get(Class)}, the query
      * releases undelivered handles on failure. Free returned arrays, LOBs and SQLXML after use and close
@@ -8781,7 +8835,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
     /**
      * Streams the rows in the first ResultSet using the provided BiRowMapper.
-     * The BiRowMapper receives both ResultSet and column labels for flexible mapping.
+     * The mapper receives the result set and its column labels. See {@link #stream()} for how
+     * counting and discarding rows affect mapping.
      * With a built-in scalar, array, list or map mapper, handle ownership follows {@link #stream(Class)}.
      * Custom mappers manage their own resources.
      *
@@ -8826,6 +8881,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
     /**
      * Streams the rows in the first ResultSet, filtering with RowFilter and mapping with RowMapper.
+     * A direct {@code count()} still evaluates the filter. Mapper invocation follows {@link #stream()}.
      * Handle ownership follows {@link #stream(Jdbc.RowMapper)}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -8870,7 +8926,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
     /**
      * Streams the rows in the first ResultSet, filtering with BiRowFilter and mapping with BiRowMapper.
-     * Both filter and mapper receive ResultSet and column labels for maximum flexibility.
+     * The filter and mapper share the column labels. A direct {@code count()} still evaluates the
+     * filter. Mapper invocation follows {@link #stream()}.
      * Handle ownership follows {@link #stream(Jdbc.BiRowMapper)}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -9021,7 +9078,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * resources are released when the stream is closed. Closing the stream during a cursor or metadata lookup
      * releases the pending cursor without reading any rows. Free any JDBC array and SQLXML handles in
      * each dataset you receive. If a cursor or deferred close fails before the current dataset is delivered,
-     * the stream frees its handles.</p>
+     * the stream frees its handles. A direct {@code count()} also frees discarded handles.
+     * Handles already delivered in an earlier result remain with the caller.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9061,8 +9119,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * callback closes the stream during cursor lookup, that result is released without extraction.</p>
      *
      * <p>With built-in dataset and class-based list extractors, free any returned JDBC arrays or
-     * SQLXML handles after use. The stream releases handles in a result lost to a read or close failure.
-     * Custom extractors manage their own resources.</p>
+     * SQLXML handles after use. The stream releases owned handles in results lost to a read or close
+     * failure or discarded by a direct {@code count()}. Handles already delivered in an earlier result
+     * remain with the caller. Counting a built-in list of beans or disposable views runs the row filter
+     * without mapping the rows. Custom extractors manage their own resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9116,8 +9176,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * without invoking the extractor.</p>
      *
      * <p>With built-in dataset and class-based list extractors, free any returned JDBC arrays or
-     * SQLXML handles after use. The stream releases handles in a result lost to a read or close failure.
-     * Custom extractors manage their own resources.</p>
+     * SQLXML handles after use. The stream releases owned handles in results lost to a read or close
+     * failure or discarded by a direct {@code count()}. Handles already delivered in an earlier result
+     * remain with the caller. Counting a built-in list of beans or disposable views runs the row filter
+     * without mapping the rows. Custom extractors manage their own resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9191,7 +9253,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         if (extractor == ResultExtractor.TO_DATASET) {
             return wrapDatasetExtraction(results, traversal);
         }
-        return traversal.wrap(results.mapE(rs -> JdbcUtil.extractAndCloseResultSet(rs, extractor)));
+        final ResultExtractor<? extends R> reader = extractor instanceof final Jdbc.SkippableResultExtractor<? extends R> rows
+                ? rs -> rows.read(rs, traversal.skipping) : extractor;
+        return traversal.wrap(results.mapE(rs -> JdbcUtil.extractAndCloseResultSet(rs, reader)));
     }
 
     static <R> Stream<R> extractResults(final Stream<ResultSet> results, final Jdbc.BiResultExtractor<? extends R> extractor) {
@@ -9205,7 +9269,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             return wrapDatasetExtraction(results, traversal);
         }
         final BooleanSupplier cancelled = () -> traversal.iterator == null;
-        return traversal.wrap(results.mapE(rs -> JdbcUtil.extractAndCloseResultSet(rs, extractor, cancelled)));
+        final BiResultExtractor<? extends R> reader = extractor instanceof final Jdbc.SkippableBiResultExtractor<? extends R> rows
+                ? (rs, labels) -> rows.read(rs, labels, traversal.skipping) : extractor;
+        return traversal.wrap(results.mapE(rs -> JdbcUtil.extractAndCloseResultSet(rs, reader, cancelled)));
     }
 
     @SuppressWarnings("unchecked")
@@ -9242,6 +9308,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         private final ResultShape shape;
         private final Jdbc.MixedRead mixed;
         private volatile DaoImpl.BoundInputs inputs;
+        private volatile WeakIdentityConcurrentMap<Boolean> directInputs;
+        private volatile JdbcUtil.ResultHandles priorResults;
+        private boolean skipping;
         private volatile Iterator<T> iterator;
         private volatile ObjIteratorEx<T> activeRows;
         // The thread inside a driver call or callback of the traversal, or null.
@@ -9249,12 +9318,17 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         QueryIterator(final ResultShape shape, final AbstractQuery<?, ?> query) {
             this(shape, query, null);
+            // Only streams of whole, mapper-owned results need to track aliases across cursors.
+            if (shape != ResultShape.OTHER) {
+                priorResults = new JdbcUtil.ResultHandles();
+            }
         }
 
         QueryIterator(final ResultShape shape, final AbstractQuery<?, ?> query, final Jdbc.MixedRead mixed) {
             this.shape = shape;
             this.mixed = mixed;
             inputs = shape == ResultShape.OTHER ? null : DaoImpl.BoundInputs.forStream(query);
+            directInputs = query == null ? null : query.boundHandles;
         }
 
         Stream<T> wrap(final Stream<T> source) {
@@ -9276,7 +9350,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             // A filter can read and materialize a locator here, even if no row reaches next().
             final DaoImpl.BoundInputs borrowed = inputs;
             final Object previous = DaoImpl.BoundInputs.enter(borrowed);
-            try {
+            try (var protection = JdbcUtil.HandleProtection.enter(directInputs)) {
                 return checkNext();
             } catch (final Throwable primaryFailure) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                 closeAfterFailure(primaryFailure);
@@ -9311,12 +9385,37 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         }
 
         @Override
+        public void advance(final long n) {
+            skipValues(n);
+        }
+
+        @Override
+        public long count() {
+            return skipValues(Long.MAX_VALUE);
+        }
+
+        private long skipValues(final long limit) {
+            long skipped = 0;
+            while (skipped < limit && hasNext()) {
+                consumeNext(true);
+                skipped++;
+            }
+            return skipped;
+        }
+
+        @Override
         public T next() {
+            return consumeNext(false);
+        }
+
+        private T consumeNext(final boolean skip) {
             // The mapper can run after the DAO returns or on another thread. A null
             // scope also matters here. It masks an unrelated DAO reading a nested stream.
             final DaoImpl.BoundInputs borrowed = inputs;
             final Object previous = DaoImpl.BoundInputs.enter(borrowed);
-            try {
+            final JdbcUtil.ResultHandles prior = priorResults;
+            try (var protection = JdbcUtil.HandleProtection.enter(directInputs);
+                    var earlier = prior == null ? null : prior.beginResult(skip)) {
                 // Finish a cursor lookup before extraction even for a direct next(). Once a
                 // row iterator is attached, its own next() already checks for closure.
                 if (activeRows == null && !checkNext()) {
@@ -9326,10 +9425,18 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                 traversingThread = Thread.currentThread();
                 final Iterator<T> current;
                 final T value;
+                final boolean previousSkip = skipping;
+                skipping = skip;
                 try {
                     current = iterator;
-                    value = current == null ? null : current.next();
+                    // Preserve custom mapper callbacks. Skip built-in row readers before they fetch handles.
+                    if (skip && current != null && JdbcUtil.discardPrefetchedRow(activeRows, shape != ResultShape.OTHER)) {
+                        value = null;
+                    } else {
+                        value = current == null ? null : current.next();
+                    }
                 } finally {
+                    skipping = previousSkip;
                     traversingThread = outer;
                 }
                 if (iterator == null) {
@@ -9346,6 +9453,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                     if (current == null) {
                         throw new NoSuchElementException("Query stream is closed");
                     }
+                }
+                // A failed deferred close above already releases the undelivered value.
+                if (prior != null && value != null) {
+                    prior.finishResult(value, shape, earlier);
                 }
                 return value;
             } catch (final Throwable primaryFailure) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
@@ -9386,6 +9497,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                 if (owned != null) {
                     activeRows = null;
                     inputs = null;
+                    directInputs = null;
+                    priorResults = null;
                     owned.close();
                 }
             }
@@ -10610,7 +10723,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>This method executes the insert and attempts to retrieve the generated key
      * (typically an auto-increment ID). If no key is generated or the key is a
-     * default value (null, 0, etc.), an empty Optional is returned.</p>
+     * default value (null, 0, etc.), an empty Optional is returned. For single and batch inserts,
+     * built-in key readers release undelivered JDBC handles on failure. Handles echoed from
+     * parameters bound through the query remain with the caller.</p>
      *
      * <p>The statement must have been prepared to return generated keys (for example with
      * {@code JdbcUtil.prepareQuery(conn, sql, true)}); otherwise, depending on the driver, no key is
@@ -10646,33 +10761,57 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     // rely on the caller's ID type matching that class because they receive no conversion type.
     @SuppressWarnings("unchecked")
     private static <ID> Jdbc.RowMapper<ID> defaultKeyExtractor() {
-        return (Jdbc.RowMapper<ID>) JdbcUtil.SINGLE_GENERATED_KEY_EXTRACTOR;
+        return (Jdbc.RowMapper<ID>) Jdbc.Columns.ColumnOne.GET_OBJECT;
     }
 
-    private <T> List<T> readGeneratedKeys(final Jdbc.RowMapper<? extends T> mapper) throws SQLException {
-        return JdbcFailures.useAndClose(stmt.getGeneratedKeys(), rs -> {
-            final List<T> keys = new ArrayList<>();
-            if (rs != null) {
-                while (rs.next()) {
-                    keys.add(mapper.apply(rs));
-                }
+    private <ID> Optional<ID> insertAndReadKey(final Jdbc.BiRowMapper<? extends ID> mapper, final boolean withLabels, final Predicate<Object> isDefaultIdTester,
+            final IntConsumer afterExecution) throws SQLException {
+        final ResultShape shape = ResultShape.forMapper(mapper);
+        final Jdbc.MixedRead mixed = mapper instanceof Jdbc.MixedColumns ? new Jdbc.MixedRead() : null;
+        ResultSet keys = null;
+        ID id = null;
+        Throwable failure = null;
+        final var protection = protectInputs();
+        try {
+            // Record a successful insert before parameter cleanup or logging can fail.
+            JdbcUtil.executeUpdateWithCount(stmt, afterExecution);
+            keys = stmt.getGeneratedKeys();
+            if (keys == null || !keys.next()) {
+                return Optional.empty();
             }
-            return keys;
-        });
+            final List<String> labels = withLabels ? JdbcUtil.getGeneratedKeyColumnLabels(keys) : List.of();
+            id = mixed == null ? mapper.apply(keys, labels) : mixed.read(keys, labels, mapper);
+            return id == null || isDefaultIdTester.test(id) ? Optional.empty() : Optional.of(id);
+        } catch (final Throwable e) { // NOSONAR - a driver or key predicate can throw undeclared checked exceptions
+            failure = e;
+            throw e;
+        } finally {
+            try (protection) {
+                closeAfterSingleRead(keys, failure, shape == ResultShape.OTHER ? null : id, shape == ResultShape.COLUMN, mixed);
+            }
+        }
     }
 
-    private <T> List<T> readGeneratedKeys(final Jdbc.BiRowMapper<? extends T> mapper) throws SQLException {
-        return JdbcFailures.useAndClose(stmt.getGeneratedKeys(), rs -> {
-            final List<T> keys = new ArrayList<>();
-            if (rs != null && rs.next()) {
-                // Empty key cursors need no metadata. Reuse one unmodifiable label list for every returned key.
-                final List<String> labels = Collections.unmodifiableList(JdbcUtil.getGeneratedKeyColumnLabels(rs));
-                do {
-                    keys.add(mapper.apply(rs, labels));
-                } while (rs.next());
+    private <C, T, R> R executeForKeys(final Throwables.Callable<C, SQLException> update, final ResultExtractor<List<T>> extractor,
+            final BiFunction<C, List<T>, R> finish) throws SQLException {
+        List<T> keys = null;
+        Throwable failure = null;
+        final var protection = protectInputs();
+        try {
+            final C count = update.call();
+            final ResultSet rs = stmt.getGeneratedKeys();
+            // The collector owns partial rows. Only after cursor close succeeds does the query
+            // take responsibility for the completed keys through validation and query close.
+            keys = rs == null ? new ArrayList<>() : JdbcUtil.readAndCloseFirstResult(rs, extractor);
+            return finish.apply(count, keys);
+        } catch (final Throwable e) { // NOSONAR - preserve any primary failure through cleanup
+            failure = e;
+            throw e;
+        } finally {
+            try (protection) {
+                closeAfterExtraction(null, null, failure, keys, ResultShape.forExtractor(extractor, false));
             }
-            return keys;
-        });
+        }
     }
 
     /**
@@ -10790,14 +10929,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(autoGeneratedKeyExtractor, cs.autoGeneratedKeyExtractor);
         checkArgNotNull(isDefaultIdTester, cs.isDefaultIdTester);
 
-        return executeAndClose(() -> {
-            JdbcUtil.executeUpdate(stmt);
-
-            return JdbcFailures.useAndClose(stmt.getGeneratedKeys(), rs -> {
-                final ID id = rs != null && rs.next() ? autoGeneratedKeyExtractor.apply(rs) : null;
-                return id == null || isDefaultIdTester.test(id) ? Optional.empty() : Optional.of(id);
-            });
-        });
+        return insertAndReadKey(Jdbc.asBiRowMapper(autoGeneratedKeyExtractor), false, isDefaultIdTester, null);
     }
 
     /**
@@ -10843,21 +10975,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(autoGeneratedKeyExtractor, cs.autoGeneratedKeyExtractor);
         checkArgNotNull(isDefaultIdTester, cs.isDefaultIdTester);
 
-        return executeAndClose(() -> {
-            // The hook runs inside executeUpdate, right after the statement executed: run after it returned, the hook was
-            // skipped when clearing the parameters or the SQL log handler threw an Error, although the row was inserted.
-            JdbcUtil.executeUpdateWithCount(stmt, afterExecution);
-
-            return JdbcFailures.useAndClose(stmt.getGeneratedKeys(), rs -> {
-                if (rs != null && rs.next()) {
-                    final List<String> columnLabels = JdbcUtil.getGeneratedKeyColumnLabels(rs);
-                    final ID id = autoGeneratedKeyExtractor.apply(rs, columnLabels);
-                    return id == null || isDefaultIdTester.test(id) ? Optional.empty() : Optional.of(id);
-                } else {
-                    return Optional.empty();
-                }
-            });
-        });
+        return insertAndReadKey(autoGeneratedKeyExtractor, true, isDefaultIdTester, afterExecution);
     }
 
     /**
@@ -10999,11 +11117,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(autoGeneratedKeyExtractor, cs.autoGeneratedKeyExtractor);
         checkArgNotNull(isDefaultIdTester, cs.isDefaultIdTester);
 
-        return executeAndClose(() -> {
-            JdbcUtil.executeBatch(stmt);
-
-            return emptyIfAllDefault(readGeneratedKeys(autoGeneratedKeyExtractor), isDefaultIdTester);
-        });
+        return executeForKeys(() -> JdbcUtil.executeBatch(stmt), ResultExtractor.<ID> toList(autoGeneratedKeyExtractor),
+                (counts, keys) -> emptyIfAllDefault(keys, isDefaultIdTester));
     }
 
     private static <ID> List<ID> emptyIfAllDefault(final List<ID> ids, final Predicate<Object> isDefaultIdTester) {
@@ -11054,13 +11169,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         checkArgNotNull(autoGeneratedKeyExtractor, cs.autoGeneratedKeyExtractor);
         checkArgNotNull(isDefaultIdTester, cs.isDefaultIdTester);
 
-        return executeAndClose(() -> {
-            // The hook runs inside executeBatch, right after the batch executed: run after it returned, the hook was skipped
-            // when clearing the batch or the SQL log handler threw an Error, although the rows were inserted.
-            JdbcUtil.executeBatch(stmt, afterExecution);
-
-            return emptyIfAllDefault(readGeneratedKeys(autoGeneratedKeyExtractor), isDefaultIdTester);
-        });
+        // Record successful execution before batch cleanup or logging can fail.
+        return executeForKeys(() -> JdbcUtil.executeBatch(stmt, afterExecution), Jdbc.<ID> generatedKeyCollector(autoGeneratedKeyExtractor),
+                (counts, keys) -> emptyIfAllDefault(keys, isDefaultIdTester));
     }
 
     /**
@@ -11135,12 +11246,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(autoGeneratedKeyExtractor, cs.autoGeneratedKeyExtractor);
 
-        return executeAndClose(() -> {
-            final int updatedRowCount = JdbcUtil.executeUpdate(stmt);
-            final List<T> generatedKeysList = readGeneratedKeys(autoGeneratedKeyExtractor);
-
-            return Tuple.of(updatedRowCount, generatedKeysList);
-        });
+        return executeForKeys(() -> JdbcUtil.executeUpdate(stmt), ResultExtractor.<T> toList(autoGeneratedKeyExtractor), Tuple::of);
     }
 
     /**
@@ -11190,12 +11296,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(autoGeneratedKeyExtractor, cs.autoGeneratedKeyExtractor);
 
-        return executeAndClose(() -> {
-            final int updatedRowCount = JdbcUtil.executeUpdate(stmt);
-            final List<T> generatedKeysList = readGeneratedKeys(autoGeneratedKeyExtractor);
-
-            return Tuple.of(updatedRowCount, generatedKeysList);
-        });
+        return executeForKeys(() -> JdbcUtil.executeUpdate(stmt), Jdbc.<T> generatedKeyCollector(autoGeneratedKeyExtractor), Tuple::of);
     }
 
     /**
@@ -11277,12 +11378,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(autoGeneratedKeyExtractor, cs.autoGeneratedKeyExtractor);
 
-        return executeAndClose(() -> {
-            final int[] updatedRowCount = JdbcUtil.executeBatch(stmt);
-            final List<T> generatedKeysList = readGeneratedKeys(autoGeneratedKeyExtractor);
-
-            return Tuple.of(updatedRowCount, generatedKeysList);
-        });
+        return executeForKeys(() -> JdbcUtil.executeBatch(stmt), ResultExtractor.<T> toList(autoGeneratedKeyExtractor), Tuple::of);
     }
 
     /**
@@ -11325,12 +11421,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         checkArgNotNull(autoGeneratedKeyExtractor, cs.autoGeneratedKeyExtractor);
 
-        return executeAndClose(() -> {
-            final int[] updatedRowCount = JdbcUtil.executeBatch(stmt);
-            final List<T> generatedKeysList = readGeneratedKeys(autoGeneratedKeyExtractor);
-
-            return Tuple.of(updatedRowCount, generatedKeysList);
-        });
+        return executeForKeys(() -> JdbcUtil.executeBatch(stmt), Jdbc.<T> generatedKeyCollector(autoGeneratedKeyExtractor), Tuple::of);
     }
 
     /**
@@ -12292,6 +12383,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             }
 
             isClosed = true;
+            boundHandles = null;
             localCloseHandler = closeHandler;
             closeHandler = null;
             // WHY: a closed query that the caller (or a returned stream/result) keeps must not keep the transaction it was

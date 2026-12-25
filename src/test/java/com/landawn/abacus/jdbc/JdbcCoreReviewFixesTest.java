@@ -224,19 +224,20 @@ class JdbcCoreReviewFixesTest {
         assertThrows(ClassCastException.class, () -> Jdbc.setTypedParameter(ps, 1, jdkOptType, "plain-string"));
         verifyNoInteractions(ps);
 
-        // Nested built-in holders containing InputStream or Reader upgrade ObjectType to stream/reader binding types.
+        // Another test may have resolved a concrete stream type in the shared registry. Both
+        // the concrete and fallback types must bind as JDBC streams and support replay.
         final InputStream binary = new ByteArrayInputStream(new byte[] { 1, 2, 3 });
         final Object nestedBinary = Holder.of(u.Nullable.of(u.Optional.of(binary)));
         final UnwrappedParameter unwrappedStream = Jdbc.unwrapBuiltInHolder(nestedBinary, fieldType("nestedObjectHolder"));
         assertSame(binary, unwrappedStream.value());
-        assertSame(N.typeOf(InputStream.class), unwrappedStream.type());
+        assertTrue(JdbcUtil.usesBuiltInStreamBinding(binary, unwrappedStream.type()));
         Jdbc.setTypedParameter(ps, 1, fieldType("nestedObjectHolder"), nestedBinary);
         verify(ps).setBinaryStream(1, binary);
 
         final Reader text = new StringReader("hello");
         final UnwrappedParameter unwrappedReader = Jdbc.unwrapBuiltInHolder(Optional.of(text), fieldType("jdkOptionalObject"));
         assertSame(text, unwrappedReader.value());
-        assertSame(N.typeOf(Reader.class), unwrappedReader.type());
+        assertTrue(JdbcUtil.usesBuiltInStreamBinding(text, unwrappedReader.type()));
         Jdbc.setTypedParameter(ps, 2, fieldType("jdkOptionalObject"), Optional.of(text));
         verify(ps).setCharacterStream(2, text);
     }

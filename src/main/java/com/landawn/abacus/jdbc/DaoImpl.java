@@ -6952,7 +6952,9 @@ final class DaoImpl {
      * container (scalars, beans, and application-registered types with their own string form), one of the library's
      * immutable containers the parser rebuilds by name ({@code ImmutableList}, {@code ImmutableSet}, {@code ImmutableMap}
      * and their variants, see {@link #isKnownJsonImmutableContainer}), or a named container class with a no-argument
-     * constructor the parser can call. Another container class implementing the {@link com.landawn.abacus.util.Immutable}
+     * constructor the parser can call. The private classes of the empty list, set and map factories in
+     * {@link Collections}, including sorted and navigable sets and maps, always use the default container
+     * for their position. Another container class implementing the {@link com.landawn.abacus.util.Immutable}
      * marker, or another subclass of {@code ImmutableCollection}, is judged like any other container class.
      *
      * @param type the type resolved for the runtime class shared by the elements
@@ -6966,16 +6968,23 @@ final class DaoImpl {
             return true;
         }
 
-        // The parser rejects an anonymous container class (recreating it would rerun its initializer).
-        if (type.javaType().isAnonymousClass()) {
+        final Class<?> cls = type.javaType();
+        // Opening java.util to reflection exposes private no-arg constructors, but the empty containers
+        // still reject additions. Keep the same mutable fallback and element inference under --add-opens.
+        if (cls == Collections.emptyList().getClass() || cls == Collections.emptySet().getClass() || cls == Collections.emptyMap().getClass()
+                || cls == Collections.emptySortedSet().getClass() || cls == Collections.emptyNavigableSet().getClass()
+                || cls == Collections.emptySortedMap().getClass() || cls == Collections.emptyNavigableMap().getClass()) {
             return false;
         }
 
-        for (final Constructor<?> constructor : type.javaType().getDeclaredConstructors()) {
+        // The parser rejects an anonymous container class (recreating it would rerun its initializer).
+        if (cls.isAnonymousClass()) {
+            return false;
+        }
+
+        for (final Constructor<?> constructor : cls.getDeclaredConstructors()) {
             if (constructor.getParameterCount() == 0) {
-                // WHY accessible: the parser makes a non-public constructor accessible first, which a JDK class does not
-                // permit (e.g. the private one of Collections.emptyList()'s class): naming that class failed the copy with an
-                // IllegalAccessException. A copy of the Constructor is probed: getDeclaredConstructors() returns new ones.
+                // Probe a fresh Constructor because the parser must be able to call it reflectively.
                 return constructor.trySetAccessible();
             }
         }
@@ -8169,12 +8178,16 @@ final class DaoImpl {
             this.discardOtherTableKeys = discardOtherTableKeys;
         }
 
+        // Query preparation resolves the table. Pass the original mapper through so the query
+        // can distinguish built-in, owned key readers from application callbacks.
+        Jdbc.BiRowMapper<Object> extractor() {
+            return entityTable ? entityExtractor : this;
+        }
+
         @Override
         public Object apply(final ResultSet rs, final List<String> columnLabels) throws SQLException {
             // Convert while reading the keys, before a multi-row batch's transaction commits.
-            if (entityTable) {
-                return entityExtractor.apply(rs, columnLabels);
-            } else if (discardOtherTableKeys) {
+            if (discardOtherTableKeys) {
                 return null;
             }
             // Without a resolved primary key, RETURN_GENERATED_KEYS can expose several unrelated defaults. Converting
@@ -12664,7 +12677,6 @@ final class DaoImpl {
                                 // as audit/copy parameters must neither use the entity extractor nor receive the other ID.
                                 final CustomInsertKeys generatedKeys = new CustomInsertKeys(entityKeyExtractor, isDefaultIdTester, declaredIdReturnType,
                                         isVoidReturn);
-                                final Jdbc.BiRowMapper<Object> keyExtractor = generatedKeys;
                                 final Predicate<Object> defaultKeyTester = generatedKeys::isDefault;
 
                                 // Use the same route for the statement and the rollback action for the ID it returns.
@@ -12675,7 +12687,7 @@ final class DaoImpl {
 
                                 final int[] updatedRows = { -1 };
                                 final Optional<Object> id = methodQuery.prepareQuery(proxy, dataSource, args, generatedKeys, null, null)
-                                        .insert(keyExtractor, defaultKeyTester, count -> updatedRows[0] = count);
+                                        .insert(generatedKeys.extractor(), defaultKeyTester, count -> updatedRows[0] = count);
 
                                 if (isEntity && generatedKeys.entityTable && updatedRows[0] != 0 && id.isPresent() && !holdsReturnedId(entity, id.get(),
                                         isOneId && bindsEntityProperties && enclosingIds.mayBindId(generatedKeys.insertSql, entity.getClass()), idGetter)) {
@@ -14138,7 +14150,7 @@ final class DaoImpl {
      * @return whether this container tree must be copied by {@code copyJsonContainerTree}: it contains a sorted
      *         map, set or priority queue with a comparator, a plain immutable set, map or bi-map wrapper, an {@code EnumSet} or
      *         {@code EnumMap}, a map with a {@code null} or {@code java.util.Date} key, a {@code Dataset} element,
-     *         map key, map value or held value, a {@code Timestamp}, {@code Calendar} or {@code java.time} value, or
+     *         map key, map value or held value, a date/time value requiring an exact copy, or
      *         a nested optional or nullable wrapper
      */
     private static boolean requiresJsonContainerTreeCopy(final Object value, final Map<Object, Boolean> classified) {
@@ -14407,12 +14419,11 @@ final class DaoImpl {
      * irreversibly merge comparator-distinct entries. Custom sorted classes retain their constructor-created
      * comparator and validate the copied contents. Plain {@code ImmutableSet}, {@code ImmutableMap} and
      * {@code ImmutableBiMap} copies are built on insertion-ordered backing containers so that they iterate like
-     * their source. A map with a {@code null} key is copied entry by entry, keeping that key {@code null}; so is a
-     * map with a {@code java.util.Date} key, keeping its milliseconds. A {@code Timestamp}, {@code Calendar} or
-     * {@code java.time} value is copied exactly by {@link #copyJsonDateTime(Object)} in every position, and a
-     * {@code Dataset} (as an element, map key, map value or held value) is copied with {@code DATASET_JSON_SER_CONFIG}
-     * so its column types survive round-tripping, so a container holding one is copied element by element (entry by
-     * entry). An {@code EnumSet} is cloned and an {@code EnumMap}
+     * their source. Maps with null or date keys are copied entry by entry. A null key stays null and a key
+     * resolved to a date type keeps its milliseconds (see {@link #copyJsonMapKey}). For timestamps, custom date
+     * subclasses, calendars and {@code java.time} values, {@link #copyJsonDateTime(Object)} preserves the runtime
+     * type and precision. Each nested {@code Dataset} is copied with {@code DATASET_JSON_SER_CONFIG} to retain
+     * its column types. An {@code EnumSet} is cloned and an {@code EnumMap}
      * is copied by {@link #copyJsonEnumMap(java.util.EnumMap, com.landawn.abacus.type.Type, Map, JsonBoundTypes)} in every position.
      * A container holding a bean that is copied as its own class (see {@link #isRuntimeTypedJsonPosition}) is copied here
      * too: element by element (entry by entry) unless its beans share one class. So is a container holding, below the
@@ -14428,7 +14439,7 @@ final class DaoImpl {
      *        {@link #requiresJsonContainerTreeCopy(Object, Map)}: a container is flagged {@code true} if it is, or holds
      *        at any depth, a sorted set or map or a priority queue with a comparator, a plain immutable set/map wrapper, an
      *        {@code EnumSet} or {@code EnumMap}, a map with a {@code null} or {@code java.util.Date} key, a {@code Dataset},
-     *        a {@code Timestamp}, {@code Calendar} or {@code java.time} value, or a nested optional or nullable wrapper
+     *        a date/time value requiring an exact copy, or a nested optional or nullable wrapper
      * @param rootClass for the root result, the class it is rebuilt as (see {@link #jsonRootCopyClass(Object, Class)}),
      *        which also enables the common-runtime-type fallback; {@code null} for a value inside it
      * @param boundTypes what the DAO binds the type variables of the method's return type to (see
@@ -14834,8 +14845,10 @@ final class DaoImpl {
      * or collection element changes Object-typed numeric and boolean keys. A {@code null} key is never passed here:
      * map context would read it back as the String {@code "null"}, so the caller keeps it {@code null}.
      *
-     * <p>A {@code java.util.Date} key read back as a date (its key type is a date type) is copied by
-     * {@link java.util.Date#clone()} instead: its quoted form has whole seconds only.</p>
+     * <p>A {@code java.util.Date} key, or a key of a custom date subclass, read back as a date (its key type is a
+     * date type) is copied by {@link java.util.Date#clone()} instead: the quoted form of a {@code java.util.Date} has
+     * whole seconds only, and the parser does not restore a custom subclass. In an untyped position such a key becomes
+     * the parser's String, like any other {@code java.util.Date}, {@code java.sql.Date} or {@code java.sql.Time} key.</p>
      *
      * <p>A {@code Timestamp}, {@code Calendar} or {@code java.time} key is copied by {@link #copyJsonDateTime(Object)},
      * whatever the key type. A {@code Dataset} key is serialized with {@code DATASET_JSON_SER_CONFIG} and deserialized
@@ -14847,7 +14860,10 @@ final class DaoImpl {
      *         copy of a {@code Dataset} key, otherwise the key produced by the JSON parser
      */
     private static Object copyJsonMapKey(final Object key, final com.landawn.abacus.parser.JsonDeserConfig config) {
-        if (isExactlyCopiedJsonDateTime(key)) {
+        // A custom date key (also of java.sql.Date or java.sql.Time) still follows the declared key type below,
+        // including the parser's String representation for untyped map keys. A Timestamp is always cloned.
+        final boolean exactCopy = isExactlyCopiedJsonDateTime(key);
+        if (exactCopy && (!(key instanceof java.util.Date) || key instanceof java.sql.Timestamp)) {
             return copyJsonDateTime(key);
         }
 
@@ -14866,7 +14882,7 @@ final class DaoImpl {
         }
 
         // An untyped (Object) key position keeps the JSON parser's default String key.
-        if (keyType != null && java.util.Date.class.isAssignableFrom(keyType.javaType()) && isSecondPrecisionJsonDate(key)) {
+        if (keyType != null && java.util.Date.class.isAssignableFrom(keyType.javaType()) && (exactCopy || isSecondPrecisionJsonDate(key))) {
             return ((java.util.Date) key).clone();
         }
 
@@ -14894,7 +14910,9 @@ final class DaoImpl {
     /**
      * Returns whether the JSON cache copy reproduces {@code value} itself, by {@link #copyJsonDateTime(Object)}, rather
      * than through the JSON parser, wherever it handles the value: as the root result, as the value held by an
-     * optional/nullable wrapper, and as an element, map key or map value in the result's container tree. The parser
+     * optional/nullable wrapper, and as an element, map key or map value in the result's container tree.
+     * {@link #copyJsonMapKey} retains the parser's string conversion for an untyped key of a custom date subclass
+     * other than a {@code Timestamp}. The parser
      * writes a {@code java.sql.Timestamp} with millisecond precision in every position (as an ISO-8601 string for the
      * root value or a map key, as epoch milliseconds for an element, map value or property), dropping its sub-millisecond nanos,
      * and a {@code Calendar}, {@code ZonedDateTime}, {@code OffsetDateTime} or {@code Instant} as epoch milliseconds
@@ -14905,18 +14923,25 @@ final class DaoImpl {
      * parser's number or string.
      *
      * @param value the value to check; may be {@code null}
-     * @return {@code true} if {@code value} is a {@code java.sql.Timestamp}, a {@code Calendar} or a value of a
-     *         {@code java.time} class
+     * @return {@code true} for a {@code java.sql.Timestamp}, a custom date subclass, a {@code Calendar} or
+     *         a value of a {@code java.time} class
      */
     private static boolean isExactlyCopiedJsonDateTime(final Object value) {
-        return value instanceof java.sql.Timestamp || value instanceof java.util.Calendar
+        if (value instanceof java.util.Date) {
+            // The parser reads a custom Date subclass back as a base Date, even for a typed list
+            // or map. Clone those values as we do Timestamp, which also needs its nanos preserved.
+            final Class<?> type = value.getClass();
+            return type != java.util.Date.class && type != java.sql.Date.class && type != java.sql.Time.class;
+        }
+
+        return value instanceof java.util.Calendar
                 || ((value instanceof java.time.temporal.TemporalAccessor || value instanceof java.time.temporal.TemporalAmount
                         || value instanceof java.time.ZoneId) && value.getClass().getName().startsWith("java.time."));
     }
 
     /**
-     * Copies a value for which {@link #isExactlyCopiedJsonDateTime(Object)} holds: a {@code Timestamp} or
-     * {@code Calendar} is mutable and cloned, which keeps its nanos or time zone (and its runtime class); a
+     * Copies a value for which {@link #isExactlyCopiedJsonDateTime(Object)} holds. A {@code Timestamp}, a custom
+     * date subclass or a {@code Calendar} is cloned to keep its precision, time zone and runtime class. A
      * {@code java.time} value is immutable and returned as it is.
      *
      * @param value the date/time value
@@ -14970,8 +14995,9 @@ final class DaoImpl {
      * read with the declared element (key/value) types. Callers
      * short-circuit {@code null} and allowlisted immutable values (including {@code Enum} constants, see
      * {@link #isImmutableCacheValue(Object)}) earlier, and route held {@code Dataset}, {@code EnumSet},
-     * {@code EnumMap}, {@code Timestamp}, {@code Calendar}, {@code java.time}, nested holder, and other special
-     * container values through {@link #copyJsonContainerTree(Object, com.landawn.abacus.type.Type, Map, Class, JsonBoundTypes)},
+     * {@code EnumMap}, {@code Timestamp}, custom {@code Date} subclasses, {@code Calendar}, {@code java.time},
+     * nested holder, and other special container values through
+     * {@link #copyJsonContainerTree(Object, com.landawn.abacus.type.Type, Map, Class, JsonBoundTypes)},
      * which keeps the class of such a held collection or map by the same rule (see {@link #jsonHeldContainerCopyClass}).
      * Either way only the held container itself keeps its class: a container inside it (a map in a held
      * {@code List<Map<K, V>>}) is rebuilt as the class the parser builds for its position.
@@ -16230,7 +16256,7 @@ final class DaoImpl {
      */
     private static List<Object> executeCustomBatchInsert(final AbstractQuery<?, ?> preparedQuery, final CustomInsertKeys generatedKeys) throws SQLException {
         if (generatedKeys != null) {
-            return preparedQuery.batchInsert(generatedKeys, KEEP_CHUNK_KEYS);
+            return preparedQuery.batchInsert(generatedKeys.extractor(), KEEP_CHUNK_KEYS);
         }
 
         preparedQuery.batchUpdate();

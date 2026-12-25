@@ -23,6 +23,54 @@ import org.junit.jupiter.params.provider.ValueSource;
 @Tag("2025")
 class ResultSetProxyCacheLifecycleTest {
     @ParameterizedTest
+    @ValueSource(classes = { Date.class, Timestamp.class })
+    void aDateFirstDoesNotForceTemporalReadsThroughAnAliasOrIndex(final Class<?> declared) throws SQLException {
+        final ResultSet delegate = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final Date date = Date.valueOf("2026-10-11");
+        final Timestamp time = Timestamp.valueOf("2026-10-11 12:34:56.123456789");
+        when(delegate.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnClassName(1)).thenReturn(declared.getName());
+        when(delegate.findColumn("value")).thenReturn(1);
+        when(delegate.findColumn("VALUE")).thenReturn(1);
+        when(delegate.getObject(1)).thenReturn(date, "alias", "index", "original", date);
+        when(delegate.getTimestamp(1)).thenReturn(time);
+
+        final ResultSet proxy = ResultSetProxy.wrap(delegate);
+        assertSame(declared == Date.class ? date : time, proxy.getObject("value"));
+        assertEquals("alias", proxy.getObject("VALUE"));
+        assertEquals("index", proxy.getObject(1));
+        assertEquals("original", proxy.getObject("value"));
+        assertSame(declared == Date.class ? date : time, proxy.getObject(1));
+        verify(metadata).getColumnClassName(1);
+        verify(delegate, never()).getDate(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void labelFirstMixedColumnKeepsItsGenericGetterAcrossIndexesAndAliases(final boolean useIndex) throws SQLException {
+        final ResultSet delegate = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final Timestamp timestamp = Timestamp.valueOf("2026-10-11 12:34:56.123456789");
+        when(delegate.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnClassName(1)).thenReturn(Timestamp.class.getName());
+        when(delegate.findColumn("value")).thenReturn(1);
+        when(delegate.findColumn("VALUE")).thenReturn(1);
+        when(delegate.getObject(1)).thenReturn("first", Date.valueOf("2026-10-11"), "last", Date.valueOf("2026-10-11"));
+        when(delegate.getTimestamp(1)).thenReturn(timestamp);
+
+        final ResultSet proxy = ResultSetProxy.wrap(delegate);
+        assertEquals("first", proxy.getObject("value"));
+        verify(delegate, never()).getMetaData();
+        assertSame(timestamp, useIndex ? proxy.getObject(1) : proxy.getObject("VALUE"));
+        assertEquals("last", useIndex ? proxy.getObject(1) : proxy.getObject("VALUE"));
+        assertSame(timestamp, proxy.getObject("value"));
+        verify(metadata).getColumnClassName(1);
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = { true, false })
     void getObject_dateAfterTextInGenericColumn_reusesMetadataAndPreservesOtherTypes(final boolean byLabel) throws SQLException {
         final ResultSet delegate = mock(ResultSet.class);
@@ -141,7 +189,7 @@ class ResultSetProxyCacheLifecycleTest {
     }
 
     private static void assertCachesReleased(final ResultSetProxy proxy) throws ReflectiveOperationException {
-        for (final String name : new String[] { "columnGetters", "columnGettersByLabel", "metaData" }) {
+        for (final String name : new String[] { "columnGetters", "columnGettersByLabel", "resolvedColumns", "metaData" }) {
             final var field = ResultSetProxy.class.getDeclaredField(name);
             field.setAccessible(true);
             assertNull(field.get(proxy), name);

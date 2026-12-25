@@ -33,6 +33,7 @@ import com.landawn.abacus.type.Type;
 final class PositionalBindings {
     private final AbstractQuery<?, ?> query;
     private final PreparedStatement statement;
+    private final JdbcUtil.HandleProtection inputs;
     private int next;
     private Class<?> lastClass;
     private Type<Object> lastType;
@@ -42,12 +43,18 @@ final class PositionalBindings {
     PositionalBindings(final AbstractQuery<?, ?> query, final int firstIndex) {
         this.query = query;
         statement = query.stmt;
+        inputs = null;
         next = firstIndex;
     }
 
     /** Binds directly to a caller-owned statement from index 1; the caller owns all cleanup. */
     PositionalBindings(final PreparedStatement statement) {
+        this(statement, null);
+    }
+
+    PositionalBindings(final PreparedStatement statement, final JdbcUtil.HandleProtection inputs) {
         query = null;
+        this.inputs = inputs;
         this.statement = statement;
         next = 1;
     }
@@ -103,6 +110,8 @@ final class PositionalBindings {
     private void bind(final int index, final Object value, final Type<Object> handler) throws SQLException {
         if (query != null) {
             query.observeBinding(value);
+        } else if (inputs != null) {
+            inputs.observe(value);
         }
         Jdbc.setUnwrappedTypedParameter(statement, index, handler, value);
     }

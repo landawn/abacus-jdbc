@@ -1941,14 +1941,14 @@ public final class DaoUtil {
      * @param absentPropNames receives each property name whose value on {@code entity} is {@code null}, and each name
      *        that is not a property of the entity class
      * @return {@code true} if the entity properties were inspected and {@code absentPropNames} is authoritative;
-     *         {@code false} if {@code dao} reports no DAO interface, entity class or table name
+     *         {@code false} if the DAO interface, table name or owner type cannot be resolved
      * @throws IllegalArgumentException if a missing property requires a key that the join disallows
      */
     @SuppressWarnings("deprecation")
     static boolean checkMissingJoinKeysAndCollectAbsent(final JoinEntityBase<?, ?> dao, final Collection<String> joinEntityPropNames, final Object entity,
             final List<String> absentPropNames) {
         final Class<?> daoInterface = dao.targetDaoInterface();
-        final Class<?> entityClass = dao.targetEntityClass();
+        final Class<?> entityClass = JoinEntityReadOps.resolveEntityClass(dao, entity);
         final String tableName = dao.targetTableName();
         if (daoInterface == null || entityClass == null || tableName == null) {
             return false;
@@ -1989,14 +1989,14 @@ public final class DaoUtil {
      * @param absentPropNames receives each property name that is {@code null} on at least one entity, and each name
      *        that is not a property of the entity class
      * @return {@code true} if the entity properties were inspected and {@code absentPropNames} is authoritative;
-     *         {@code false} if {@code dao} reports no DAO interface, entity class or table name
+     *         {@code false} if the DAO interface, table name or owner type cannot be resolved
      * @throws IllegalArgumentException if a missing property requires a key that the join disallows
      */
     @SuppressWarnings("deprecation")
     static boolean checkMissingJoinKeysAndCollectAbsent(final JoinEntityBase<?, ?> dao, final Collection<String> joinEntityPropNames,
             final Collection<?> entities, final List<String> absentPropNames) {
         final Class<?> daoInterface = dao.targetDaoInterface();
-        final Class<?> entityClass = dao.targetEntityClass();
+        final Class<?> entityClass = entities.isEmpty() ? dao.targetEntityClass() : JoinEntityReadOps.resolveEntityClass(dao, entities.iterator().next());
         final String tableName = dao.targetTableName();
         if (daoInterface == null || entityClass == null || tableName == null) {
             return false;

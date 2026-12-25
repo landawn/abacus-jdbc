@@ -1476,6 +1476,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *         closed, or the driver fails to bind the {@code value}
      */
     public CallableQuery setBlob(final String parameterName, final java.sql.Blob value) throws SQLException {
+        observeBinding(value);
         stmt.setBlob(parameterName, value);
 
         return this;
@@ -1549,6 +1550,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *         closed, or the driver fails to bind the {@code value}
      */
     public CallableQuery setClob(final String parameterName, final java.sql.Clob value) throws SQLException {
+        observeBinding(value);
         stmt.setClob(parameterName, value);
 
         return this;
@@ -1622,6 +1624,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *         closed, or the driver fails to bind the {@code value}
      */
     public CallableQuery setNClob(final String parameterName, final java.sql.NClob value) throws SQLException {
+        observeBinding(value);
         stmt.setNClob(parameterName, value);
 
         return this;
@@ -1717,6 +1720,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *         closed, or the driver fails to bind the {@code value}
      */
     public CallableQuery setSQLXML(final String parameterName, final java.sql.SQLXML value) throws SQLException {
+        observeBinding(value);
         stmt.setSQLXML(parameterName, value);
 
         return this;
@@ -1774,7 +1778,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         if (value == null) {
             stmt.setObject(parameterName, value);
         } else {
-            Jdbc.setTypedParameter(stmt, parameterName, JdbcUtil.runtimeParameterType(value), value);
+            bindTypedParameter(parameterName, JdbcUtil.runtimeParameterType(value), value);
         }
 
         return this;
@@ -1810,6 +1814,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             // since some JDBC drivers handle setObject(..., null, sqlType) inconsistently.
             stmt.setNull(parameterName, sqlType);
         } else {
+            observeBinding(value);
             stmt.setObject(parameterName, value, sqlType);
         }
 
@@ -1847,6 +1852,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             // AbstractQuery.setObject(int, Object, int, int) and avoid driver inconsistencies.
             stmt.setNull(parameterName, sqlType);
         } else {
+            observeBinding(value);
             stmt.setObject(parameterName, value, sqlType, scaleOrLength);
         }
 
@@ -1875,6 +1881,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
     public CallableQuery setObject(final String parameterName, final Object value, final SQLType sqlType) throws IllegalArgumentException, SQLException {
         checkArgNotNull(sqlType, cs.sqlType);
 
+        observeBinding(value);
         stmt.setObject(parameterName, value, sqlType);
 
         return this;
@@ -1905,6 +1912,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             throws IllegalArgumentException, SQLException {
         checkArgNotNull(sqlType, cs.sqlType);
 
+        observeBinding(value);
         stmt.setObject(parameterName, value, sqlType, scaleOrLength);
 
         return this;
@@ -1934,7 +1942,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
     public <T> CallableQuery setObject(final String parameterName, final T value, final Type<T> type) throws IllegalArgumentException, SQLException {
         checkArgNotNull(type, cs.type);
 
-        Jdbc.setTypedParameter(stmt, parameterName, type, value);
+        bindTypedParameter(parameterName, type, value);
 
         return this;
     }
@@ -2050,7 +2058,16 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         return pending;
     }
 
-    private void bindParameter(final String name, final Object value, final Type<Object> type) throws SQLException {
+    private void bindTypedParameter(final String name, final Type<?> type, final Object value) throws SQLException {
+        if (Jdbc.needsHolderUnwrap(value, type)) {
+            final Jdbc.UnwrappedParameter resolved = Jdbc.unwrapBuiltInHolder(value, type);
+            bindParameter(name, resolved.value(), resolved.type());
+        } else {
+            bindParameter(name, value, type);
+        }
+    }
+
+    private void bindParameter(final String name, final Object value, final Type<?> type) throws SQLException {
         observeBinding(value);
         Jdbc.setUnwrappedTypedParameter(stmt, name, type, value);
     }
@@ -3542,6 +3559,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
 
         Map<Object, Object> outputs = null;
         Throwable primaryFailure = null;
+        final var protection = protectInputs();
         try {
             final boolean isResultSet = executeStatement();
 
@@ -3569,7 +3587,9 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             primaryFailure = failure;
             throw failure;
         } finally {
-            closeAfterExtraction(null, outputs, primaryFailure, null, ResultShape.OTHER);
+            try (protection) {
+                closeAfterExtraction(null, outputs, primaryFailure, null, ResultShape.OTHER);
+            }
         }
     }
 
@@ -3733,6 +3753,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         R result = null;
         Throwable primaryFailure = null;
 
+        final var protection = protectInputs();
         try {
             iter = executeForResultSets();
 
@@ -3755,7 +3776,9 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             primaryFailure = e;
             throw e;
         } finally {
-            closeAfterExtraction(iter, outputs, primaryFailure, result, ResultShape.forExtractor(extractor, false));
+            try (protection) {
+                closeAfterExtraction(iter, outputs, primaryFailure, result, ResultShape.forExtractor(extractor, false));
+            }
         }
     }
 
@@ -3909,6 +3932,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         List<R> resultList = null;
         Throwable primaryFailure = null;
 
+        final var protection = protectInputs();
         try {
             iter = executeForResultSets();
             resultList = new ArrayList<>();
@@ -3923,7 +3947,9 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             primaryFailure = e;
             throw e;
         } finally {
-            closeAfterExtraction(iter, outputs, primaryFailure, resultList, ResultShape.forExtractor(extractor, true));
+            try (protection) {
+                closeAfterExtraction(iter, outputs, primaryFailure, resultList, ResultShape.forExtractor(extractor, true));
+            }
         }
     }
 
@@ -3994,6 +4020,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         final List<Object> owned = JdbcUtil.ownsQueryResult(resultExtractor1) || JdbcUtil.ownsQueryResult(resultExtractor2) ? new ArrayList<>(2) : null;
         Throwable primaryFailure = null;
 
+        final var protection = protectInputs();
         try {
             iter = executeForResultSets();
 
@@ -4018,7 +4045,9 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             primaryFailure = e;
             throw e;
         } finally {
-            closeAfterExtraction(iter, outputs, primaryFailure, owned, ResultShape.RESULT_SETS);
+            try (protection) {
+                closeAfterExtraction(iter, outputs, primaryFailure, owned, ResultShape.RESULT_SETS);
+            }
         }
     }
 
@@ -4095,6 +4124,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
                 || JdbcUtil.ownsQueryResult(resultExtractor3) ? new ArrayList<>(3) : null;
         Throwable primaryFailure = null;
 
+        final var protection = protectInputs();
         try {
             iter = executeForResultSets();
 
@@ -4124,7 +4154,9 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             primaryFailure = e;
             throw e;
         } finally {
-            closeAfterExtraction(iter, outputs, primaryFailure, owned, ResultShape.RESULT_SETS);
+            try (protection) {
+                closeAfterExtraction(iter, outputs, primaryFailure, owned, ResultShape.RESULT_SETS);
+            }
         }
     }
 
@@ -4473,6 +4505,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         List<T> result = null;
         Throwable primaryFailure = null;
 
+        final var protection = protectInputs();
         try {
             iter = executeForResultSets();
 
@@ -4496,7 +4529,9 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             primaryFailure = e;
             throw e;
         } finally {
-            closeAfterExtraction(iter, outputs, primaryFailure, result, ResultShape.forExtractor(rowCollector, false));
+            try (protection) {
+                closeAfterExtraction(iter, outputs, primaryFailure, result, ResultShape.forExtractor(rowCollector, false));
+            }
         }
     }
 

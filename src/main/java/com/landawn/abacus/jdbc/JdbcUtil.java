@@ -808,16 +808,20 @@ public final class JdbcUtil {
         N.checkArgNotNull(conn, cs.conn);
 
         try {
-            final DatabaseMetaData metaData = conn.getMetaData();
-            if (metaData == null) {
-                throw new SQLException("The driver returned no database metadata");
-            }
+            final DatabaseMetaData metaData = requireDatabaseMetadata(conn.getMetaData());
 
             return ProductInfo.of(metaData.getDatabaseProductName(), metaData.getDatabaseProductVersion());
         } catch (final SQLException e) {
             logBeforeThrowing(() -> logger.warn(e, "Failed to read database product metadata"), e);
             throw new UncheckedSQLException(e);
         }
+    }
+
+    private static DatabaseMetaData requireDatabaseMetadata(final DatabaseMetaData metadata) throws SQLException {
+        if (metadata == null) {
+            throw new SQLException("The driver returned no database metadata");
+        }
+        return metadata;
     }
 
     /**
@@ -2901,9 +2905,9 @@ public final class JdbcUtil {
      * @param tableName The name of the table for which to retrieve column names.
      * @return A {@link List} of column names in the order they are defined in the table.
      * @throws IllegalArgumentException if {@code conn} is {@code null} or {@code tableName} is blank or otherwise invalid.
-     * @throws SQLException if reading connection or column metadata fails, the fallback table query fails (on a database where a
-     *         failed statement aborts the transaction, possibly leaving the connection's open transaction aborted when no savepoint
-     *         could be set, or rolling back to it failed), or no columns can be found for the table.
+     * @throws SQLException if database metadata is missing, a metadata lookup or fallback query fails, or no columns
+     *         can be found. On databases that abort a transaction after a statement error, a failed fallback query
+     *         may leave the transaction aborted if the savepoint could not be created or restored.
      * @see #getColumnLabels(ResultSet)
      */
     public static List<String> getColumnNames(final Connection conn, final String tableName) throws IllegalArgumentException, SQLException {
@@ -3600,22 +3604,30 @@ public final class JdbcUtil {
      * @throws SQLException if reading or converting the requested JDBC column, or materializing or freeing a returned LOB, fails.
      */
     static Object getColumnValue(final ResultSet rs, final int columnIndex, final boolean checkDateType) throws NullPointerException, SQLException {
-        // Copied from JdbcUtils#getResultSetValue(ResultSet, int) in SpringJdbc under Apache License, Version 2.0.
+        return getColumnValue(rs, columnIndex, checkDateType, null);
+    }
 
+    static Object getColumnValue(final ResultSet rs, final int columnIndex, final boolean checkDateType, final ResultCapture capture)
+            throws SQLException {
+        // Adapted from JdbcUtils#getResultSetValue(ResultSet, int) in SpringJdbc under Apache License, Version 2.0.
         Object ret = rs.getObject(columnIndex);
-
-        if (ret == null || ret instanceof String || ret instanceof Number || ret instanceof java.sql.Timestamp || ret instanceof Boolean) {
+        // These final classes cannot also implement a JDBC handle interface. A driver-specific
+        // subclass of Number or Timestamp still needs the ordinary ownership check.
+        if (ret == null || ret instanceof String || ret instanceof Integer || ret instanceof Long || ret instanceof Boolean) {
             return ret;
         }
-
-        if (ret instanceof final Blob blob) {
-            ret = materializeBlob(blob);
-        } else if (ret instanceof final Clob clob) {
-            ret = materializeClob(clob);
-        } else if (checkDateType && !(rs instanceof ResultSetProxy)) {
-            ret = columnConvertersOf(ret.getClass())._1.apply(rs, columnIndex, ret);
+        if (!(ret instanceof Number || ret instanceof java.sql.Timestamp)) {
+            if (ret instanceof final Blob blob) {
+                return materializeBlob(blob);
+            } else if (ret instanceof final Clob clob) {
+                return materializeClob(clob);
+            } else if (checkDateType && !(rs instanceof ResultSetProxy)) {
+                ret = columnConvertersOf(ret.getClass())._1.apply(rs, columnIndex, ret);
+            }
         }
-
+        if (capture != null) {
+            capture.cell(columnIndex - 1, ret);
+        }
         return ret;
     }
 
@@ -3701,10 +3713,10 @@ public final class JdbcUtil {
         return ret;
     }
 
-    // Result materialization borrows a locator that the driver echoed from a DAO input.
+    // Result materialization borrows a locator that the driver echoed from a bound input.
     // Explicit conversion helpers always take ownership as their public contracts require.
     static byte[] materializeBlob(final Blob blob) throws SQLException {
-        return materializeBlob(blob, !DaoImpl.BoundInputs.isCurrentInput(blob));
+        return materializeBlob(blob, !isProtectedHandle(blob));
     }
 
     /**
@@ -3740,7 +3752,7 @@ public final class JdbcUtil {
 
     // A Clob echoed from a DAO input is borrowed, just like a Blob.
     static String materializeClob(final Clob clob) throws SQLException {
-        return materializeClob(clob, !DaoImpl.BoundInputs.isCurrentInput(clob));
+        return materializeClob(clob, !isProtectedHandle(clob));
     }
 
     /**
@@ -5788,11 +5800,16 @@ public final class JdbcUtil {
      */
     private static PreparedStatement prepareStmt(final Connection conn, final ParsedSql parsedSql, final Object[] parameters)
             throws IllegalArgumentException, SQLException {
+        return prepareStmt(conn, parsedSql, parameters, null);
+    }
+
+    private static PreparedStatement prepareStmt(final Connection conn, final ParsedSql parsedSql, final Object[] parameters, final HandleProtection inputs)
+            throws IllegalArgumentException, SQLException {
         final PreparedStatement stmt = prepareStatement(conn, parsedSql);
 
         try {
             // Also for a null/empty array: it rejects SQL whose placeholders would be left unbound.
-            setParameters(parsedSql, stmt, parameters);
+            setParameters(parsedSql, new PositionalBindings(stmt, inputs), parameters, null);
         } catch (final Throwable e) { //NOSONAR
             // Throwable: a Type, getter or driver may throw a checked exception it does not declare (Kotlin, Lombok
             // @SneakyThrows), and the caller never receives the statement to close it.
@@ -6007,6 +6024,9 @@ public final class JdbcUtil {
      * or Spring's transactional support), the transaction's Connection will be used. Otherwise, a new Connection is
      * obtained from the DataSource and automatically released after query execution.</p>
      *
+     * <p>See {@link #executeQuery(Connection, String, Object...)} for the lifetime of JDBC values
+     * in the returned dataset. Use an explicit connection if a value requires a live connection.</p>
+     *
      * <p><b>Key Differences from prepareQuery():</b></p>
      * <ul>
      *   <li><b>executeQuery():</b> One-time execution, loads all results into memory, closes resources immediately</li>
@@ -6076,24 +6096,36 @@ public final class JdbcUtil {
         N.checkArgNotNull(ds, cs.ds);
         N.checkArgNotEmpty(sql, cs.sql);
         final ParsedSql parsedSql = parseSqlAndCheckParameters(sql, parameters);
+        // Connection return can still prevent delivery after the cursor and statement closed.
+        try (var inputs = parsedSql.parameterCount() == 0 ? null : new HandleProtection()) {
+            return runQuery(ds, parsedSql, parameters, inputs);
+        }
+    }
 
+    private static Dataset runQuery(final javax.sql.DataSource ds, final ParsedSql parsedSql, final Object[] parameters, final HandleProtection inputs)
+            throws SQLException {
         final TransactionContext tran = TransactionContext.getTransaction(ds, CreatedBy.JDBC_UTIL);
 
         if (tran != null) {
-            return runQuery(tran.connection(), parsedSql, parameters);
-        } else {
-            final Connection conn = JdbcUtil.getConnection(ds);
-            Throwable failure = null;
-
-            try {
-                return runQuery(conn, parsedSql, parameters);
-            } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-                failure = e;
-                throw e;
-            } finally {
-                JdbcUtil.releaseConnectionAfter(conn, ds, failure); // keeps the operation's failure if the close throws an Error
-            }
+            return runQuery(tran.connection(), parsedSql, parameters, inputs);
         }
+
+        final Connection conn = getConnection(ds);
+        final Dataset result;
+        try {
+            result = runQuery(conn, parsedSql, parameters, inputs);
+        } catch (final Throwable failure) { // NOSONAR - preserve the query failure if returning the connection also fails
+            releaseConnectionAfter(conn, ds, failure);
+            throw failure;
+        }
+
+        try {
+            releaseConnection(conn, ds);
+        } catch (final Throwable failure) {
+            releaseUndeliveredOutputs(List.of(), failure, result, ResultShape.CELLS);
+            throw failure;
+        }
+        return result;
     }
 
     /**
@@ -6103,6 +6135,12 @@ public final class JdbcUtil {
      * <p>The supplied connection remains open; its caller or transaction manager owns its lifecycle. The
      * internally created {@link PreparedStatement} and its {@link ResultSet} are closed before this method
      * returns.</p>
+     *
+     * <p>Blob and Clob values are materialized as byte arrays and strings. Other JDBC values such as
+     * {@link java.sql.Array} and {@link java.sql.SQLXML} may still depend on the connection or transaction.
+     * The caller must free these handles after use. If cleanup prevents delivery of the dataset, this
+     * method attempts to free them before propagating the failure. A handle returned by identity
+     * from a bound parameter remains with the caller, including when a LOB is materialized.</p>
      *
      * <p>The SQL string may use either positional ({@code ?}) or named ({@code :paramName})
      * parameter placeholders. When named parameters are used, a single entity, {@link Map}, or
@@ -6137,30 +6175,44 @@ public final class JdbcUtil {
         N.checkArgNotNull(conn, cs.conn);
         N.checkArgNotEmpty(sql, cs.sql);
 
-        return runQuery(conn, parseSqlAndCheckParameters(sql, parameters), parameters);
+        final ParsedSql parsedSql = parseSqlAndCheckParameters(sql, parameters);
+        try (var inputs = parsedSql.parameterCount() == 0 ? null : new HandleProtection()) {
+            return runQuery(conn, parsedSql, parameters, inputs);
+        }
     }
 
     /**
-     * Runs the query of {@link #executeQuery(Connection, String, Object...)} once its arguments have been checked.
+     * Runs a validated query, leaving the connection with its owner.
      */
-    private static Dataset runQuery(final Connection conn, final ParsedSql parsedSql, final Object[] parameters) throws SQLException {
+    private static Dataset runQuery(final Connection conn, final ParsedSql parsedSql, final Object[] parameters, final HandleProtection inputs)
+            throws SQLException {
         PreparedStatement stmt = null;
         ResultSet rs = null;
+        Dataset result = null;
         Throwable primaryFailure = null;
 
         try {
-            stmt = prepareStmt(conn, parsedSql, parameters);
+            stmt = prepareStmt(conn, parsedSql, parameters, inputs);
 
             // A freshly prepared statement already defaults to FETCH_FORWARD. Some drivers reject even
             // that optional hint, which needlessly prevented ordinary one-shot queries from running.
             rs = executeQuery(stmt);
 
-            return extractData(rs);
+            result = extractData(rs);
+            return result;
         } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
             primaryFailure = e;
             throw e;
         } finally {
-            closeQuietlyAfter(rs, stmt, primaryFailure);
+            try {
+                closeQuietlyAfter(rs, stmt, primaryFailure);
+            } catch (final Throwable closeFailure) {
+                // Free handles while the connection is still leased. A failed extraction already freed its partial rows.
+                if (result != null) {
+                    releaseUndeliveredOutputs(List.of(), closeFailure, result, ResultShape.CELLS);
+                }
+                throw closeFailure;
+            }
         }
     }
 
@@ -8847,6 +8899,7 @@ public final class JdbcUtil {
         // Share one ResultCleanup instance across MixedRowExtractor.accept() and the outer catch block so a
         // handle shared between an earlier buffered row and a failing partial row is never freed twice.
         final ResultCleanup cleanup = mixedExtractor != null ? new ResultCleanup(null) : null;
+        final ResultCapture capture = ResultCapture.begin(columnCount);
         boolean extracted = true;
 
         try {
@@ -8858,7 +8911,7 @@ public final class JdbcUtil {
                 if (outputRow == null) {
                     for (int i = 0; i < columnCount;) {
                         final int col = i;
-                        final Object value = JdbcUtil.getColumnValue(rs, ++i, checkDateType);
+                        final Object value = JdbcUtil.getColumnValue(rs, ++i, checkDateType, capture);
                         try {
                             columnList.get(col).add(value);
                         } catch (final Throwable addFailure) { // NOSONAR - free a newly fetched handle if buffering fails
@@ -8877,6 +8930,9 @@ public final class JdbcUtil {
 
                     for (int i = 0; i < columnCount; i++) {
                         columnList.get(i).add(outputRow[i]);
+                        if (capture != null) {
+                            capture.cell(i, outputRow[i]);
+                        }
                     }
                 }
 
@@ -8891,6 +8947,9 @@ public final class JdbcUtil {
                 if (borrowed != null) {
                     rememberMixedDatasetBorrowed(dataset, borrowed);
                 }
+            }
+            if (capture != null) {
+                capture.complete(dataset);
             }
             return dataset;
         } catch (final Throwable failure) { // NOSONAR - SQL getters and callbacks can throw undeclared exceptions
@@ -9136,6 +9195,11 @@ public final class JdbcUtil {
      * result set open, at the position reached during traversal. Use try-with-resources to close both
      * even if stream creation fails or traversal stops early.</p>
      *
+     * <p>For all row streams a direct {@code count()} can bypass mapping. A downstream {@code skip}
+     * or {@code filter} can discard rows after mapping, leaving JDBC handles in them unclaimed.
+     * When mapping live handles, use {@link #skip(ResultSet, long)} before streaming to skip raw rows,
+     * or supply a row filter to reject rows before mapping.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * try (ResultSet rs = stmt.executeQuery("SELECT * FROM users");
@@ -9194,7 +9258,8 @@ public final class JdbcUtil {
     }
 
     /**
-     * Creates a stream from the provided ResultSet using the specified RowMapper.
+     * Maps rows lazily using the supplied {@link RowMapper}. See {@link #stream(ResultSet)}
+     * for the effect of counting and discarding rows.
      * Closing the stream ends iteration. The caller remains responsible for closing {@code rs}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -9210,7 +9275,7 @@ public final class JdbcUtil {
      *
      * @param <T> The type of the result extracted from the ResultSet.
      * @param rs The {@link ResultSet} to create a stream from.
-     * @param rowMapper The RowMapper to apply while extracting data. This mapper is called for each row in the ResultSet.
+     * @param rowMapper The mapper that reads a value from the current row.
      * @return A {@link Stream} of the extracted results.
      * @throws IllegalArgumentException if {@code rs} or {@code rowMapper} is {@code null}.
      */
@@ -9241,6 +9306,9 @@ public final class JdbcUtil {
     /**
      * Creates a stream from the provided ResultSet using the specified RowFilter and RowMapper.
      * Only rows that pass the filter will be included in the stream.
+     * A direct {@code count()} evaluates the filter and invokes custom mappers for matching
+     * rows. It can bypass built-in bean and disposable row mappers, as well as mappers created
+     * by a {@code builder()} with custom column getters. See {@link #stream(ResultSet)} for handling rows discarded by downstream operations.
      * Closing the stream ends iteration. The caller remains responsible for closing {@code rs}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -9290,8 +9358,8 @@ public final class JdbcUtil {
     }
 
     /**
-     * Creates a stream from the provided ResultSet using the specified BiRowMapper.
-     * BiRowMapper receives both the ResultSet and column labels, allowing for more flexible mapping.
+     * Maps rows lazily using the supplied {@link BiRowMapper} and the result set's column labels.
+     * See {@link #stream(ResultSet)} for the effect of counting and discarding rows.
      * Closing the stream ends iteration. The caller remains responsible for closing {@code rs}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -9344,6 +9412,9 @@ public final class JdbcUtil {
     /**
      * Creates a stream from the provided ResultSet using the specified BiRowFilter and BiRowMapper.
      * The filter and mapper share the result set's column labels.
+     * A direct {@code count()} evaluates the filter and invokes custom mappers for matching
+     * rows. It can bypass built-in bean and disposable row mappers, as well as mappers created
+     * by a {@code builder()} with custom column getters. See {@link #stream(ResultSet)} for handling rows discarded by downstream operations.
      * Closing the stream ends iteration. The caller remains responsible for closing {@code rs}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -9416,6 +9487,16 @@ public final class JdbcUtil {
         if (rows instanceof final ResultSetRowIterator<?> rowIterator) {
             rowIterator.cancel();
         }
+    }
+
+    // A query can wrap a built-in mapper to track borrowed handles, hiding its ownership
+    // markers from this iterator. Honor both the original shape and the reader's own marker.
+    static boolean discardPrefetchedRow(final ObjIteratorEx<?> rows, final boolean owned) {
+        if (rows instanceof final ResultSetRowIterator<?> iterator && iterator.ready && (owned || iterator.canSkipMapping())) {
+            iterator.ready = false;
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -9563,8 +9644,7 @@ public final class JdbcUtil {
             }
 
             if (filter != null || biFilter != null) {
-                // A filtered stream skips matching rows, preserving its existing callback order.
-                super.advance(n);
+                skipMatches(n);
                 return;
             }
 
@@ -9591,7 +9671,7 @@ public final class JdbcUtil {
             }
 
             if (filter != null || biFilter != null) {
-                return super.count();
+                return skipMatches(Long.MAX_VALUE);
             }
 
             long count = ready ? 1 : 0;
@@ -9608,6 +9688,24 @@ public final class JdbcUtil {
             } catch (final SQLException e) {
                 throw new UncheckedSQLException(e);
             }
+        }
+
+        private boolean canSkipMapping() {
+            return mapper instanceof Jdbc.SkippableMapper || biMapper instanceof Jdbc.SkippableMapper;
+        }
+
+        private long skipMatches(final long limit) {
+            final boolean skipMapping = canSkipMapping();
+            long skipped = 0;
+            while (skipped < limit && hasNext()) {
+                if (skipMapping) {
+                    ready = false;
+                } else {
+                    next();
+                }
+                skipped++;
+            }
+            return skipped;
         }
 
         private boolean loadColumnLabels() throws SQLException {
@@ -9775,7 +9873,9 @@ public final class JdbcUtil {
      * The caller owns the statement. Closing the stream attempts to release the current result
      * even if traversal never started or streaming detection failed before delivering a cursor.
      * The caller must free any JDBC array and SQLXML handles in each dataset it receives. If closing a
-     * cursor prevents delivery of the current dataset, the stream frees its handles.
+     * cursor prevents delivery of the current dataset, the stream frees its handles. A direct
+     * {@code count()} also frees handles in the datasets it discards. Handles already delivered
+     * in an earlier dataset remain with the caller.
      *
      * <p>When connection metadata identifies MySQL Connector/J and the statement uses forward-only, read-only
      * streaming with {@code fetchSize = Integer.MIN_VALUE}, each result is read to its end before the next one, and
@@ -9812,6 +9912,10 @@ public final class JdbcUtil {
     /**
      * Extracts all ResultSets from the provided Statement and returns them as a Stream.
      * Each ResultSet is processed by the provided ResultExtractor.
+     * A direct {@code count()} runs the extractor and frees undelivered handles owned by built-in
+     * extractors. Handles delivered in earlier results remain with the caller. Lists of beans or
+     * disposable rows are drained with their filters but without mapping.
+     * Custom extractors remain responsible for their own resources.
      * The caller owns the statement. Closing the stream closes any prefetched result set, including
      * the current result if traversal never started. If a driver callback closes the stream while
      * acquiring a result, that cursor is released without extraction. If extraction fails, subsequent errors while
@@ -9861,6 +9965,10 @@ public final class JdbcUtil {
     /**
      * Extracts all ResultSets from the provided Statement and returns them as a Stream.
      * Each ResultSet is processed by the provided BiResultExtractor which also receives column labels.
+     * A direct {@code count()} runs the extractor and frees undelivered handles owned by built-in
+     * extractors. Handles delivered in earlier results remain with the caller. Lists of beans or
+     * disposable rows are drained with their filters but without mapping.
+     * Custom extractors remain responsible for their own resources.
      * The caller owns the statement. Closing the stream closes any prefetched result set, including
      * the current result if traversal never started. If a driver callback closes the stream while
      * acquiring a result or reading its column labels, that cursor is released without extraction.
@@ -11004,7 +11112,7 @@ public final class JdbcUtil {
                     }
                     // A failed read, cursor close or automatic query close can release cells
                     // before execute returns a page to the iterator.
-                    try (var protection = PageProtection.enter(owner.deliveredHandles)) {
+                    try (var protection = owner.deliveredHandles.protect()) {
                         result = owner.isOpen() ? execute.apply(query) : null;
                     }
                 } catch (final Throwable failure) { // NOSONAR - a callback can throw an undeclared checked exception
@@ -11033,23 +11141,50 @@ public final class JdbcUtil {
         return Stream.of(pages).onClose(pages::closeResource);
     }
 
-    // A page callback can itself read another paginated query. Protect identities from both
-    // streams during that call and restore the outer scope even when the inner read fails.
-    private record PageProtection(WeakIdentityConcurrentMap<Boolean> delivered, PageProtection previous) implements AutoCloseable {
-        private static final ThreadLocal<PageProtection> CURRENT = new ThreadLocal<>();
+    // A driver can echo a bound input or a handle already delivered on a previous page.
+    // Record only JDBC identities, weakly, so reusable queries do not retain past parameters.
+    static final class HandleProtection implements AutoCloseable {
+        private static final ThreadLocal<HandleProtection> CURRENT = new ThreadLocal<>();
+        private WeakIdentityConcurrentMap<Boolean> handles;
+        private HandleProtection previous;
+        private ResultCapture capture;
 
-        static PageProtection enter(final WeakIdentityConcurrentMap<Boolean> delivered) {
-            if (delivered == null) {
+        static WeakIdentityConcurrentMap<Boolean> remember(WeakIdentityConcurrentMap<Boolean> handles, final Object value) {
+            if (isResultHandle(value)) {
+                if (handles == null) {
+                    handles = new WeakIdentityConcurrentMap<>();
+                }
+                handles.put(value, Boolean.TRUE);
+            }
+            return handles;
+        }
+
+        // Direct executeQuery binds each value once. Install the scope only on the first handle.
+        void observe(final Object value) {
+            final WeakIdentityConcurrentMap<Boolean> observed = remember(handles, value);
+            if (handles == null && observed != null) {
+                activate(observed);
+            }
+        }
+
+        static HandleProtection enter(final WeakIdentityConcurrentMap<Boolean> handles) {
+            if (handles == null) {
                 return null;
             }
-            final PageProtection scope = new PageProtection(delivered, CURRENT.get());
-            CURRENT.set(scope);
+            final HandleProtection scope = new HandleProtection();
+            scope.activate(handles);
             return scope;
         }
 
+        private void activate(final WeakIdentityConcurrentMap<Boolean> handles) {
+            this.handles = handles;
+            previous = CURRENT.get();
+            CURRENT.set(this);
+        }
+
         static boolean contains(final Object handle) {
-            for (PageProtection scope = CURRENT.get(); scope != null; scope = scope.previous) {
-                if (scope.delivered.get(handle) != null) {
+            for (HandleProtection scope = CURRENT.get(); scope != null; scope = scope.previous) {
+                if (scope.handles != null && scope.handles.get(handle) != null) {
                     return true;
                 }
             }
@@ -11058,10 +11193,153 @@ public final class JdbcUtil {
 
         @Override
         public void close() {
-            if (previous == null) {
-                CURRENT.remove();
+            if (handles != null || capture != null) {
+                if (previous == null) {
+                    CURRENT.remove();
+                } else {
+                    CURRENT.set(previous);
+                }
+            }
+        }
+    }
+
+    // Collect handles while buffering a multi-result stream. Keep them out of the protection
+    // scope until the cursor closes successfully, so a failed read or close still releases them.
+    static final class ResultCapture {
+        private Class<?>[] scalarTypes;
+        private IdentityHashMap<Object, Boolean> candidates;
+        private Object row;
+        private Object result;
+        private Object cleanedResult;
+        private IdentityHashMap<Object, Boolean> displaced;
+        private final boolean skip;
+
+        private ResultCapture(final boolean skip) {
+            this.skip = skip;
+        }
+
+        static ResultCapture begin(final int width) {
+            final HandleProtection scope = HandleProtection.CURRENT.get();
+            // Only the first collector can claim this delivery. A filter or close handler
+            // may run a nested query on the same thread.
+            if (scope == null || scope.capture == null || scope.capture.skip || scope.capture.scalarTypes != null) {
+                return null;
+            }
+            scope.capture.scalarTypes = new Class<?>[width];
+            return scope.capture;
+        }
+
+        // Row identity cannot reveal a missed cell. Readers that opt in must report every
+        // potential JDBC handle, including wrapped values, via cell() or getColumnValue(..., capture).
+        // Call invalidateRow() if later writes displace a captured value. For custom containers
+        // that can add or reject values, skip forRow() so delivery scans the completed result.
+        static ResultCapture forRow(final ResultCleanup cleanup, final Object row, final int width) {
+            if (cleanup == null || cleanup.capture == null) {
+                return null;
+            }
+            final ResultCapture capture = cleanup.capture;
+            final Class<?> type = row.getClass();
+            if (row instanceof Object[] || (type == ArrayList.class && ((ArrayList<?>) row).isEmpty())
+                    || ((type == HashMap.class || type == LinkedHashMap.class) && ((Map<?, ?>) row).isEmpty())) {
+                capture.row = row;
+                if (width > capture.scalarTypes.length) {
+                    // Adapters from RowMapper need no labels, so the width may first be known here.
+                    capture.scalarTypes = new Class<?>[width];
+                }
+                return capture;
+            }
+            return null;
+        }
+
+        void invalidateRow() {
+            row = null;
+        }
+
+        boolean capturedRow(final Object value) {
+            final boolean matched = row != null && row == value;
+            row = null;
+            return matched;
+        }
+
+        void cell(final int index, final Object value) {
+            if (value != null && value.getClass() != scalarTypes[index]) {
+                classify(index, value);
+            }
+        }
+
+        private void classify(final int index, final Object value) {
+            // A column can change type on any row. Cache only the exact runtime class of
+            // a plain value. Two holders of the same class can contain different handles.
+            final Object candidate = Jdbc.unwrapHolders(value, false);
+            if (candidate instanceof Holder<?> || isResultHandle(candidate)) {
+                if (candidates == null) {
+                    candidates = new IdentityHashMap<>(2);
+                }
+                candidates.put(candidate, Boolean.TRUE);
+            } else if (value == candidate) {
+                scalarTypes[index] = value.getClass();
+            }
+        }
+
+        void complete(final Object result) {
+            this.result = result;
+        }
+    }
+
+    // A driver can return the same handle in several results. Later cleanup must leave delivered
+    // handles with the caller and avoid a second free, even across separate iterator advances.
+    static final class ResultHandles {
+        private WeakIdentityConcurrentMap<Boolean> seen;
+
+        HandleProtection protect() {
+            return HandleProtection.enter(seen);
+        }
+
+        HandleProtection beginResult(final boolean skip) {
+            final HandleProtection scope = new HandleProtection();
+            scope.capture = new ResultCapture(skip);
+            scope.activate(seen);
+            return scope;
+        }
+
+        void finishResult(final Object result, final ResultShape shape, final HandleProtection scope) {
+            final ResultCapture capture = scope.capture;
+            // A collector may already have freed a handle displaced by a duplicate map key.
+            // A later cursor can echo it, just as it can echo a handle returned to the caller.
+            if (capture.cleanedResult == result) {
+                capture.displaced.forEach((handle, kept) -> {
+                    if (!kept) {
+                        seen = HandleProtection.remember(seen, handle);
+                    }
+                });
+            }
+
+            if (capture.skip) {
+                discard(result, shape);
+            } else if (capture.result == result) {
+                if (capture.candidates != null) {
+                    for (final Object candidate : capture.candidates.keySet()) {
+                        seen = HandleProtection.remember(seen, Jdbc.unwrapHolders(candidate));
+                    }
+                }
             } else {
-                CURRENT.set(previous);
+                // A nested query may finish in this scope. Only trust a capture for the exact result.
+                delivered(result, shape);
+            }
+        }
+
+        private void delivered(final Object result, final ResultShape shape) {
+            new ResultCleanup(null).visitResult(result, shape, value -> seen = HandleProtection.remember(seen, Jdbc.unwrapHolders(value)));
+        }
+
+        private void discard(final Object result, final ResultShape shape) {
+            // Keep the strong identity sets local to this cursor, even during a long count().
+            final ResultCleanup cleanup = new ResultCleanup(null);
+            cleanup.releaseSkippedResult(result, shape);
+            if (cleanup.released != null) {
+                for (final Object handle : cleanup.released.keySet()) {
+                    seen = HandleProtection.remember(seen, handle);
+                }
             }
         }
     }
@@ -11075,7 +11353,7 @@ public final class JdbcUtil {
         private boolean ready;
         // Weakly remembers handles already delivered by next() so discarding a later prefetched or
         // aborted page never frees an identical handle still retained by a previously delivered page.
-        private WeakIdentityConcurrentMap<Boolean> deliveredHandles;
+        private final ResultHandles deliveredHandles = new ResultHandles();
 
         PageIterator(final ResultShape shape, final BiFunction<PageIterator<R>, R, R> readPage) {
             this.shape = shape;
@@ -11088,21 +11366,13 @@ public final class JdbcUtil {
 
         private void recordDeliveredHandles(final R delivered) {
             if (delivered != null && shape != ResultShape.OTHER) {
-                new ResultCleanup(null).visitResult(delivered, shape, value -> {
-                    final Object handle = Jdbc.unwrapHolders(value);
-                    if (isResultHandle(handle)) {
-                        if (deliveredHandles == null) {
-                            deliveredHandles = new WeakIdentityConcurrentMap<>();
-                        }
-                        deliveredHandles.put(handle, Boolean.TRUE);
-                    }
-                });
+                deliveredHandles.delivered(delivered, shape);
             }
         }
 
         void releasePageIfOwned(final R candidate, final Throwable failure) {
             if (candidate != null && shape != ResultShape.OTHER) {
-                try (var protection = PageProtection.enter(deliveredHandles)) {
+                try (var protection = deliveredHandles.protect()) {
                     releaseUndeliveredOutputs(List.of(), failure, candidate, shape);
                 }
             }
@@ -11314,8 +11584,9 @@ public final class JdbcUtil {
      *
      * <p>An unqualified name is looked up in the connection's current catalog and schema ({@link Connection#getSchema()}), so
      * a table the database would not resolve the name to (for example, one outside the PostgreSQL search path) is not
-     * reported. If the current schema is unknown on a database that supports schemas, only the fallback query can find the
-     * table.</p>
+     * reported. If the driver cannot report the current schema on a database that supports schemas, the lookup
+     * skips the initial metadata search and uses the fallback query or search path described below.
+     * A missing {@link DatabaseMetaData} object is a driver failure and does not establish whether the table exists.</p>
      *
      * <p><b>Fallback query.</b> Without a metadata match, {@code SELECT 1 FROM <table> WHERE 1 > 2} is executed, which follows
      * the database's own name resolution. A "table not found" error (recognized by SQLState, vendor error code or message)
@@ -11491,7 +11762,7 @@ public final class JdbcUtil {
             final boolean[] exact = name.exact();
             // Normalization also marks folded names as exact. Keep the original delimiter information for SQL generation.
             delimited = N.contains(exact, true);
-            metadata = metadataLoaded ? preloadedMetadata : conn.getMetaData();
+            metadata = requireDatabaseMetadata(metadataLoaded ? preloadedMetadata : conn.getMetaData());
             caseFolded = resolvedStorageCase != null ? N.contains(exact, false) && name.foldUnquotedParts(resolvedStorageCase)
                     : name.foldUnquotedParts(metadata);
             // Some databases preserve unquoted spelling and distinguish Foo from FOO (e.g. H2
@@ -12962,8 +13233,9 @@ public final class JdbcUtil {
     }
 
     /**
-     * Asynchronously runs two SQL actions in separate threads.
-     * <p>Workers run without the caller's transaction or inherited request context.</p>
+     * Submits two SQL actions to the shared executor. The futures follow argument order.
+     * The actions may overlap or run on the same worker at different times. Workers do not
+     * inherit the caller's transaction or request context.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -12994,8 +13266,9 @@ public final class JdbcUtil {
     }
 
     /**
-     * Asynchronously runs three SQL actions in separate threads.
-     * <p>Workers run without the caller's transaction or inherited request context.</p>
+     * Submits three SQL actions to the shared executor. The futures follow argument order.
+     * The actions may overlap or run on the same worker at different times. Workers do not
+     * inherit the caller's transaction or request context.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -13162,7 +13435,8 @@ public final class JdbcUtil {
     }
 
     /**
-     * Asynchronously calls two SQL actions and returns their results.
+     * Submits two SQL actions and returns their futures in argument order.
+     * The executor may run the actions concurrently, in either order.
      * <p>Workers run without the caller's transaction or inherited request context.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -13203,7 +13477,8 @@ public final class JdbcUtil {
     }
 
     /**
-     * Asynchronously calls three SQL actions and returns their results.
+     * Submits three SQL actions and returns their futures in argument order.
+     * The executor may run the actions concurrently, in any order.
      * <p>Workers run without the caller's transaction or inherited request context.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -13359,11 +13634,6 @@ public final class JdbcUtil {
 
         return asyncExecutor.execute(() -> sqlAction.apply(parameter1, parameter2, parameter3));
     }
-
-    /**
-     * {@link RowMapper} that extracts a single generated key from the first column of the generated-keys {@link ResultSet}.
-     */
-    static final RowMapper<Object> SINGLE_GENERATED_KEY_EXTRACTOR = rs -> getColumnValue(rs, 1);
 
     /**
      * Placeholder (key extractor, id getter, id setter) triple for entities without an id property:
@@ -13593,6 +13863,10 @@ public final class JdbcUtil {
         cleanup.finishRead(row, pending, ResultShape.CELLS, failure);
     }
 
+    private static boolean isProtectedHandle(final Object handle) {
+        return DaoImpl.BoundInputs.isCurrentInput(handle) || HandleProtection.contains(handle);
+    }
+
     static boolean isResultHandle(final Object value) {
         return value instanceof ResultSet || value instanceof Blob || value instanceof Clob || value instanceof java.sql.Array
                 || value instanceof java.sql.SQLXML;
@@ -13672,6 +13946,7 @@ public final class JdbcUtil {
     // A driver may return one handle for several columns, rows or OUT keys. Track it by identity
     // only when discarding results, before calling free(), even if that first attempt fails.
     static final class ResultCleanup {
+        ResultCapture capture;
         private Throwable primary;
         private IdentityHashMap<Object, Boolean> discarded;
         private IdentityHashMap<Object, Boolean> released;
@@ -13921,7 +14196,12 @@ public final class JdbcUtil {
                     // Failed cleanup prevents delivery. Avoid revisiting a broken row view.
                     freeMarked(true);
                 }
-                // A duplicate check or failed close can still prevent delivery. Displaced handles are already freed.
+                // Preserve the collector's identity decisions until the stream accepts this exact result.
+                final HandleProtection scope = HandleProtection.CURRENT.get();
+                if (scope != null && scope.capture != null) {
+                    scope.capture.cleanedResult = result;
+                    scope.capture.displaced = discarded;
+                }
                 discarded = null;
             }
             rethrowIfChanged(failure);
@@ -13969,6 +14249,14 @@ public final class JdbcUtil {
             } catch (final Throwable failure) { // NOSONAR - one failing handle must not strand the next
                 recordFailure(failure);
             }
+        }
+
+        private void releaseSkippedResult(final Object result, final ResultShape shape) {
+            releaseResult(result, shape);
+            if (primary instanceof final SQLException failure) {
+                throw new UncheckedSQLException(failure);
+            }
+            rethrowIfChanged(null);
         }
 
         void rethrowIfChanged(final Throwable failure) {
@@ -14029,7 +14317,7 @@ public final class JdbcUtil {
             releaseUndeliveredOutput(value);
             return null;
         } else if (value instanceof final ResultSet rs) {
-            return extractData(rs, !DaoImpl.BoundInputs.isCurrentInput(rs));
+            return extractData(rs, !isProtectedHandle(rs));
         } else if (value instanceof final Blob blob) {
             return materializeBlob(blob);
         } else if (value instanceof final Clob clob) {
@@ -14043,7 +14331,7 @@ public final class JdbcUtil {
         final Object handle = Jdbc.unwrapHolders(value);
         // A read can fail before the DAO receives the result. Respect the same input
         // ownership as the handler and cache paths, even if an argument has since changed.
-        if (isResultHandle(handle) && (DaoImpl.BoundInputs.isCurrentInput(handle) || PageProtection.contains(handle))) {
+        if (isResultHandle(handle) && isProtectedHandle(handle)) {
             return;
         }
 
@@ -18851,11 +19139,12 @@ public final class JdbcUtil {
      * Some drivers include every generated default in table order. For example, H2 can return a timestamp
      * before the identity column. Prefer the mapped column, then a property label, and never guess between
      * multiple unrelated values. Use the column index so a driver's label lookup cannot select another column.
+     * A built-in handle reader transfers its key to the query for cleanup until successful delivery.
      */
     private static BiRowMapper<Object> singleGeneratedIdExtractor(final Class<?> entityClass, final NamingPolicy namingPolicy, final BeanInfo entityInfo,
             final PropInfo id) {
         final Function<String, String> columnProperty = generatedColumnProperties(entityClass, namingPolicy);
-        return (rs, labels) -> {
+        final BiRowMapper<Object> reader = (rs, labels) -> {
             if (labels.isEmpty()) {
                 // The cursor produced a row but the driver exposes no metadata. Preserve index-only extraction.
                 return id.dbType.get(rs, 1);
@@ -18889,6 +19178,9 @@ public final class JdbcUtil {
 
             return null;
         };
+        // Preserve ownership through both the single-key and list collectors. Custom property
+        // readers keep responsibility for any handles they supply.
+        return Jdbc.ownsTypeHandles(id.dbType) ? (Jdbc.OwnedRowMapper<Object> & Jdbc.SingleColumn) (rs, labels, cleanup) -> reader.apply(rs, labels) : reader;
     }
 
     /**

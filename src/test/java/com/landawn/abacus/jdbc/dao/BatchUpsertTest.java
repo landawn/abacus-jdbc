@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doReturn;
@@ -400,12 +401,11 @@ class BatchUpsertTest {
     }
 
     @Test
-    void compositeMatchWithNullIds_confirmsEachResultBeforeUpdatingByKey() throws SQLException {
+    void compositeMatchWithNullIds_verifiesEachResultButSkipsAnEmptyUpdate() throws SQLException {
         final Item red = new Item(null, "red", "r");
         final Item blue = new Item(null, "blue", "b");
         when(dao.list(any(Condition.class))).thenReturn(List.of(red, blue));
         when(dao.findOnlyOne(any(Condition.class))).thenReturn(Optional.of(red), Optional.of(blue));
-        when(dao.update(any(Item.class), anyCollection(), any(Condition.class))).thenReturn(1);
         final List<Item> input = List.of(new Item(null, "red", "r"), new Item(null, "blue", "b"));
 
         final List<Item> result = BatchUpsert.execute(dao, input, List.of("code", "label", "code"), 2);
@@ -413,8 +413,7 @@ class BatchUpsertTest {
         assertSame(red, result.getFirst());
         assertSame(blue, result.getLast());
         verify(dao, times(2)).findOnlyOne(any(Condition.class));
-        verify(dao).update(same(red), anyCollection(), any(Condition.class));
-        verify(dao).update(same(blue), anyCollection(), any(Condition.class));
+        verify(dao, never()).update(any(Item.class), anyCollection(), any(Condition.class));
         verify(connection).commit();
     }
 
@@ -440,6 +439,23 @@ class BatchUpsertTest {
         assertThrows(IllegalStateException.class, () -> BatchUpsert.execute(dao, input, List.of("id"), 2));
         verify(dao, times(2)).findOnlyOne(any(Condition.class));
         verify(connection).rollback();
+    }
+
+    @Test
+    void nullableIdUpdateUsesTheLookupKeyEvenWhenAnInsertCallbackChangesTheLoadedRow() throws SQLException {
+        final Item stored = new Item(null, "red", "old");
+        when(dao.list(any(Condition.class))).thenReturn(List.of(stored));
+        when(dao.findOnlyOne(any(Condition.class))).thenReturn(Optional.empty());
+        when(dao.batchInsert(anyCollection(), eq(2))).thenAnswer(call -> {
+            stored.setCode("other");
+            return List.of(3L);
+        });
+
+        upsert(List.of(new Item(null, "red", "new"), new Item(null, "blue", "insert")), 2);
+
+        final ArgumentCaptor<Condition> predicate = ArgumentCaptor.captor();
+        verify(dao).update(same(stored), argThat(names -> names.size() == 1 && names.contains("label")), predicate.capture());
+        assertEquals("red", ((DaoUtil.TypedParameter) predicate.getValue().parameters().getFirst()).value());
     }
 
     @Test

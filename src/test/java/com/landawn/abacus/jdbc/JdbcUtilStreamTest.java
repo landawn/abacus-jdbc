@@ -1233,20 +1233,98 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
     @ValueSource(booleans = { false, true })
     void filteredIteratorsAdvanceAndCountOnlyMatchingRows(final boolean withLabels) throws SQLException {
         final AtomicInteger rowNumber = new AtomicInteger();
+        final AtomicInteger mapped = new AtomicInteger();
         when(mockResultSet.next()).thenAnswer(call -> rowNumber.incrementAndGet() <= 6);
         when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
         when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("id");
+        final RowMapper<Integer> mapper = row -> {
+            mapped.incrementAndGet();
+            return rowNumber.get();
+        };
         final ObjIteratorEx<Integer> iterator = withLabels
-                ? JdbcUtil.iterate(mockResultSet, (row, labels) -> rowNumber.get() % 2 == 0, (row, labels) -> rowNumber.get())
-                : JdbcUtil.iterate(mockResultSet, row -> rowNumber.get() % 2 == 0, row -> rowNumber.get(), null);
+                ? JdbcUtil.iterate(mockResultSet, (row, labels) -> rowNumber.get() % 2 == 0, (row, labels) -> mapper.apply(row))
+                : JdbcUtil.iterate(mockResultSet, row -> rowNumber.get() % 2 == 0, mapper, null);
 
         assertTrue(iterator.hasNext());
         iterator.advance(1);
         assertEquals(4, iterator.next());
         assertEquals(1, iterator.count());
+        assertEquals(3, mapped.get(), "Custom callbacks still run for every match");
         assertFalse(iterator.hasNext());
         assertEquals(7, rowNumber.get());
         verify(mockResultSet, org.mockito.Mockito.times(withLabels ? 1 : 0)).getMetaData();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void filteredBuiltInReadersFetchOnlyDeliveredHandles(final boolean withLabels) throws SQLException {
+        final AtomicInteger position = new AtomicInteger();
+        final Blob blob = mock(Blob.class);
+        when(mockResultSet.next()).thenAnswer(call -> position.incrementAndGet() <= 6);
+        when(mockResultSet.getBlob(1)).thenReturn(blob);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("payload");
+        final RowMapper<Blob> mapper = Jdbc.Columns.ColumnOne.GET_BLOB;
+        final ObjIteratorEx<Blob> rows = withLabels ? JdbcUtil.iterate(mockResultSet, (row, labels) -> position.get() % 2 == 0, mapper.toBiRowMapper())
+                : JdbcUtil.iterate(mockResultSet, row -> position.get() % 2 == 0, mapper, null);
+
+        assertTrue(rows.hasNext());
+        rows.advance(1);
+        assertSame(blob, rows.next());
+        assertEquals(4, position.get());
+        assertEquals(1, rows.count());
+        verify(mockResultSet).getBlob(1);
+        verify(blob, never()).free();
+    }
+
+    public record Payload(Blob payload) {
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void filteredCountsAndAdvancesSkipBeanAndDisposableReaders(final boolean bean) throws SQLException {
+        when(mockResultSet.next()).thenReturn(true, true, true, false);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("payload");
+        when(mockResultSet.getBoolean(2)).thenReturn(true, false, true);
+        final ObjIteratorEx<?> rows = bean
+                ? JdbcUtil.iterate(mockResultSet, (rs, labels) -> rs.getBoolean(2), BiRowMapper.builder().get("payload", Jdbc.ColumnGetter.GET_BLOB).to(Payload.class))
+                : JdbcUtil.iterate(mockResultSet, rs -> rs.getBoolean(2), RowMapper.toDisposableObjArray(), null);
+
+        assertTrue(rows.hasNext());
+        rows.advance(1);
+        assertEquals(1, rows.count());
+        verify(mockResultSet, never()).getObject(1);
+        verify(mockResultSet, never()).getBlob(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "adapted", "builder" })
+    void filteredRowReadersFetchOnlyDeliveredHandles(final String reader) throws SQLException {
+        final Blob blob = mock(Blob.class);
+        when(mockResultSet.next()).thenReturn(true, true, true, true, false);
+        when(mockResultSet.getBlob(1)).thenReturn(blob);
+        when(mockResultSet.getObject(1)).thenReturn(blob);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("payload");
+        final boolean adapted = reader.equals("adapted");
+        final RowMapper<Object[]> mapper = adapted ? BiRowMapper.TO_ARRAY.toRowMapper() : RowMapper.builder().get(1, (row, i) -> row.getBlob(i)).toArray();
+        final ObjIteratorEx<Object[]> rows = JdbcUtil.iterate(mockResultSet, row -> true, mapper, null);
+
+        rows.advance(2);
+        verify(mockResultSet, never()).getBlob(1);
+        verify(mockResultSet, never()).getObject(1);
+        final Object delivered = rows.next()[0];
+        assertEquals(1, rows.count());
+
+        // Only the delivered row was read. TO_ARRAY converts its Blob, while the custom getter lends it.
+        if (adapted) {
+            verify(mockResultSet).getObject(1);
+        } else {
+            assertSame(blob, delivered);
+            verify(mockResultSet).getBlob(1);
+            verify(blob, never()).free();
+        }
     }
 
     @ParameterizedTest

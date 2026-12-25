@@ -420,7 +420,7 @@ class ResultSetProxyObjectMappingTest extends ResultSetProxyTestSupport {
         assertEquals(timestamp, proxy.getObject("nullable_date"));
 
         verify(delegate).findColumn("nullable_date");
-        verify(delegate, times(3)).getObject(2);
+        verify(delegate, times(4)).getObject(2);
         verify(delegate, times(2)).getTimestamp(2);
         verify(metadata).getColumnClassName(2);
     }
@@ -537,7 +537,7 @@ class ResultSetProxyObjectMappingTest extends ResultSetProxyTestSupport {
     }
 
     @Test
-    void getObject_oracleDateMetadata_reusesDateGetterForLabelAndIndex() throws SQLException {
+    void getObject_oracleDateMetadata_reusesDateConversionForLabelAndIndex() throws SQLException {
         final ResultSetMetaData meta = mock(ResultSetMetaData.class);
         when(meta.getColumnCount()).thenReturn(1);
         when(meta.getColumnClassName(1)).thenReturn("oracle.sql.DATE");
@@ -545,18 +545,19 @@ class ResultSetProxyObjectMappingTest extends ResultSetProxyTestSupport {
         when(delegate.findColumn("created")).thenReturn(1);
         final Date first = Date.valueOf("2024-02-29");
         final Date second = Date.valueOf("2024-03-01");
-        when(delegate.getObject(1)).thenReturn(first);
+        when(delegate.getObject(1)).thenReturn(first, new oracle.sql.DATE());
         when(delegate.getDate(1)).thenReturn(second);
 
         assertSame(first, proxy.getObject(1));
         assertSame(second, proxy.getObject("created"));
-        verify(delegate).getObject(1);
+        verify(meta).getColumnClassName(1);
+        verify(delegate, times(2)).getObject(1);
         verify(delegate).getDate(1);
     }
 
     @ParameterizedTest
     @ValueSource(strings = { "java.sql.Timestamp", "oracle.sql.TIMESTAMP", "oracle.sql.TIMESTAMPTZ", "oracle.sql.TIMESTAMPLTZ" })
-    void getObject_oracleZonedTimestamp_cachesTheTimestampGetterAcrossRows(final String declaredType) throws SQLException {
+    void getObject_oracleZonedTimestamp_cachesTemporalMetadataAcrossRows(final String declaredType) throws SQLException {
         final ResultSetMetaData meta = mock(ResultSetMetaData.class);
         when(meta.getColumnCount()).thenReturn(1);
         when(meta.getColumnClassName(1)).thenReturn(declaredType);
@@ -571,7 +572,7 @@ class ResultSetProxyObjectMappingTest extends ResultSetProxyTestSupport {
         assertSame(first, proxy.getObject(1));
         assertNull(proxy.getObject("created"));
         assertSame(last, proxy.getObject("created"));
-        verify(delegate).getObject(1);
+        verify(delegate, times(3)).getObject(1);
         verify(delegate, times(3)).getTimestamp(1);
         verify(meta).getColumnClassName(1);
     }
@@ -821,10 +822,9 @@ class ResultSetProxyObjectMappingTest extends ResultSetProxyTestSupport {
         verify(delegate).getObject(0);
     }
 
-    // Label read first returns SQL NULL (index resolved, no getter cached); the index read then caches GET_DATE; the next label
-    // read adopts that getter instead of reading getObject or the metadata again.
+    // A null first value resolves the label. The index then supplies the date conversion for later reads.
     @Test
-    void testGetObjectByLabel_NullThenIndexCachesGetter_LabelAdoptsIt() throws SQLException {
+    void testGetObjectByLabel_NullThenIndexCachesDateMetadata_LabelAdoptsIt() throws SQLException {
         final ResultSetMetaData meta = Mockito.mock(ResultSetMetaData.class);
         when(meta.getColumnCount()).thenReturn(1);
         when(meta.getColumnClassName(1)).thenReturn("java.sql.Date");
@@ -832,16 +832,15 @@ class ResultSetProxyObjectMappingTest extends ResultSetProxyTestSupport {
         when(delegate.findColumn("c")).thenReturn(1);
         final Date first = new Date(1_000L);
         final Date second = new Date(2_000L);
-        when(delegate.getObject(1)).thenReturn(null, first);
-        when(delegate.getDate(1)).thenReturn(second);
+        when(delegate.getObject(1)).thenReturn(null, first, second);
 
         assertNull(proxy.getObject("c"));
         assertSame(first, proxy.getObject(1));
         assertSame(second, proxy.getObject("c"));
         assertSame(second, proxy.getObject("c"));
 
-        verify(delegate, times(2)).getObject(1);
-        verify(delegate, times(2)).getDate(1);
+        verify(delegate, times(4)).getObject(1);
+        verify(delegate, never()).getDate(1);
         verify(delegate, never()).getObject("c");
         verify(delegate, times(1)).getMetaData();
         verify(delegate, times(1)).findColumn("c");

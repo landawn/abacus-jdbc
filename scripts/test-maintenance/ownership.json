@@ -20,6 +20,11 @@
       "UncheckedJoinEntityReadOps",
       "UncheckedJoinEntityDeleteOps"
     ],
+    "BatchGetDelegatedCacheTest": [
+      "BatchProjection",
+      "DaoImpl",
+      "DaoUtil"
+    ],
     "BinaryKeyMatchingTest": [
       "DaoUtil",
       "BatchUpsert",
@@ -45,6 +50,26 @@
       "CrudReadOps",
       "CrudDao",
       "BatchUpsert"
+    ],
+    "D1ReviewFixesTest": [
+      "DaoImpl",
+      "JdbcUtil",
+      "Jdbc",
+      "CacheResult"
+    ],
+    "D2ReviewFixesTest": [
+      "DaoUtil",
+      "BatchUpsert",
+      "CrudReadOps",
+      "ReadOps",
+      "BatchProjection",
+      "DaoImpl",
+      "JoinTasks",
+      "JoinEntityReadOps",
+      "CrudJoinEntityReadOps",
+      "JoinEntityDeleteOps",
+      "AbstractQuery",
+      "JdbcUtil"
     ],
     "DaoForwardedCollectionMutabilityTest": [
       "DaoImpl"
@@ -153,6 +178,10 @@
       "JoinInfo",
       "DaoUtil"
     ],
+    "JoinTaskObserverFailureTest": [
+      "JoinTasks",
+      "DaoUtil"
+    ],
     "OutsideTransactionLeakedRollbackSpringSuspensionTest": [
       "TransactionContext"
     ],
@@ -177,6 +206,16 @@
     "QueryUndeliveredHandleReleaseOrderTest": [
       "AbstractQuery",
       "CallableQuery"
+    ],
+    "ReviewFollowUpFixesTest": [
+      "AbstractQuery",
+      "Jdbc",
+      "JdbcUtil",
+      "DaoImpl",
+      "BatchProjection",
+      "CrudReadOps",
+      "MappedSelect",
+      "JoinEntityReadOps"
     ],
     "SpringAbsentRuntimeCompatibilityTest": [
       "JdbcUtil",
@@ -235,6 +274,9 @@
       "SpringTransactionTracker",
       "TransactionContext"
     ],
+    "SqlIdentifierMetadataBoundaryTest": [
+      "SqlIdentifierUtil"
+    ],
     "SuppliedMapAndColumnOneHandleOwnershipTest": [
       "Jdbc",
       "CallableQuery"
@@ -257,6 +299,12 @@
       "TransactionContext",
       "SqlTransaction",
       "JdbcUtil"
+    ],
+    "UncheckedJoinQueryFailureTest": [
+      "UncheckedJoinEntityReadOps",
+      "UncheckedCrudJoinEntityReadOps",
+      "JoinTasks",
+      "DaoUtil"
     ]
   }
 }

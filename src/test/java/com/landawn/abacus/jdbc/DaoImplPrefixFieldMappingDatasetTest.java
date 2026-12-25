@@ -91,6 +91,20 @@ public class DaoImplPrefixFieldMappingDatasetTest extends TestBase {
                 e.getMessage());
     }
 
+    @Test
+    void missingEqualsSignIdentifiesTheMalformedEntryAndMethod() {
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(MalformedMappingDao.class, dataSource));
+        assertTrue(failure.getMessage().contains("Invalid @PrefixFieldMapping entry: \"missing\""), failure.getMessage());
+        assertTrue(failure.getMessage().contains("MalformedMappingDao.read"), failure.getMessage());
+    }
+
+    public interface MalformedMappingDao extends UncheckedCrudDao<PfdOwner, Long, MalformedMappingDao> {
+        @Query("SELECT id FROM pfd_owner")
+        @PrefixFieldMapping("a=address, missing")
+        @FetchColumnByEntityClass
+        Dataset read();
+    }
+
     public interface OwnerDao extends UncheckedCrudDao<PfdOwner, Long, OwnerDao> {
         @Query("SELECT id, name, '7' AS \"a.zip\" FROM pfd_owner")
         @PrefixFieldMapping("a=address")

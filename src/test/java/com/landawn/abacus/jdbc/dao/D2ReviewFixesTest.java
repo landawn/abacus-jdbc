@@ -595,6 +595,30 @@ public class D2ReviewFixesTest extends TestBase {
     }
 
     @Test
+    void batchRefreshDeliversTheSameLiveBlobToBothOwnersOfOneKey() throws SQLException {
+        final CompBlobDao dao = mock(CompBlobDao.class, CALLS_REAL_METHODS);
+        doReturn(CompBlobRow.class).when(dao).targetEntityClass();
+        final CompBlobRow loaded = new CompBlobRow();
+        loaded.code = "A";
+        loaded.line = 7;
+        loaded.payload = mock(Blob.class);
+        doReturn(List.of(loaded)).when(dao).list(anyCollection(), any(Condition.class));
+
+        final CompBlobRow first = new CompBlobRow();
+        final CompBlobRow second = new CompBlobRow();
+        for (final CompBlobRow target : List.of(first, second)) {
+            target.code = loaded.code;
+            target.line = loaded.line;
+        }
+
+        assertEquals(2, dao.batchRefresh(List.of(first, second), List.of("payload"), 10));
+        verify(dao).list(anyCollection(), any(Condition.class));
+        assertSame(loaded.payload, first.payload);
+        assertSame(loaded.payload, second.payload);
+        verify(loaded.payload, never()).free();
+    }
+
+    @Test
     public void testBatchGet_CrossBatchDedupWhenHandlerTogglesBlobColumn() throws SQLException {
         final JdbcDataSource ds = newH2DataSource("f035");
         try (Connection conn = ds.getConnection();

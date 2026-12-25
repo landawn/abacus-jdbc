@@ -862,6 +862,21 @@ class DaoConditionsTest {
     }
 
     @Test
+    void changedJoinSourceDoesNotHideAnInvalidApplicationOnClause() {
+        final AtomicBoolean built = new AtomicBoolean();
+        final On custom = new On(Filters.eq("t.id", 1L)) {
+            @Override
+            public Condition condition() {
+                return built.get() ? null : super.condition();
+            }
+        };
+        final Criteria criteria = Criteria.builder().join("old_column", custom).build();
+        built.set(true);
+
+        assertThrows(IllegalArgumentException.class, () -> ADAPTER.adapt(criteria));
+    }
+
+    @Test
     void customHavingReturningNullAfterConstructionThrowsIllegalArgumentException() {
         // Criteria builders can validate the operand more than once. Invalidate it only after build().
         final AtomicBoolean built = new AtomicBoolean();

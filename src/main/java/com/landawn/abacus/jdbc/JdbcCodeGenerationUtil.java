@@ -100,13 +100,14 @@ import lombok.experimental.Accessors;
  * identifier restrictions still apply. This policy does not rewrite raw queries passed to entity generation,
  * WHERE clauses or value expressions.</p>
  *
- * <p>The SQL generators skip database product and identifier-quote lookups while quoting is disabled. They still
- * read column and identifier-case metadata to validate names. INSERT-to-UPDATE conversion reads the database
- * product because parsing caller-provided SQL requires its dialect independently of the quoting policy.</p>
+ * <p>While quoting is disabled, the SQL generators skip identifier-quote lookups. They use column and
+ * identifier-case metadata to validate names. They may also check the database product to decide whether a
+ * metadata query needs a savepoint. INSERT-to-UPDATE conversion reads the product to select the SQL dialect.</p>
  *
  * <p>SQL generators capture exclusions and update keys before opening a connection or reading metadata.
- * Key predicates follow request order, with repeated keys emitted once. An UPDATE generated without
- * keys or a WHERE condition applies to every row.</p>
+ * Keep these collections stable during that step. A mismatch between the reported size and the number of
+ * names read causes an {@link IllegalArgumentException}. Key predicates follow request order, with repeated
+ * keys emitted once. With no keys and a blank or absent {@code whereClause}, the UPDATE applies to every row.</p>
  *
  * <p>SQL-generation examples assume PostgreSQL with lower-case column names unless another database is specified.</p>
  *
@@ -164,6 +165,12 @@ import lombok.experimental.Accessors;
  * throws {@link IllegalArgumentException} when no columns remain to build the statement, whether
  * because the table itself reports none or because all of them were excluded, or when an identifier cannot be rendered
  * under the disabled-quoting policy described above.</p>
+ *
+ * <p>When generating SQL or an entity class from a table name in an open transaction on a PostgreSQL-compatible
+ * or unidentified database, the generator attempts to place a savepoint before its column query. If generation
+ * fails, it rolls back to the savepoint and propagates the failure. If the driver cannot create or roll back to
+ * the savepoint, the transaction may remain aborted. The {@code generateEntityClassByQuery(...)} overloads run the
+ * supplied query without a savepoint.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -413,7 +420,7 @@ public final class JdbcCodeGenerationUtil {
         checkTableName(tableName);
         final ValidatedEntityConfig validatedConfig = checkEntityCodeConfig(tableName, config);
 
-        return withConnection(ds, conn -> generateEntityClassByQuery(conn, tableName, createQueryByTableName(conn, tableName), validatedConfig));
+        return withConnection(ds, conn -> generateEntityClassByTable(conn, tableName, validatedConfig));
     }
 
     /**
@@ -471,7 +478,20 @@ public final class JdbcCodeGenerationUtil {
         checkTableName(tableName);
         final ValidatedEntityConfig validatedConfig = checkEntityCodeConfig(tableName, config);
 
-        return generateEntityClassByQuery(conn, tableName, createQueryByTableName(conn, tableName), validatedConfig);
+        return generateEntityClassByTable(conn, tableName, validatedConfig);
+    }
+
+    private static String generateEntityClassByTable(final Connection conn, final String tableName, final ValidatedEntityConfig validatedConfig)
+            throws IllegalArgumentException, UncheckedSQLException, UncheckedIOException {
+        final String query = createQueryByTableName(conn, tableName);
+
+        try {
+            // As in withTableColumns, describing a missing table can abort the caller's PostgreSQL transaction.
+            // A query supplied by the caller (generateEntityClassByQuery) is not guarded: it can have effects of its own.
+            return JdbcUtil.runWithTableProbeSavepoint(conn, () -> generateEntityClassByQuery(conn, tableName, query, validatedConfig));
+        } catch (final SQLException e) {
+            throw new UncheckedSQLException(e);
+        }
     }
 
     /**
@@ -6168,10 +6188,12 @@ public final class JdbcCodeGenerationUtil {
         final String query = createQueryByRenderedTableName(renderedTableName);
 
         try {
-            return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, query), stmt -> JdbcFailures.useAndClose(stmt.executeQuery(), rs -> {
-                final int unquotedIdentifierCase = SqlIdentifierUtil.isIdentifierQuotingEnabled() ? 0 : getUnquotedIdentifierCase(conn);
-                return generator.apply(JdbcUtil.requireColumnLabels(rs), renderedTableName, identifierQuote, unquotedIdentifierCase);
-            }));
+            // The zero-row metadata query can still abort a PostgreSQL transaction if the table is missing.
+            return JdbcUtil.runWithTableProbeSavepoint(conn,
+                    () -> JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, query), stmt -> JdbcFailures.useAndClose(stmt.executeQuery(), rs -> {
+                        final int unquotedIdentifierCase = SqlIdentifierUtil.isIdentifierQuotingEnabled() ? 0 : getUnquotedIdentifierCase(conn);
+                        return generator.apply(JdbcUtil.requireColumnLabels(rs), renderedTableName, identifierQuote, unquotedIdentifierCase);
+                    })));
         } catch (final SQLException e) {
             throw new UncheckedSQLException(e);
         }
@@ -6677,17 +6699,19 @@ public final class JdbcCodeGenerationUtil {
     }
 
     private static List<String> snapshotKeyColumnNames(final Collection<String> keyColumnNames) {
-        if (N.isEmpty(keyColumnNames)) {
+        if (keyColumnNames == null) {
             return Collections.emptyList();
         }
 
-        // Reading the caller's collection again after a metadata query could drop a validated WHERE predicate.
-        final List<String> keys = new ArrayList<>(keyColumnNames.size());
+        // A shrinking live view could silently remove part or all of the WHERE predicate.
+        final int expected = keyColumnNames.size();
+        final List<String> keys = new ArrayList<>(expected);
         for (final String keyColumnName : keyColumnNames) {
             N.checkArgNotBlank(keyColumnName, "An element of 'keyColumnNames' cannot be null or empty or blank");
             keys.add(keyColumnName);
         }
 
+        N.checkArgument(keys.size() == expected, "The size of 'keyColumnNames' changed while it was copied");
         return keys;
     }
 
@@ -8768,13 +8792,16 @@ public final class JdbcCodeGenerationUtil {
      * @return the names that exclude a column
      */
     private static Set<String> toExcludedColumnNameSet(final Collection<String> excludedColumnNames) {
-        if (N.isEmpty(excludedColumnNames)) {
+        if (excludedColumnNames == null) {
             return Collections.emptySet();
         }
 
+        final int expected = excludedColumnNames.size();
+        int count = 0;
         final Set<String> result = new HashSet<>();
 
         for (final String excludedColumnName : excludedColumnNames) {
+            count++;
             if (excludedColumnName == null) {
                 continue;
             }
@@ -8788,6 +8815,7 @@ public final class JdbcCodeGenerationUtil {
             }
         }
 
+        N.checkArgument(count == expected, "The size of 'excludedColumnNames' changed while it was copied");
         return result;
     }
 

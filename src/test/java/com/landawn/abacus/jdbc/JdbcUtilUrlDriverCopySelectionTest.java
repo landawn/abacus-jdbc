@@ -1,6 +1,7 @@
 package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.lang.reflect.Method;
@@ -38,6 +39,10 @@ class JdbcUtilUrlDriverCopySelectionTest extends TestBase {
     // connect successfully through Driver.connect, so verify which loader actually supplied the connection.
     @Test
     void createConnectionByUrl_driverCopyInTheContextLoader_usesTheCopyVisibleToTheLibrary() throws Exception {
+        // DriverManager discovers drivers only once, on first use, through the context loader. Let it find this class path's
+        // drivers first: discovery under the web application's loader would leave later tests in this JVM without H2.
+        assertTrue(Collections.list(DriverManager.getDrivers()).stream().anyMatch(org.h2.Driver.class::isInstance));
+
         final Path driverJar = codeSource(org.h2.Driver.class);
         final Thread thread = Thread.currentThread();
         final ClassLoader previousContextLoader = thread.getContextClassLoader();
@@ -68,6 +73,8 @@ class JdbcUtilUrlDriverCopySelectionTest extends TestBase {
                 deregisterDriversOf(shared);
             }
         }
+
+        assertTrue(Collections.list(DriverManager.getDrivers()).stream().anyMatch(org.h2.Driver.class::isInstance));
     }
 
     // DriverManager lets only code whose loader sees a driver class list or deregister its drivers: use a class defined in a

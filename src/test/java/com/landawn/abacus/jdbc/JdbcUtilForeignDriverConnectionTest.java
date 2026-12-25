@@ -14,10 +14,12 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import org.junit.jupiter.api.Tag;
@@ -82,6 +84,10 @@ class JdbcUtilForeignDriverConnectionTest extends TestBase {
     }
 
     private static void runWithDriverOnlyInContextLoader(final Scenario scenario) throws Exception {
+        // DriverManager discovers drivers only once, on first use, through the context loader. Let it find this class path's
+        // drivers first: discovery under the web application's loader would leave later tests in this JVM without H2.
+        assertTrue(Collections.list(DriverManager.getDrivers()).stream().anyMatch(org.h2.Driver.class::isInstance));
+
         final Path driverJar = codeSource(org.h2.Driver.class);
         final Thread thread = Thread.currentThread();
         final ClassLoader previousContextLoader = thread.getContextClassLoader();
@@ -102,6 +108,8 @@ class JdbcUtilForeignDriverConnectionTest extends TestBase {
                 webApplication.loadClass(H2_DRIVER).getMethod("unload").invoke(null);
             }
         }
+
+        assertTrue(Collections.list(DriverManager.getDrivers()).stream().anyMatch(org.h2.Driver.class::isInstance));
     }
 
     private static void assertConnectionFrom(final ClassLoader webApplication, final Connection connection) throws SQLException {

@@ -6,6 +6,8 @@
 /report/
 /.claude/
 /javac.*.args
+hs_err_pid*.log
+replay_pid*.log
 /scripts/review_2026-06-25/
 /scripts/review_2026-06-26/
 /scripts/review_2026-06-26b/

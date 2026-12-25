@@ -2941,6 +2941,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
         final Supplier<?> valueSupplier = repeatableParameter(parameterName, firstIndex, value, Long.MAX_VALUE, "length");
 
+        observeBinding(value);
         for (int index = firstIndex; index != 0; index = nextParameterIndex(parameterName, index)) {
             stmt.setObject(index, valueSupplier == null ? value : valueSupplier.get(), sqlType);
         }
@@ -2994,6 +2995,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
         final Supplier<?> valueSupplier = repeatableParameter(parameterName, firstIndex, value, scaleOrLength, "scaleOrLength");
 
+        observeBinding(value);
         for (int index = firstIndex; index != 0; index = nextParameterIndex(parameterName, index)) {
             stmt.setObject(index, valueSupplier == null ? value : valueSupplier.get(), sqlType, scaleOrLength);
         }
@@ -3032,6 +3034,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
         final Supplier<?> valueSupplier = repeatableParameter(parameterName, firstIndex, value, Long.MAX_VALUE, "length");
 
+        observeBinding(value);
         for (int index = firstIndex; index != 0; index = nextParameterIndex(parameterName, index)) {
             stmt.setObject(index, valueSupplier == null ? value : valueSupplier.get(), sqlType);
         }
@@ -3077,6 +3080,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
         final Supplier<?> valueSupplier = repeatableParameter(parameterName, firstIndex, value, scaleOrLength, "scaleOrLength");
 
+        observeBinding(value);
         for (int index = firstIndex; index != 0; index = nextParameterIndex(parameterName, index)) {
             stmt.setObject(index, valueSupplier == null ? value : valueSupplier.get(), sqlType, scaleOrLength);
         }
@@ -3899,7 +3903,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                 } else if (parameterCount == 1) {
                     Class<?> lastClass = cls;
                     Type<Object> lastType = JdbcUtil.runtimeParameterType(first);
-                    Jdbc.setTypedParameter(stmt, 1, lastType, first);
+                    bindTypedParameter(1, lastType, first);
                     addBatch();
 
                     while (batchParameters.hasNext()) {
@@ -3915,7 +3919,7 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
                                 lastClass = valCls;
                             }
 
-                            Jdbc.setTypedParameter(stmt, 1, lastType, val);
+                            bindTypedParameter(1, lastType, val);
                         }
 
                         addBatch();

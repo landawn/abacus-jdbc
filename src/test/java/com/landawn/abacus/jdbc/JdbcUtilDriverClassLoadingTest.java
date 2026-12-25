@@ -2,6 +2,7 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.lang.reflect.Method;
@@ -10,8 +11,10 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 
@@ -37,6 +40,10 @@ class JdbcUtilDriverClassLoadingTest extends TestBase {
     // found the same driver through the context loader.
     @Test
     void createConnectionByUrl_driverVisibleOnlyToTheLibraryAndContextLoader_isLoaded() throws Exception {
+        // DriverManager discovers drivers only once, on first use, through the context loader. Let it find this class path's
+        // drivers first: discovery under the application's loader would leave later tests in this JVM without H2.
+        assertTrue(Collections.list(DriverManager.getDrivers()).stream().anyMatch(org.h2.Driver.class::isInstance));
+
         final Path libraryClasses = codeSource(JdbcUtil.class);
         final Path driverJar = codeSource(org.h2.Driver.class);
         final Thread thread = Thread.currentThread();
@@ -60,6 +67,8 @@ class JdbcUtilDriverClassLoadingTest extends TestBase {
                 application.loadClass("org.h2.Driver").getMethod("unload").invoke(null);
             }
         }
+
+        assertTrue(Collections.list(DriverManager.getDrivers()).stream().anyMatch(org.h2.Driver.class::isInstance));
     }
 
     // Regression: with the Oracle driver in a child loader of this library's, the default SQL extractor's instanceof check of

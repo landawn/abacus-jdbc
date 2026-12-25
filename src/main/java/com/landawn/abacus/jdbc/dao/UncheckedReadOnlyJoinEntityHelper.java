@@ -21,16 +21,13 @@ import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.UncheckedSQLException;
 
 /**
- * A read-only interface for managing join entity relationships without checked exceptions.
+ * Loads associations as in {@link ReadOnlyJoinEntityHelper}, translating {@link SQLException}
+ * into {@link UncheckedSQLException}. This helper omits {@code deleteJoinEntities} and
+ * {@code deleteAllJoinEntities}. The companion DAO determines which other database operations
+ * are available.
  *
- * <p>This interface mixes in only the read side of unchecked join-entity support together with
- * {@link ReadOnlyJoinEntityHelper}; it does <b>not</b> expose join-entity delete operations, so the
- * {@code deleteJoinEntities} and {@code deleteAllJoinEntities} families are simply absent from the
- * type. Attempting to call them fails at <b>compile time</b> rather than throwing
- * {@link UnsupportedOperationException} at runtime.</p>
- *
- * <p>Load operations (e.g., {@code loadJoinEntities}, {@code loadAllJoinEntities}) throw
- * {@link UncheckedSQLException} instead of the checked {@link SQLException}.</p>
+ * <p>Loading can update the supplied owners in memory. The {@code IfAbsent} overloads load
+ * only {@code null} properties, so a collection initialized to empty is already present.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code

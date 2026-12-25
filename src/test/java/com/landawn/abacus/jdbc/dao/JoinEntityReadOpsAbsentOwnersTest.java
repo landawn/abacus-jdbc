@@ -9,6 +9,8 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -170,12 +172,52 @@ class JoinEntityReadOpsAbsentOwnersTest extends TestBase {
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
+    void missingPropertiesUseTheOwnerClassWhenTheDaoOmitsItsEntityType(final boolean unchecked) throws Exception {
+        final JoinEntityHelper<Owner, ?> dao = dao(unchecked);
+        doReturn(null).when(dao).targetEntityClass();
+        final Owner owner = owners("-").getFirst();
+
+        dao.loadJoinEntitiesIfAbsent(owner, List.of("items", "notes"));
+        verify(dao).loadJoinEntities(owner, "items", null);
+
+        dao.loadJoinEntitiesIfAbsent(List.of(owner), List.of("items", "notes"), Runnable::run);
+        assertEquals(List.of(new Load(List.of(owner), "items")), loads);
+
+        owner.setId(null);
+        assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntitiesIfAbsent(owner, List.of("items")));
+        assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntitiesIfAbsent(List.of(owner), List.of("items")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void joinDiscoveryUsesTheOwnerClassWhenTheDaoOmitsItsEntityType(final boolean unchecked) throws Exception {
+        final JoinEntityHelper<Owner, ?> dao = dao(unchecked);
+        doReturn(null).when(dao).targetEntityClass();
+        final List<Owner> owners = owners("-L");
+        final Owner owner = owners.getFirst();
+
+        dao.loadJoinEntitiesIfAbsent(owner, Item.class);
+        dao.loadAllJoinEntitiesIfAbsent(owner);
+        dao.loadAllJoinEntitiesIfAbsent(owner, Runnable::run);
+        verify(dao, times(3)).loadJoinEntities(owner, "items", null);
+
+        dao.loadJoinEntitiesIfAbsent(owners, Item.class);
+        dao.loadAllJoinEntitiesIfAbsent(owners);
+        dao.loadAllJoinEntitiesIfAbsent(owners, Runnable::run);
+        final Load expected = new Load(List.of(owner), "items");
+        assertEquals(List.of(expected, expected, expected), loads);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     void noPropertyNamesStillRejectsANullOwner(final boolean unchecked) throws Exception {
         final JoinEntityHelper<Owner, ?> dao = dao(unchecked);
         final List<Owner> withNull = Arrays.asList(new Owner(), null);
         final Executor executor = Runnable::run;
 
         for (final Collection<String> none : Arrays.<Collection<String>> asList(null, List.of())) {
+            assertThrows(IllegalArgumentException.class, () -> JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(dao, withNull, none));
+            assertEquals(List.of(), JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(dao, List.of(new Owner()), none));
             assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntitiesIfAbsent(withNull, none));
             assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntitiesIfAbsent(withNull, none, executor));
             dao.loadJoinEntitiesIfAbsent(List.of(new Owner()), none);

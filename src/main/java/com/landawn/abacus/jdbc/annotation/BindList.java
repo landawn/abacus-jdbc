@@ -93,11 +93,11 @@ import com.landawn.abacus.annotation.Beta;
  *
  * <p>The annotation automatically handles:</p>
  * <ul>
- *   <li>Empty collections: the {@code {name}} token is replaced with an empty string, and the
- *       {@link #prefixForNonEmpty()}/{@link #suffixForNonEmpty()} are <em>not</em> emitted. With a
- *       bare {@code IN ({ids})} this yields {@code IN ()} (a SQL syntax error), so guard against the
- *       empty case or wrap the clause entirely with the prefix/suffix so it disappears cleanly.</li>
- *   <li>Null collections (treated the same as empty)</li>
+ *   <li>A null or empty collection or array produces no placeholders, prefix or suffix.
+ *       A bare {@code IN ({ids})} becomes {@code IN ()}, which many databases reject.
+ *       If an empty input should match no rows, return an empty result at the call site.
+ *       To omit the filter and allow all rows through it, put the entire clause in
+ *       {@link #prefixForNonEmpty()} and {@link #suffixForNonEmpty()} as shown above.</li>
  *   <li>Single element collections</li>
  *   <li>Large collections: one placeholder is emitted per element; the caller is responsible for
  *       keeping the total within the JDBC driver's/database's maximum bind-parameter count, as this

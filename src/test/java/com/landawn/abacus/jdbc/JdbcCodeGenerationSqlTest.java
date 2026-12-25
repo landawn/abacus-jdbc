@@ -2,6 +2,7 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.when;
@@ -10,8 +11,12 @@ import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.Savepoint;
+import java.util.AbstractCollection;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
 
 import javax.sql.DataSource;
@@ -19,6 +24,7 @@ import javax.sql.DataSource;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
@@ -27,6 +33,134 @@ import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.query.SqlDialect.ProductInfo;
 
 class JdbcCodeGenerationSqlTest extends JdbcCodeGenerationUtilTestSupport {
+
+    @Test
+    void nullExclusionsDoNotMaskValidColumnNames() {
+        assertEquals("INSERT INTO order_history(id, status) VALUES (?, ?)",
+                JdbcCodeGenerationUtil.generateInsertSql(connection, "order_history", Arrays.asList(null, "createdAt", null)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 2 })
+    void rejectsChangingSelectionsBeforeTheyCanDropPredicatesOrExclusions(final int initialSize) {
+        // Model a live view that changes between reading its size and obtaining its iterator.
+        final Collection<String> columns = new AbstractCollection<>() {
+            @Override
+            public int size() {
+                return initialSize;
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                return List.of("id").iterator();
+            }
+        };
+        final DataSource source = Mockito.mock(DataSource.class);
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", null, columns, null));
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateNamedUpdateSql(source, "order_history", null, columns, null));
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateSelectSql(connection, "order_history", columns, null));
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateNamedInsertSql(source, "order_history", columns));
+        Mockito.verifyNoInteractions(connection, source);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "sql,false", "sql,true", "entity,false", "entity,true" })
+    void successfulPostgresTableProbesReleaseOnlyTransactionalSavepoints(final String generator, final boolean autoCommit) throws SQLException {
+        when(databaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
+        when(connection.getAutoCommit()).thenReturn(autoCommit);
+        final Savepoint savepoint = Mockito.mock(Savepoint.class);
+        when(connection.setSavepoint()).thenReturn(savepoint);
+
+        if ("entity".equals(generator)) {
+            setupFullGenerateEntityClassMock();
+            assertTrue(JdbcCodeGenerationUtil.generateEntityClass(connection, "order_history").contains("class OrderHistory"));
+        } else {
+            assertEquals("INSERT INTO order_history(id, status) VALUES (?, ?)",
+                    JdbcCodeGenerationUtil.generateInsertSql(connection, "order_history", List.of("createdAt")));
+        }
+
+        if (autoCommit) {
+            Mockito.verify(connection, Mockito.never()).setSavepoint();
+            Mockito.verify(connection, Mockito.never()).releaseSavepoint(ArgumentMatchers.any());
+        } else {
+            final var order = Mockito.inOrder(connection, preparedStatement);
+            order.verify(connection).setSavepoint();
+            order.verify(preparedStatement).close();
+            order.verify(connection).releaseSavepoint(savepoint);
+        }
+        Mockito.verify(connection, Mockito.never()).rollback(ArgumentMatchers.any());
+        Mockito.verify(connection, Mockito.never()).rollback();
+        Mockito.verify(connection, Mockito.never()).commit();
+        Mockito.verify(connection, Mockito.never()).close();
+    }
+
+    @Test
+    void failedPostgresColumnProbeRollsBackOnlyToItsSavepoint() throws SQLException {
+        when(databaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
+        when(connection.getAutoCommit()).thenReturn(false);
+        final Savepoint savepoint = Mockito.mock(Savepoint.class);
+        when(connection.setSavepoint()).thenReturn(savepoint);
+        final SQLException missingTable = new SQLException("missing table", "42P01");
+        when(preparedStatement.executeQuery()).thenThrow(missingTable);
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
+                () -> JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", "id"));
+
+        assertSame(missingTable, thrown.getCause());
+        final var order = Mockito.inOrder(connection, preparedStatement);
+        order.verify(connection).setSavepoint();
+        order.verify(preparedStatement).executeQuery();
+        order.verify(preparedStatement).close();
+        order.verify(connection).rollback(savepoint);
+        order.verify(connection).releaseSavepoint(savepoint);
+        Mockito.verify(connection, Mockito.never()).rollback();
+        Mockito.verify(connection, Mockito.never()).close();
+    }
+
+    // Entity generation from a table name runs the same probe as the SQL generators.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failedPostgresEntityProbeRollsBackOnlyToItsSavepoint(final boolean fromDataSource) throws SQLException {
+        when(databaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
+        when(connection.getAutoCommit()).thenReturn(false);
+        final Savepoint savepoint = Mockito.mock(Savepoint.class);
+        when(connection.setSavepoint()).thenReturn(savepoint);
+        final SQLException missingTable = new SQLException("missing table", "42P01");
+        when(preparedStatement.getMetaData()).thenThrow(missingTable);
+        when(preparedStatement.executeQuery()).thenThrow(missingTable);
+        final DataSource source = Mockito.mock(DataSource.class);
+        when(source.getConnection()).thenReturn(connection);
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> {
+            if (fromDataSource) {
+                JdbcCodeGenerationUtil.generateEntityClass(source, "order_history");
+            } else {
+                JdbcCodeGenerationUtil.generateEntityClass(connection, "order_history");
+            }
+        });
+
+        assertSame(missingTable, thrown.getCause());
+        final var order = Mockito.inOrder(connection, preparedStatement);
+        order.verify(connection).setSavepoint();
+        order.verify(preparedStatement).close();
+        order.verify(connection).rollback(savepoint);
+        order.verify(connection).releaseSavepoint(savepoint);
+        Mockito.verify(connection, Mockito.never()).rollback();
+        Mockito.verify(connection, Mockito.times(fromDataSource ? 1 : 0)).close();
+    }
+
+    @Test
+    void entityGenerationFromAQueryDoesNotSetASavepoint() throws SQLException {
+        when(databaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
+        when(connection.getAutoCommit()).thenReturn(false);
+        final SQLException missingTable = new SQLException("missing table", "42P01");
+        when(preparedStatement.getMetaData()).thenThrow(missingTable);
+        when(preparedStatement.executeQuery()).thenThrow(missingTable);
+
+        assertThrows(UncheckedSQLException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "OrderHistory", "SELECT * FROM order_history WHERE 1 > 2"));
+        Mockito.verify(connection, Mockito.never()).setSavepoint();
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })

@@ -1635,6 +1635,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * Loads join entities of the specified type for a single entity only if the corresponding join properties are currently {@code null},
      * with specific property selection.
      * If multiple properties in the entity class are joined to the specified type, only those whose value is {@code null} are loaded.
+     * When the DAO omits its entity class, join discovery uses the runtime class of the owner.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1668,7 +1669,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         final List<String> selection = DaoUtil.snapshotArguments(joinSelectPropNames);
         DaoUtil.checkJoinSelectPropNames(selection);
 
-        final Class<?> targetEntityClass = targetEntityClass();
+        final Class<?> targetEntityClass = resolveEntityClass(this, entity);
         final List<String> joinEntityPropNames = DaoUtil.getJoinEntityPropNamesByType(targetDaoInterface(), targetEntityClass, targetTableName(),
                 joinEntityClass);
         N.checkArgument(N.notEmpty(joinEntityPropNames), "No joined property of type {} found in class {}", joinEntityClass, targetEntityClass);
@@ -1733,6 +1734,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * with specific property selection.
      * For each join property in the entity class joined to the specified type, only entities whose value for that property is {@code null}
      * will have their join entities loaded.
+     * When the DAO omits its entity class, join discovery uses the runtime class of the first owner.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1772,13 +1774,12 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             return;
         }
 
-        final Class<?> targetEntityClass = targetEntityClass();
+        final Class<?> targetEntityClass = resolveEntityClass(this, DaoUtil.checkEntitiesNotNullAndGetFirst(owners));
         final List<String> joinEntityPropNames = DaoUtil.getJoinEntityPropNamesByType(targetDaoInterface(), targetEntityClass, targetTableName(),
                 joinEntityClass);
         N.checkArgument(N.notEmpty(joinEntityPropNames), "No joined property of type {} found in class {}", joinEntityClass, targetEntityClass);
 
         if (joinEntityPropNames.size() > 1) {
-            DaoUtil.checkEntitiesNotNullAndGetFirst(owners);
             final List<String> collectedAbsent = new ArrayList<>(joinEntityPropNames.size());
             // WHY: validate missing join keys and collect absent property names in one BeanInfo + entity scan
             // instead of resolving BeanInfo and scanning entities twice.
@@ -2331,6 +2332,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     /**
      * Loads all join entities for a single entity only if they are currently {@code null}.
      * This method checks all properties annotated with {@code @JoinedBy} and loads only those that are {@code null}.
+     * When the DAO omits its entity class, join discovery uses the runtime class of the owner.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2352,7 +2354,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             throws IllegalArgumentException, UncheckedSQLException, SQLException, UnsupportedOperationException {
         N.checkArgNotNull(entity, cs.entity);
 
-        loadJoinEntitiesIfAbsent(entity, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet());
+        loadJoinEntitiesIfAbsent(entity, DaoUtil.getEntityJoinInfo(targetDaoInterface(), resolveEntityClass(this, entity), targetTableName()).keySet());
     }
 
     /**
@@ -2440,12 +2442,13 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotNull(executor, cs.executor);
 
-        loadJoinEntitiesIfAbsent(entity, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet(), executor);
+        loadJoinEntitiesIfAbsent(entity, DaoUtil.getEntityJoinInfo(targetDaoInterface(), resolveEntityClass(this, entity), targetTableName()).keySet(), executor);
     }
 
     /**
      * Loads all join entities for a collection of entities only if they are currently {@code null}.
      * This method checks all properties annotated with {@code @JoinedBy} and loads only those that are {@code null}.
+     * When the DAO omits its entity class, join discovery uses the runtime class of the first owner.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2471,8 +2474,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             return;
         }
 
-        // loadJoinEntitiesIfAbsent validates non-null elements even when the entity class has no @JoinedBy properties.
-        loadJoinEntitiesIfAbsent(owners, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet());
+        // The property overload validates every owner, even when there are no joins.
+        final Class<?> cls = resolveEntityClass(this, N.checkArgNotNull(owners.getFirst(), cs.entity));
+        loadJoinEntitiesIfAbsent(owners, DaoUtil.getEntityJoinInfo(targetDaoInterface(), cls, targetTableName()).keySet());
     }
 
     /**
@@ -2566,8 +2570,9 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             return;
         }
 
-        // loadJoinEntitiesIfAbsent validates non-null elements even when the entity class has no @JoinedBy properties.
-        loadJoinEntitiesIfAbsent(owners, DaoUtil.getEntityJoinInfo(targetDaoInterface(), targetEntityClass(), targetTableName()).keySet(), executor);
+        // The property overload validates every owner, even when there are no joins.
+        final Class<?> cls = resolveEntityClass(this, N.checkArgNotNull(owners.getFirst(), cs.entity));
+        loadJoinEntitiesIfAbsent(owners, DaoUtil.getEntityJoinInfo(targetDaoInterface(), cls, targetTableName()).keySet(), executor);
     }
 
     /**
@@ -2610,7 +2615,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     }
 
     /**
-     * Resolves the class used to validate join property names.
+     * Resolves the owner class for conditional join discovery by type, by property name and across all joins.
      *
      * @param dao the DAO that declares the join
      * @param fallbackEntity an owner of the join property
@@ -2641,6 +2646,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     /**
      * Single-entity counterpart of {@link #checkJoinEntityPropNamesIfAbsent(JoinEntityBase, List, Collection)} that avoids
      * allocating a wrapper collection around {@code entity} and deduplicates repeated property names.
+     * If the DAO omits its entity type, the owner's class supplies both property and join metadata.
      *
      * @param dao the DAO used to load joins
      * @param entity the owner whose properties are inspected
@@ -2677,7 +2683,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
                     joinMetadataLoaded = true;
                 }
 
-                final JoinInfo joinInfo = JoinInfo.getPropJoinInfo(daoInterface, targetEntityClass, tableName, joinEntityPropName);
+                final JoinInfo joinInfo = JoinInfo.getPropJoinInfo(daoInterface, cls, tableName, joinEntityPropName);
                 if (joinInfo != null) {
                     if (absentJoins == null) {
                         absentJoins = new ArrayList<>(distinctNames.size());
@@ -2705,6 +2711,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
      * entity class, and one that is {@code null} on at least one entity must be a join entity property. The names are checked
      * one after the other, so the first invalid one is reported as by the single-name overload. With no entities the names are
      * still checked against the DAO's entity class (if the DAO reports none, only to be non-empty), and none is to load.
+     * For a nonempty list, the first owner's class supplies both property and join metadata when the DAO omits its entity type.
      *
      * @param dao the DAO the joins are loaded through
      * @param entities the entities, in a random-access list; may be empty
@@ -2765,7 +2772,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
                         joinMetadataLoaded = true;
                     }
 
-                    final JoinInfo joinInfo = JoinInfo.getPropJoinInfo(daoInterface, targetEntityClass, tableName, joinEntityPropName);
+                    final JoinInfo joinInfo = JoinInfo.getPropJoinInfo(daoInterface, cls, tableName, joinEntityPropName);
                     if (joinInfo != null) {
                         if (absentJoins == null) {
                             absentJoins = new ArrayList<>(distinctNames.size());

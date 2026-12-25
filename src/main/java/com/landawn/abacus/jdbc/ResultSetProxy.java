@@ -40,7 +40,6 @@ import java.util.HashMap;
 import java.util.Map;
 
 import com.landawn.abacus.annotation.Internal;
-import com.landawn.abacus.jdbc.Jdbc.ColumnGetter;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Throwables;
 
@@ -48,22 +47,15 @@ import com.landawn.abacus.util.Throwables;
  * A proxy wrapper for {@link ResultSet} that provides optimized column value retrieval
  * with intelligent type handling and caching.
  *
- * <p>This class wraps a {@link ResultSet} and enhances performance by caching column getter
- * strategies based on the actual data types encountered. It provides special handling for
- * Oracle-specific data types (oracle.sql.TIMESTAMP, oracle.sql.DATE, etc.) and automatically
- * converts them to standard Java SQL types.</p>
- *
- * <p>The proxy uses two caching mechanisms:</p>
- * <ul>
- *   <li>Index-based caching of getter strategies for column index access</li>
- *   <li>Label-based caching of getter strategies for column label access</li>
- * </ul>
+ * <p>Each {@code getObject} call reads the current value from the driver. Labels that resolve to the
+ * same column share its date conversion rule with index-based reads. The value in one row does not
+ * determine the JDBC getter used for later rows.</p>
  *
  * <p>Key features:</p>
  * <ul>
  *   <li>Automatic detection and conversion of Oracle SQL types (including {@code TIMESTAMPTZ}/{@code TIMESTAMPLTZ}) to standard Java types</li>
  *   <li>Inline materialization of {@link Blob} values to {@code byte[]} and {@link Clob} values to {@code String}</li>
- *   <li>Performance optimization through getter strategy caching</li>
+ *   <li>Caching of column indexes and temporal metadata</li>
  *   <li>Transparent delegation of all {@link ResultSet} operations</li>
  *   <li>Special handling for DATE/TIMESTAMP type disambiguation</li>
  * </ul>
@@ -101,25 +93,28 @@ import com.landawn.abacus.util.Throwables;
  * }</pre>
  *
  * @see ResultSet
- * @see ColumnGetter
  */
 @Internal
 final class ResultSetProxy implements ResultSet {
 
     /**
-     * Lazily-initialized cache of the {@link ColumnGetter} strategy selected for each column index,
+     * Lazily initialized cache of date conversion rules for each column index,
      * used by {@link #getObject(int)}. Sized to the column count plus one so it can be indexed
      * directly by the 1-based JDBC column index; an entry stays {@code null} until the first
      * non-null value is read for that column.
      */
-    private ColumnGetter<?>[] columnGetters;
+    private DateConversion[] columnGetters;
 
     /**
-     * Lazily-initialized cache of resolved indexes and getter strategies for column labels.
-     * Indexes are cached even when a column contains only nulls; getter selection still waits
+     * Lazily-initialized cache of resolved indexes and date conversion rules for column labels.
+     * Indexes are cached even when a column contains only nulls; date conversion still waits
      * for the first non-null value.
      */
     private Map<String, LabelGetter> columnGettersByLabel;
+
+    // Before the first indexed read, labels may alias the same column but we don't yet know the
+    // column count. Share their state without forcing a metadata lookup for ordinary label reads.
+    private Map<Integer, LabelGetter> resolvedColumns;
 
     /**
      * Lazily cached {@link ResultSetMetaData} reused across index and label {@code getObject} lookups
@@ -128,11 +123,11 @@ final class ResultSetProxy implements ResultSet {
     private ResultSetMetaData metaData;
 
     /**
-     * The resolved column index of one label and, once a non-null value has been read, its getter strategy.
+     * The resolved column index of one label and, once a non-null value has been read, its date conversion rule.
      */
     private static final class LabelGetter {
         final int columnIndex;
-        ColumnGetter<?> getter;
+        DateConversion getter;
 
         LabelGetter(final int columnIndex) {
             this.columnIndex = columnIndex;
@@ -144,10 +139,10 @@ final class ResultSetProxy implements ResultSet {
      */
     private final ResultSet delegate;
 
-    // Sentinels for generic/polymorphic columns whose metadata has already been inspected so subsequent
-    // java.sql.Date or oracle.sql.DATE rows skip repeated ResultSetMetaData.getColumnClassName() calls.
-    private static final ColumnGetter<Object> GENERIC_NON_TIMESTAMP = (rs, columnIndex) -> rs.getObject(columnIndex);
-    private static final ColumnGetter<Object> GENERIC_TIMESTAMP = (rs, columnIndex) -> rs.getObject(columnIndex);
+    // A driver's declared date class tells us how to interpret dates, never what the next row contains.
+    private enum DateConversion {
+        UNRESOLVED, AS_DATE, AS_TIMESTAMP
+    }
 
     /**
      * Whether {@link #close()} reads the remaining rows and leaves the delegate open; see {@link #wrap(ResultSet, boolean)}.
@@ -340,7 +335,7 @@ final class ResultSetProxy implements ResultSet {
     }
 
     /**
-     * Releases cached metadata, column indexes and getter strategies. If the underlying result set
+     * Releases cached metadata, column indexes and date conversion rules. If the underlying result set
      * remains readable, subsequent {@code getObject} calls perform conversions without caching them.
      *
      * <p>Closing delegates to the underlying result set except for a MySQL streaming multiple-result wrapper
@@ -355,6 +350,7 @@ final class ResultSetProxy implements ResultSet {
         closeCalled = true;
         columnGetters = null;
         columnGettersByLabel = null;
+        resolvedColumns = null;
         metaData = null;
 
         if (closeHandler != null) {
@@ -966,26 +962,21 @@ final class ResultSetProxy implements ResultSet {
      *
      * <p>This method provides optimized retrieval with intelligent type handling:</p>
      * <ul>
-     *   <li>Caches the appropriate getter strategy for each column on the first access that returns a non-null value</li>
+     *   <li>Caches the metadata used to interpret date values</li>
      *   <li>Automatically converts Oracle-specific types ({@code oracle.sql.TIMESTAMP}, {@code oracle.sql.DATE}) to standard Java SQL types</li>
      *   <li>Handles Oracle {@code TIMESTAMPTZ}/{@code TIMESTAMPLTZ} columns via the driver's timezone-aware conversion</li>
      *   <li>Disambiguates between {@code DATE} and {@code TIMESTAMP} types using metadata when necessary</li>
      *   <li>Materializes {@link Blob} values to {@code byte[]} and {@link Clob} values to {@code String}</li>
      * </ul>
      *
-     * <p>If the column index is non-positive or beyond the column count, the call is delegated to
-     * the underlying {@link ResultSet}; if the value read is SQL NULL, the already-read {@code null}
-     * is returned. In both cases no getter strategy is cached. If the driver returns {@code null} metadata, every call
-     * is delegated to the underlying {@link ResultSet} as well and no getter strategy is cached: a {@link Blob} or
-     * {@link Clob} is still materialized (and freed), and an Oracle {@code TIMESTAMP}, {@code TIMESTAMPTZ},
-     * {@code TIMESTAMPLTZ} or {@code DATE} value is still converted to a {@link Timestamp} (an Oracle {@code DATE} carries a
-     * time of day); any other value is returned as the driver returns it. A missing or generic column class such as {@code java.util.Date}
-     * allows different types on later rows, so the proxy continues to read each value with {@code getObject}
-     * and uses the same metadata snapshot to distinguish dates from timestamps.</p>
+     * <p>Out-of-range indexes are passed to the driver. A SQL NULL returns {@code null} without
+     * establishing a date conversion rule. For other values, this method shares the column's date
+     * conversion rule with label-based reads and still reads each row with {@code getObject}.</p>
      *
-     * <p>The getter strategy cached for a column is shared with {@link #getObject(String)}: a label of that column adopts
-     * it, and once this method has read the column count (on its first call), a label read that caches a strategy for a
-     * column this method has not cached one for fills it in here as well, so this method then reuses it.</p>
+     * <p>If the driver returns {@code null} metadata, no date conversion rule is cached. A {@link Blob}
+     * or {@link Clob} is still materialized, and Oracle {@code TIMESTAMP}, {@code TIMESTAMPTZ},
+     * {@code TIMESTAMPLTZ} and {@code DATE} values are converted to {@link Timestamp} because an Oracle
+     * {@code DATE} carries a time of day. Other values are returned as read.</p>
      *
      * @param columnIndex the first column is 1, the second is 2, ...
      * @return the column value; if the value is SQL NULL, the value returned is {@code null}
@@ -1000,7 +991,7 @@ final class ResultSetProxy implements ResultSet {
             final ResultSetMetaData metadata = cachedMetaData();
 
             if (metadata == null) {
-                // Some drivers violate JDBC by returning null metadata. Without a column count no getter can be cached,
+                // Some drivers violate JDBC by returning null metadata. Without a column count the index cache is unavailable,
                 // but LOB and Oracle values are still converted as in the label form.
                 return readValue(columnIndex, null, null, null, true);
             }
@@ -1008,7 +999,7 @@ final class ResultSetProxy implements ResultSet {
             final int columnCount = metadata.getColumnCount();
             if (columnCount < 0 || columnCount == Integer.MAX_VALUE) {
                 // Defective or legacy drivers may report negative or overflow column counts; skip index-array caching
-                // so neither new ColumnGetter<?>[columnCount + 1] nor N.newHashMap(columnGetters.length - 1) fails.
+                // so neither new DateConversion[columnCount + 1] nor N.newHashMap(columnGetters.length - 1) fails.
                 return columnIndex <= 0 ? delegate.getObject(columnIndex) : readValue(columnIndex, null, metadata, null);
             }
             if (closeCalled) {
@@ -1016,7 +1007,16 @@ final class ResultSetProxy implements ResultSet {
                 // behavior without rebuilding caches that may never get another close() to clear them.
                 return columnIndex <= 0 || columnIndex > columnCount ? delegate.getObject(columnIndex) : readValue(columnIndex, null, metadata, null);
             }
-            columnGetters = new ColumnGetter<?>[columnCount + 1];
+            columnGetters = new DateConversion[columnCount + 1];
+            if (resolvedColumns != null) {
+                // Reuse temporal metadata already resolved by a label or one of its aliases.
+                for (final LabelGetter column : resolvedColumns.values()) {
+                    if (column.columnIndex > 0 && column.columnIndex <= columnCount) {
+                        columnGetters[column.columnIndex] = column.getter;
+                    }
+                }
+                resolvedColumns = null;
+            }
         }
 
         if (columnIndex <= 0 || columnIndex >= columnGetters.length) {
@@ -1031,7 +1031,7 @@ final class ResultSetProxy implements ResultSet {
      *
      * <p>This method provides optimized retrieval with intelligent type handling:</p>
      * <ul>
-     *   <li>Caches the appropriate getter strategy for each column label on the first access that returns a non-null value</li>
+     *   <li>Caches resolved column indexes and the metadata used to interpret date values</li>
      *   <li>Automatically converts Oracle-specific types ({@code oracle.sql.TIMESTAMP}, {@code oracle.sql.DATE}) to standard Java SQL types</li>
      *   <li>Handles Oracle {@code TIMESTAMPTZ}/{@code TIMESTAMPLTZ} columns via the driver's timezone-aware conversion</li>
      *   <li>Disambiguates between {@code DATE} and {@code TIMESTAMP} types using metadata when necessary</li>
@@ -1042,14 +1042,10 @@ final class ResultSetProxy implements ResultSet {
      * {@link ResultSet#findColumn(String)} and caches that index, even when the value read is SQL NULL;
      * a failed resolution is not cached, so the next call resolves the label again. The cache is keyed
      * by the exact label string, so labels that differ only in case are resolved and cached separately.
-     * The getter strategy is shared with {@link #getObject(int)}: a label adopts the strategy that method already cached
-     * for its column; otherwise, as in the index form, it is cached on the first non-null read for that label, and then
-     * also for the column's index, provided {@link #getObject(int)} has already read the column count (on its first call,
-     * when the driver returned metadata) and has not cached one for that column yet. If the driver returns null metadata
-     * for a date or timestamp, the value is returned
-     * without caching a getter, just as for an index read: an Oracle date or timestamp is converted to a {@link Timestamp},
-     * any other value is returned as read. Missing or generic column class
-     * names also leave the proxy free to handle different types on later rows.</p>
+     * Labels resolving to the same column share its date conversion rule with each other and, once a valid
+     * column count is available, with {@link #getObject(int)}. If the driver returns {@code null}
+     * metadata, the label can still be resolved and cached. Values are converted as described in
+     * {@link #getObject(int)} without caching a date conversion rule.</p>
      *
      * <p>A {@code null} {@code columnLabel} is not rejected here: the label cache tolerates a
      * {@code null} key and the label is handed to {@link ResultSet#findColumn(String)}, so the
@@ -1077,42 +1073,43 @@ final class ResultSetProxy implements ResultSet {
             if (columnGettersByLabel == null) {
                 columnGettersByLabel = columnGetters != null && columnGetters.length > 1 ? N.newHashMap(columnGetters.length - 1) : new HashMap<>();
             }
-            label = new LabelGetter(index);
+            if (columnGetters == null) {
+                if (resolvedColumns == null) {
+                    resolvedColumns = new HashMap<>();
+                }
+                label = resolvedColumns.computeIfAbsent(index, LabelGetter::new);
+            } else {
+                label = new LabelGetter(index);
+            }
             columnGettersByLabel.put(columnLabel, label);
         }
 
         final int columnIndex = label.columnIndex;
 
-        if (label.getter == null && columnGetters != null && columnIndex > 0 && columnIndex < columnGetters.length) {
+        if (columnGetters != null && columnIndex > 0 && columnIndex < columnGetters.length) {
             label.getter = columnGetters[columnIndex];
         }
 
         return readValue(columnIndex, label, metaData, label.getter);
     }
 
-    private Object readValue(final int columnIndex, final LabelGetter label, final ResultSetMetaData knownMetadata, final ColumnGetter<?> cachedGetter)
+    private Object readValue(final int columnIndex, final LabelGetter label, final ResultSetMetaData knownMetadata, final DateConversion cachedGetter)
             throws SQLException {
         return readValue(columnIndex, label, knownMetadata, cachedGetter, false);
     }
 
     // noMetadata: the driver has just returned null metadata for this read. Asking again for a date would double the driver calls,
     // and a failure of the second one would lose a value that was already read.
-    private Object readValue(final int columnIndex, final LabelGetter label, final ResultSetMetaData knownMetadata, final ColumnGetter<?> cachedGetter,
+    private Object readValue(final int columnIndex, final LabelGetter label, final ResultSetMetaData knownMetadata, final DateConversion cachedGetter,
             final boolean noMetadata) throws SQLException {
-        // GET_OBJECT and GENERIC_* mean the column can change type. Calling getObject directly on the delegate
-        // preserves our metadata cache and Oracle/LOB handling across subsequent rows.
-        if (cachedGetter != null && cachedGetter != ColumnGetter.GET_OBJECT && cachedGetter != GENERIC_NON_TIMESTAMP && cachedGetter != GENERIC_TIMESTAMP) {
-            return cachedGetter.get(delegate, columnIndex);
-        }
-
-        // Read directly from delegate so simple types are checked once and materialized LOBs skip Oracle/Date checks.
+        // Even a declared DATE or TIMESTAMP column can return text, a LOB or another type on later rows.
         Object value = delegate.getObject(columnIndex);
 
         if (value == null) {
-            return null; // Wait for a non-null value before selecting a getter.
+            return null; // A SQL NULL supplies no evidence about date conversion.
         }
 
-        ColumnGetter<?> getter = ColumnGetter.GET_OBJECT;
+        DateConversion getter = DateConversion.UNRESOLVED;
         boolean updateCache = cachedGetter == null;
 
         if (!(value instanceof String || value instanceof Number || value instanceof Timestamp || value instanceof Boolean)) {
@@ -1130,13 +1127,13 @@ final class ResultSetProxy implements ResultSet {
 
                 if (oracleTimestamp || zonedTimestamp || oracleDate || value instanceof Date) {
                     if (cachedGetter != null && (oracleTimestamp || zonedTimestamp)) {
-                        // A generic column needs no further getter selection to convert an Oracle timestamp.
+                        // Oracle timestamps can be converted without another metadata lookup.
                         return oracleTimestampValue(value, columnIndex);
                     }
-                    if (cachedGetter == GENERIC_NON_TIMESTAMP) {
+                    if (cachedGetter == DateConversion.AS_DATE) {
                         return oracleDate ? delegate.getDate(columnIndex) : value;
                     }
-                    if (cachedGetter == GENERIC_TIMESTAMP) {
+                    if (cachedGetter == DateConversion.AS_TIMESTAMP) {
                         return delegate.getTimestamp(columnIndex);
                     }
 
@@ -1144,31 +1141,21 @@ final class ResultSetProxy implements ResultSet {
                     final ResultSetMetaData metadata = knownMetadata != null || noMetadata ? knownMetadata : cachedMetaData();
 
                     if (metadata == null) {
-                        // A date in one row cannot establish the type of all later rows, so cache no getter. An Oracle DATE
+                        // Without metadata there is no date conversion rule to cache. An Oracle DATE
                         // carries a time of day (Oracle reports such a column as java.sql.Timestamp), so read it as one.
                         return (oracleTimestamp || zonedTimestamp) ? oracleTimestampValue(value, columnIndex)
                                 : (oracleDate ? delegate.getTimestamp(columnIndex) : value);
                     }
 
                     final String declaredType = JdbcUtil.declaredColumnClassName(metadata, columnIndex);
-                    // Only specialize a known temporal column. Both java.sql.Date and Timestamp are java.util.Date,
-                    // so caching getDate() for that superclass can discard the time and nanos of a later Timestamp.
                     final boolean timestampColumn = JdbcUtil.isTimestampColumnClassName(declaredType);
-
+                    getter = timestampColumn ? DateConversion.AS_TIMESTAMP : DateConversion.AS_DATE;
                     if (oracleTimestamp || zonedTimestamp) {
                         value = oracleTimestampValue(value, columnIndex);
-                        getter = timestampColumn ? ColumnGetter.GET_TIMESTAMP : GENERIC_NON_TIMESTAMP;
                     } else if (timestampColumn) {
                         value = delegate.getTimestamp(columnIndex);
-                        // An earlier non-date row proved the column polymorphic: keep reading it with getObject.
-                        getter = cachedGetter == null ? ColumnGetter.GET_TIMESTAMP : GENERIC_TIMESTAMP;
-                    } else {
-                        if (oracleDate) {
-                            value = delegate.getDate(columnIndex);
-                        }
-
-                        final boolean dateColumn = "java.sql.Date".equals(declaredType) || "oracle.sql.DATE".equals(declaredType);
-                        getter = cachedGetter == null && dateColumn ? ColumnGetter.GET_DATE : GENERIC_NON_TIMESTAMP;
+                    } else if (oracleDate) {
+                        value = delegate.getDate(columnIndex);
                     }
                     updateCache = true;
                 }

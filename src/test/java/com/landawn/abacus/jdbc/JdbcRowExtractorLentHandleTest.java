@@ -473,6 +473,30 @@ public class JdbcRowExtractorLentHandleTest extends TestBase {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void disposableRowFailureProtectsAnUnmappedColumnAlsoLentByAProperty(final boolean byLabel) throws SQLException {
+        final List<String> labels = List.of("unmapped", "xml", "other", "name");
+        final ResultSet rs = resultSet(labels.toArray(String[]::new));
+        final LentXml loan = new LentXml();
+        final SQLXML owned = mock(SQLXML.class);
+        final SQLException failure = new SQLException("last column");
+        when(rs.getObject(1)).thenReturn(loan);
+        when(rs.getSQLXML(2)).thenReturn(loan);
+        when(rs.getObject(3)).thenReturn(owned);
+        when(rs.getString(4)).thenThrow(failure);
+
+        assertSame(failure, assertThrows(SQLException.class, () -> {
+            if (byLabel) {
+                Jdbc.BiRowMapper.toDisposableObjArray(LentFinalClassRow.class).apply(rs, labels);
+            } else {
+                Jdbc.RowMapper.toDisposableObjArray(LentFinalClassRow.class).apply(rs);
+            }
+        }));
+        assertEquals(0, loan.freed);
+        verify(owned).free();
+    }
+
     // Optional and LentXml are final, as String is, but their columns still can lend a handle.
     @ParameterizedTest
     @ValueSource(booleans = { true, false })

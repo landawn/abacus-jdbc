@@ -19,6 +19,7 @@ import java.math.BigDecimal;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -1415,6 +1416,8 @@ public final class JoinInfo {
      * <p>Join keys are matched with {@code equals}, except that arrays, text builders and atomic scalars are matched by content and
      * {@link BigDecimal} values by numeric value regardless of scale. For such keys, including composite keys,
      * matching groups are combined in the iteration order of {@code groupedPropEntities}.
+     * For composite keys that require content or numeric comparison, a list or reference array of
+     * components in join order is also accepted. The supplied components are left unchanged.
      * Scalar associations take the first match, and map associations reject a second match.
      * A map-valued association retains the original source key.</p>
      *
@@ -1581,8 +1584,8 @@ public final class JoinInfo {
         } else if (joinKey instanceof final List<?> keys) {
             components = keys.toArray();
         } else if (joinKey instanceof final Object[] keys) {
-            // Clone so normalizing BigDecimal/mutable components never mutates the caller's array.
-            components = keys.clone();
+            // A clone retains the runtime component type. A StringBuilder[] cannot hold its normalized String keys.
+            components = Arrays.copyOf(keys, keys.length, Object[].class);
         } else {
             return Wrapper.of(joinKey);
         }

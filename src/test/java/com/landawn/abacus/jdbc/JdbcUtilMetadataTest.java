@@ -44,6 +44,27 @@ import com.landawn.abacus.query.SqlDialect.ProductInfo;
 
 class JdbcUtilMetadataTest extends JdbcUtilTestSupport {
 
+    @ParameterizedTest
+    @ValueSource(strings = { "users", "app.users", "\"MixedCase\"" })
+    void missingDatabaseMetadataIsReportedBeforeAnyTableProbe(final String name) throws SQLException {
+        when(mockConnection.getMetaData()).thenReturn(null);
+
+        final SQLException columnFailure = assertThrows(SQLException.class, () -> JdbcUtil.getColumnNames(mockConnection, name));
+        assertTrue(columnFailure.getMessage().contains("no database metadata"));
+        final UncheckedSQLException tableFailure = assertThrows(UncheckedSQLException.class, () -> JdbcUtil.tableExists(mockConnection, name));
+        assertEquals(columnFailure.getMessage(), tableFailure.getCause().getMessage());
+        verify(mockConnection, never()).prepareStatement(anyString());
+    }
+
+    @Test
+    void missingMetadataCannotTriggerDdl() throws SQLException {
+        when(mockConnection.getMetaData()).thenReturn(null);
+
+        assertThrows(UncheckedSQLException.class, () -> JdbcUtil.createTableIfNotExists(mockConnection, "users", "CREATE TABLE users (id INT)"));
+        assertThrows(UncheckedSQLException.class, () -> JdbcUtil.dropTableIfExists(mockConnection, "users"));
+        verify(mockConnection, never()).prepareStatement(anyString());
+    }
+
     @Test
     void unavailableMetadataUsesTheSameDateFallbackAsADetachedStatement() throws SQLException {
         when(mockResultSet.getStatement()).thenReturn(mockStatement);

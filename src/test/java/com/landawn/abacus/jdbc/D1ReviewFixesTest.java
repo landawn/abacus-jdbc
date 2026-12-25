@@ -529,6 +529,13 @@ public class D1ReviewFixesTest extends TestBase {
         }
     }
 
+    public enum FieldValueAnnotatedEnum {
+        FIRST, SECOND;
+
+        @JsonXmlValue
+        public final String code = "SAME";
+    }
+
     public enum ConstantSubclassValueAnnotatedEnum {
         A {
             @JsonXmlValue
@@ -558,6 +565,7 @@ public class D1ReviewFixesTest extends TestBase {
         isSafe.setAccessible(true);
 
         assertFalse((Boolean) isSafe.invoke(null, ValueAnnotatedEnum.class));
+        assertFalse((Boolean) isSafe.invoke(null, FieldValueAnnotatedEnum.class));
         assertFalse((Boolean) isSafe.invoke(null, ConstantSubclassValueAnnotatedEnum.class));
     }
 

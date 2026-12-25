@@ -218,11 +218,9 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
         verify(raw, Mockito.times(1)).findColumn("col");
     }
 
-    // Reverse direction: an index read of SQL NULL sizes the index cache without caching a getter; the label read that
-    // resolves the getter (here a DATE value whose metadata says TIMESTAMP) fills the index cache, so the next index read
-    // uses that getter directly, without another metadata lookup or a getObject call.
+    // A date read by label populates the metadata cache for the next index read.
     @Test
-    void labelResolvedGetterIsReusedByLaterIndexAccess() throws SQLException {
+    void labelResolvedDateConversionIsReusedByLaterIndexAccess() throws SQLException {
         final ResultSet raw = mock(ResultSet.class);
         final ResultSetMetaData meta = mock(ResultSetMetaData.class);
         final java.sql.Timestamp ts1 = new java.sql.Timestamp(1_000L);
@@ -244,7 +242,8 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
         assertSame(ts2, wrapped.getObject(1));
 
         verify(raw, Mockito.times(1)).getMetaData();
-        verify(raw, Mockito.times(2)).getObject(1);
+        verify(meta).getColumnClassName(1);
+        verify(raw, Mockito.times(3)).getObject(1);
         verify(raw, Mockito.times(2)).getTimestamp(1);
         verify(raw, Mockito.times(1)).findColumn("col");
     }

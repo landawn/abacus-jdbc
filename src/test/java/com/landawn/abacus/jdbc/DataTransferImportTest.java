@@ -94,6 +94,17 @@ class DataTransferImportTest extends DataTransferUtilTestSupport {
     }
 
     @Test
+    void projectionSkipsAnUnnamedColumnWithoutShiftingTheSelectedValue() throws SQLException {
+        when(mockDataset.columnNames()).thenReturn(ImmutableList.of(null, "note"));
+        when(mockDataset.size()).thenReturn(1);
+        when(mockDataset.get(0, 1)).thenReturn("selected");
+
+        assertEquals(1, DataTransferUtil.importFrom(mockDataset).columns(List.of("note")).to(mockPreparedStatement));
+        verify(mockPreparedStatement).setString(1, "selected");
+        verify(mockDataset, never()).get(0, 0);
+    }
+
+    @Test
     void repeatedColumnsReadEachCellOnceEvenIfAnEarlierSetterChangesTheCell() throws SQLException {
         when(mockDataset.columnNames()).thenReturn(ImmutableList.of("value", "other"));
         when(mockDataset.size()).thenReturn(2);

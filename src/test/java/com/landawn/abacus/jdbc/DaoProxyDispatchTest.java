@@ -104,6 +104,52 @@ class DaoProxyDispatchTest {
 
     @Tag("integration")
     @ParameterizedTest
+    @ValueSource(strings = { "id = 1", "id = 1 /* match */", "name <> 'a\\b'", "name <> '$'", "name <> '[x]'", "length(name) = 3",
+            "length(name) = 3 AND name <> '@'", "length(name) = 3 AND name <> ':'" })
+    void countingWithDialectSensitiveLiteralsResolvesOnlyOneRoute(final String predicate) throws SQLException {
+        final JdbcDataSource first = source();
+        final JdbcDataSource second = source();
+        final AtomicInteger calls = new AtomicInteger();
+        ROUTE.set(() -> calls.getAndIncrement() == 0 ? first : second);
+        try (Connection conn = first.getConnection();
+             Statement stmt = conn.createStatement()) {
+            createSchema(stmt, 11);
+            stmt.executeUpdate("INSERT INTO dispatch_item (id, name) VALUES (1, 'one')");
+            final RoutedDao dao = JdbcUtil.createDao(RoutedDao.class, first);
+            calls.set(0);
+
+            assertEquals(1, dao.count(Filters.expr(predicate)));
+            assertEquals(1, calls.get());
+            assertNull(DaoUtil.pinnedDataSource(dao));
+        } finally {
+            ROUTE.remove();
+        }
+    }
+
+    @Test
+    void invalidArgumentsFailBeforeConsultingTheRouteForLiteralSyntax() {
+        final JdbcDataSource first = source();
+        final AtomicInteger calls = new AtomicInteger();
+        ROUTE.set(() -> {
+            calls.incrementAndGet();
+            return first;
+        });
+        try {
+            final RoutedDao dao = JdbcUtil.createDao(RoutedDao.class, first);
+            calls.set(0);
+            final Condition condition = Filters.expr("id = 1 /* match */");
+            assertThrows(IllegalArgumentException.class, () -> dao.queryForInt(" ", condition));
+            assertThrows(IllegalArgumentException.class, () -> dao.update(Map.of(), condition));
+            assertThrows(IllegalArgumentException.class, () -> dao.update(new Item(), List.of(), condition));
+            assertThrows(IllegalArgumentException.class, () -> dao.queryForInt("id /* projection */", (Condition) null));
+            assertEquals(0, calls.get());
+        } finally {
+            ROUTE.remove();
+        }
+    }
+
+    @Tag("integration")
+    @ParameterizedTest
     @ValueSource(strings = { "list", "stream", "count", "update" })
     void customComparisonOperandsAreReadOnlyWhenTheBuilderBindsThem(final String operation) throws SQLException {
         final JdbcDataSource source = source();

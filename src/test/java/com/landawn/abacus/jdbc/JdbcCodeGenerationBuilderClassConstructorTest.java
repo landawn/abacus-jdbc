@@ -44,7 +44,9 @@ class JdbcCodeGenerationBuilderClassConstructorTest extends JdbcCodeGenerationUt
 
     @ParameterizedTest
     @ValueSource(strings = { "OrderHistoryBuilder() { }", "private OrderHistoryBuilder ( ) { }", "@Deprecated protected OrderHistoryBuilder() { }",
-            "<T> OrderHistoryBuilder(T a, T b) { } public OrderHistoryBuilder() { }", "int other; OrderHistoryBuilder() { other = 1; } void reset() { }" })
+            "<T> OrderHistoryBuilder(T a, T b) { } public OrderHistoryBuilder() { }",
+            "public <T extends Comparable<T>> OrderHistoryBuilder(T a) { } OrderHistoryBuilder() { }",
+            "int other; OrderHistoryBuilder() { other = 1; } void reset() { }" })
     void aBuilderClassWithAConstructorIsStillChecked(final String members, @TempDir final Path directory) throws IOException {
         final String builder = "public static class OrderHistoryBuilder { " + members + " }\n";
 

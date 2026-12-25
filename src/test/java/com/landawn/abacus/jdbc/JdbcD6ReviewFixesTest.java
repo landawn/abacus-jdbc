@@ -453,6 +453,27 @@ public class JdbcD6ReviewFixesTest extends TestBase {
         verify(blob, times(1)).free();
     }
 
+    @Test
+    void adaptedArrayRowsReleaseSharedHandlesOnceIfCursorCloseFails() throws SQLException {
+        // Generic object reads materialize blobs, but retain SQL arrays as live handles.
+        final Array shared = mock(Array.class);
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData metadata = metaData("first", "second");
+        when(rs.getMetaData()).thenReturn(metadata);
+        when(rs.next()).thenReturn(true, false);
+        when(rs.getObject(1)).thenReturn(shared);
+        when(rs.getObject(2)).thenReturn(shared);
+        final SQLException closeError = new SQLException("close failed");
+        final ResultSet wrapped = ResultSetProxy.wrap(rs, true, () -> {
+            verify(shared, never()).free();
+            throw closeError;
+        });
+
+        final var extractor = ResultExtractor.toList(Object[].class).toBiResultExtractor();
+        assertSame(closeError, assertThrows(SQLException.class, () -> JdbcUtil.extractAndCloseResultSet(wrapped, extractor)));
+        verify(shared).free();
+    }
+
     // ---- F176 ----
 
     @Test

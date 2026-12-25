@@ -18,13 +18,12 @@ package com.landawn.abacus.jdbc.dao;
 import com.landawn.abacus.annotation.Beta;
 
 /**
- * Read-only helper for join entity operations in DAOs.
+ * Loads associations for new query results or existing owners in memory. This helper omits
+ * {@code deleteJoinEntities} and {@code deleteAllJoinEntities}. The companion DAO determines
+ * which other database operations are available.
  *
- * <p>This interface mixes in only the read side of join-entity support; it does <b>not</b>
- * expose join-entity delete operations, so the {@code deleteJoinEntities} and
- * {@code deleteAllJoinEntities} families are simply absent from the type. Attempting to
- * call them fails at <b>compile time</b> rather than throwing
- * {@link UnsupportedOperationException} at runtime.</p>
+ * <p>Use the {@code IfAbsent} overloads to preserve existing property values. They load
+ * only {@code null} properties, so a collection initialized to empty is already present.</p>
  *
  * <p><b>Supported Join Entity Read Operations:</b></p>
  * <ul>

@@ -45,7 +45,8 @@ import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.function.Function;
 
 /**
- * Resolves the match columns once, pairs existing rows with the input, and applies the writes in that order.
+ * Resolves the match columns once and merges matching inputs in encounter order. Inserts run first,
+ * then updates by ID, then updates by match values for nullable IDs. The result keeps input order.
  * The checked and unchecked CRUD interfaces share this implementation.
  */
 final class BatchUpsert<T> {
@@ -295,7 +296,7 @@ final class BatchUpsert<T> {
     }
 
     // Count actual stored rows before verification adds alternate lookup keys for the same row.
-    private record Matches<T>(List<T> paired, int storedRows) {
+    private record Matches<T>(List<T> paired, List<Object> lookupKeys, int storedRows) {
     }
 
     // The input index doubles as the result index. All pending keys share one marker, so a
@@ -334,7 +335,7 @@ final class BatchUpsert<T> {
         final LoadResult loaded = loadRows(distinct, index, remaining);
         final int storedRows = loaded.storedRows;
         if (storedRows == 0) {
-            return new Matches<>(List.of(), 0);
+            return new Matches<>(List.of(), List.of(), 0);
         }
 
         // All keys matched exactly when the stored rows, less any alternate spellings, cover
@@ -350,7 +351,7 @@ final class BatchUpsert<T> {
         for (final Object key : keys) {
             paired.add(index.get(key).entity);
         }
-        return new Matches<>(paired, storedRows);
+        return new Matches<>(paired, keys, storedRows);
     }
 
     private LoadResult loadRows(final List<Object> keys, final Map<Object, LoadedRow<T>> index, final Set<Object> remaining) throws SQLException {
@@ -573,7 +574,7 @@ final class BatchUpsert<T> {
         // every merge. Only repeated matches need the extra identity table.
         final IdentityHashMap<T, Boolean> queued = updateCount > matches.storedRows ? new IdentityHashMap<>(matches.storedRows) : null;
         final List<T> updates = new ArrayList<>(Math.min(updateCount, matches.storedRows));
-        final List<T> nullableIds = new ArrayList<>();
+        final List<Integer> nullableIdIndexes = new ArrayList<>();
         Class<?> ignoredClass = null;
         Set<String> ignored = null;
 
@@ -590,7 +591,11 @@ final class BatchUpsert<T> {
             }
             Beans.mergeInto(input.get(i), row, false, ignored);
             if (queued == null || queued.put(row, Boolean.TRUE) == null) {
-                (hasNullId(row) ? nullableIds : updates).add(row);
+                if (hasNullId(row)) {
+                    nullableIdIndexes.add(i);
+                } else {
+                    updates.add(row);
+                }
             }
         }
 
@@ -605,18 +610,20 @@ final class BatchUpsert<T> {
             throw new DuplicateResultException("More records updated than expected for ID properties " + idNames);
         }
 
-        if (!nullableIds.isEmpty()) {
-            // Nullable IDs need not uniquely identify a row. Match by the original columns and keep the ID out of SET.
-            final Collection<String> columns = JdbcUtil.getUpdatePropNames(entityInfo.clazz, new HashSet<>(idNames));
+        if (!nullableIdIndexes.isEmpty()) {
+            // A write callback can mutate the loaded match values. Use them only in the original
+            // predicate and never let the mutated values (or the nullable ID) enter SET.
+            final Set<String> excluded = new HashSet<>(idNames);
+            excluded.addAll(matchNames);
+            final Collection<String> columns = JdbcUtil.getUpdatePropNames(entityInfo.clazz, excluded);
             if (!columns.isEmpty()) {
                 final Condition[] parts = new Condition[matchProperties.length];
-                for (final T row : nullableIds) {
-                    for (int i = 0; i < matchProperties.length; i++) {
-                        final PropInfo property = matchProperties[i];
-                        parts[i] = DaoUtil.typedEqual(property.name, property.getPropValue(row), property);
-                    }
+                for (final int index : nullableIdIndexes) {
+                    // The merge or an earlier write callback can change a loaded property. Reuse the
+                    // predicate that selected this row so a changed getter cannot redirect the UPDATE.
+                    final Condition predicate = matchCondition(matches.lookupKeys.get(index), parts);
                     // A concurrent write can change uniqueness between the lookup and the update.
-                    if (dao.update(row, columns, Filters.and(parts)) > 1) {
+                    if (dao.update(paired.get(index), columns, predicate) > 1) {
                         throw new DuplicateResultException("More than one record updated for match properties " + matchNames);
                     }
                 }

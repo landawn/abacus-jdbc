@@ -262,6 +262,22 @@ class DaoImplProcedureSysTimePositionalInputTest extends JdbcUtilTestSupport {
     }
 
     @Test
+    void variableInputsFollowTheClockPositionInEachExpandedFragment() throws SQLException {
+        final VariableFragmentDao dao = JdbcUtil.createDao(VariableFragmentDao.class, mockDataSource);
+        clearInvocations(mockCallableStatement);
+
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> dao.run(List.of("x"), ":a, :now, :b"));
+        assertTrue(failure.getMessage().contains("marker 2"), failure.getMessage());
+        verifyNoInteractions(mockCallableStatement);
+
+        dao.run(List.of("x", "y"), ":a, :b");
+        verify(mockCallableStatement).setString(1, "x");
+        verify(mockCallableStatement).setString(2, "y");
+        verify(mockCallableStatement, never()).setTimestamp(anyString(), any(Timestamp.class));
+        verify(mockCallableStatement).execute();
+    }
+
+    @Test
     void theExpandedSqlDeterminesTheTimeMarkerPosition() throws SQLException {
         final FragmentDao dao = JdbcUtil.createDao(FragmentDao.class, mockDataSource);
         clearInvocations(mockCallableStatement);
@@ -307,6 +323,11 @@ class DaoImplProcedureSysTimePositionalInputTest extends JdbcUtilTestSupport {
     interface TrailingNowSetDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, TrailingNowSetDao> {
         @Query(value = "{call p(:a, :now)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
         Jdbc.OutParamResult run(Set<String> inputs) throws SQLException;
+    }
+
+    interface VariableFragmentDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, VariableFragmentDao> {
+        @Query(value = "{call p({args})}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true, fragmentsContainNamedParameters = true)
+        Jdbc.OutParamResult run(List<String> values, @SqlFragment("args") String fragment) throws SQLException;
     }
 
     interface FragmentDao extends Dao<DaoImplQueryContractIntegrationTest.ReviewRow, FragmentDao> {

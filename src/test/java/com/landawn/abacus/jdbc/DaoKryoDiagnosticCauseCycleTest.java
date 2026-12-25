@@ -31,6 +31,20 @@ class DaoKryoDiagnosticCauseCycleTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "org/objenesis/Objenesis", "com/esotericsoftware/minlog/Log" })
+    void missingTransitiveDependencyIsDistinguishedFromMissingKryo(final String dependency) throws Exception {
+        final var diagnostic = DaoImpl.class.getDeclaredMethod("describeKryoUnavailability");
+        diagnostic.setAccessible(true);
+        Class.forName(DaoImpl.class.getName(), true, DaoImpl.class.getClassLoader());
+        try (var parsers = Mockito.mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS)) {
+            parsers.when(ParserFactory::createKryoParser).thenThrow(new IllegalStateException(new NoClassDefFoundError(dependency)));
+            final String message = (String) diagnostic.invoke(null);
+            assertTrue(message.contains("one of its dependencies is missing"), message);
+            assertTrue(message.contains(dependency), message);
+        }
+    }
+
     private static Throwable cycle(final int length) {
         if (length == 0) {
             final Looping self = new Looping("self");

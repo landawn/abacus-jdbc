@@ -18,16 +18,12 @@ package com.landawn.abacus.jdbc.dao;
 import com.landawn.abacus.annotation.Beta;
 
 /**
- * Read-only helper for join entity operations in CRUD DAOs.
- * This interface combines {@link ReadOnlyJoinEntityHelper} with id-based join-loading reads
- * ({@code get}, {@code getOrNull}, and {@code batchGet}) to provide read-only access to join
- * entity operations for CRUD-based DAOs.
+ * Adds ID-based reads with join loading to {@link ReadOnlyJoinEntityHelper}. Use {@code get},
+ * {@code getOrNull} or {@code batchGet} to fetch owners and populate their associations.
  *
- * <p>This interface is designed for scenarios where you need to read join entity
- * relationships (such as many-to-many associations) but should not be able to
- * modify them. The {@code deleteJoinEntities}/{@code deleteAllJoinEntities} operations are
- * <b>absent from the type</b> — calling them is a compile error rather than a runtime
- * {@link UnsupportedOperationException}.</p>
+ * <p>This helper omits {@code deleteJoinEntities} and {@code deleteAllJoinEntities}.
+ * Loading can still change the supplied objects in memory. The companion DAO determines
+ * which other database operations are available.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
